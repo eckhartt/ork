@@ -1,0 +1,271 @@
+import http from 'node:http';
+import { chmod, mkdir, unlink } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { WebSocketServer, WebSocket } from 'ws';
+import chokidar, { type FSWatcher } from 'chokidar';
+import {
+  DirectClient,
+  OrkStore,
+  socketPathFor,
+  git,
+  CLIENT_OPS,
+  type ClientOp,
+  type RpcRequest,
+  type RpcResponse,
+  type ServerEvent,
+} from '@ork/core';
+
+export interface DaemonOptions {
+  repoRoot: string;
+  socketPath?: string;
+  /**
+   * Loopback TCP listener for the webview client. The Unix socket carries
+   * the full API for processes (CLI, workers, planner); WKWebView cannot
+   * open Unix sockets, so the desktop UI rides 127.0.0.1 behind a bearer
+   * token minted per daemon run. Mutation surface is identical — this is
+   * NOT the deferred read-only share listener.
+   */
+  ui?: boolean;
+}
+
+export interface UiEndpoint {
+  port: number;
+  token: string;
+}
+
+const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
+
+export class OrkDaemon {
+  private watcher: FSWatcher | null = null;
+  private broadcastTimer: NodeJS.Timeout | null = null;
+  private sockets = new Set<WebSocket>();
+  uiEndpoint: UiEndpoint | null = null;
+
+  private constructor(
+    readonly store: OrkStore,
+    private client: DirectClient,
+    readonly socketPath: string,
+    private unixServer: http.Server,
+    private uiServer: http.Server | null,
+  ) {}
+
+  static async start(opts: DaemonOptions): Promise<OrkDaemon> {
+    const store = await OrkStore.open(opts.repoRoot);
+    const client = new DirectClient(store);
+    const common = await git(opts.repoRoot, 'rev-parse', '--git-common-dir');
+    const socketPath =
+      opts.socketPath ?? socketPathFor(isAbsolute(common) ? common : resolve(opts.repoRoot, common));
+
+    if (existsSync(socketPath)) {
+      const alive = await new Promise<boolean>((resolve) => {
+        const req = http.request({ socketPath, path: '/health', timeout: 500 }, (res) =>
+          resolve(res.statusCode === 200),
+        );
+        req.on('error', () => resolve(false));
+        req.on('timeout', () => {
+          req.destroy();
+          resolve(false);
+        });
+        req.end();
+      });
+      if (alive) throw new Error(`another ork daemon is already serving ${socketPath}`);
+      await unlink(socketPath);
+    }
+    await mkdir(dirname(socketPath), { recursive: true });
+
+    const daemon = new OrkDaemon(
+      store,
+      client,
+      socketPath,
+      http.createServer((req, res) => daemon.handleHttp(req, res, false)),
+      opts.ui ? http.createServer((req, res) => daemon.handleHttp(req, res, true)) : null,
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      daemon.unixServer.once('error', reject);
+      daemon.unixServer.listen(socketPath, resolve);
+    });
+    // Hardening: the full-privilege socket is owner-only.
+    await chmod(socketPath, 0o600);
+    daemon.attachWs(daemon.unixServer, false);
+
+    if (daemon.uiServer) {
+      const token = randomBytes(24).toString('hex');
+      await new Promise<void>((resolve, reject) => {
+        daemon.uiServer!.once('error', reject);
+        daemon.uiServer!.listen(0, '127.0.0.1', resolve);
+      });
+      const address = daemon.uiServer.address();
+      if (address === null || typeof address === 'string') throw new Error('no ui port');
+      daemon.uiEndpoint = { port: address.port, token };
+      daemon.attachWs(daemon.uiServer, true);
+    }
+
+    daemon.watch();
+    return daemon;
+  }
+
+  // ── http ────────────────────────────────────────────────────────────
+
+  private authorized(req: http.IncomingMessage, ui: boolean): boolean {
+    if (!ui) return true; // unix socket: filesystem mode 0600 is the gate
+    const token = this.uiEndpoint?.token;
+    const header = req.headers.authorization;
+    if (header === `Bearer ${token}`) return true;
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    return url.searchParams.get('token') === token;
+  }
+
+  private handleHttp(req: http.IncomingMessage, res: http.ServerResponse, ui: boolean): void {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    if (ui) {
+      // The webview page (tauri://, vite dev, preview) is cross-origin to
+      // this loopback listener; the bearer token is the gate, CORS is not —
+      // so preflights answer permissively and never require auth (browsers
+      // strip Authorization from OPTIONS).
+      res.setHeader('access-control-allow-origin', req.headers.origin ?? '*');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('access-control-max-age', '86400');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
+      return;
+    }
+    if (!this.authorized(req, ui)) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'ORK_AUTH', message: 'bad token' } }));
+      return;
+    }
+    if (url.pathname === '/rpc' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        void this.handleRpc(Buffer.concat(chunks).toString('utf8')).then((response) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(response));
+        });
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  }
+
+  private async handleRpc(body: string): Promise<RpcResponse> {
+    let request: RpcRequest;
+    try {
+      request = JSON.parse(body) as RpcRequest;
+    } catch {
+      return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'invalid JSON' } };
+    }
+    const op = request?.op;
+    if (typeof op !== 'string' || !Array.isArray(request.args) || !isClientOp(op)) {
+      return {
+        ok: false,
+        error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(op)}'` },
+      };
+    }
+
+    try {
+      const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
+      const result = await method.apply(this.client, request.args);
+      // Mutations broadcast promptly; the watcher is the belt-and-braces path
+      // for edits that bypass the daemon (hand edits, pulls, second machines).
+      if (!['info', 'snapshot', 'resolve', 'readLayout', 'readPrompt', 'nodeHistory'].includes(op)) {
+        this.scheduleBroadcast();
+      }
+      return { ok: true, result };
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+    }
+  }
+
+  // ── websocket pub/sub ───────────────────────────────────────────────
+
+  private attachWs(server: http.Server, ui: boolean): void {
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => {
+      if (!this.authorized(req, ui)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        this.sockets.add(ws);
+        ws.on('close', () => this.sockets.delete(ws));
+        ws.on('error', () => this.sockets.delete(ws));
+        void this.hello(ws);
+      });
+    });
+  }
+
+  private async hello(ws: WebSocket): Promise<void> {
+    try {
+      const event: ServerEvent = {
+        type: 'hello',
+        info: await this.client.info(),
+        snapshot: await this.client.snapshot(),
+      };
+      ws.send(JSON.stringify(event));
+    } catch {
+      ws.close();
+    }
+  }
+
+  broadcast(event: ServerEvent): void {
+    const frame = JSON.stringify(event);
+    for (const ws of this.sockets) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(frame);
+    }
+  }
+
+  private scheduleBroadcast(): void {
+    if (this.broadcastTimer) return;
+    this.broadcastTimer = setTimeout(() => {
+      this.broadcastTimer = null;
+      void (async () => {
+        await this.store.invalidate();
+        this.broadcast({ type: 'graph', snapshot: await this.client.snapshot() });
+      })();
+    }, 120);
+  }
+
+  // ── file watching ───────────────────────────────────────────────────
+
+  private watch(): void {
+    // The worktree lives UNDER the host repo's .git dir, so ignore rules must
+    // be relative to dataDir: only the worktree's own `.git` link is skipped.
+    const gitLink = join(this.store.dataDir, '.git');
+    this.watcher = chokidar.watch(this.store.dataDir, {
+      ignored: (path: string) => path === gitLink || path.startsWith(gitLink + '/'),
+      ignoreInitial: true,
+      awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 30 },
+    });
+    const onChange = () => this.scheduleBroadcast();
+    this.watcher.on('add', onChange);
+    this.watcher.on('change', onChange);
+    this.watcher.on('unlink', onChange);
+  }
+
+  // ── lifecycle ───────────────────────────────────────────────────────
+
+  async stop(): Promise<void> {
+    if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
+    await this.watcher?.close();
+    for (const ws of this.sockets) ws.terminate();
+    await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
+    if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
+    await this.store.idle();
+    await unlink(this.socketPath).catch(() => {});
+  }
+}

@@ -1,0 +1,70 @@
+import * as YAML from 'yaml';
+import { OrkError, type NodeFrontmatter } from './types.js';
+
+export interface ParsedFile {
+  fm: Record<string, unknown>;
+  body: string;
+}
+
+/**
+ * Split a node file into raw frontmatter and body. Strict: the file must
+ * open with `---` on the first line and close the block with a bare `---`.
+ */
+export function parseNodeFile(content: string): ParsedFile {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    throw new OrkError('node file must start with a `---` frontmatter block', 'ORK_PARSE');
+  }
+  const close = normalized.indexOf('\n---\n', 3);
+  let fmText: string;
+  let body: string;
+  if (close !== -1) {
+    fmText = normalized.slice(4, close + 1);
+    body = normalized.slice(close + 5);
+  } else if (normalized.endsWith('\n---')) {
+    fmText = normalized.slice(4, -3);
+    body = '';
+  } else {
+    throw new OrkError('unterminated frontmatter block', 'ORK_PARSE');
+  }
+  const fm = YAML.parse(fmText);
+  if (fm === null || typeof fm !== 'object' || Array.isArray(fm)) {
+    throw new OrkError('frontmatter must be a YAML mapping', 'ORK_PARSE');
+  }
+  return { fm: fm as Record<string, unknown>, body };
+}
+
+const KEY_ORDER: (keyof NodeFrontmatter)[] = [
+  'id',
+  'type',
+  'title',
+  'status',
+  'parent',
+  'edges',
+  'bindings',
+  'meta',
+];
+
+/**
+ * Canonical serialization. Field order is fixed, empty collections are
+ * omitted, and output is stable so machine rewrites produce minimal diffs.
+ */
+export function serializeNodeFile(fm: NodeFrontmatter, body: string): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of KEY_ORDER) {
+    const value = fm[key];
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    if (
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      Object.keys(value as object).length === 0
+    ) {
+      continue;
+    }
+    ordered[key] = value;
+  }
+  const yaml = YAML.stringify(ordered, { lineWidth: 0, indent: 2 });
+  const trimmedBody = body.replace(/\s+$/, '');
+  return `---\n${yaml}---\n${trimmedBody === '' ? '' : trimmedBody + '\n'}`;
+}
