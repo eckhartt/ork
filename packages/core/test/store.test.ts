@@ -1,0 +1,179 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { git } from '../src/git.js';
+import { OrkStore } from '../src/store.js';
+import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
+
+let repo: string;
+let store: OrkStore;
+
+async function makeHostRepo(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'ork-test-'));
+  await git(dir, 'init', '-b', 'main');
+  await git(dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init');
+  return dir;
+}
+
+beforeEach(async () => {
+  repo = await makeHostRepo();
+  store = await OrkStore.init(repo);
+});
+
+afterEach(async () => {
+  await rm(repo, { recursive: true, force: true });
+});
+
+describe('OrkStore.init', () => {
+  it('creates the orphan branch with seed files, main untouched', async () => {
+    const branches = await git(repo, 'branch', '--list');
+    expect(branches).toContain('orchestrator');
+    // Orphan: no shared history with main.
+    const mainFiles = await git(repo, 'ls-tree', '--name-only', 'main');
+    expect(mainFiles).not.toContain('manifest.json');
+    const dataFiles = await git(repo, 'ls-tree', '--name-only', 'orchestrator');
+    expect(dataFiles).toContain('manifest.json');
+    expect(dataFiles).toContain('config.yml');
+    const parents = await git(repo, 'rev-list', '--parents', '-n1', 'orchestrator');
+    expect(parents.split(' ')).toHaveLength(1); // root commit
+  });
+
+  it('is idempotent', async () => {
+    const again = await OrkStore.init(repo);
+    const graph = await again.load();
+    expect(graph.nodes.size).toBe(0);
+  });
+
+  it('open() without init throws', async () => {
+    const bare = await makeHostRepo();
+    await expect(OrkStore.open(bare)).rejects.toThrow(OrkNotInitializedError);
+    await rm(bare, { recursive: true, force: true });
+  });
+});
+
+describe('node lifecycle', () => {
+  it('creates, reads back, and commits one commit per mutation', async () => {
+    const before = Number(await git(store.dataDir, 'rev-list', '--count', 'HEAD'));
+    const a = await store.createNode({ type: 'group', title: 'Root group', status: 'active' });
+    const b = await store.createNode({ type: 'feature', title: 'Payment retry', parent: a.fm.id });
+    await store.setStatus(b.fm.id, 'active');
+    const after = Number(await git(store.dataDir, 'rev-list', '--count', 'HEAD'));
+    expect(after - before).toBe(3);
+
+    const graph = await store.load(true);
+    expect(graph.childrenOf(a.fm.id).map((n) => n.fm.id)).toEqual([b.fm.id]);
+    expect(graph.get(b.fm.id)?.fm.status).toBe('active');
+    expect(b.file).toMatch(/^nodes\/[0-9A-Z]{26}-payment-retry\.md$/);
+  });
+
+  it('rejects nodes with missing parents or edge targets', async () => {
+    await expect(
+      store.createNode({ type: 'doc', title: 'x', parent: '01J9F3ZK8Q2W7XW5B6N7M8P9RS' }),
+    ).rejects.toThrow(/does not exist/);
+    const a = await store.createNode({ type: 'doc', title: 'a' });
+    await expect(
+      store.addEdge(a.fm.id, { to: '01J9F3ZK8Q2W7XW5B6N7M8P9RS', type: 'relates' }),
+    ).rejects.toThrow(/does not exist/);
+  });
+
+  it('serializes concurrent writes through the queue', async () => {
+    const before = Number(await git(store.dataDir, 'rev-list', '--count', 'HEAD'));
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => store.createNode({ type: 'doc', title: `doc ${i}` })),
+    );
+    expect(new Set(results.map((n) => n.fm.id)).size).toBe(8);
+    const after = Number(await git(store.dataDir, 'rev-list', '--count', 'HEAD'));
+    expect(after - before).toBe(8);
+    const graph = await store.load(true);
+    expect(graph.nodes.size).toBe(8);
+  });
+
+  it('reparent refuses cycles', async () => {
+    const a = await store.createNode({ type: 'group', title: 'a' });
+    const b = await store.createNode({ type: 'group', title: 'b', parent: a.fm.id });
+    await expect(store.setParent(a.fm.id, b.fm.id)).rejects.toThrow(/cycle/);
+  });
+
+  it('retype enforces the target contract: pr binding blocks doc→research', async () => {
+    const f = await store.createNode({
+      type: 'feature',
+      title: 'has pr',
+      bindings: { pr: 9, branch: 'x' },
+    });
+    await expect(store.retype(f.fm.id, 'research')).rejects.toThrow(/not valid for type/);
+    const d = await store.createNode({ type: 'doc', title: 'graduates' });
+    const graduated = await store.retype(d.fm.id, 'feature');
+    expect(graduated.fm.type).toBe('feature');
+  });
+
+  it('freezes done decisions: body and edits refused, archive allowed', async () => {
+    const dec = await store.createNode({ type: 'decision', title: 'Use Tauri', status: 'active' });
+    await store.setBody(dec.fm.id, 'Locked on spike evidence.');
+    await store.setStatus(dec.fm.id, 'done');
+    await expect(store.setBody(dec.fm.id, 'rewrite history')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setTitle(dec.fm.id, 'nope')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setStatus(dec.fm.id, 'active')).rejects.toThrow(OrkFrozenError);
+    const archived = await store.setStatus(dec.fm.id, 'archived');
+    expect(archived.fm.status).toBe('archived');
+  });
+
+  it('supersession derives across store loads', async () => {
+    const old = await store.createNode({ type: 'decision', title: 'old way', status: 'done' });
+    const neu = await store.createNode({
+      type: 'decision',
+      title: 'new way',
+      status: 'done',
+      edges: [{ to: old.fm.id, type: 'supersedes' }],
+    });
+    const graph = await store.load(true);
+    expect(graph.isSuperseded(old.fm.id)).toBe(true);
+    expect(graph.supersededBy(old.fm.id)[0]?.fm.id).toBe(neu.fm.id);
+  });
+
+  it('resolve() accepts ulid prefixes and slug fragments', async () => {
+    const n = await store.createNode({ type: 'doc', title: 'Unique Slug Here' });
+    expect((await store.resolve(n.fm.id.slice(0, 10))).fm.id).toBe(n.fm.id);
+    expect((await store.resolve('unique-slug')).fm.id).toBe(n.fm.id);
+    await expect(store.resolve('zzzznope')).rejects.toThrow(/no node/);
+  });
+
+  it('collects parse problems without dropping the whole graph', async () => {
+    await store.createNode({ type: 'doc', title: 'good' });
+    await writeFile(join(store.dataDir, 'nodes', 'broken.md'), 'no frontmatter here');
+    const graph = await store.load(true);
+    expect(graph.nodes.size).toBe(1);
+    expect(graph.problems).toHaveLength(1);
+    expect(graph.problems[0]?.file).toBe('nodes/broken.md');
+  });
+});
+
+describe('layout', () => {
+  it('writes coalesced layout commits and skips no-ops', async () => {
+    const wrote = await store.writeLayout('root', { nodes: { a: { x: 1, y: 2 } } });
+    expect(wrote).toBe(true);
+    const again = await store.writeLayout('root', { nodes: { a: { x: 1, y: 2 } } });
+    expect(again).toBe(false);
+    expect(await store.readLayout('root')).toEqual({ nodes: { a: { x: 1, y: 2 } } });
+    await expect(store.readLayout('../evil')).rejects.toThrow(/bad canvas id/);
+  });
+});
+
+describe('sync', () => {
+  it('pushes to and pulls from a bare origin', async () => {
+    const bare = await mkdtemp(join(tmpdir(), 'ork-origin-'));
+    await git(bare, 'init', '--bare');
+    await git(repo, 'remote', 'add', 'origin', bare);
+    await store.createNode({ type: 'doc', title: 'synced' });
+    const result = await store.sync();
+    expect(result.pushed).toBe(true);
+    const refs = await git(bare, 'for-each-ref', '--format=%(refname:short)');
+    expect(refs).toContain('orchestrator');
+    await rm(bare, { recursive: true, force: true });
+  });
+
+  it('reports no remote gracefully', async () => {
+    const result = await store.sync();
+    expect(result.note).toBe('no origin remote');
+  });
+});

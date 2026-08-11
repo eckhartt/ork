@@ -1,0 +1,532 @@
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+import { git, gitOk } from './git.js';
+import { Graph } from './graph.js';
+import { WriteQueue } from './queue.js';
+import { newUlid, slugify } from './ids.js';
+import { parseNodeFile, serializeNodeFile } from './fm.js';
+import { parseConfig, type OrkConfig } from './config.js';
+import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT } from './defaults.js';
+import { validateFrontmatter } from './validate.js';
+import {
+  OrkError,
+  OrkFormatError,
+  OrkFrozenError,
+  OrkNotInitializedError,
+  type EdgeSpec,
+  type NodeFrontmatter,
+  type NodeStatus,
+  type OrkNode,
+  type ParseProblem,
+} from './types.js';
+
+export const DATA_BRANCH = 'orchestrator';
+
+export interface StoreOptions {
+  branch?: string;
+  /** Override the data worktree location. Default: <git-common-dir>/ork/worktree. */
+  worktreeDir?: string;
+}
+
+export interface CreateNodeInput {
+  type: string;
+  title: string;
+  body?: string;
+  status?: NodeStatus;
+  parent?: string;
+  edges?: EdgeSpec[];
+  bindings?: NodeFrontmatter['bindings'];
+  meta?: Record<string, unknown>;
+}
+
+export interface SyncResult {
+  pulled: boolean;
+  pushed: boolean;
+  note?: string;
+}
+
+const CANVAS_ID_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
+
+async function writeFileAtomic(path: string, content: string): Promise<void> {
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  await writeFile(tmp, content, 'utf8');
+  await rename(tmp, path);
+}
+
+/**
+ * The data plane's ground truth: the orchestrator branch, materialized as a
+ * hidden worktree under .git/ork/worktree. Main's footprint stays zero, the
+ * data stays a folder you can grep, and every mutation is one commit made
+ * through one serialized queue.
+ */
+export class OrkStore {
+  private queue = new WriteQueue();
+  private cached: Graph | null = null;
+  private identityFlags: string[] = [];
+
+  private constructor(
+    readonly repoRoot: string,
+    readonly dataDir: string,
+    readonly branch: string,
+    public config: OrkConfig,
+  ) {}
+
+  // ── discovery / init ────────────────────────────────────────────────
+
+  static async repoRootOf(cwd: string): Promise<string> {
+    try {
+      return await git(cwd, 'rev-parse', '--show-toplevel');
+    } catch {
+      throw new OrkError(`not inside a git repository: ${cwd}`, 'ORK_NO_REPO');
+    }
+  }
+
+  private static async commonDir(repoRoot: string): Promise<string> {
+    const dir = await git(repoRoot, 'rev-parse', '--git-common-dir');
+    return isAbsolute(dir) ? dir : resolve(repoRoot, dir);
+  }
+
+  private static async branchExists(repoRoot: string, branch: string): Promise<boolean> {
+    return gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
+  }
+
+  /** Open an initialized store. Adopts origin/<branch> on a fresh clone. */
+  static async open(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
+    const branch = opts.branch ?? DATA_BRANCH;
+    const repoRoot = await OrkStore.repoRootOf(cwd);
+    if (!(await OrkStore.branchExists(repoRoot, branch))) {
+      if (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
+        await git(repoRoot, 'branch', branch, `origin/${branch}`);
+      } else {
+        throw new OrkNotInitializedError(branch);
+      }
+    }
+    const store = await OrkStore.attach(repoRoot, branch, opts, false);
+    await store.checkManifest();
+    return store;
+  }
+
+  /** Create the orphan data branch and seed it. Idempotent: opens if present. */
+  static async init(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
+    const branch = opts.branch ?? DATA_BRANCH;
+    const repoRoot = await OrkStore.repoRootOf(cwd);
+    const hasBranch =
+      (await OrkStore.branchExists(repoRoot, branch)) ||
+      (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`));
+    if (hasBranch) return OrkStore.open(cwd, opts);
+    const store = await OrkStore.attach(repoRoot, branch, opts, true);
+    await store.seed();
+    await store.checkManifest();
+    return store;
+  }
+
+  private static async attach(
+    repoRoot: string,
+    branch: string,
+    opts: StoreOptions,
+    creating: boolean,
+  ): Promise<OrkStore> {
+    const common = await OrkStore.commonDir(repoRoot);
+    const dataDir = opts.worktreeDir ?? join(common, 'ork', 'worktree');
+
+    const worktreeOk = async (): Promise<boolean> => {
+      if (!existsSync(join(dataDir, '.git'))) return false;
+      const head = await git(dataDir, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '');
+      // An unborn orphan branch still reports its name via symbolic-ref.
+      const symbolic = await git(dataDir, 'symbolic-ref', '--short', '-q', 'HEAD').catch(() => '');
+      return head === branch || symbolic === branch;
+    };
+
+    if (!(await worktreeOk())) {
+      if (existsSync(dataDir)) {
+        throw new OrkError(
+          `${dataDir} exists but is not the '${branch}' worktree — remove it or pass worktreeDir`,
+          'ORK_WORKTREE',
+        );
+      }
+      await git(repoRoot, 'worktree', 'prune');
+      await mkdir(join(common, 'ork'), { recursive: true });
+      if (creating) {
+        // Orphan sequence that works on any modern git: detached worktree,
+        // then switch --orphan for an empty tree + unborn branch.
+        await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
+        await git(dataDir, 'switch', '--orphan', branch);
+      } else {
+        await git(repoRoot, 'worktree', 'add', dataDir, branch);
+      }
+    }
+
+    // Config is data: read from the branch once attached (may not exist yet mid-init).
+    let config: OrkConfig;
+    const configPath = join(dataDir, 'config.yml');
+    if (existsSync(configPath)) {
+      config = parseConfig(await readFile(configPath, 'utf8'));
+    } else if (creating) {
+      config = parseConfig(DEFAULT_CONFIG_YML);
+    } else {
+      throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
+    }
+
+    const store = new OrkStore(repoRoot, dataDir, branch, config);
+    if (!(await gitOk(dataDir, 'config', 'user.email'))) {
+      store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
+    }
+    return store;
+  }
+
+  private async seed(): Promise<void> {
+    await mkdir(join(this.dataDir, 'nodes'), { recursive: true });
+    await mkdir(join(this.dataDir, 'layout'), { recursive: true });
+    await mkdir(join(this.dataDir, 'assets'), { recursive: true });
+    await mkdir(join(this.dataDir, 'prompts'), { recursive: true });
+    await writeFile(
+      join(this.dataDir, 'manifest.json'),
+      JSON.stringify({ format: MANIFEST_FORMAT }) + '\n',
+    );
+    await writeFile(join(this.dataDir, 'config.yml'), DEFAULT_CONFIG_YML);
+    for (const [name, content] of Object.entries(DEFAULT_PROMPTS)) {
+      await writeFile(join(this.dataDir, 'prompts', name), content);
+    }
+    for (const dir of ['nodes', 'layout', 'assets']) {
+      await writeFile(join(this.dataDir, dir, '.gitkeep'), '');
+    }
+    await this.commitAll(`ork init: seed ${this.branch} branch (format ${MANIFEST_FORMAT})`);
+  }
+
+  private async checkManifest(): Promise<void> {
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
+    } catch {
+      throw new OrkFormatError(undefined, MANIFEST_FORMAT);
+    }
+    const format = (manifest as { format?: unknown })?.format;
+    if (format !== MANIFEST_FORMAT) throw new OrkFormatError(format, MANIFEST_FORMAT);
+  }
+
+  // ── commits ─────────────────────────────────────────────────────────
+
+  private async commitAll(message: string): Promise<boolean> {
+    const status = await git(this.dataDir, 'status', '--porcelain');
+    if (status === '') return false;
+    await git(this.dataDir, 'add', '-A');
+    await git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
+    return true;
+  }
+
+  // ── reading ─────────────────────────────────────────────────────────
+
+  /** Load (or return the cached) graph. Daemon file-watchers call invalidate(). */
+  async load(force = false): Promise<Graph> {
+    if (this.cached && !force) return this.cached;
+    const nodesDir = join(this.dataDir, 'nodes');
+    const nodes: OrkNode[] = [];
+    const problems: ParseProblem[] = [];
+    const entries = await readdir(nodesDir).catch(() => [] as string[]);
+    for (const entry of entries.sort()) {
+      if (!entry.endsWith('.md')) continue;
+      const rel = `nodes/${entry}`;
+      try {
+        const raw = await readFile(join(nodesDir, entry), 'utf8');
+        const { fm, body } = parseNodeFile(raw);
+        const validated = validateFrontmatter(fm, this.config);
+        nodes.push({ fm: validated, body, file: rel });
+      } catch (err) {
+        problems.push({ file: rel, message: (err as Error).message });
+      }
+    }
+    this.cached = Graph.fromNodes(nodes, problems);
+    return this.cached;
+  }
+
+  /** Drop caches after external changes (file watcher, pull). Re-reads config too. */
+  async invalidate(): Promise<void> {
+    this.cached = null;
+    const configPath = join(this.dataDir, 'config.yml');
+    if (existsSync(configPath)) {
+      this.config = parseConfig(await readFile(configPath, 'utf8'));
+    }
+  }
+
+  async getNode(id: string): Promise<OrkNode> {
+    const graph = await this.load();
+    const node = graph.get(id);
+    if (!node) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+    return node;
+  }
+
+  /** Resolve a ULID or unambiguous ULID prefix / slug fragment to a node. */
+  async resolve(ref: string): Promise<OrkNode> {
+    const graph = await this.load();
+    if (graph.has(ref)) return graph.get(ref)!;
+    const needle = ref.toUpperCase();
+    let matches = graph.all().filter((n) => n.fm.id.startsWith(needle));
+    if (matches.length === 0) {
+      const frag = ref.toLowerCase();
+      matches = graph.all().filter((n) => n.file.toLowerCase().includes(frag));
+    }
+    if (matches.length === 1) return matches[0]!;
+    if (matches.length === 0) throw new OrkError(`no node matches '${ref}'`, 'ORK_NOT_FOUND');
+    throw new OrkError(
+      `'${ref}' is ambiguous: ${matches
+        .slice(0, 5)
+        .map((n) => n.fm.id)
+        .join(', ')}${matches.length > 5 ? ', …' : ''}`,
+      'ORK_AMBIGUOUS',
+    );
+  }
+
+  // ── mutations (every path commits through the queue) ────────────────
+
+  private frozen(node: OrkNode): boolean {
+    return !!this.config.types[node.fm.type]?.freezeAtDone && node.fm.status === 'done';
+  }
+
+  async createNode(input: CreateNodeInput): Promise<OrkNode> {
+    return this.queue.run(async () => {
+      const graph = await this.load(true);
+      const raw: Record<string, unknown> = {
+        id: newUlid(),
+        type: input.type,
+        title: input.title,
+        status: input.status ?? 'idea',
+      };
+      if (input.parent) raw.parent = input.parent;
+      if (input.edges?.length) raw.edges = input.edges;
+      if (input.bindings && Object.keys(input.bindings).length) raw.bindings = input.bindings;
+      if (input.meta && Object.keys(input.meta).length) raw.meta = input.meta;
+      const fm = validateFrontmatter(raw, this.config);
+      if (fm.parent && !graph.has(fm.parent)) {
+        throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
+      }
+      for (const edge of fm.edges ?? []) {
+        if (!graph.has(edge.to)) {
+          throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
+        }
+      }
+      const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
+      const node: OrkNode = { fm, body: (input.body ?? '').replace(/\s+$/, ''), file };
+      await writeFileAtomic(join(this.dataDir, file), serializeNodeFile(node.fm, node.body));
+      await this.commitAll(`node: create ${fm.id} ${slugify(fm.title)}`);
+      this.cached = null;
+      return node;
+    });
+  }
+
+  private async patchNode(
+    id: string,
+    message: string,
+    apply: (node: OrkNode, graph: Graph) => void,
+    opts: { allowFrozen?: boolean } = {},
+  ): Promise<OrkNode> {
+    return this.queue.run(async () => {
+      const graph = await this.load(true);
+      const existing = graph.get(id);
+      if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+      if (!opts.allowFrozen && this.frozen(existing)) throw new OrkFrozenError(id);
+
+      const draft: OrkNode = {
+        file: existing.file,
+        body: existing.body,
+        fm: JSON.parse(JSON.stringify(existing.fm)) as NodeFrontmatter,
+      };
+      apply(draft, graph);
+
+      const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
+      if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
+      if (fm.parent) {
+        if (!graph.has(fm.parent)) throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
+        if (graph.wouldCycle(id, fm.parent)) {
+          throw new OrkError(`parent ${fm.parent} would create a cycle`, 'ORK_CYCLE');
+        }
+      }
+      for (const edge of fm.edges ?? []) {
+        if (!graph.has(edge.to)) throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
+      }
+
+      const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
+      await writeFileAtomic(join(this.dataDir, node.file), serializeNodeFile(node.fm, node.body));
+      await this.commitAll(message);
+      this.cached = null;
+      return node;
+    });
+  }
+
+  async setStatus(id: string, status: NodeStatus): Promise<OrkNode> {
+    // The one legal edit on a frozen decision is archiving it.
+    return this.patchNode(
+      id,
+      `node: status ${id} → ${status}`,
+      (node) => {
+        node.fm.status = status;
+      },
+      { allowFrozen: status === 'archived' },
+    );
+  }
+
+  async setTitle(id: string, title: string): Promise<OrkNode> {
+    // Title is authoritative in frontmatter; the filename slug never changes.
+    return this.patchNode(id, `node: retitle ${id}`, (node) => {
+      node.fm.title = title;
+    });
+  }
+
+  async setParent(id: string, parent: string | null): Promise<OrkNode> {
+    return this.patchNode(id, `node: reparent ${id} → ${parent ?? 'root'}`, (node) => {
+      if (parent === null) delete node.fm.parent;
+      else node.fm.parent = parent;
+    });
+  }
+
+  /** Retype passes the target type's full validation (design decision 16). */
+  async retype(id: string, type: string): Promise<OrkNode> {
+    return this.patchNode(id, `node: retype ${id} → ${type}`, (node) => {
+      node.fm.type = type;
+    });
+  }
+
+  async addEdge(id: string, edge: EdgeSpec): Promise<OrkNode> {
+    return this.patchNode(id, `node: edge ${id} -${edge.type}→ ${edge.to}`, (node) => {
+      const edges = node.fm.edges ?? [];
+      if (edges.some((e) => e.to === edge.to && e.type === edge.type)) {
+        throw new OrkError(`edge ${edge.type}→${edge.to} already exists`, 'ORK_DUPLICATE');
+      }
+      node.fm.edges = [...edges, edge];
+    });
+  }
+
+  async removeEdge(id: string, edge: EdgeSpec): Promise<OrkNode> {
+    return this.patchNode(id, `node: unedge ${id} -${edge.type}→ ${edge.to}`, (node) => {
+      const edges = node.fm.edges ?? [];
+      const next = edges.filter((e) => !(e.to === edge.to && e.type === edge.type));
+      if (next.length === edges.length) {
+        throw new OrkError(`no edge ${edge.type}→${edge.to} on ${id}`, 'ORK_NOT_FOUND');
+      }
+      node.fm.edges = next;
+    });
+  }
+
+  async setBindings(
+    id: string,
+    patch: Record<string, number | string | null>,
+  ): Promise<OrkNode> {
+    const fields = Object.keys(patch).join(',');
+    return this.patchNode(id, `node: bind ${id} (${fields})`, (node) => {
+      const bindings: Record<string, unknown> = { ...(node.fm.bindings ?? {}) };
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete bindings[key];
+        else bindings[key] = value;
+      }
+      node.fm.bindings = bindings as NodeFrontmatter['bindings'];
+    });
+  }
+
+  async setMeta(id: string, patch: Record<string, unknown>): Promise<OrkNode> {
+    return this.patchNode(id, `node: meta ${id}`, (node) => {
+      const meta: Record<string, unknown> = { ...(node.fm.meta ?? {}) };
+      for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete meta[key];
+        else meta[key] = value;
+      }
+      node.fm.meta = meta;
+    });
+  }
+
+  async setBody(id: string, body: string): Promise<OrkNode> {
+    return this.patchNode(id, `node: body ${id}`, (node) => {
+      node.body = body;
+    });
+  }
+
+  /** There is no delete anywhere in the system. */
+  async archive(id: string): Promise<OrkNode> {
+    return this.setStatus(id, 'archived');
+  }
+
+  // ── layout ──────────────────────────────────────────────────────────
+
+  async readLayout(canvasId: string): Promise<unknown | null> {
+    if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+    try {
+      return JSON.parse(await readFile(join(this.dataDir, 'layout', `${canvasId}.json`), 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Callers coalesce (idle / canvas close); every call here is one commit. */
+  async writeLayout(canvasId: string, data: unknown): Promise<boolean> {
+    if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+    return this.queue.run(async () => {
+      await mkdir(join(this.dataDir, 'layout'), { recursive: true });
+      const path = join(this.dataDir, 'layout', `${canvasId}.json`);
+      const next = JSON.stringify(data, null, 2) + '\n';
+      const current = await readFile(path, 'utf8').catch(() => null);
+      if (current === next) return false;
+      await writeFileAtomic(path, next);
+      return this.commitAll(`layout: ${canvasId}`);
+    });
+  }
+
+  // ── prompts ─────────────────────────────────────────────────────────
+
+  async readPrompt(name: string): Promise<string> {
+    if (!/^[0-9A-Za-z._-]+$/.test(name) || name.includes('..')) {
+      throw new OrkError(`bad prompt name '${name}'`, 'ORK_VALIDATION');
+    }
+    try {
+      return await readFile(join(this.dataDir, 'prompts', name), 'utf8');
+    } catch {
+      throw new OrkError(`no prompt template '${name}'`, 'ORK_NOT_FOUND');
+    }
+  }
+
+  // ── sync ────────────────────────────────────────────────────────────
+
+  /** pull --rebase / push with one retry. Serialized with writes. */
+  async sync(): Promise<SyncResult> {
+    return this.queue.run(async () => {
+      const result: SyncResult = { pulled: false, pushed: false };
+      if (!(await gitOk(this.dataDir, 'remote', 'get-url', 'origin'))) {
+        result.note = 'no origin remote';
+        return result;
+      }
+      const remoteHas = await gitOk(
+        this.dataDir,
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `refs/remotes/origin/${this.branch}`,
+      );
+      if (remoteHas) {
+        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+        result.pulled = true;
+      }
+      try {
+        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+        result.pushed = true;
+      } catch {
+        await git(this.dataDir, 'fetch', '--quiet', 'origin');
+        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+        result.pulled = true;
+        result.pushed = true;
+      }
+      this.cached = null;
+      return result;
+    });
+  }
+
+  /** Append-only history for a node file (the audit log is git itself). */
+  async nodeHistory(id: string): Promise<string> {
+    const node = await this.getNode(id);
+    return git(this.dataDir, 'log', '--format=%h %ad %s', '--date=short', '--', node.file);
+  }
+
+  async idle(): Promise<void> {
+    await this.queue.idle();
+  }
+}

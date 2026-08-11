@@ -1,0 +1,102 @@
+/**
+ * Core data types for the ork graph. Mirrors the frontmatter schema v0
+ * locked in the design doc: closed core, `meta:` as the only open surface.
+ */
+
+export const NODE_STATUSES = ['idea', 'active', 'done', 'archived'] as const;
+export type NodeStatus = (typeof NODE_STATUSES)[number];
+
+export interface EdgeSpec {
+  to: string;
+  type: string;
+}
+
+/** Bindings hold repo-truths only. Machine-local state never lands here. */
+export interface NodeBindings {
+  pr?: number;
+  branch?: string;
+}
+
+export interface NodeFrontmatter {
+  id: string;
+  type: string;
+  title: string;
+  status: NodeStatus;
+  parent?: string;
+  edges?: EdgeSpec[];
+  bindings?: NodeBindings;
+  meta?: Record<string, unknown>;
+}
+
+/** The closed set of core frontmatter keys. Anything else is a validation error. */
+export const CORE_KEYS = [
+  'id',
+  'type',
+  'title',
+  'status',
+  'parent',
+  'edges',
+  'bindings',
+  'meta',
+] as const;
+
+export const BINDING_KEYS = ['pr', 'branch'] as const;
+
+export interface OrkNode {
+  fm: NodeFrontmatter;
+  body: string;
+  /** Path relative to the data root, e.g. `nodes/<ulid>-<slug>.md`. */
+  file: string;
+}
+
+export interface ParseProblem {
+  file: string;
+  message: string;
+}
+
+export class OrkError extends Error {
+  constructor(
+    message: string,
+    readonly code: string = 'ORK_ERROR',
+  ) {
+    super(message);
+    this.name = 'OrkError';
+  }
+}
+
+export class OrkValidationError extends OrkError {
+  constructor(readonly problems: string[]) {
+    super(`validation failed:\n  - ${problems.join('\n  - ')}`, 'ORK_VALIDATION');
+    this.name = 'OrkValidationError';
+  }
+}
+
+export class OrkNotInitializedError extends OrkError {
+  constructor(branch: string) {
+    super(
+      `no '${branch}' branch found — run \`ork init\` to create it`,
+      'ORK_NOT_INITIALIZED',
+    );
+    this.name = 'OrkNotInitializedError';
+  }
+}
+
+export class OrkFormatError extends OrkError {
+  constructor(found: unknown, expected: number) {
+    super(
+      `data branch format is ${JSON.stringify(found)}, this build expects ${expected} — migrate first`,
+      'ORK_FORMAT',
+    );
+    this.name = 'OrkFormatError';
+  }
+}
+
+export class OrkFrozenError extends OrkError {
+  constructor(id: string) {
+    super(
+      `decision ${id} is done and frozen — supersede it with a new decision instead`,
+      'ORK_FROZEN',
+    );
+    this.name = 'OrkFrozenError';
+  }
+}
