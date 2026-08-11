@@ -1,0 +1,48 @@
+@import 'tailwindcss';
+
+/* ork chrome tokens. The heavy organs (canvas, editor, terminal) self-style;
+   these cover the frame around them. Dark is the only mode v1 ships. */
+@theme {
+  --color-ink-950: oklch(0.16 0.01 260);
+  --color-ink-900: oklch(0.2 0.012 260);
+  --color-ink-850: oklch(0.24 0.014 260);
+  --color-ink-800: oklch(0.28 0.016 260);
+  --color-ink-700: oklch(0.35 0.018 260);
+  --color-ink-400: oklch(0.62 0.02 260);
+  --color-ink-200: oklch(0.82 0.015 260);
+  --color-ink-50: oklch(0.95 0.005 260);
+
+  --color-type-feature: oklch(0.72 0.16 250);
+  --color-type-doc: oklch(0.75 0.1 160);
+  --color-type-research: oklch(0.78 0.14 85);
+  --color-type-session: oklch(0.65 0.05 260);
+  --color-type-group: oklch(0.6 0.03 260);
+  --color-type-decision: oklch(0.7 0.17 320);
+
+  --color-status-idea: oklch(0.65 0.02 260);
+  --color-status-active: oklch(0.75 0.15 150);
+  --color-status-done: oklch(0.6 0.1 250);
+  --color-status-archived: oklch(0.45 0.01 260);
+
+  --color-danger: oklch(0.65 0.2 25);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--color-ink-950);
+  color: var(--color-ink-50);
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+/* xyflow dark-mode chrome (canvas surface itself stays ink) */
+.react-flow {
+  --xy-background-color: var(--color-ink-950);
+  --xy-minimap-background-color: var(--color-ink-900);
+  --xy-attribution-background-color-default: transparent;
+}
+.react-flow__attribution {
+  color: var(--color-ink-700);
+}

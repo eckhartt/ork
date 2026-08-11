@@ -1,0 +1,20 @@
+[package]
+name = "ork-app"
+version = "0.1.0"
+description = "ork desktop shell: thin Rust chassis supervising the Node daemon"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+# Spike finding 1: WKWebView's near-60fps rendering-update cap collapses
+# under load; this disables it (private API — not App Store safe; no-op on
+# macOS 26+ where the cap is gone).
+tauri-plugin-macos-fps = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true

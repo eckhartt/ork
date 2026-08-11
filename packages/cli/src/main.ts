@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
-import { OrkStore, type NodeStatus } from '@ork/core';
-import { openClient, type OrkClient } from './client.js';
+import { OrkStore, type NodeStatus, type OrkClient } from '@ork/core';
+import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
 import { defaultSkillDirs, writeSkill, SKILL_MD } from './skill.js';
 

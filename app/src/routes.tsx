@@ -1,0 +1,86 @@
+import {
+  Navigate,
+  Outlet,
+  createHashHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from '@tanstack/react-router';
+import { useOrk } from './data/connection.js';
+import { CanvasPage } from './pages/CanvasPage.js';
+import { ROOT } from './data/graph.js';
+
+/**
+ * Routing rule (design doc §Build sequence 3): the URL addresses a location
+ * in the graph — focused node, selection — because viewer deep links need
+ * it. Workspace arrangement (panes, tabs) lives in local stores, never here.
+ * Hash history: no server rewrites inside the Tauri webview.
+ */
+
+function Shell() {
+  const { status, info } = useOrk();
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex items-center gap-3 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
+        <span className="font-semibold tracking-wide text-ink-50">ork</span>
+        <span className="text-ink-400">{info ? info.branch : ''}</span>
+        <span className="ml-auto flex items-center gap-1.5 text-ink-400">
+          <span
+            className="inline-block h-2 w-2 rounded-full"
+            style={{
+              background:
+                status === 'online'
+                  ? 'var(--color-status-active)'
+                  : status === 'connecting'
+                    ? 'var(--color-status-idea)'
+                    : 'var(--color-danger)',
+            }}
+          />
+          {status}
+        </span>
+      </header>
+      <main className="min-h-0 flex-1">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: Shell,
+  notFoundComponent: () => <div className="p-8 text-ink-400">nothing here</div>,
+});
+
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/',
+  component: () => <Navigate to="/n/$nodeId" params={{ nodeId: ROOT }} search={{}} />,
+});
+
+interface CanvasSearch {
+  sel?: string;
+}
+
+const nodeRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'n/$nodeId',
+  validateSearch: (search: Record<string, unknown>): CanvasSearch =>
+    typeof search.sel === 'string' ? { sel: search.sel } : {},
+  component: NodeRouteComponent,
+});
+
+function NodeRouteComponent() {
+  const { nodeId } = nodeRoute.useParams();
+  const { sel } = nodeRoute.useSearch();
+  return <CanvasPage focusId={nodeId} selectedId={sel ?? null} />;
+}
+
+const routeTree = rootRoute.addChildren([indexRoute, nodeRoute]);
+
+export const router = createRouter({ routeTree, history: createHashHistory() });
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
+}

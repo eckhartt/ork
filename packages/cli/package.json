@@ -6,14 +6,6 @@
   "bin": {
     "ork": "./dist/main.js"
   },
-  "main": "./dist/client.js",
-  "types": "./dist/client.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/client.d.ts",
-      "default": "./dist/client.js"
-    }
-  },
   "scripts": {
     "build": "tsc -b",
     "test": "vitest run"

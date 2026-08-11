@@ -1,19 +1,13 @@
-import {
-  OrkStore,
-  toSnapshot,
-  type CreateNodeInput,
-  type EdgeSpec,
-  type GraphSnapshot,
-  type NodeSnapshot,
-  type NodeStatus,
-  type OrkConfig,
-  type SyncResult,
-} from '@ork/core';
+import { OrkStore, type CreateNodeInput, type SyncResult } from './store.js';
+import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
+import type { OrkConfig } from './config.js';
+import type { EdgeSpec, NodeStatus } from './types.js';
 
 /**
  * The client seam. In build step 2 the CLI embeds the library and IS the
- * single writer (DirectClient). Step 3 adds a SocketClient over the daemon
- * API and the CLI flips to a thin client without command code changing.
+ * single writer (DirectClient). Step 3 wraps the same interface in the
+ * daemon's RPC surface and adds a socket transport, so every consumer —
+ * CLI, daemon, canvas UI — speaks one vocabulary.
  */
 export interface OrkInfo {
   repoRoot: string;
@@ -45,8 +39,32 @@ export interface OrkClient {
   close(): Promise<void>;
 }
 
+/** Every RPC-able operation. The daemon dispatches exactly these names. */
+export const CLIENT_OPS = [
+  'info',
+  'snapshot',
+  'resolve',
+  'create',
+  'setStatus',
+  'setTitle',
+  'setParent',
+  'retype',
+  'addEdge',
+  'removeEdge',
+  'setBindings',
+  'setMeta',
+  'setBody',
+  'archive',
+  'readLayout',
+  'writeLayout',
+  'readPrompt',
+  'sync',
+  'nodeHistory',
+] as const;
+export type ClientOp = (typeof CLIENT_OPS)[number];
+
 export class DirectClient implements OrkClient {
-  constructor(private store: OrkStore) {}
+  constructor(readonly store: OrkStore) {}
 
   static async open(cwd: string): Promise<DirectClient> {
     return new DirectClient(await OrkStore.open(cwd));
@@ -78,8 +96,7 @@ export class DirectClient implements OrkClient {
   }
 
   async create(input: CreateNodeInput): Promise<NodeSnapshot> {
-    const node = await this.store.createNode(input);
-    return this.view(node.fm.id);
+    return this.view((await this.store.createNode(input)).fm.id);
   }
 
   async setStatus(id: string, status: NodeStatus): Promise<NodeSnapshot> {
@@ -148,21 +165,4 @@ export class DirectClient implements OrkClient {
   async close(): Promise<void> {
     await this.store.idle();
   }
-}
-
-/**
- * Pick the transport. ORK_SOCKET (exported into worker sessions) or a live
- * daemon socket means thin client; otherwise embed the library directly.
- * The socket transport lands with the daemon in build step 3.
- */
-export async function openClient(cwd: string): Promise<OrkClient> {
-  const socketPath = process.env.ORK_SOCKET;
-  if (socketPath) {
-    const { SocketClient } = await import('./socket-client.js').catch(() => ({ SocketClient: null as never }));
-    if (SocketClient) {
-      const socket = await SocketClient.connect(socketPath).catch(() => null);
-      if (socket) return socket;
-    }
-  }
-  return DirectClient.open(cwd);
 }
