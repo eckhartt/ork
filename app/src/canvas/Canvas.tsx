@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   MiniMap,
@@ -41,15 +41,45 @@ export interface CanvasProps {
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   onDrillIn: (id: string) => void;
-  /** Phase 4 wires this to coalesced layout persistence. */
-  onPositionsChange?: (positions: Record<string, { x: number; y: number }>) => void;
 }
 
-export function Canvas({ focusId, selectedId, onSelect, onDrillIn, onPositionsChange }: CanvasProps) {
+const LAYOUT_IDLE_MS = 4000;
+
+export function Canvas({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const { snapshot, rpc } = useOrk();
   const [layout, setLayout] = useState<CanvasLayout | null>(null);
   const [layoutReady, setLayoutReady] = useState(false);
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
+
+  // Coalesced layout persistence: spatial arrangement is user intent and
+  // must survive reinstalls, but its churn must not pollute semantic diffs —
+  // write on idle or canvas close, never per drag.
+  const pendingRef = useRef<Record<string, { x: number; y: number }> | null>(null);
+  const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushLayout = useCallback(() => {
+    if (idleTimerRef.current) {
+      clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+    const positions = pendingRef.current;
+    if (!positions) return;
+    pendingRef.current = null;
+    const data: CanvasLayout = {
+      nodes: Object.fromEntries(
+        Object.entries(positions).map(([id, p]) => [id, { x: Math.round(p.x), y: Math.round(p.y) }]),
+      ),
+    };
+    void rpc('writeLayout', [focusId, data]).catch(() => {});
+  }, [focusId, rpc]);
+
+  useEffect(() => {
+    return flushLayout; // canvas close / focus change flushes
+  }, [flushLayout]);
+  useEffect(() => {
+    const onUnload = () => flushLayout();
+    window.addEventListener('beforeunload', onUnload);
+    return () => window.removeEventListener('beforeunload', onUnload);
+  }, [flushLayout]);
 
   useEffect(() => {
     setLayoutReady(false);
@@ -123,13 +153,15 @@ export function Canvas({ focusId, selectedId, onSelect, onDrillIn, onPositionsCh
     (changes: NodeChange<OrkFlowNode>[]) => {
       setNodes((current) => {
         const next = applyNodeChanges(changes, current);
-        if (onPositionsChange && changes.some((c) => c.type === 'position' && c.dragging === false)) {
-          onPositionsChange(Object.fromEntries(next.map((n) => [n.id, n.position])));
+        if (changes.some((c) => c.type === 'position' && c.dragging === false)) {
+          pendingRef.current = Object.fromEntries(next.map((n) => [n.id, n.position]));
+          if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+          idleTimerRef.current = setTimeout(flushLayout, LAYOUT_IDLE_MS);
         }
         return next;
       });
     },
-    [onPositionsChange],
+    [flushLayout],
   );
 
   return (

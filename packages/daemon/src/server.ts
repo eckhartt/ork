@@ -8,7 +8,6 @@ import chokidar, { type FSWatcher } from 'chokidar';
 import {
   DirectClient,
   OrkStore,
-  toSnapshot,
   socketPathFor,
   git,
   CLIENT_OPS,
@@ -36,7 +35,7 @@ export interface UiEndpoint {
   token: string;
 }
 
-const isOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
+const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
 
 export class OrkDaemon {
   private watcher: FSWatcher | null = null;
@@ -121,6 +120,21 @@ export class OrkDaemon {
 
   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse, ui: boolean): void {
     const url = new URL(req.url ?? '/', 'http://localhost');
+    if (ui) {
+      // The webview page (tauri://, vite dev, preview) is cross-origin to
+      // this loopback listener; the bearer token is the gate, CORS is not —
+      // so preflights answer permissively and never require auth (browsers
+      // strip Authorization from OPTIONS).
+      res.setHeader('access-control-allow-origin', req.headers.origin ?? '*');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+      res.setHeader('access-control-max-age', '86400');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
     if (url.pathname === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
@@ -153,18 +167,20 @@ export class OrkDaemon {
     } catch {
       return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'invalid JSON' } };
     }
-    if (typeof request?.op !== 'string' || !isOp(request.op) || !Array.isArray(request.args)) {
+    const op = request?.op;
+    if (typeof op !== 'string' || !Array.isArray(request.args) || !isClientOp(op)) {
       return {
         ok: false,
-        error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(request?.op)}'` },
+        error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(op)}'` },
       };
     }
+
     try {
-      const method = this.client[request.op] as (...a: unknown[]) => Promise<unknown>;
+      const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
       const result = await method.apply(this.client, request.args);
       // Mutations broadcast promptly; the watcher is the belt-and-braces path
       // for edits that bypass the daemon (hand edits, pulls, second machines).
-      if (!['info', 'snapshot', 'resolve', 'readLayout', 'readPrompt', 'nodeHistory'].includes(request.op)) {
+      if (!['info', 'snapshot', 'resolve', 'readLayout', 'readPrompt', 'nodeHistory'].includes(op)) {
         this.scheduleBroadcast();
       }
       return { ok: true, result };
