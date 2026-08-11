@@ -28,16 +28,21 @@ Two scripted stress runs with recorded summaries:
 Plus manual drag/pan/zoom with the always-on FPS meter (top right: rolling fps,
 worst frame in 5 s, cumulative frames > 50 ms).
 
-The Tauri chassis is deliberately empty — no commands, no plugins. The design
+The Tauri chassis is deliberately empty — no commands, no IPC. The design
 doc reserves IPC for shell chrome; render throughput is the webview's own
-problem, and that's the only thing on trial here. The app also runs in a plain
+problem, and that's the only thing on trial here. One exception earned its
+place: `tauri-plugin-macos-fps` (see Findings) — without it WKWebView's frame
+pacing collapses under load and every other number is noise. The app also runs in a plain
 browser (`npm run dev`) for a Chrome/Safari baseline, and the header says which
 engine you're actually in — numbers from Chromium prove nothing about
 WKWebView.
 
 ## Running it
 
-Prereqs: Node 20+, Rust stable, and on macOS the Xcode command-line tools.
+Prereqs: Node 20.19+ (Vite 7 refuses older), Rust stable ≥ 1.85 (the dep tree
+uses `edition2024`; a stale `rustup update stable` may first need
+`rustup target remove --toolchain stable wasm32-wasi` if that deprecated
+target blocks the update), and on macOS the Xcode command-line tools.
 
 ```sh
 cd spike
@@ -53,9 +58,11 @@ npm run tauri build -- --no-bundle
 ./src-tauri/target/release/ork-webview-spike
 ```
 
-(Bundling is off in `tauri.conf.json` — no icons, no installer; the spike is
-the binary. `npm run dev` alone serves the same app to a normal browser for
-baseline comparison.)
+(Bundling is off in `tauri.conf.json` — no installer; the spike is the
+binary. `src-tauri/icons/icon.png` is a placeholder that exists only because
+`generate_context!` refuses to compile without it, bundling or not.
+`npm run dev` alone serves the same app to a normal browser for baseline
+comparison.)
 
 ## Verdict rubric (proposed — tune before judging)
 
@@ -79,6 +86,40 @@ alone — the daemon is identical in both worlds.
 Degraded-but-passing results (e.g. jiggle dips at 1500 nodes) are notes for
 the canvas implementation, not vetoes — ork's canvas renders the children of
 the focused node, not the whole graph at once.
+
+## Findings (2026-08-11 — macOS 15.1, Apple Silicon, ProMotion display)
+
+Initial runs looked like a fail: ~10 fps in WKWebView (dev *and* release) on
+workloads Chrome handled at 120 fps, in both panes, with the WebGL renderer
+active. Two distinct root causes, both fixed; verdict flipped to pass.
+
+**1. WKWebView frame pacing, not raw speed.** On macOS 13–15 WebKit ships an
+internal preference (`PreferPageRenderingUpdatesNear60FPSEnabled`) that caps
+rendering updates near 60 fps regardless of display refresh — and under load
+the cadence doesn't degrade gracefully like Chrome's compositor; it collapses
+(60 → 30 → 10). `tauri-plugin-macos-fps` disables the preference via WebKit's
+private `_features` API, after which the webview paces at native refresh
+(~120 fps idle here). Caveats: private API, so Mac App Store distribution is
+out while it's present; macOS 26 removes the cap and the plugin becomes a
+no-op; non-macOS platforms are unaffected.
+
+**2. Animated xyflow edges repaint the world.** The synthetic graph marked
+"blocks" edges `animated: true`. xyflow implements that as a perpetual
+`stroke-dashoffset` CSS animation, which invalidates the giant edge SVG every
+frame, forever — even with the canvas otherwise idle. WebKit repaints those
+viewport-spanning bezier paths at retina resolution and drowns: 4 fps at
+400 nodes, which masqueraded as a node-count ceiling. With the "animated
+edges" toggle off, the same machine renders **1500 nodes at 120 fps**. Rule
+for ork proper: no dash-offset edge animation in WKWebView; style relation
+kinds statically, or animate a cheap composited property (e.g. opacity) if
+motion is truly wanted.
+
+Supporting data: `onlyRenderVisibleElements` culling works as advertised —
+zoomed into a cluster, the DOM held 4 of 400 nodes (the "in DOM" readout in
+the stat row was added to verify this) — but it was irrelevant to the fps
+problem, and edges that merely cross the viewport stay in the DOM regardless.
+The Chrome-vs-WKWebView gap on identical hardware is exactly why the header
+badge insists on naming the engine.
 
 ## Recording the verdict
 

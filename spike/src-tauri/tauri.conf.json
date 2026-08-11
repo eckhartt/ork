@@ -25,5 +25,8 @@
   "bundle": {
     "active": false,
     "icon": []
+  },
+  "plugins": {
+    "macos-fps": {}
   }
 }

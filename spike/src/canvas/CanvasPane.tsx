@@ -46,17 +46,43 @@ function CanvasInner({ active }: { active: boolean }) {
   const [edges, setEdges, onEdgesChange] = useEdgesState(graph.edges);
   const [minimap, setMinimap] = useState(true);
   const [cullHidden, setCullHidden] = useState(false);
+  const [animEdges, setAnimEdges] = useState(true);
   const [stress, setStress] = useState<"" | "sweep" | "jiggle">("");
   const [results, setResults] = useState<string[]>([]);
   const rf = useReactFlow();
   const stressRef = useRef(false);
   const needsFit = useRef(true);
+  const [domCounts, setDomCounts] = useState({ nodes: 0, edges: 0 });
+
+  // What actually made it into the DOM — the number culling is supposed to
+  // shrink. If this doesn't drop when "cull offscreen" is on and most of the
+  // graph is out of view, culling isn't engaging at all.
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      setDomCounts({
+        nodes: document.querySelectorAll(".react-flow__node").length,
+        edges: document.querySelectorAll(".react-flow__edge").length,
+      });
+    }, 500);
+    return () => clearInterval(t);
+  }, []);
 
   useEffect(() => {
     setNodes(graph.nodes);
-    setEdges(graph.edges);
     needsFit.current = true;
-  }, [graph, setNodes, setEdges]);
+  }, [graph, setNodes]);
+
+  // Separate effect so toggling edge animation doesn't refit the viewport.
+  // Animated edges run a perpetual dash-offset animation, which forces the
+  // edge SVG to repaint every frame even when nothing else changes — the
+  // prime suspect for idle fps collapse in WKWebView.
+  useEffect(() => {
+    setEdges(
+      animEdges
+        ? graph.edges
+        : graph.edges.map((e) => ({ ...e, animated: false })),
+    );
+  }, [graph, animEdges, setEdges]);
 
   // The pane mounts display:none (terminal tab is the default), so fitView
   // against a zero-size container computes garbage. Fit only once the pane is
@@ -180,6 +206,14 @@ function CanvasInner({ active }: { active: boolean }) {
           />
           cull offscreen
         </label>
+        <label>
+          <input
+            type="checkbox"
+            checked={animEdges}
+            onChange={(ev) => setAnimEdges(ev.target.checked)}
+          />
+          animated edges
+        </label>
       </div>
       <div className="stat-row">
         <span>
@@ -187,6 +221,10 @@ function CanvasInner({ active }: { active: boolean }) {
         </span>
         <span>
           <b>{edges.length}</b> edges
+        </span>
+        <span>
+          in DOM: <b>{domCounts.nodes}</b> nodes / <b>{domCounts.edges}</b>{" "}
+          edges
         </span>
         <span>drag, pan and zoom by hand too — watch the fps meter</span>
       </div>
