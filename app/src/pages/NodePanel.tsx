@@ -149,6 +149,11 @@ export function NodePanel({
 
       <div className="min-h-0 flex-1">
         <BodyEditor
+          // The key is load-bearing: it remounts the editor per node, so the
+          // unmount flush saves the old node's text to the old node. Without
+          // it, React reuses the instance and the flush pairs the old text
+          // with the new node's onSave, overwriting the new node's body.
+          key={node.fm.id}
           nodeId={node.fm.id}
           body={node.body}
           readOnly={readOnly}
