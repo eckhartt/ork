@@ -1,0 +1,287 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  background: #0f1115;
+  color: #d7dae0;
+  overflow: hidden;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* ---- top bar ---- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 14px;
+  background: #171a21;
+  border-bottom: 1px solid #262b36;
+  flex: 0 0 auto;
+}
+
+.brand strong {
+  color: #4f8ef7;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tab {
+  background: transparent;
+  color: #9aa5b1;
+  border: 1px solid #2c3340;
+  border-radius: 6px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.tab.active {
+  background: #26324a;
+  color: #dce6f5;
+  border-color: #3b4d70;
+}
+
+.runtime {
+  margin-left: auto;
+  color: #7d8794;
+  font-size: 12px;
+}
+
+.fps-meter {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fps {
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.fps.good {
+  color: #58c08b;
+}
+
+.fps.warn {
+  color: #e8b34f;
+}
+
+.fps.bad {
+  color: #e8695f;
+}
+
+.fps-detail {
+  color: #7d8794;
+  font-size: 11px;
+}
+
+/* ---- panes ---- */
+
+.panes {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid #262b36;
+}
+
+.pane:last-child {
+  border-right: none;
+}
+
+.pane-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #14171d;
+  border-bottom: 1px solid #232833;
+  flex: 0 0 auto;
+}
+
+.pane-controls button,
+.pane-controls select {
+  background: #1e232d;
+  color: #d7dae0;
+  border: 1px solid #313947;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pane-controls button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.pane-controls button.primary {
+  background: #2a4a86;
+  border-color: #3b64b4;
+}
+
+.pane-controls button.danger {
+  background: #6e2f2a;
+  border-color: #9c443c;
+}
+
+.pane-controls label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #9aa5b1;
+  font-size: 12px;
+}
+
+.badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #232b3a;
+  color: #8fa8d6;
+  border: 1px solid #33405a;
+}
+
+.stat-row {
+  display: flex;
+  gap: 14px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: #9aa5b1;
+  background: #12151b;
+  border-bottom: 1px solid #232833;
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+.stat-row b {
+  color: #d7dae0;
+  font-weight: 600;
+}
+
+.results {
+  flex: 0 0 auto;
+  max-height: 96px;
+  overflow-y: auto;
+  padding: 4px 12px;
+  background: #10131a;
+  border-top: 1px solid #232833;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 11px;
+  color: #86c793;
+}
+
+.results div {
+  padding: 2px 0;
+}
+
+.pane-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+/* ---- terminal ---- */
+
+.term-host {
+  position: absolute;
+  inset: 0;
+  padding: 4px 0 4px 8px;
+  background: #0c0e12;
+}
+
+/* ---- canvas nodes ---- */
+
+.spike-node {
+  width: 150px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: #1c202a;
+  border: 1px solid #313a4a;
+  border-left-width: 4px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: #c6ccd6;
+}
+
+.spike-node .kind {
+  display: block;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-bottom: 2px;
+  opacity: 0.75;
+}
+
+.spike-node.kind-feature {
+  border-left-color: #4f8ef7;
+}
+.spike-node.kind-feature .kind {
+  color: #4f8ef7;
+}
+.spike-node.kind-doc {
+  border-left-color: #9aa5b1;
+}
+.spike-node.kind-doc .kind {
+  color: #9aa5b1;
+}
+.spike-node.kind-research {
+  border-left-color: #b07ce8;
+}
+.spike-node.kind-research .kind {
+  color: #b07ce8;
+}
+.spike-node.kind-session {
+  border-left-color: #58c08b;
+}
+.spike-node.kind-session .kind {
+  color: #58c08b;
+}
+.spike-node.kind-group {
+  border-left-color: #6b7280;
+  border-style: dashed;
+}
+.spike-node.kind-group .kind {
+  color: #6b7280;
+}
+.spike-node.kind-decision {
+  border-left-color: #e8b34f;
+}
+.spike-node.kind-decision .kind {
+  color: #e8b34f;
+}
+
+.react-flow {
+  background: #0c0e12;
+}
