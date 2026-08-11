@@ -1,0 +1,430 @@
+#!/usr/bin/env node
+import { readFile } from 'node:fs/promises';
+import { Command } from 'commander';
+import { OrkStore, type NodeStatus } from '@ork/core';
+import { openClient, type OrkClient } from './client.js';
+import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
+import { defaultSkillDirs, writeSkill, SKILL_MD } from './skill.js';
+
+const program = new Command();
+program
+  .name('ork')
+  .description('context graph CLI — the plan lives on the orchestrator branch')
+  .version('0.1.0');
+
+interface Ctx {
+  client: OrkClient;
+  json: boolean;
+}
+
+async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Promise<void> {
+  let client: OrkClient | null = null;
+  try {
+    client = await openClient(process.cwd());
+    await run({ client, json });
+  } catch (err) {
+    fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function bodyFromFlags(opts: {
+  stdin?: boolean;
+  file?: string;
+  body?: string;
+}): Promise<string | undefined> {
+  if (opts.stdin) return readStdin();
+  if (opts.file) return readFile(opts.file, 'utf8');
+  return opts.body;
+}
+
+function parseMeta(pairs: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const pair of pairs) {
+    const eq = pair.indexOf('=');
+    if (eq === -1) throw new Error(`--meta expects key=value, got '${pair}'`);
+    const key = pair.slice(0, eq);
+    const value = pair.slice(eq + 1);
+    if (value === '') out[key] = null;
+    else if (/^-?\d+$/.test(value)) out[key] = Number(value);
+    else if (value === 'true' || value === 'false') out[key] = value === 'true';
+    else out[key] = value;
+  }
+  return out;
+}
+
+// ── init / info ───────────────────────────────────────────────────────
+
+program
+  .command('init')
+  .description('create (or adopt) the orchestrator data branch in this repo')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) => {
+    try {
+      const store = await OrkStore.init(process.cwd());
+      const info = {
+        repoRoot: store.repoRoot,
+        dataDir: store.dataDir,
+        branch: store.branch,
+      };
+      if (opts.json) printJson(info);
+      else {
+        process.stdout.write(`initialized '${info.branch}' branch\n`);
+        process.stdout.write(`data worktree: ${info.dataDir}\n`);
+      }
+    } catch (err) {
+      fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
+
+program
+  .command('info')
+  .description('where the data lives and what the taxonomy is')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const info = await client.info();
+      if (json) printJson(info);
+      else {
+        process.stdout.write(`branch:  ${info.branch}\n`);
+        process.stdout.write(`data:    ${info.dataDir}\n`);
+        process.stdout.write(`types:   ${Object.keys(info.config.types).join(', ')}\n`);
+        process.stdout.write(`edges:   ${info.config.edgeTypes.join(', ')}\n`);
+      }
+    }),
+  );
+
+// ── reading ───────────────────────────────────────────────────────────
+
+program
+  .command('ls [ref]')
+  .description('list children of a node (roots when omitted)')
+  .option('--tree', 'recurse into the subtree')
+  .option('--all', 'include archived nodes')
+  .option('--type <type>', 'filter by node type')
+  .option('--status <status>', 'filter by status')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string | undefined, opts: Record<string, unknown>) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const snapshot = await client.snapshot();
+      if (!opts.all) {
+        snapshot.nodes = snapshot.nodes.filter((n) => n.fm.status !== 'archived');
+      }
+      if (opts.type) snapshot.nodes = snapshot.nodes.filter((n) => n.fm.type === opts.type);
+      if (opts.status) snapshot.nodes = snapshot.nodes.filter((n) => n.fm.status === opts.status);
+      let rootId: string | null = null;
+      if (ref) rootId = (await client.resolve(ref)).fm.id;
+      if (json) {
+        const ids = new Set(snapshot.nodes.map((n) => n.fm.id));
+        const listed = snapshot.nodes.filter((n) =>
+          rootId === null
+            ? !n.fm.parent || !ids.has(n.fm.parent)
+            : n.fm.parent === rootId,
+        );
+        printJson({ nodes: listed.map((n) => nodeJson(n)), problems: snapshot.problems });
+        return;
+      }
+      const lines = renderTree(snapshot, rootId, 0, opts.tree ? Infinity : 0);
+      process.stdout.write(lines.length ? lines.join('\n') + '\n' : '(empty)\n');
+      for (const problem of snapshot.problems) {
+        process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
+      }
+    }),
+  );
+
+program
+  .command('show <ref>')
+  .description('print one node')
+  .option('--body', 'include the markdown body')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { body?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      if (json) {
+        printJson(nodeJson(node, true));
+        return;
+      }
+      process.stdout.write(`${nodeLine(node)}\n`);
+      process.stdout.write(`  id:     ${node.fm.id}\n`);
+      process.stdout.write(`  file:   ${node.file}\n`);
+      if (node.fm.parent) process.stdout.write(`  parent: ${node.fm.parent}\n`);
+      for (const edge of node.fm.edges ?? []) {
+        process.stdout.write(`  edge:   -${edge.type}→ ${edge.to}\n`);
+      }
+      for (const [key, value] of Object.entries(node.fm.bindings ?? {})) {
+        process.stdout.write(`  bind:   ${key} = ${value}\n`);
+      }
+      for (const [key, value] of Object.entries(node.fm.meta ?? {})) {
+        process.stdout.write(`  meta:   ${key} = ${JSON.stringify(value)}\n`);
+      }
+      if (opts.body && node.body) process.stdout.write(`\n${node.body}\n`);
+    }),
+  );
+
+program
+  .command('log <ref>')
+  .description('git history of a node (the audit log is git itself)')
+  .action(async (ref: string) =>
+    withClient(false, async ({ client }) => {
+      const node = await client.resolve(ref);
+      process.stdout.write((await client.nodeHistory(node.fm.id)) + '\n');
+    }),
+  );
+
+// ── writing ───────────────────────────────────────────────────────────
+
+program
+  .command('create <type> <title>')
+  .description('create a node')
+  .option('--parent <ref>', 'parent node')
+  .option('--status <status>', 'initial status (default: idea)')
+  .option('--body <text>', 'body text')
+  .option('--body-stdin', 'read body from stdin')
+  .option('--body-file <path>', 'read body from a file')
+  .option('--edge <type:target>', 'typed edge, repeatable', (v: string, acc: string[]) => [...acc, v], [])
+  .option('--meta <k=v>', 'meta entry, repeatable', (v: string, acc: string[]) => [...acc, v], [])
+  .option('--pr <number>', 'bindings.pr')
+  .option('--branch <name>', 'bindings.branch')
+  .option('--json', 'machine-readable output')
+  .action(async (type: string, title: string, opts: Record<string, any>) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const body = await bodyFromFlags({
+        stdin: opts.bodyStdin,
+        file: opts.bodyFile,
+        body: opts.body,
+      });
+      const edges = [];
+      for (const spec of opts.edge as string[]) {
+        const colon = spec.indexOf(':');
+        if (colon === -1) throw new Error(`--edge expects type:target, got '${spec}'`);
+        const target = await client.resolve(spec.slice(colon + 1));
+        edges.push({ type: spec.slice(0, colon), to: target.fm.id });
+      }
+      const bindings: Record<string, number | string> = {};
+      if (opts.pr) bindings.pr = Number(opts.pr);
+      if (opts.branch) bindings.branch = opts.branch;
+      const node = await client.create({
+        type,
+        title,
+        ...(body !== undefined ? { body } : {}),
+        ...(opts.status ? { status: opts.status as NodeStatus } : {}),
+        ...(opts.parent ? { parent: (await client.resolve(opts.parent)).fm.id } : {}),
+        ...(edges.length ? { edges } : {}),
+        ...(Object.keys(bindings).length ? { bindings } : {}),
+        ...(opts.meta.length ? { meta: parseMeta(opts.meta) } : {}),
+      });
+      if (json) printJson(nodeJson(node));
+      else process.stdout.write(`${node.fm.id}  ${node.file}\n`);
+    }),
+  );
+
+const simpleMutations: [string, string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
+  ['status <ref> <status>', 'set status (idea|active|done|archived)', (c, id, s) => c.setStatus(id, s as NodeStatus)],
+  ['retitle <ref> <title>', 'set the title (frontmatter is authoritative; slug never changes)', (c, id, t) => c.setTitle(id, t)],
+  ['retype <ref> <type>', 'retype a node (validated against the target type)', (c, id, t) => c.retype(id, t)],
+];
+
+for (const [signature, description, run] of simpleMutations) {
+  program
+    .command(signature)
+    .description(description)
+    .option('--json', 'machine-readable output')
+    .action(async (ref: string, arg: string, opts: { json?: boolean }) =>
+      withClient(!!opts.json, async ({ client, json }) => {
+        const node = await client.resolve(ref);
+        const updated = (await run(client, node.fm.id, arg)) as Awaited<ReturnType<OrkClient['resolve']>>;
+        if (json) printJson(nodeJson(updated));
+        else process.stdout.write(`${nodeLine(updated)}\n`);
+      }),
+    );
+}
+
+program
+  .command('parent <ref> [newParent]')
+  .description('reparent a node; --root moves it to the top level')
+  .option('--root', 'make the node a root')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, newParent: string | undefined, opts: { root?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      if (!opts.root && !newParent) throw new Error('pass a new parent ref or --root');
+      const parent = opts.root ? null : (await client.resolve(newParent!)).fm.id;
+      const updated = await client.setParent(node.fm.id, parent);
+      if (json) printJson(nodeJson(updated));
+      else process.stdout.write(`${nodeLine(updated)}\n`);
+    }),
+  );
+
+const edge = program.command('edge').description('typed edges between nodes');
+for (const [verb, method] of [
+  ['add', 'addEdge'],
+  ['rm', 'removeEdge'],
+] as const) {
+  edge
+    .command(`${verb} <ref> <type> <target>`)
+    .description(`${verb === 'add' ? 'add' : 'remove'} an edge (relates|implements|supersedes|blocks)`)
+    .option('--json', 'machine-readable output')
+    .action(async (ref: string, type: string, target: string, opts: { json?: boolean }) =>
+      withClient(!!opts.json, async ({ client, json }) => {
+        const from = await client.resolve(ref);
+        const to = await client.resolve(target);
+        const updated = await client[method](from.fm.id, { type, to: to.fm.id });
+        if (json) printJson(nodeJson(updated));
+        else process.stdout.write(`${nodeLine(updated)}\n`);
+      }),
+    );
+}
+
+program
+  .command('bind <ref>')
+  .description('set repo-truth bindings (pr, branch); value "none" clears')
+  .option('--pr <number>', 'PR number or none')
+  .option('--branch <name>', 'branch name or none')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { pr?: string; branch?: string; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      const patch: Record<string, number | string | null> = {};
+      if (opts.pr !== undefined) patch.pr = opts.pr === 'none' ? null : Number(opts.pr);
+      if (opts.branch !== undefined) patch.branch = opts.branch === 'none' ? null : opts.branch;
+      if (Object.keys(patch).length === 0) throw new Error('pass --pr and/or --branch');
+      const updated = await client.setBindings(node.fm.id, patch);
+      if (json) printJson(nodeJson(updated));
+      else process.stdout.write(`${nodeLine(updated)}\n`);
+    }),
+  );
+
+program
+  .command('meta <ref> <pairs...>')
+  .description('set meta entries (k=v; empty value deletes the key)')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, pairs: string[], opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      const updated = await client.setMeta(node.fm.id, parseMeta(pairs));
+      if (json) printJson(nodeJson(updated));
+      else process.stdout.write(`${nodeLine(updated)}\n`);
+    }),
+  );
+
+program
+  .command('body <ref>')
+  .description('print the body, or replace it with --stdin / --file / --text')
+  .option('--stdin', 'read new body from stdin')
+  .option('--file <path>', 'read new body from a file')
+  .option('--text <text>', 'new body text')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { stdin?: boolean; file?: string; text?: string; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      const body = await bodyFromFlags({ stdin: opts.stdin, file: opts.file, body: opts.text });
+      if (body === undefined) {
+        if (json) printJson({ id: node.fm.id, body: node.body });
+        else process.stdout.write(node.body + (node.body.endsWith('\n') ? '' : '\n'));
+        return;
+      }
+      const updated = await client.setBody(node.fm.id, body);
+      if (json) printJson(nodeJson(updated, true));
+      else process.stdout.write(`${nodeLine(updated)}\n`);
+    }),
+  );
+
+program
+  .command('archive <ref>')
+  .description('archive a node (there is no delete)')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      const updated = await client.archive(node.fm.id);
+      if (json) printJson(nodeJson(updated));
+      else process.stdout.write(`${nodeLine(updated)}\n`);
+    }),
+  );
+
+program
+  .command('sync')
+  .description('pull --rebase and push the data branch')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const result = await client.sync();
+      if (json) printJson(result);
+      else {
+        const line = result.note ?? `pulled: ${result.pulled}  pushed: ${result.pushed}`;
+        process.stdout.write(line + '\n');
+      }
+    }),
+  );
+
+// ── sessions ──────────────────────────────────────────────────────────
+
+const session = program.command('session').description('worker session records');
+
+session
+  .command('close')
+  .description('write the mandatory close-out summary as a session node')
+  .requiredOption('--node <ref>', 'the node this session worked on')
+  .option('--title <title>', 'session node title')
+  .option('--stdin', 'read the summary from stdin')
+  .option('--file <path>', 'read the summary from a file')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { node: string; title?: string; stdin?: boolean; file?: string; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const target = await client.resolve(opts.node);
+      const summary = ((await bodyFromFlags({ stdin: opts.stdin, file: opts.file })) ?? '').trim();
+      if (summary === '') {
+        throw new Error('a close-out summary is required — pass --stdin or --file (blank refused)');
+      }
+      const template = await client.readPrompt('close.md').catch(() => null);
+      if (template && summary === template.trim()) {
+        throw new Error('summary is the untouched template — fill it in');
+      }
+      const filled = summary.replace(/\s/g, '');
+      if (filled.length < 40) {
+        throw new Error('summary is too thin to be a durable artifact — say what changed');
+      }
+      const node = await client.create({
+        type: 'session',
+        title: opts.title ?? `session: ${target.fm.title}`,
+        status: 'done',
+        parent: target.fm.id,
+        body: summary,
+      });
+      if (json) printJson(nodeJson(node, true));
+      else process.stdout.write(`closed → ${node.fm.id}  ${node.file}\n`);
+    }),
+  );
+
+// ── skill ─────────────────────────────────────────────────────────────
+
+program
+  .command('write-skill')
+  .description('install the ork skill file into per-agent skill directories')
+  .option('--dir <path...>', 'explicit target skill directories')
+  .option('--print', 'print the skill file instead of writing')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { dir?: string[]; print?: boolean; json?: boolean }) => {
+    try {
+      if (opts.print) {
+        process.stdout.write(SKILL_MD);
+        return;
+      }
+      const repoRoot = await OrkStore.repoRootOf(process.cwd()).catch(() => process.cwd());
+      const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
+      const result = await writeSkill(dirs);
+      if (opts.json) printJson(result);
+      else for (const file of result.written) process.stdout.write(`wrote ${file}\n`);
+    } catch (err) {
+      fail((err as Error).message, !!opts.json);
+    }
+  });
+
+program.parseAsync().catch((err: Error) => fail(err.message, false));

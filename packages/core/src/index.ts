@@ -5,6 +5,7 @@ export * from './config.js';
 export * from './defaults.js';
 export * from './validate.js';
 export * from './graph.js';
+export * from './snapshot.js';
 export * from './git.js';
 export * from './queue.js';
 export * from './store.js';
