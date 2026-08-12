@@ -367,4 +367,52 @@ describe('sync', () => {
     expect(result.note).toBe('no origin remote');
   });
 
+  it('serves what the pull brought even when the push then fails', async () => {
+    const origin = await makeBareOrigin();
+    await git(repo, 'remote', 'add', 'origin', origin);
+    await store.sync();
+
+    const peer = await makePeer(origin);
+    const theirs = await peer.createNode({ type: 'doc', title: 'from the peer' });
+    await peer.sync();
+
+    // The pull lands and rewrites the worktree; the push cannot. The cached
+    // graph is stale from the moment the pull returns, whatever happens next.
+    await git(repo, 'config', 'remote.origin.pushurl', join(repo, 'no-such-remote.git'));
+    await store.load();
+    await expect(store.sync()).rejects.toThrow();
+    expect((await store.load()).get(theirs.fm.id)?.fm.title).toBe('from the peer');
+  });
+
+  it('honors a config.yml that arrived with the pull', async () => {
+    const origin = await makeBareOrigin();
+    await git(repo, 'remote', 'add', 'origin', origin);
+    await store.sync();
+
+    const peer = await makePeer(origin);
+    await writeFile(
+      join(peer.dataDir, 'config.yml'),
+      'edgeTypes: [relates]\ntypes:\n  doc:\n  telemetry:\n',
+    );
+    await git(peer.dataDir, 'add', '-A');
+    await git(
+      peer.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'config: add telemetry',
+    );
+    await peer.sync();
+
+    await store.load();
+    await store.sync();
+    // The taxonomy is data too: a type that did not exist locally before the
+    // pull has to validate after it.
+    const node = await store.createNode({ type: 'telemetry', title: 'ingest lag' });
+    expect(node.fm.type).toBe('telemetry');
+  });
 });

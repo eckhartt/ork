@@ -594,21 +594,31 @@ export class OrkStore {
         '--quiet',
         `refs/remotes/origin/${this.branch}`,
       );
-      if (remoteHas) {
-        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-        result.pulled = true;
-      }
       try {
-        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
-        result.pushed = true;
-      } catch {
-        await git(this.dataDir, 'fetch', '--quiet', 'origin');
-        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
-        result.pulled = true;
-        result.pushed = true;
+        if (remoteHas) {
+          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          result.pulled = true;
+        }
+        try {
+          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          result.pushed = true;
+        } catch {
+          await git(this.dataDir, 'fetch', '--quiet', 'origin');
+          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          result.pulled = true;
+          result.pushed = true;
+        }
+      } catch (err) {
+        // Whatever failed, a pull may already have rewritten the worktree —
+        // including config.yml, which nothing else re-reads. invalidate()
+        // drops the graph before it parses the config, so a corrupt pulled
+        // config still leaves a clean cache; swallowing its error keeps the
+        // sync failure, not a parse error, as what the caller is told.
+        await this.invalidate().catch(() => {});
+        throw err;
       }
-      this.cached = null;
+      await this.invalidate();
       return result;
     });
   }
