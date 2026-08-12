@@ -1,7 +1,8 @@
-import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
-import type { NodeSnapshot } from '@ork/core';
-
-export type OrkFlowNode = Node<{ snap: NodeSnapshot; childCount: number }, 'ork'>;
+import { Handle, Position, type NodeProps } from '@xyflow/react';
+import type { NodeStatus } from '@ork/core';
+import { useCanvasActions } from './actions.js';
+import type { OrkCardNode, OrkGroupNode } from './compose.js';
+import type { StatusCounts } from './tree.js';
 
 const TYPE_COLOR: Record<string, string> = {
   feature: 'var(--color-type-feature)',
@@ -19,26 +20,70 @@ const STATUS_COLOR: Record<string, string> = {
   archived: 'var(--color-status-archived)',
 };
 
+const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
+
+const DIMMED_OPACITY = 0.18;
+
 /**
- * One node card. Styling is static by design — the spike proved perpetual
- * repaint (dash-offset animation) drowns WKWebView; relation kinds and
- * states are colors and glyphs, never motion.
+ * Edges float — they anchor wherever the line to the other end crosses the card
+ * — so these exist only because xyflow wants a connection anchor in its store.
+ * Nothing connects by hand, so they are invisible and inert rather than drawn.
  */
-export function NodeCard({ data, selected }: NodeProps<OrkFlowNode>) {
-  const { snap, childCount } = data;
+const handleClass = '!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0';
+
+/**
+ * What a collapsed group shows instead of the subtree it is hiding: how much is
+ * in there and what state it is in. Static swatches — the spike's rule is that
+ * state is colors and glyphs, never motion.
+ */
+function StatusBadge({ counts }: { counts: StatusCounts }) {
+  return (
+    <span className="flex items-center gap-1 rounded bg-ink-800 px-1.5 py-0.5 text-[10px] text-ink-200">
+      <span>{counts.total}</span>
+      {STATUS_ORDER.filter((status) => counts.byStatus[status] > 0).map((status) => (
+        <span key={status} className="flex items-center gap-0.5" title={`${status}`}>
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: STATUS_COLOR[status] }}
+          />
+          <span className="text-ink-400">{counts.byStatus[status]}</span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/** Stops the click reaching xyflow, which would select or drill into the node. */
+function swallow(event: { stopPropagation: () => void }) {
+  event.stopPropagation();
+}
+
+/**
+ * One node card: a leaf, or a group that is currently collapsed. Styling is
+ * static by design — the spike proved perpetual repaint (dash-offset animation)
+ * drowns WKWebView; relation kinds and states are colors and glyphs.
+ */
+export function NodeCard({ data, selected }: NodeProps<OrkCardNode>) {
+  const { snap, counts, collapsed, dimmed } = data;
+  const { toggleCollapse } = useCanvasActions();
   const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
   const archived = snap.fm.status === 'archived';
   return (
     <div
       className="w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
+      // Longhands throughout. Mixing `borderColor` with `borderLeftColor` leaves
+      // the accent stripe's colour depending on which React applies last, and
+      // React warns about that conflict on every rerender.
       style={{
-        borderColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderLeftWidth: 3,
+        borderTopColor: selected ? typeColor : 'var(--color-ink-700)',
+        borderRightColor: selected ? typeColor : 'var(--color-ink-700)',
+        borderBottomColor: selected ? typeColor : 'var(--color-ink-700)',
         borderLeftColor: typeColor,
-        opacity: archived ? 0.55 : 1,
+        borderLeftWidth: 3,
+        opacity: dimmed ? DIMMED_OPACITY : archived ? 0.55 : 1,
       }}
     >
-      <Handle type="target" position={Position.Top} className="!h-1.5 !w-1.5 !border-0 !bg-ink-700" />
+      <Handle type="target" position={Position.Top} className={handleClass} />
       <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
         <span style={{ color: typeColor }}>{snap.fm.type}</span>
         <span
@@ -46,10 +91,19 @@ export function NodeCard({ data, selected }: NodeProps<OrkFlowNode>) {
           style={{ background: STATUS_COLOR[snap.fm.status] }}
         />
         <span>{snap.fm.status}</span>
-        {childCount > 0 && (
-          <span className="ml-auto rounded bg-ink-800 px-1.5 py-0.5 text-[10px] text-ink-200">
-            {childCount} ▸
-          </span>
+        {collapsed && (
+          <button
+            type="button"
+            className="ml-auto flex items-center gap-1 rounded hover:bg-ink-800"
+            onClick={(event) => {
+              swallow(event);
+              toggleCollapse(snap.fm.id);
+            }}
+            title="expand group"
+          >
+            <span className="text-ink-400">▸</span>
+            <StatusBadge counts={counts} />
+          </button>
         )}
       </div>
       <div className="mt-1 text-sm leading-snug text-ink-50">{snap.fm.title}</div>
@@ -68,7 +122,53 @@ export function NodeCard({ data, selected }: NodeProps<OrkFlowNode>) {
           )}
         </div>
       )}
-      <Handle type="source" position={Position.Bottom} className="!h-1.5 !w-1.5 !border-0 !bg-ink-700" />
+      <Handle type="source" position={Position.Bottom} className={handleClass} />
+    </div>
+  );
+}
+
+/**
+ * An expanded group: a container its children are laid out inside. The title
+ * chip hangs above the box rather than inside it, so the whole interior stays
+ * usable and a child dragged to the top-left corner cannot bury the label.
+ */
+export function GroupCard({ data, selected }: NodeProps<OrkGroupNode>) {
+  const { snap, counts, dimmed } = data;
+  const { toggleCollapse } = useCanvasActions();
+  const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
+  return (
+    <div
+      className="h-full w-full rounded-xl border"
+      style={{
+        borderColor: selected ? typeColor : 'var(--color-ink-800)',
+        background: 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
+        opacity: dimmed ? DIMMED_OPACITY : 1,
+      }}
+    >
+      <Handle type="target" position={Position.Top} className={handleClass} />
+      <div className="absolute -top-[22px] left-0 flex max-w-full items-center gap-1.5 rounded-t-md border border-b-0 border-ink-800 bg-ink-900 px-2 py-0.5 text-[10px]">
+        <button
+          type="button"
+          className="text-ink-400 hover:text-ink-50"
+          onClick={(event) => {
+            swallow(event);
+            toggleCollapse(snap.fm.id);
+          }}
+          title="collapse group"
+        >
+          ▾
+        </button>
+        <span className="uppercase tracking-wide" style={{ color: typeColor }}>
+          {snap.fm.type}
+        </span>
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+          style={{ background: STATUS_COLOR[snap.fm.status] }}
+        />
+        <span className="truncate text-ink-50">{snap.fm.title}</span>
+        <StatusBadge counts={counts} />
+      </div>
+      <Handle type="source" position={Position.Bottom} className={handleClass} />
     </div>
   );
 }

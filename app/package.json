@@ -19,6 +19,7 @@
     "@tauri-apps/api": "^2.9.0",
     "@xyflow/react": "^12.8.0",
     "codemirror": "^6.0.2",
+    "elkjs": "^0.12.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

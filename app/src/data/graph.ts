@@ -1,29 +1,14 @@
 import type { GraphSnapshot, NodeSnapshot } from '@ork/core';
 
-/** The canvas is a lens: it renders the children of the focused node. */
+/**
+ * The virtual parent of every top-level node. The canvas renders the whole
+ * graph, so this is the root of the containment tree rather than a focus
+ * target — focus is a camera position over that one tree.
+ */
 export const ROOT = 'root';
 
 export function nodesById(snapshot: GraphSnapshot): Map<string, NodeSnapshot> {
   return new Map(snapshot.nodes.map((n) => [n.fm.id, n]));
-}
-
-export function childrenOf(snapshot: GraphSnapshot, focusId: string): NodeSnapshot[] {
-  const ids = new Set(snapshot.nodes.map((n) => n.fm.id));
-  const list = snapshot.nodes.filter((n) =>
-    focusId === ROOT
-      ? !n.fm.parent || !ids.has(n.fm.parent)
-      : n.fm.parent === focusId,
-  );
-  return list.sort((a, b) => a.fm.id.localeCompare(b.fm.id));
-}
-
-export function childCounts(snapshot: GraphSnapshot): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const node of snapshot.nodes) {
-    if (!node.fm.parent) continue;
-    counts.set(node.fm.parent, (counts.get(node.fm.parent) ?? 0) + 1);
-  }
-  return counts;
 }
 
 /** Breadcrumb path root→focus. Empty for the virtual root. */
