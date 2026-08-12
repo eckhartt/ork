@@ -53,8 +53,15 @@ const EDGE_STYLE: Record<string, { stroke: string; strokeWidth: number; dash?: s
   blocks: { stroke: 'oklch(0.6 0.19 25)', strokeWidth: 2 },
 };
 
-/** A relation that ends inside something collapsed: same colour, dashed, counted. */
-const LIFTED_DASH = '2 5';
+/**
+ * A relation that ends inside something collapsed: same colour, dashed, counted.
+ *
+ * Denser than it looks like it needs to be, on purpose. The anchor sits exactly
+ * on the node outline — measured, not assumed — but a dash pattern can put its
+ * gap at the very end of the path, and a 5px gap zoomed 4x reads as an edge
+ * stopping 20px short in mid-air. More on than off keeps the ending legible.
+ */
+const LIFTED_DASH = '4 3';
 const DIMMED_EDGE_OPACITY = 0.15;
 
 /**
