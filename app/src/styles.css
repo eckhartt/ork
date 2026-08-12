@@ -25,6 +25,12 @@
   --color-status-archived: oklch(0.45 0.01 260);
 
   --color-danger: oklch(0.65 0.2 25);
+
+  /* Derived planning states. They are facts about the *graph* rather than about
+     any one node's type or status, so they get hues of their own instead of
+     borrowing one and colliding with it at a glance. */
+  --color-ready: oklch(0.82 0.15 195);
+  --color-needs-me: oklch(0.83 0.17 70);
 }
 
 html,

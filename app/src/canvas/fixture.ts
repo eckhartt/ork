@@ -11,8 +11,14 @@ export function node(
     title?: string;
     edges?: EdgeSpec[];
     blocked?: boolean;
+    /** The open blockers by id, for a test that cares how many there are. */
+    blockers?: string[];
   } = {},
 ): NodeSnapshot {
+  // Both come off the same walk in the daemon, so `blocked` is never true over
+  // an empty blocker list. A fixture that let them disagree is exactly how a
+  // card ends up drawing "blocked by 0".
+  const blockers = options.blockers ?? (options.blocked ? ['blocker'] : []);
   return {
     fm: {
       id,
@@ -25,8 +31,8 @@ export function node(
     body: '',
     file: `nodes/${id}.md`,
     derived: {
-      blocked: options.blocked ?? false,
-      blockers: [],
+      blocked: blockers.length > 0,
+      blockers,
       superseded: false,
       supersededBy: [],
     },

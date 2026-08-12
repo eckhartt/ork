@@ -3,6 +3,7 @@ import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
 import type { StatusCounts } from './tree.js';
+import { facetsOf } from './wayfinder.js';
 
 const TYPE_COLOR: Record<string, string> = {
   feature: 'var(--color-type-feature)',
@@ -172,6 +173,44 @@ function FilteredChip({ count }: { count: number }) {
 const DROP_TARGET_COLOR = 'var(--color-status-active)';
 
 /**
+ * The frontier accent: the open questions nothing is holding up.
+ *
+ * An accent rather than a chip, and for a reason that outlives this feature —
+ * frontier is the state you look for by *scanning*, from far enough out that
+ * ten-pixel text is a smudge. A ring and a thicker left bar survive that zoom;
+ * a badge does not. It also costs no height, which keeps the card estimate
+ * exactly where it was.
+ */
+const READY_COLOR = 'var(--color-ready)';
+
+/**
+ * How much of a blocked card is left. Dimmer than an ordinary card and brighter
+ * than an archived one (0.55), because blocked is a state the graph can leave
+ * on its own — the moment the blocker closes — and archived is not.
+ */
+const BLOCKED_OPACITY = 0.7;
+
+/**
+ * Blocked, and by how many.
+ *
+ * The count is the part worth having: "blocked" alone says to look elsewhere,
+ * "blocked by 3" says how far away the work is. They are open blockers only —
+ * a blocker that reached done or archived has stopped blocking and is already
+ * out of the derivation — so the number falls as the graph is worked.
+ */
+function BlockedChip({ count }: { count: number }) {
+  return (
+    <span
+      className="rounded bg-ink-800 px-1.5 py-0.5"
+      style={{ color: 'var(--color-danger)' }}
+      title={`${count} unfinished node${count === 1 ? '' : 's'} blocks this one`}
+    >
+      🔒 blocked by {count}
+    </span>
+  );
+}
+
+/**
  * One node card: a leaf, or a group that is currently collapsed. Styling is
  * static by design — the spike proved perpetual repaint (dash-offset animation)
  * drowns WKWebView; relation kinds and states are colors and glyphs.
@@ -182,7 +221,16 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const archived = snap.fm.status === 'archived';
   const receiving = useDropTarget() === id;
-  const edgeColor = receiving ? DROP_TARGET_COLOR : selected ? typeColor : 'var(--color-ink-700)';
+  const facets = facetsOf(snap);
+  // Suppressed on a context card for the same reason its type and title are
+  // muted there: it is on screen to hold a child up, not as an answer, and a
+  // ready ring around it would have the filter overstating its own result.
+  const accent = context || !facets.frontier ? null : READY_COLOR;
+  const edgeColor = receiving
+    ? DROP_TARGET_COLOR
+    : selected
+      ? typeColor
+      : (accent ?? 'var(--color-ink-700)');
   return (
     <div
       className="group w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
@@ -193,10 +241,13 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
         borderTopColor: edgeColor,
         borderRightColor: edgeColor,
         borderBottomColor: edgeColor,
-        borderLeftColor: receiving ? DROP_TARGET_COLOR : typeColor,
-        borderLeftWidth: 3,
+        borderLeftColor: receiving ? DROP_TARGET_COLOR : (accent ?? typeColor),
+        // Widening the left bar rather than the whole border: the card is
+        // `w-60` with `box-sizing: border-box`, so a wider left edge eats 2px of
+        // interior and changes no outside dimension the estimate knows about.
+        borderLeftWidth: accent ? 5 : 3,
         borderStyle: context ? 'dashed' : 'solid',
-        opacity: archived ? 0.55 : 1,
+        opacity: archived ? 0.55 : facets.blockedBy > 0 ? BLOCKED_OPACITY : 1,
       }}
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
@@ -233,11 +284,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
         snap.fm.bindings?.pr ||
         hiddenRelations > 0) && (
         <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
-          {snap.derived.blocked && (
-            <span className="rounded bg-ink-800 px-1.5 py-0.5" style={{ color: 'var(--color-danger)' }}>
-              ⛔ blocked
-            </span>
-          )}
+          {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
           {snap.derived.superseded && (
             <span className="rounded bg-ink-800 px-1.5 py-0.5 text-type-decision">↯ superseded</span>
           )}
@@ -267,6 +314,10 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const receiving = useDropTarget() === id;
+  // A ticket with something filed under it is still a ticket, so it reads the
+  // same facets — the container is just where it happens to be drawn today.
+  const facets = facetsOf(snap);
+  const accent = context || !facets.frontier ? null : READY_COLOR;
   return (
     <div
       className="group h-full w-full rounded-xl border"
@@ -275,7 +326,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           ? DROP_TARGET_COLOR
           : selected
             ? typeColor
-            : 'var(--color-ink-800)',
+            : (accent ?? 'var(--color-ink-800)'),
         borderStyle: context ? 'dashed' : 'solid',
         background: receiving
           ? 'color-mix(in oklch, var(--color-status-active) 8%, var(--color-ink-900))'
@@ -310,6 +361,9 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           {snap.fm.title}
         </span>
         <StatusBadge counts={counts} hidden={hiddenDescendants} />
+        {/* The strip hangs above the box on `absolute`, so everything on it is
+            free of the container's own size. */}
+        {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
         {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
       </div>
       <Handle
