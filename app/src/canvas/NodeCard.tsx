@@ -42,25 +42,40 @@ const grabClass =
 
 /**
  * While a connection is being dragged, the whole card is the place to drop it.
- * A handle takes pointer events, so one that covered the card permanently would
- * swallow every click the card already answers — select, drill in, collapse.
- * xyflow prefers the handle under the cursor over the nearest one, so a card
- * inside a group still wins over the group's own cover.
+ *
+ * Inline, because every one of these overrides something xyflow's own stylesheet
+ * sets on a positioned handle, and two of them cannot be overridden from a class
+ * at all: the `transform` that centres a handle on its edge is a different CSS
+ * property from Tailwind's translate utilities, and the default border radius
+ * makes a handle an ellipse — which would leave the card's corners undroppable.
  */
-const dropClass =
-  '!absolute !inset-0 !h-full !w-full !translate-x-0 !translate-y-0 !rounded-lg ' +
-  '!border-0 !bg-transparent !opacity-0';
+const dropStyle = {
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  transform: 'none',
+  borderRadius: 8,
+  border: 0,
+  background: 'transparent',
+  opacity: 0,
+} as const;
 
 /**
  * The drop target, mounted only for the duration of someone else's connection
- * drag. Dropping a connection back on its own source is refused where every
- * other gesture is refused — in `writer.ts` — but there is no reason to offer
- * the target either.
+ * drag: a handle takes pointer events, so one that covered the card permanently
+ * would swallow every click the card already answers — select, drill in,
+ * collapse. xyflow prefers the handle under the cursor over the nearest one, so
+ * a card inside a group still wins over the group's own cover.
+ *
+ * Dropping a connection back on its own source is refused where every other
+ * gesture is refused — in `writer.ts` — but there is no reason to offer the
+ * target either.
  */
 function DropTarget({ id }: { id: string }) {
   const from = useConnectingFrom();
   if (!from || from === id) return null;
-  return <Handle type="target" id="drop" position={Position.Left} className={dropClass} />;
+  return <Handle type="target" id="drop" position={Position.Left} style={dropStyle} />;
 }
 
 /**
