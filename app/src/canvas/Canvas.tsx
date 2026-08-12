@@ -32,9 +32,11 @@ import { expandTo, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
 import {
+  ConfirmBody,
   CreateBody,
   EdgeKindBody,
   MenuBody,
+  NoteBody,
   PromptShell,
   type EdgeKind,
   type MenuItem,
@@ -48,7 +50,15 @@ import {
   subtreeIds,
   type GraphTree,
 } from './tree.js';
-import { connectMutation, createMutation, creatableTypes, edgeKinds, type Mutation } from './writer.js';
+import {
+  connectMutation,
+  createMutation,
+  creatableTypes,
+  edgeKinds,
+  edgeRemovalBlock,
+  removeEdgeMutation,
+  type Mutation,
+} from './writer.js';
 
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
@@ -106,7 +116,9 @@ type Prompt =
   /** `parent` is the container the gesture happened in; null is top level. */
   | { kind: 'create'; at: XY; parent: string | null }
   /** A connection was dragged from one card to another; the relation is missing. */
-  | { kind: 'connect'; at: XY; source: string; target: string };
+  | { kind: 'connect'; at: XY; source: string; target: string }
+  /** A drawn relation was picked. Removal is the only thing on offer. */
+  | { kind: 'edge'; at: XY; edge: ComposedEdge };
 
 /** Where a gesture happened, whichever kind of pointer reported it. */
 function clientPointOf(event: MouseEvent | TouchEvent): XY {
@@ -223,11 +235,20 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     setNodes(composeNodes({ tree, visible, collapsed, counts, positions, selectedId, dimmed }));
   }, [tree, visible, collapsed, counts, positions, selectedId, dimmed]);
 
+  /**
+   * The edge a prompt is currently about. Edge selection is not xyflow's here —
+   * the edge array is derived, and there is no `onEdgesChange` to accept a
+   * selection change into — so the picked edge is drawn thicker and the popover
+   * standing over it is the rest of the answer.
+   */
+  const pickedEdge = prompt?.kind === 'edge' ? prompt.edge.id : null;
+
   const flowEdges = useMemo<Edge[]>(
     () =>
       edges.map((edge) => {
         const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
         const faded = dimmed.has(edge.source) || dimmed.has(edge.target);
+        const picked = edge.id === pickedEdge;
         return {
           id: edge.id,
           source: edge.source,
@@ -236,13 +257,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           data: { label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind },
           style: {
             stroke: style.stroke,
-            strokeWidth: style.strokeWidth,
+            strokeWidth: picked ? style.strokeWidth + 2 : style.strokeWidth,
             strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
-            opacity: faded ? DIMMED_EDGE_OPACITY : 1,
+            opacity: faded && !picked ? DIMMED_EDGE_OPACITY : 1,
           },
         };
       }),
-    [edges, dimmed],
+    [edges, dimmed, pickedEdge],
   );
 
   // Nodes are not draggable, so the only changes are selection and xyflow's own
@@ -378,6 +399,20 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const connected = useRef<{ source: string; target: string } | null>(null);
 
+  const openEdge = useCallback(
+    (event: { clientX: number; clientY: number; preventDefault: () => void }, id: string) => {
+      event.preventDefault();
+      const edge = view.current.edges.find((candidate) => candidate.id === id);
+      if (!edge) return;
+      setWriteError(null);
+      setPrompt({ kind: 'edge', at: { x: event.clientX, y: event.clientY }, edge });
+    },
+    [],
+  );
+
+  /** Why the picked relation cannot be removed as drawn, if it cannot. */
+  const edgeBlock = prompt?.kind === 'edge' ? edgeRemovalBlock(prompt.edge) : null;
+
   return (
     <CanvasActionsContext.Provider value={actions}>
       <div
@@ -402,6 +437,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           onPaneClick={() => onSelect(null)}
           onNodeContextMenu={(event, node) => openMenu(event, node.id)}
           onPaneContextMenu={(event) => openMenu(event, null)}
+          onEdgeClick={(event, edge) => openEdge(event, edge.id)}
+          onEdgeContextMenu={(event, edge) => openEdge(event, edge.id)}
           onConnect={(connection) => {
             connected.current = { source: connection.source, target: connection.target };
           }}
@@ -421,6 +458,11 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           // the browser's dblclick zooms the viewport and React never dispatches
           // it, taking `onNodeDoubleClick` with it.
           zoomOnDoubleClick={false}
+          // Nothing is removed by a keystroke. xyflow's own delete key would
+          // drop the node from the local array without asking and without
+          // telling the daemon, which is a lie until the next relayout; and
+          // with no undo in the graph, a real removal has to be confirmed.
+          deleteKeyCode={null}
           fitView
           minZoom={0.05}
           maxZoom={2}
@@ -485,6 +527,30 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                 });
               }}
             />
+          </PromptShell>
+        )}
+        {prompt?.kind === 'edge' && (
+          <PromptShell
+            at={prompt.at}
+            heading={`${prompt.edge.kind} relation`}
+            error={writeError}
+            onDismiss={closePrompt}
+          >
+            {edgeBlock ? (
+              <NoteBody text={edgeBlock} />
+            ) : (
+              <ConfirmBody
+                question={`Remove the ${prompt.edge.kind} relation from “${short(titleOf(view.current.tree, prompt.edge.source))}” to “${short(titleOf(view.current.tree, prompt.edge.target))}”?`}
+                note="There is no undo."
+                confirmLabel="remove"
+                onCancel={closePrompt}
+                onConfirm={() => {
+                  void commit(removeEdgeMutation(prompt.edge)).then((done) => {
+                    if (done) closePrompt();
+                  });
+                }}
+              />
+            )}
           </PromptShell>
         )}
         {!prompt && writeError && (

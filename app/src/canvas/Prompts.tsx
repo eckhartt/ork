@@ -120,6 +120,50 @@ export function MenuBody({ items }: { items: readonly MenuItem[] }) {
   );
 }
 
+/** Something the canvas will not do, and why. Nothing to confirm. */
+export function NoteBody({ text }: { text: string }) {
+  return <div className="text-[11px] leading-snug text-ink-200">{text}</div>;
+}
+
+export function ConfirmBody({
+  question,
+  note,
+  confirmLabel,
+  onConfirm,
+  onCancel,
+}: {
+  question: string;
+  note?: string;
+  confirmLabel: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="text-[11px] leading-snug text-ink-200">{question}</div>
+      {note && <div className="text-[10px] text-ink-400">{note}</div>}
+      <div className="flex justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-400 hover:text-ink-50"
+        >
+          cancel
+        </button>
+        <button
+          type="button"
+          autoFocus
+          onClick={onConfirm}
+          className="rounded border border-ink-700 px-1.5 py-0.5 text-[11px] hover:bg-ink-800"
+          style={{ color: 'var(--color-danger)' }}
+        >
+          {confirmLabel}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export interface EdgeKind {
   name: string;
   /** The stroke the canvas draws this relation in — the picker shows the line
