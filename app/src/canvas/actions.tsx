@@ -29,3 +29,15 @@ export const ConnectingContext = createContext<string | null>(null);
 export function useConnectingFrom(): string | null {
   return useContext(ConnectingContext);
 }
+
+/**
+ * The node a dragged card would land inside if it were released right now, or
+ * null for none. Same reasoning as above: the canvas works it out once and the
+ * cards read it, and it changes only when the drag crosses out of one container
+ * into another rather than on every frame.
+ */
+export const DropTargetContext = createContext<string | null>(null);
+
+export function useDropTarget(): string | null {
+  return useContext(DropTargetContext);
+}

@@ -1,6 +1,6 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core';
-import { useCanvasActions, useConnectingFrom } from './actions.js';
+import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
 import type { StatusCounts } from './tree.js';
 
@@ -107,6 +107,14 @@ function swallow(event: { stopPropagation: () => void }) {
 }
 
 /**
+ * What a card that is about to receive a dragged node looks like: a plain
+ * colour swap, no transition, no glow. It matters more than it looks: a drop
+ * onto open canvas now does nothing at all, so this outline is how the gesture
+ * says in advance whether releasing here will mean anything.
+ */
+const DROP_TARGET_COLOR = 'var(--color-status-active)';
+
+/**
  * One node card: a leaf, or a group that is currently collapsed. Styling is
  * static by design — the spike proved perpetual repaint (dash-offset animation)
  * drowns WKWebView; relation kinds and states are colors and glyphs.
@@ -116,6 +124,8 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
   const { toggleCollapse } = useCanvasActions();
   const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
   const archived = snap.fm.status === 'archived';
+  const receiving = useDropTarget() === id;
+  const edgeColor = receiving ? DROP_TARGET_COLOR : selected ? typeColor : 'var(--color-ink-700)';
   return (
     <div
       className="group w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
@@ -123,10 +133,10 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       // the accent stripe's colour depending on which React applies last, and
       // React warns about that conflict on every rerender.
       style={{
-        borderTopColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderRightColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderBottomColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderLeftColor: typeColor,
+        borderTopColor: edgeColor,
+        borderRightColor: edgeColor,
+        borderBottomColor: edgeColor,
+        borderLeftColor: receiving ? DROP_TARGET_COLOR : typeColor,
         borderLeftWidth: 3,
         opacity: dimmed ? DIMMED_OPACITY : archived ? 0.55 : 1,
       }}
@@ -190,12 +200,19 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const { snap, counts, dimmed } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
+  const receiving = useDropTarget() === id;
   return (
     <div
       className="group h-full w-full rounded-xl border"
       style={{
-        borderColor: selected ? typeColor : 'var(--color-ink-800)',
-        background: 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
+        borderColor: receiving
+          ? DROP_TARGET_COLOR
+          : selected
+            ? typeColor
+            : 'var(--color-ink-800)',
+        background: receiving
+          ? 'color-mix(in oklch, var(--color-status-active) 8%, var(--color-ink-900))'
+          : 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
         opacity: dimmed ? DIMMED_OPACITY : 1,
       }}
     >
