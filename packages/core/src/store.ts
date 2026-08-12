@@ -12,6 +12,7 @@ import { parseConfig, type OrkConfig } from './config.js';
 import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT } from './defaults.js';
 import { validateFrontmatter } from './validate.js';
 import {
+  OrkAppAuthoredError,
   OrkError,
   OrkFormatError,
   OrkFrozenError,
@@ -426,6 +427,20 @@ export class OrkStore {
     return !!this.config.types[node.fm.type]?.freezeAtDone && node.fm.status === 'done';
   }
 
+  /**
+   * Refuse an edit that would rewrite a record its type declares app-authored.
+   * Read from live config; an absent `humanAuthored` leaves the type ordinary.
+   *
+   * This is an integrity-of-record measure, not a security boundary: any
+   * process running as this user could rewrite the data branch's git history
+   * directly, and design decision 01KZTT1H7R says such a process is trusted.
+   * The store simply declines to be the instrument of a silent rewrite.
+   */
+  private refuseIfAppAuthored(id: string, type: string, refusal: string): void {
+    if (this.config.types[type]?.humanAuthored !== false) return;
+    throw new OrkAppAuthoredError(id, type, refusal);
+  }
+
   async createNode(input: CreateNodeInput): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
@@ -463,13 +478,19 @@ export class OrkStore {
     id: string,
     message: string,
     apply: (node: OrkNode, graph: Graph) => void,
-    opts: { allowFrozen?: boolean } = {},
+    opts: { allowFrozen?: boolean; rewritesRecord?: boolean } = {},
   ): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
       const existing = graph.get(id);
       if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
       if (!opts.allowFrozen && this.frozen(existing)) throw new OrkFrozenError(id);
+      // setBody, setTitle and retype rewrite the record itself; status,
+      // archive, parent, meta, edges and bindings only move it around the
+      // graph, and stay open so triage can still file a session record away.
+      if (opts.rewritesRecord) {
+        this.refuseIfAppAuthored(id, existing.fm.type, 'the store will not rewrite one');
+      }
 
       const draft: OrkNode = {
         file: existing.file,
@@ -480,6 +501,13 @@ export class OrkStore {
 
       const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
       if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
+      // Retype into such a type is refused as well. An ordinary node written
+      // by hand and then given app-authored provenance is a forged record on
+      // its own, and it would reopen the rewrite the check above closes:
+      // retype out, edit the body, retype back.
+      if (opts.rewritesRecord) {
+        this.refuseIfAppAuthored(id, fm.type, 'the store will not turn a node into one');
+      }
       if (fm.parent) {
         if (!graph.has(fm.parent)) throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
         if (graph.wouldCycle(id, fm.parent)) {
@@ -510,9 +538,14 @@ export class OrkStore {
 
   async setTitle(id: string, title: string): Promise<OrkNode> {
     // Title is authoritative in frontmatter; the filename slug never changes.
-    return this.patchNode(id, `node: retitle ${id}`, (node) => {
-      node.fm.title = title;
-    });
+    return this.patchNode(
+      id,
+      `node: retitle ${id}`,
+      (node) => {
+        node.fm.title = title;
+      },
+      { rewritesRecord: true },
+    );
   }
 
   async setParent(id: string, parent: string | null): Promise<OrkNode> {
@@ -524,9 +557,14 @@ export class OrkStore {
 
   /** Retype passes the target type's full validation (design decision 16). */
   async retype(id: string, type: string): Promise<OrkNode> {
-    return this.patchNode(id, `node: retype ${id} → ${type}`, (node) => {
-      node.fm.type = type;
-    });
+    return this.patchNode(
+      id,
+      `node: retype ${id} → ${type}`,
+      (node) => {
+        node.fm.type = type;
+      },
+      { rewritesRecord: true },
+    );
   }
 
   async addEdge(id: string, edge: EdgeSpec): Promise<OrkNode> {
@@ -577,9 +615,14 @@ export class OrkStore {
   }
 
   async setBody(id: string, body: string): Promise<OrkNode> {
-    return this.patchNode(id, `node: body ${id}`, (node) => {
-      node.body = body;
-    });
+    return this.patchNode(
+      id,
+      `node: body ${id}`,
+      (node) => {
+        node.body = body;
+      },
+      { rewritesRecord: true },
+    );
   }
 
   /** There is no delete anywhere in the system. */

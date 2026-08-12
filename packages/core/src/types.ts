@@ -100,3 +100,18 @@ export class OrkFrozenError extends OrkError {
     this.name = 'OrkFrozenError';
   }
 }
+
+/**
+ * A type declaring `humanAuthored: false` holds records the app writes and
+ * nobody edits afterwards — session close-outs. Sibling of OrkFrozenError:
+ * a different reason for the same answer, so it keeps the ORK_FROZEN code and
+ * every client that already treats that as a permanent, un-retryable refusal
+ * (the editor's draft saver, for one) keeps behaving correctly. Only the class
+ * and the message differ, because only the reason does.
+ */
+export class OrkAppAuthoredError extends OrkError {
+  constructor(id: string, type: string, refusal: string) {
+    super(`${id}: '${type}' records are app-authored — ${refusal}`, 'ORK_FROZEN');
+    this.name = 'OrkAppAuthoredError';
+  }
+}

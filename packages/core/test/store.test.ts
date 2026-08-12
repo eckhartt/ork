@@ -6,7 +6,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { git, gitOk, parseNodeHistory } from '../src/git.js';
 import { newUlid } from '../src/ids.js';
 import { OrkStore } from '../src/store.js';
-import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
+import {
+  OrkAppAuthoredError,
+  OrkFrozenError,
+  OrkNotInitializedError,
+  type OrkError,
+} from '../src/types.js';
 
 let repo: string;
 let store: OrkStore;
@@ -287,6 +292,93 @@ describe('node lifecycle', () => {
     expect(graph.nodes.size).toBe(1);
     expect(graph.problems).toHaveLength(1);
     expect(graph.problems[0]?.file).toBe('nodes/broken.md');
+  });
+});
+
+/**
+ * `session` is the seed config's one `humanAuthored: false` type: close-out
+ * records the app writes and nobody edits afterwards. The webview already
+ * renders them read-only, but the guard has to live in the store or the CLI
+ * and raw /rpc rewrite the audit trail behind the UI's back.
+ */
+describe('app-authored records', () => {
+  const summary = 'Closed out the work.';
+
+  async function sessionRecord() {
+    const target = await store.createNode({ type: 'feature', title: 'worked on', status: 'active' });
+    return store.createNode({
+      type: 'session',
+      title: 'session: worked on',
+      status: 'done',
+      parent: target.fm.id,
+      body: summary,
+    });
+  }
+
+  it('still writes them — creation is the legitimate authoring path', async () => {
+    const record = await sessionRecord();
+    expect(record.fm.type).toBe('session');
+    expect(record.body).toBe(summary);
+  });
+
+  it('refuses setBody, setTitle and retype once written', async () => {
+    const record = await sessionRecord();
+    await expect(store.setBody(record.fm.id, 'rewrote the audit record')).rejects.toThrow(
+      OrkAppAuthoredError,
+    );
+    await expect(store.setTitle(record.fm.id, 'never happened')).rejects.toThrow(OrkAppAuthoredError);
+    await expect(store.retype(record.fm.id, 'doc')).rejects.toThrow(OrkAppAuthoredError);
+    // Refused, not half-applied: the record on disk is the one the app wrote.
+    // (Bodies come back from disk with the serializer's trailing newline.)
+    expect((await store.load(true)).get(record.fm.id)?.body.trim()).toBe(summary);
+  });
+
+  it('refuses retype into the type, so a hand-written node cannot become one', async () => {
+    const doc = await store.createNode({ type: 'doc', title: 'fake close-out', body: 'made up' });
+    await expect(store.retype(doc.fm.id, 'session')).rejects.toThrow(OrkAppAuthoredError);
+    expect((await store.load(true)).get(doc.fm.id)?.fm.type).toBe('doc');
+  });
+
+  it('carries the frozen code, so clients already treat it as permanent', async () => {
+    const record = await sessionRecord();
+    const err = await store.setBody(record.fm.id, 'nope').catch((e: OrkError) => e);
+    expect(err).toBeInstanceOf(OrkAppAuthoredError);
+    expect((err as OrkError).code).toBe('ORK_FROZEN');
+    expect((err as OrkError).message).toMatch(/'session' records are app-authored/);
+  });
+
+  it('leaves the rest of the graph mutable: status, archive, parent, meta, edges', async () => {
+    const record = await sessionRecord();
+    const other = await store.createNode({ type: 'group', title: 'triage' });
+
+    expect((await store.setStatus(record.fm.id, 'active')).fm.status).toBe('active');
+    expect((await store.setParent(record.fm.id, other.fm.id)).fm.parent).toBe(other.fm.id);
+    expect((await store.setMeta(record.fm.id, { reviewed: true })).fm.meta?.reviewed).toBe(true);
+    const edged = await store.addEdge(record.fm.id, { to: other.fm.id, type: 'relates' });
+    expect(edged.fm.edges).toHaveLength(1);
+    const unedged = await store.removeEdge(record.fm.id, { to: other.fm.id, type: 'relates' });
+    expect(unedged.fm.edges).toBeUndefined();
+    // The Warboss's triage files these away; archiving must keep working.
+    expect((await store.archive(record.fm.id)).fm.status).toBe('archived');
+  });
+
+  it('reads the flag from live config, and leaves bindings alone', async () => {
+    // Not hardcoded to `session`: a type the seed config never heard of earns
+    // the same treatment, and one that says humanAuthored: true stays open.
+    const original = await readFile(join(store.dataDir, 'config.yml'), 'utf8');
+    await writeFile(
+      join(store.dataDir, 'config.yml'),
+      `${original}\n  receipt:\n    humanAuthored: false\n    bindings: [pr, branch]\n  memo:\n    humanAuthored: true\n`,
+    );
+    await store.invalidate();
+
+    const receipt = await store.createNode({ type: 'receipt', title: 'issued', body: 'as issued' });
+    await expect(store.setBody(receipt.fm.id, 'reissued')).rejects.toThrow(OrkAppAuthoredError);
+    // Bindings are graph wiring, not the record's text — still allowed.
+    expect((await store.setBindings(receipt.fm.id, { pr: 7 })).fm.bindings?.pr).toBe(7);
+
+    const memo = await store.createNode({ type: 'memo', title: 'ordinary' });
+    expect((await store.setBody(memo.fm.id, 'edited freely')).body).toBe('edited freely');
   });
 });
 
