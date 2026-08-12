@@ -42,7 +42,7 @@ const ARMS: { label: string; tuning: Partial<LayoutTuning> }[] = [
   // The same without stage 1, to price what model order bought.
   { label: 'siblings, no model order', tuning: { rollUp: false, modelOrder: false } },
   // Relations buried in containers, aggregated onto the containers they join
-  // and handed to ELK as partitions. Interiors unchanged.
+  // and handed to ELK as edges between those containers. Interiors unchanged.
   { label: 'rolled-up areas', tuning: { rollUp: true, modelOrder: true } },
   {
     label: 'rolled-up, no model order',
@@ -67,23 +67,17 @@ const MUTATIONS: { label: string; apply: (g: GraphSnapshot) => GraphSnapshot }[]
   { label: 'block a node', apply: blockNode },
 ];
 
-/** How much order there is to find: connected area pairs, and the partitions. */
+/**
+ * How much order there was to find. Every dependency dropped between these two
+ * numbers is a pair of areas that reach each other both ways, which is a pair
+ * the roll-up deliberately declines to order.
+ */
 function density(snapshot: GraphSnapshot): string {
   const tree = buildTree(snapshot);
   const { visible, representative } = resolveVisibility(tree, new Set());
   const deps = quotientDependencies(tree, composeEdges(snapshot, representative), visible);
-  const areas = [...(tree.childrenOf.get(ROOT) ?? [])].map((c) => c.fm.id);
-  const connected = new Set<string>();
-  for (const node of snapshot.nodes) {
-    for (const edge of node.fm.edges ?? []) {
-      const from = areas.find((a) => a === node.fm.id) ?? null;
-      if (from !== null) connected.add(`${from} ${edge.to}`);
-    }
-  }
-  return (
-    `areas=${areas.length}  ` +
-    `aggregated dependencies kept=${deps.length}/${areas.length * (areas.length - 1)}`
-  );
+  const areas = (tree.childrenOf.get(ROOT) ?? []).length;
+  return `areas=${areas}  aggregated dependencies kept=${deps.length}/${areas * (areas - 1)}`;
 }
 
 async function report(
@@ -128,8 +122,8 @@ describe.runIf(process.env.ORK_BENCH)('layout benchmark', () => {
   });
 
   /**
-   * The arm above measures a graph where every area relates to every other, so
-   * there is no order for anything to find and partitioning correctly declines
+   * The run above measures a graph where every area relates to every other, so
+   * there is no order for anything to find and the roll-up correctly declines
    * to invent one. This measures the case it exists for: the same size and
    * shape, but with the areas genuinely flowing one way.
    */

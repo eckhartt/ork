@@ -15,8 +15,10 @@ import type { GraphTree } from './tree.js';
  * other, and readers follow it without being taught.
  *
  * So: one node per top-level area, every buried relation collapsed onto the
- * pair of areas it joins, and the resulting order expressed as ELK partitions.
- * Interiors are untouched — they stay small, fast and locally stable.
+ * pair of areas it joins, and each surviving pair handed to ELK as an edge
+ * between those two areas at the root — where the layout run that places them
+ * can finally act on it. Interiors are untouched: still one bounded problem per
+ * container, still small, fast and locally stable.
  *
  * Kinds never enter into it. Every relation aggregates identically, and the
  * quotient graph has no idea what any of its edges were called.
