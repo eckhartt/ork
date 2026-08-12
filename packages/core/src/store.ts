@@ -164,6 +164,7 @@ export class OrkStore {
       return head === branch || symbolic === branch;
     };
 
+    let claimed = false;
     if (!(await worktreeOk())) {
       if (existsSync(dataDir)) {
         throw new OrkError(
@@ -174,31 +175,79 @@ export class OrkStore {
       await git(repoRoot, 'worktree', 'prune');
       await mkdir(join(common, 'ork'), { recursive: true });
       if (creating) {
-        // Orphan sequence that works on any modern git: detached worktree,
-        // then switch --orphan for an empty tree + unborn branch.
-        await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
-        await git(dataDir, 'switch', '--orphan', branch);
+        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch);
       } else {
+        // Adding the worktree is a permanent claim on the branch: it becomes
+        // checked out under .git, where the user cannot see it, and their own
+        // `git switch <branch>` is refused from then on. So a branch that only
+        // shares ork's name — somebody's own 'orchestrator' — has to be turned
+        // away before the claim, not after it.
+        if (!(await gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
+          throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
+        }
         await git(repoRoot, 'worktree', 'add', dataDir, branch);
       }
+      claimed = true;
     }
 
-    // Config is data: read from the branch once attached (may not exist yet mid-init).
-    let config: OrkConfig;
-    const configPath = join(dataDir, 'config.yml');
-    if (existsSync(configPath)) {
-      config = parseConfig(await readFile(configPath, 'utf8'));
-    } else if (creating) {
-      config = parseConfig(DEFAULT_CONFIG_YML);
-    } else {
-      throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
-    }
+    try {
+      // Config is data: read from the branch once attached (may not exist yet mid-init).
+      let config: OrkConfig;
+      const configPath = join(dataDir, 'config.yml');
+      if (existsSync(configPath)) {
+        config = parseConfig(await readFile(configPath, 'utf8'));
+      } else if (creating) {
+        config = parseConfig(DEFAULT_CONFIG_YML);
+      } else {
+        throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
+      }
 
-    const store = new OrkStore(repoRoot, dataDir, branch, config);
-    if (!(await gitOk(dataDir, 'config', 'user.email'))) {
-      store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
+      const store = new OrkStore(repoRoot, dataDir, branch, config);
+      if (!(await gitOk(dataDir, 'config', 'user.email'))) {
+        store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
+      }
+      return store;
+    } catch (err) {
+      // What can only be judged after the checkout — an unparseable config.yml,
+      // say — still has to hand the branch back before it reports.
+      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir);
+      throw err;
     }
-    return store;
+  }
+
+  /**
+   * The data worktree on an unborn orphan branch. `--orphan` (git 2.42) is
+   * the only form that never resolves HEAD, which is what a repository with
+   * no commits cannot do: `git init && ork init` used to die on `invalid
+   * reference: HEAD` even though an orphan branch needs nothing from the host
+   * history. Older git keeps the original two-step, which does need a commit.
+   */
+  private static async addOrphanWorktree(
+    repoRoot: string,
+    dataDir: string,
+    branch: string,
+  ): Promise<void> {
+    if (await OrkStore.gitAtLeast(repoRoot, 2, 42)) {
+      await git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
+      return;
+    }
+    await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
+    await git(dataDir, 'switch', '--orphan', branch);
+  }
+
+  /** `git version 2.42.0`, `git version 2.39.3 (Apple Git-146)`. */
+  private static async gitAtLeast(cwd: string, major: number, minor: number): Promise<boolean> {
+    const version = /\b(\d+)\.(\d+)/.exec(await git(cwd, '--version').catch(() => ''));
+    if (!version) return false;
+    const [haveMajor, haveMinor] = [Number(version[1]), Number(version[2])];
+    return haveMajor > major || (haveMajor === major && haveMinor >= minor);
+  }
+
+  /** Give back a worktree we claimed but turned out not to be able to use. */
+  private static async releaseWorktree(repoRoot: string, dataDir: string): Promise<void> {
+    if (await gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
+    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await gitOk(repoRoot, 'worktree', 'prune');
   }
 
   private async seed(): Promise<void> {

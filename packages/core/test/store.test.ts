@@ -75,6 +75,57 @@ describe('OrkStore.init', () => {
     await rm(bare, { recursive: true, force: true });
   });
 
+  it('works on a repository that has no commits yet', async () => {
+    // The data branch is an orphan, so it needs nothing from the host's
+    // history — including a history. `git init && ork init` is the first
+    // thing anyone types.
+    const fresh = await tempDir('ork-unborn-');
+    await git(fresh, 'init', '-b', 'main');
+
+    const fresher = await OrkStore.init(fresh);
+    const node = await fresher.createNode({ type: 'doc', title: 'first' });
+    expect((await fresher.load(true)).get(node.fm.id)?.fm.title).toBe('first');
+    expect(await git(fresh, 'ls-tree', '--name-only', 'orchestrator')).toContain('config.yml');
+    // Nothing was invented on the host branch to make room for ork.
+    expect(await gitOk(fresh, 'rev-parse', '--verify', '--quiet', 'refs/heads/main')).toBe(false);
+  });
+});
+
+describe('a branch that only shares ork’s name', () => {
+  it('is refused without being claimed into the hidden worktree', async () => {
+    const host = await makeHostRepo();
+    await git(host, 'branch', 'orchestrator');
+
+    await expect(OrkStore.open(host)).rejects.toThrow(/config\.yml missing/);
+    // The claim is what does the damage: a worktree checkout the user cannot
+    // see, and their own branch refused to them from then on.
+    expect(existsSync(join(host, '.git', 'ork', 'worktree'))).toBe(false);
+    await git(host, 'switch', '--quiet', 'orchestrator');
+    expect(await git(host, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('orchestrator');
+  });
+
+  it('is given back when only the checkout could show it was unusable', async () => {
+    // config.yml is on the branch, so nothing short of parsing it can tell.
+    await writeFile(join(store.dataDir, 'config.yml'), 'edgeTypes: []\ntypes: {}\n');
+    await git(store.dataDir, 'add', '-A');
+    await git(
+      store.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'break the config',
+    );
+    await git(repo, 'worktree', 'remove', '--force', store.dataDir);
+
+    await expect(OrkStore.open(repo)).rejects.toThrow(/edgeTypes/);
+    expect(existsSync(store.dataDir)).toBe(false);
+    await git(repo, 'switch', '--quiet', 'orchestrator');
+    expect(await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('orchestrator');
+  });
 });
 
 describe('node lifecycle', () => {
