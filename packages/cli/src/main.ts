@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import {
   DEFAULT_CONFIG_YML,
+  DEFAULT_PROMPTS,
   OrkStore,
   parseConfig,
   parseNodeHistory,
@@ -13,8 +14,8 @@ import {
 } from '@ork/core';
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
-import { backlinksOf, searchNodes } from './query.js';
-import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
+import { backlinksOf, frontierOf, searchNodes } from './query.js';
+import { defaultSkillDirs, renderSkill, renderWayfinderSkill, writeSkill } from './skill.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -358,6 +359,68 @@ program
   );
 
 program
+  .command('frontier <ref>')
+  .description('takeable children of a map: status idea, no open blocker, unclaimed')
+  .option('--tree', 'the whole subtree under the map, not just direct children')
+  .option('--blocked', 'the complement: open children that are blocked, and by what')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { tree?: boolean; blocked?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const map = await client.resolve(ref);
+      const snapshot = await client.snapshot();
+      const entries = frontierOf(snapshot, map.fm.id, { tree: opts.tree, blocked: opts.blocked });
+      // One walk, two renderings: a script reading --json sees the set the
+      // terminal printed, down to the order.
+      if (json) {
+        printJson({
+          map: map.fm.id,
+          mode: opts.blocked ? 'blocked' : 'frontier',
+          count: entries.length,
+          nodes: entries.map((entry) => nodeJson(entry.node)),
+        });
+        return;
+      }
+      if (entries.length === 0) {
+        process.stdout.write('(none)\n');
+        return;
+      }
+      for (const entry of entries) {
+        process.stdout.write(`${nodeLine(entry.node)}\n`);
+        for (const blocker of entry.blockers) {
+          process.stdout.write(`    blocked by ${shortId(blocker.fm.id)}  ${blocker.fm.title}\n`);
+        }
+      }
+    }),
+  );
+
+program
+  .command('prompt <name>')
+  .description('print a template from the data branch (wayfinder-map.md, close.md, feature.md …)')
+  .option('--json', 'machine-readable output')
+  .action(async (name: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      // Templates are seeded once, by `init`. A repo initialized before a
+      // template existed has no branch copy of it, and the template being
+      // unreachable in every existing repo would make shipping a new one
+      // pointless — so the seed default stands in, announced on stderr and
+      // never on stdout. The branch copy still wins wherever there is one.
+      let body: string;
+      let source: 'graph' | 'defaults' = 'graph';
+      try {
+        body = await client.readPrompt(name);
+      } catch (err) {
+        const seed = DEFAULT_PROMPTS[name];
+        if (seed === undefined) throw err;
+        body = seed;
+        source = 'defaults';
+        process.stderr.write(`note: '${name}' is not on the data branch — built-in default\n`);
+      }
+      if (json) printJson({ name, source, body });
+      else process.stdout.write(body + (body.endsWith('\n') ? '' : '\n'));
+    }),
+  );
+
+program
   .command('export')
   .description('the whole graph as one JSON document — agent context in one shot')
   .option('--json', 'machine-readable output (export is JSON either way)')
@@ -629,25 +692,39 @@ async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 
 
 program
   .command('write-skill')
-  .description('install the ork skill file (taxonomy generated from live config)')
+  .description('install the ork skill files (generated from live config)')
   .option('--dir <path...>', 'explicit target skill directories')
-  .option('--print', 'print the skill file instead of writing')
+  .option('--print [skill]', 'print one skill file instead of writing (default: ork)')
   .option('--json', 'machine-readable output')
-  .action(async (opts: { dir?: string[]; print?: boolean; json?: boolean }) => {
+  .action(async (opts: { dir?: string[]; print?: boolean | string; json?: boolean }) => {
     try {
       const { config, source } = await taxonomyConfig();
       if (source === 'defaults') {
         process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
       }
-      const skill = renderSkill(config);
-      if (opts.print) {
-        process.stdout.write(skill);
+      // A taxonomy that cannot express wayfinding — no `blocks` edge, or no
+      // type frozen at done — generates no wayfinder skill at all. Shipping
+      // half a workflow would be worse than shipping none.
+      const wayfinder = renderWayfinderSkill(config);
+      const skills: Record<string, string> = {
+        ork: renderSkill(config),
+        ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
+      };
+      if (opts.print !== undefined) {
+        const name = opts.print === true ? 'ork' : String(opts.print);
+        const text = skills[name];
+        if (text === undefined) {
+          throw new Error(
+            `no skill '${name}' for this taxonomy — generated here: ${Object.keys(skills).join(', ')}`,
+          );
+        }
+        process.stdout.write(text);
         return;
       }
       const repoRoot = await OrkStore.repoRootOf(process.cwd()).catch(() => process.cwd());
       const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
-      const result = await writeSkill(dirs, skill);
-      if (opts.json) printJson({ ...result, source });
+      const result = await writeSkill(dirs, skills);
+      if (opts.json) printJson({ ...result, source, skills: Object.keys(skills) });
       else for (const file of result.written) process.stdout.write(`wrote ${file}\n`);
     } catch (err) {
       fail((err as Error).message, !!opts.json);

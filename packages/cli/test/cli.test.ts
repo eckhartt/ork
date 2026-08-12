@@ -440,6 +440,194 @@ describe('ork backlinks', () => {
   });
 });
 
+describe('ork prompt', () => {
+  it('prints a seeded template verbatim, so a map body can start from one', async () => {
+    const printed = await ork(['prompt', 'wayfinder-map.md']);
+    expect(printed.code).toBe(0);
+    expect(printed.stdout).toMatch(/^## Destination/);
+    for (const heading of ['## Notes', '## Not yet specified', '## Out of scope']) {
+      expect(printed.stdout).toContain(heading);
+    }
+    expect(printed.stdout).not.toContain('## Decisions so far');
+
+    const json = await orkJson(['prompt', 'wayfinder-map.md']);
+    expect(json.name).toBe('wayfinder-map.md');
+    expect(json.source).toBe('graph');
+    expect(json.body).toBe(printed.stdout);
+  });
+
+  /**
+   * Templates are seeded once, by `init`. Every repo initialized before this
+   * template existed — the live one included — has no branch copy of it, so
+   * without the fallback a shipped template is unreachable exactly where it is
+   * needed. The note goes to stderr so `ork prompt … > map.md` stays clean.
+   */
+  it('falls back to the seed default when the branch has no copy', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-prompt-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const seeded = join(info.dataDir, 'prompts', 'wayfinder-map.md');
+    const onBranch = await readFile(seeded, 'utf8');
+    await rm(seeded);
+
+    const result = await ork(['prompt', 'wayfinder-map.md'], { cwd: fresh });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toMatch(/built-in default/);
+    expect(result.stdout).toBe(onBranch);
+    const json = JSON.parse((await ork(['prompt', 'wayfinder-map.md', '--json'], { cwd: fresh })).stdout);
+    expect(json.source).toBe('defaults');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  it('reports a template that is not there instead of printing nothing', async () => {
+    const missing = await ork(['prompt', 'no-such-template.md', '--json']);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
+describe('ork frontier', () => {
+  /**
+   * One map carrying every case the frontier has to separate. Edges are wired
+   * before any status moves, because a done `decision` is frozen and cannot
+   * grow an edge afterwards.
+   */
+  let map: any;
+  let ids: Record<string, string>;
+
+  beforeAll(async () => {
+    map = await orkJson(['create', 'group', 'Wayfinder map']);
+    const ticket = async (title: string, args: string[] = []) =>
+      orkJson(['create', 'decision', title, '--parent', map.id, ...args]);
+
+    const free = await ticket('Free ticket');
+    const openGate = await ticket('Open gate');
+    const waiting = await ticket('Waiting on open gate');
+    const doneGate = await ticket('Done gate');
+    const afterDone = await ticket('Unblocked by done gate');
+    const archivedGate = await ticket('Archived gate');
+    const afterArchived = await ticket('Unblocked by archived gate');
+    const claimed = await ticket('Claimed ticket', ['--meta', 'claimed=warboss']);
+    const active = await ticket('Active ticket');
+    const claimedBlocked = await ticket('Claimed but blocked');
+    const sub = await orkJson(['create', 'decision', 'Sub ticket', '--parent', free.id]);
+
+    await orkJson(['edge', 'add', openGate.id, 'blocks', waiting.id]);
+    await orkJson(['edge', 'add', openGate.id, 'blocks', claimedBlocked.id]);
+    await orkJson(['edge', 'add', doneGate.id, 'blocks', afterDone.id]);
+    await orkJson(['edge', 'add', archivedGate.id, 'blocks', afterArchived.id]);
+
+    await orkJson(['body', doneGate.id, '--text', 'resolved before freezing']);
+    await orkJson(['status', doneGate.id, 'done']);
+    await orkJson(['archive', archivedGate.id]);
+    await orkJson(['status', active.id, 'active']);
+    await orkJson(['status', claimedBlocked.id, 'active']);
+
+    ids = {
+      free: free.id,
+      openGate: openGate.id,
+      waiting: waiting.id,
+      afterDone: afterDone.id,
+      afterArchived: afterArchived.id,
+      claimed: claimed.id,
+      active: active.id,
+      claimedBlocked: claimedBlocked.id,
+      sub: sub.id,
+    };
+  });
+
+  it('takes idea, unblocked and unclaimed — and nothing else', async () => {
+    const result = await orkJson(['frontier', map.id]);
+    expect(result.map).toBe(map.id);
+    expect(result.mode).toBe('frontier');
+    // A blocker that is itself takeable stays on the frontier: `Open gate`.
+    expect(result.nodes.map((n: any) => n.id)).toEqual([
+      ids.free,
+      ids.openGate,
+      ids.afterDone,
+      ids.afterArchived,
+    ]);
+    expect(result.count).toBe(4);
+    // The exclusions, named: an open blocker blocks, a claim reserves, and a
+    // status past `idea` is no longer on offer.
+    const excluded = result.nodes.map((n: any) => n.id);
+    expect(excluded).not.toContain(ids.waiting);
+    expect(excluded).not.toContain(ids.claimed);
+    expect(excluded).not.toContain(ids.active);
+  });
+
+  it('a done or archived blocker stops blocking; an open one does not', async () => {
+    const ready = (await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id);
+    expect(ready).toContain(ids.afterDone);
+    expect(ready).toContain(ids.afterArchived);
+    expect(ready).not.toContain(ids.waiting);
+
+    // Same graph, read the other way: `Waiting on open gate` is waiting on the
+    // one gate still open, and the CLI says which.
+    const blocked = await orkJson(['frontier', map.id, '--blocked']);
+    expect(blocked.mode).toBe('blocked');
+    expect(blocked.nodes.map((n: any) => n.id)).toEqual([ids.waiting, ids.claimedBlocked]);
+    expect(blocked.nodes[0].blockers).toEqual([ids.openGate]);
+
+    const human = await ork(['frontier', map.id, '--blocked']);
+    expect(human.stdout).toContain(`blocked by ${ids.openGate.slice(0, 10).toLowerCase()}  Open gate`);
+  });
+
+  it('gives --json exactly the set it prints, with and without --tree', async () => {
+    for (const args of [[], ['--tree'], ['--blocked'], ['--tree', '--blocked']]) {
+      const label = args.join(' ') || '(bare)';
+      const json = await orkJson(['frontier', map.id, ...args]);
+      const printed = await ork(['frontier', map.id, ...args]);
+      const listed = printed.stdout
+        .trimEnd()
+        .split('\n')
+        .filter((line) => !line.startsWith(' '))
+        .map((line) => line.split(/\s+/)[0]);
+      expect(listed, label).toEqual(
+        json.nodes.map((n: any) => n.id.slice(0, 10).toLowerCase()),
+      );
+    }
+  });
+
+  it('--tree reaches tickets a level down; the bare form does not', async () => {
+    const shallow = await orkJson(['frontier', map.id]);
+    expect(shallow.nodes.map((n: any) => n.id)).not.toContain(ids.sub);
+    const deep = await orkJson(['frontier', map.id, '--tree']);
+    expect(deep.nodes.map((n: any) => n.id)).toContain(ids.sub);
+  });
+
+  it('claiming removes a ticket from the frontier, releasing it puts it back', async () => {
+    const before = await orkJson(['frontier', map.id]);
+    expect(before.nodes.map((n: any) => n.id)).toContain(ids.free);
+
+    await orkJson(['meta', ids.free, 'claimed=warboss']);
+    const during = await orkJson(['frontier', map.id]);
+    expect(during.nodes.map((n: any) => n.id)).not.toContain(ids.free);
+    // A claim is a claim regardless of status: still `idea`, still unblocked.
+    expect((await orkJson(['show', ids.free])).status).toBe('idea');
+
+    await orkJson(['meta', ids.free, 'claimed=']);
+    const after = await orkJson(['frontier', map.id]);
+    expect(after.nodes.map((n: any) => n.id)).toContain(ids.free);
+  });
+
+  it('says (none) for an empty frontier and errors on an unknown map', async () => {
+    const empty = await orkJson(['create', 'group', 'Nothing charted yet']);
+    expect((await orkJson(['frontier', empty.id])).count).toBe(0);
+    expect((await ork(['frontier', empty.id])).stdout).toBe('(none)\n');
+    expect((await ork(['frontier', empty.id, '--blocked'])).stdout).toBe('(none)\n');
+
+    const missing = await ork(['frontier', 'zzz-nope', '--json']);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
 /** Run the CLI with the reader hanging up before the first write, as `| head` does. */
 async function orkClosedStdout(args: string[]): Promise<{ code: number; stderr: string }> {
   return new Promise((resolvePromise) => {
@@ -518,11 +706,120 @@ describe('ork write-skill', () => {
     const dir = await mkdtemp(join(tmpdir(), 'ork-skilldir-'));
     const result = await orkJson(['write-skill', '--dir', dir]);
     expect(result.source).toBe('graph');
-    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    // Two skills: the CLI reference, and the wayfinder workflow that uses it.
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder']);
+    expect(result.written).toEqual([
+      join(dir, 'ork', 'SKILL.md'),
+      join(dir, 'ork-wayfinder', 'SKILL.md'),
+    ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
     expect(written).toContain('Edge types: `relates`');
+    expect(await readFile(join(dir, 'ork-wayfinder', 'SKILL.md'), 'utf8')).toContain(
+      'name: ork-wayfinder',
+    );
     await rm(dir, { recursive: true, force: true });
+  });
+
+  it('spells the wayfinder workflow out in full, for an agent holding nothing else', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-wayfinder\n/);
+
+    // The ordering rule this whole workflow turns on: a decision freezes at
+    // done, so an empty frozen body is a resolution nothing can repair.
+    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    const closeAt = skill.indexOf('ork status <ticket> done');
+    expect(writeAt).toBeGreaterThan(-1);
+    expect(closeAt).toBeGreaterThan(writeAt);
+    expect(skill).toContain('bricked');
+
+    // Claiming, both halves of it.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork status <ticket> active');
+    // Out of scope is triage, not a resolution.
+    expect(skill).toContain('ork archive <ticket>');
+    expect(skill).toContain('scope=out');
+    // Flavors, the HITL flag, and the one-per-session constraint.
+    for (const flavor of ['research', 'prototype', 'grilling', 'task']) {
+      expect(skill, flavor).toContain(`\`ticket=${flavor}\``);
+    }
+    expect(skill).toContain('hitl=yes');
+    expect(skill).toMatch(/never resolve more than one ticket per session/i);
+    expect(skill).toMatch(/research tickets excepted/i);
+    // Second pass, fog as prose, and no index in the map body.
+    expect(skill).toContain('second pass');
+    expect(skill).toContain('Not yet specified');
+    expect(skill).toContain('no "Decisions so far" index');
+    // Never a bare ULID.
+    expect(skill).toMatch(/short id/);
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /**
+   * The names in the workflow are the live taxonomy's, not a second copy of it.
+   * A repo that calls its container an `epic` and its ticket a `verdict` must
+   * get a skill that says so — otherwise the drift lands on whoever follows the
+   * instructions, which is the failure this generation exists to prevent.
+   */
+  it('takes the wayfinder type and edge names from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-wfdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+
+    const before = (await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh })).stdout;
+    expect(before).toContain('ork create group "<destination in a phrase>"');
+    expect(before).toContain('a `decision` node, child of the map');
+
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original.replace(/^  group:$/m, '  epic:').replace(/^  decision:$/m, '  verdict:'),
+    );
+    const after = (await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh })).stdout;
+    expect(after).toContain('ork create epic "<destination in a phrase>"');
+    expect(after).toContain('a `verdict` node, child of the map');
+    expect(after).not.toContain('`decision` node');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
+   * Blocking is the frontier's spine. A taxonomy without it cannot express
+   * wayfinding at all, and half a workflow is worse than none — so the skill is
+   * not generated rather than generated wrong.
+   */
+  it('generates no wayfinder skill when the taxonomy cannot express one', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-wfnone-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(configPath, original.replace(/^  - blocks$/m, ''));
+
+    const missing = await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh });
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toMatch(/no skill 'ork-wayfinder'/);
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
+    const result = JSON.parse(
+      (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
+    );
+    expect(result.skills).toEqual(['ork']);
+    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    // And the CLI skill stops pointing at a workflow this repo cannot run.
+    expect(await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8')).not.toContain('ork-wayfinder');
+    await rm(dir, { recursive: true, force: true });
+    await rm(fresh, { recursive: true, force: true });
   });
 
   it('falls back to the seed taxonomy outside an ork repo, note on stderr', async () => {
