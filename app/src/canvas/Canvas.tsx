@@ -39,6 +39,7 @@ import {
   type LegacyLayoutFile,
   type TreeLayout,
 } from './layout.js';
+import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
 import {
   ancestorsOf,
@@ -52,6 +53,7 @@ import {
 
 // Module scope: xyflow remounts every node if this object identity changes.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
+const edgeTypes = { floating: FloatingEdge };
 
 // Static edge styling only — the spike's second finding: dash-offset
 // animation repaints the world in WKWebView. Relation kinds are colors.
@@ -334,9 +336,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           id: edge.id,
           source: edge.source,
           target: edge.target,
-          label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind,
-          labelStyle: { fill: 'var(--color-ink-400)', fontSize: 9 },
-          labelBgStyle: { fill: 'var(--color-ink-950)' },
+          type: 'floating' as const,
+          data: { label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind },
           style: {
             stroke: style.stroke,
             strokeWidth: style.strokeWidth,
@@ -421,6 +422,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         nodes={nodes}
         edges={flowEdges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onNodeDragStart={(_event, node) => draggingRef.current.add(node.id)}
         onNodeDragStop={onDragStop}
