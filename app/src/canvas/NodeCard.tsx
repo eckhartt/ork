@@ -1,6 +1,6 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core';
-import { useCanvasActions } from './actions.js';
+import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
 import type { StatusCounts } from './tree.js';
 
@@ -25,11 +25,59 @@ const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
 const DIMMED_OPACITY = 0.18;
 
 /**
- * Edges float — they anchor wherever the line to the other end crosses the card
- * — so these exist only because xyflow wants a connection anchor in its store.
- * Nothing connects by hand, so they are invisible and inert rather than drawn.
+ * The incoming anchor, drawn nowhere. Edges float — they meet the card wherever
+ * the line to the other end crosses it — so this exists only because xyflow
+ * refuses to draw an edge whose handle it cannot resolve. It is deliberately
+ * id-less, which is what an edge carrying no handle id resolves to; the drop
+ * target below carries an id so it can never take that role instead.
  */
-const handleClass = '!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0';
+const anchorClass = '!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0';
+
+/**
+ * The outgoing anchor, and the grab point for drag-to-connect: a dot on the
+ * card's right edge, faint until the pointer is on the card. Static at every
+ * step — the spike's rule is that nothing on this canvas animates.
+ */
+const grabClass =
+  '!h-2.5 !w-2.5 !border !border-ink-600 !bg-ink-700 !opacity-30 group-hover:!opacity-100';
+
+/**
+ * While a connection is being dragged, the whole card is the place to drop it.
+ *
+ * Inline, because every one of these overrides something xyflow's own stylesheet
+ * sets on a positioned handle, and two of them cannot be overridden from a class
+ * at all: the `transform` that centres a handle on its edge is a different CSS
+ * property from Tailwind's translate utilities, and the default border radius
+ * makes a handle an ellipse — which would leave the card's corners undroppable.
+ */
+const dropStyle = {
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  transform: 'none',
+  borderRadius: 8,
+  border: 0,
+  background: 'transparent',
+  opacity: 0,
+} as const;
+
+/**
+ * The drop target, mounted only for the duration of someone else's connection
+ * drag: a handle takes pointer events, so one that covered the card permanently
+ * would swallow every click the card already answers — select, drill in,
+ * collapse. xyflow prefers the handle under the cursor over the nearest one, so
+ * a card inside a group still wins over the group's own cover.
+ *
+ * Dropping a connection back on its own source is refused where every other
+ * gesture is refused — in `writer.ts` — but there is no reason to offer the
+ * target either.
+ */
+function DropTarget({ id }: { id: string }) {
+  const from = useConnectingFrom();
+  if (!from || from === id) return null;
+  return <Handle type="target" id="drop" position={Position.Left} style={dropStyle} />;
+}
 
 /**
  * What a collapsed group shows instead of the subtree it is hiding: how much is
@@ -59,31 +107,42 @@ function swallow(event: { stopPropagation: () => void }) {
 }
 
 /**
+ * What a card that is about to receive a dragged node looks like: a plain
+ * colour swap, no transition, no glow. It matters more than it looks: a drop
+ * onto open canvas now does nothing at all, so this outline is how the gesture
+ * says in advance whether releasing here will mean anything.
+ */
+const DROP_TARGET_COLOR = 'var(--color-status-active)';
+
+/**
  * One node card: a leaf, or a group that is currently collapsed. Styling is
  * static by design — the spike proved perpetual repaint (dash-offset animation)
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
-export function NodeCard({ data, selected }: NodeProps<OrkCardNode>) {
+export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
   const { snap, counts, collapsed, dimmed } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
   const archived = snap.fm.status === 'archived';
+  const receiving = useDropTarget() === id;
+  const edgeColor = receiving ? DROP_TARGET_COLOR : selected ? typeColor : 'var(--color-ink-700)';
   return (
     <div
-      className="w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
+      className="group w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
       // Longhands throughout. Mixing `borderColor` with `borderLeftColor` leaves
       // the accent stripe's colour depending on which React applies last, and
       // React warns about that conflict on every rerender.
       style={{
-        borderTopColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderRightColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderBottomColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderLeftColor: typeColor,
+        borderTopColor: edgeColor,
+        borderRightColor: edgeColor,
+        borderBottomColor: edgeColor,
+        borderLeftColor: receiving ? DROP_TARGET_COLOR : typeColor,
         borderLeftWidth: 3,
         opacity: dimmed ? DIMMED_OPACITY : archived ? 0.55 : 1,
       }}
     >
-      <Handle type="target" position={Position.Top} className={handleClass} />
+      <Handle type="target" position={Position.Top} className={anchorClass} />
+      <DropTarget id={id} />
       <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
         <span style={{ color: typeColor }}>{snap.fm.type}</span>
         <span
@@ -122,7 +181,12 @@ export function NodeCard({ data, selected }: NodeProps<OrkCardNode>) {
           )}
         </div>
       )}
-      <Handle type="source" position={Position.Bottom} className={handleClass} />
+      <Handle
+        type="source"
+        position={Position.Right}
+        className={grabClass}
+        title="drag to relate this to another node"
+      />
     </div>
   );
 }
@@ -132,20 +196,28 @@ export function NodeCard({ data, selected }: NodeProps<OrkCardNode>) {
  * chip hangs above the box rather than inside it, so the whole interior stays
  * usable and a child dragged to the top-left corner cannot bury the label.
  */
-export function GroupCard({ data, selected }: NodeProps<OrkGroupNode>) {
+export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const { snap, counts, dimmed } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
+  const receiving = useDropTarget() === id;
   return (
     <div
-      className="h-full w-full rounded-xl border"
+      className="group h-full w-full rounded-xl border"
       style={{
-        borderColor: selected ? typeColor : 'var(--color-ink-800)',
-        background: 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
+        borderColor: receiving
+          ? DROP_TARGET_COLOR
+          : selected
+            ? typeColor
+            : 'var(--color-ink-800)',
+        background: receiving
+          ? 'color-mix(in oklch, var(--color-status-active) 8%, var(--color-ink-900))'
+          : 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
         opacity: dimmed ? DIMMED_OPACITY : 1,
       }}
     >
-      <Handle type="target" position={Position.Top} className={handleClass} />
+      <Handle type="target" position={Position.Top} className={anchorClass} />
+      <DropTarget id={id} />
       <div className="absolute -top-[22px] left-0 flex max-w-full items-center gap-1.5 rounded-t-md border border-b-0 border-ink-800 bg-ink-900 px-2 py-0.5 text-[10px]">
         <button
           type="button"
@@ -168,7 +240,12 @@ export function GroupCard({ data, selected }: NodeProps<OrkGroupNode>) {
         <span className="truncate text-ink-50">{snap.fm.title}</span>
         <StatusBadge counts={counts} />
       </div>
-      <Handle type="source" position={Position.Bottom} className={handleClass} />
+      <Handle
+        type="source"
+        position={Position.Right}
+        className={grabClass}
+        title="drag to relate this group to another node"
+      />
     </div>
   );
 }
