@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -26,6 +27,39 @@ async function rpc(op: string, args: unknown[] = []): Promise<any> {
     );
     req.on('error', reject);
     req.end(JSON.stringify({ op, args }));
+  });
+}
+
+/**
+ * A request written byte for byte. Node's HTTP client sanitizes the targets
+ * these tests are about, and llhttp on the server side accepts them, so the
+ * only way to send one is to speak the protocol directly.
+ */
+function raw(
+  to: { port: number } | { socketPath: string },
+  requestLine: string,
+  headers = '',
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket =
+      'port' in to ? net.connect(to.port, '127.0.0.1') : net.connect(to.socketPath);
+    socket.on('connect', () =>
+      socket.write(`${requestLine}\r\nHost: 127.0.0.1\r\n${headers}Connection: close\r\n\r\n`),
+    );
+    let data = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(data);
+    }, 2000);
+    socket.on('data', (chunk: Buffer) => (data += chunk.toString()));
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    socket.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
   });
 }
 
@@ -119,5 +153,45 @@ describe('OrkDaemon', () => {
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
     expect(body.ok).toBe(true);
+  });
+});
+
+/**
+ * Targets llhttp forwards and the WHATWG URL parser refuses. Unguarded, each
+ * one is an uncaughtException on the front of the request path — pre-auth, and
+ * fatal to the process serving every other client.
+ */
+const MALFORMED_TARGETS = ['//[', '/\\', '//%5B'];
+
+describe('malformed request targets', () => {
+  it('answers 400 on the loopback listener and keeps serving', async () => {
+    const { port } = daemon.uiEndpoint!;
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ port }, `GET ${target} HTTP/1.1`);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('answers 400 on the unix socket and keeps serving', async () => {
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ socketPath: daemon.socketPath }, `GET ${target} HTTP/1.1`);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('refuses a websocket upgrade with one and keeps serving', async () => {
+    const { port } = daemon.uiEndpoint!;
+    const upgrade =
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+      'Sec-WebSocket-Version: 13\r\n';
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ port }, `GET ${target} HTTP/1.1`, upgrade);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
   });
 });
