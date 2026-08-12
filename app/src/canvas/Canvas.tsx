@@ -282,6 +282,12 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         onError={onFlowError}
         nodesDraggable={false}
         nodesConnectable={false}
+        // Double-click drills in. It has to be off: d3-zoom's own dblclick
+        // handler sits on the pane, above every node and below React's root
+        // listener, and ends with stopImmediatePropagation — so with it on,
+        // the browser's dblclick zooms the viewport and React never dispatches
+        // it, taking `onNodeDoubleClick` with it.
+        zoomOnDoubleClick={false}
         fitView
         minZoom={0.05}
         maxZoom={2}
