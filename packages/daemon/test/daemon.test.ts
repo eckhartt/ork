@@ -117,6 +117,47 @@ describe('OrkDaemon', () => {
     expect(err.error.code).toBe('ORK_VALIDATION');
   });
 
+  /**
+   * The webview renders session records read-only, but /rpc is reachable
+   * without it. The store's guard is what makes both transports answer the
+   * same way, so the refusal is asserted here on the wire, not just in core.
+   */
+  it('refuses to rewrite an app-authored record over /rpc', async () => {
+    const target = await rpc('create', [{ type: 'feature', title: 'RPC target', status: 'active' }]);
+    const record = await rpc('create', [
+      {
+        type: 'session',
+        title: 'session: RPC target',
+        status: 'done',
+        parent: target.result.fm.id,
+        body: 'Closed out over RPC.',
+      },
+    ]);
+    expect(record.ok).toBe(true);
+    const id = record.result.fm.id;
+
+    const rewrites: [string, unknown[]][] = [
+      ['setBody', [id, 'rewrote the audit record']],
+      ['setTitle', [id, 'never happened']],
+      ['retype', [id, 'doc']],
+    ];
+    for (const [op, args] of rewrites) {
+      const refused = await rpc(op, args);
+      expect(refused.ok, op).toBe(false);
+      expect(refused.error.code, op).toBe('ORK_FROZEN');
+      expect(refused.error.message, op).toMatch(/app-authored/);
+    }
+
+    // Archiving one is triage, not a rewrite, and stays available.
+    expect((await rpc('archive', [id])).result.fm.status).toBe('archived');
+
+    // Nor can a hand-written node be retyped into the app's provenance.
+    const doc = await rpc('create', [{ type: 'doc', title: 'fake close-out' }]);
+    const forged = await rpc('retype', [doc.result.fm.id, 'session']);
+    expect(forged.ok).toBe(false);
+    expect(forged.error.code).toBe('ORK_FROZEN');
+  });
+
   it('refuses a second daemon on the same socket', async () => {
     await expect(OrkDaemon.start({ repoRoot: repo })).rejects.toThrow(/already serving/);
   });

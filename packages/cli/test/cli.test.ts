@@ -142,6 +142,33 @@ describe('ork CLI', () => {
     expect(closed.status).toBe('done');
   });
 
+  /**
+   * The review finding, run as written: the canvas renders session records
+   * read-only, and the CLI used to walk straight past that and rewrite one.
+   */
+  it('refuses to rewrite a session record from the CLI', async () => {
+    const feature = await orkJson(['create', 'feature', 'Audited work', '--status', 'active']);
+    const summary =
+      '## What changed\n- shipped the audited thing\n## Decisions made\n- none worth recording\n## Open questions\n- none\n## Links\n- Commits: def456\n';
+    const record = await orkJson(['session', 'close', '--node', feature.id, '--stdin'], {
+      input: summary,
+    });
+
+    const forged = await ork(['body', record.id, '--text', 'rewrote the audit record']);
+    expect(forged.code).toBe(1);
+    expect(forged.stderr).toMatch(/app-authored/);
+
+    const retitled = await ork(['retitle', record.id, 'never happened']);
+    expect(retitled.code).toBe(1);
+    const retyped = await ork(['retype', record.id, 'doc']);
+    expect(retyped.code).toBe(1);
+
+    // The record still reads back as the app wrote it.
+    expect((await ork(['body', record.id])).stdout).toContain('shipped the audited thing');
+    // Archiving it is triage, not a rewrite.
+    expect((await orkJson(['archive', record.id])).status).toBe('archived');
+  });
+
   it('decision freeze surfaces through the CLI', async () => {
     const dec = await orkJson(['create', 'decision', 'Lock the stack', '--status', 'active']);
     await orkJson(['status', dec.id, 'done']);
