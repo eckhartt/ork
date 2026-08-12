@@ -1,0 +1,87 @@
+import { readFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * `src/browser.ts` is the `@ork/core/types` entry, and its whole reason to
+ * exist is that nothing behind it reaches for a machine. This checks that by
+ * walking the import graph the *compiler* emits — type-only imports are gone
+ * by then, which is exactly the graph a bundler sees and the only one that
+ * decides whether the canvas builds.
+ */
+
+const SRC = resolve(fileURLToPath(new URL('../src', import.meta.url)));
+
+const IMPORTS = /\b(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g;
+
+/** Specifiers surviving type erasure. Same emitter the real build uses. */
+function runtimeImports(file: string): string[] {
+  const js = ts.transpileModule(readFileSync(file, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return [...js.matchAll(IMPORTS)].map((match) => match[1]!);
+}
+
+/** Every module the entry drags in, mapped to what each of them imports. */
+function closureFrom(entry: string): Map<string, string[]> {
+  const seen = new Map<string, string[]>();
+  const queue = [resolve(SRC, entry)];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    const specifiers = runtimeImports(file);
+    seen.set(file, specifiers);
+    for (const specifier of specifiers) {
+      if (specifier.startsWith('.')) {
+        queue.push(resolve(dirname(file), specifier.replace(/\.js$/, '.ts')));
+      }
+    }
+  }
+  return seen;
+}
+
+const foreignImports = (closure: Map<string, string[]>): string[] =>
+  [...closure]
+    .flatMap(([file, specifiers]) =>
+      specifiers
+        .filter((specifier) => !specifier.startsWith('.'))
+        .map((specifier) => `${relative(SRC, file)} imports '${specifier}'`),
+    )
+    .sort();
+
+const modulesIn = (closure: Map<string, string[]>): string[] =>
+  [...closure.keys()].map((file) => relative(SRC, file)).sort();
+
+describe('the @ork/core/types entry', () => {
+  const closure = closureFrom('browser.ts');
+
+  it('reaches nothing outside its own siblings', () => {
+    // Deliberately stronger than "no node:*". A rule with no exceptions is one
+    // nobody has to litigate: the day this list is non-empty, the entry has
+    // grown a dependency and someone should have to say so out loud.
+    expect(foreignImports(closure)).toEqual([]);
+  });
+
+  it('is exactly the model, the graph, the snapshot and the protocol', () => {
+    // Pinned rather than sampled: adding a module to the browser surface is a
+    // deliberate act with a bundle cost, so it should cost a line here too.
+    expect(modulesIn(closure)).toEqual([
+      'browser.ts',
+      'graph.ts',
+      'protocol.ts',
+      'snapshot.ts',
+      'types.ts',
+    ]);
+  });
+
+  it('is a check with teeth — the root entry fails it', () => {
+    // Without this, a walker that quietly resolved nothing would report a
+    // clean bill of health forever. The root entry is the known-bad case:
+    // it is why the subpath exists.
+    const root = closureFrom('index.ts');
+    expect(modulesIn(root)).toContain('store.ts');
+    expect(foreignImports(root).filter((line) => line.includes("'node:"))).not.toEqual([]);
+  });
+});
