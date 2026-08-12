@@ -8,7 +8,7 @@ import {
   type OrkNode,
 } from '@ork/core/types';
 import { graph, node } from './fixture.js';
-import { chipsBySnapshot, facetsOf, metaChips, TICKET_TYPE } from './wayfinder.js';
+import { chipsBySnapshot, facetsOf, HITL_KEY, metaChips, TICKET_TYPE } from './wayfinder.js';
 
 /**
  * The derivation the canvas draws its planning states from.
@@ -26,7 +26,12 @@ const OTHER = '01OOOOOOOOOOOOOOOOOOOOOOOO';
 
 function mk(
   id: string,
-  fm: { type?: string; status?: NodeStatus; blocks?: string[] } = {},
+  fm: {
+    type?: string;
+    status?: NodeStatus;
+    blocks?: string[];
+    meta?: Record<string, unknown>;
+  } = {},
 ): OrkNode {
   return {
     fm: {
@@ -35,6 +40,7 @@ function mk(
       title: id,
       status: fm.status ?? 'idea',
       ...(fm.blocks ? { edges: fm.blocks.map((to) => ({ to, type: 'blocks' })) } : {}),
+      ...(fm.meta ? { meta: fm.meta } : {}),
     },
     body: '',
     file: `nodes/${id}.md`,
@@ -51,7 +57,7 @@ function facets(...nodes: OrkNode[]) {
 
 describe('frontier', () => {
   it('is an unblocked ticket that is still an open question', () => {
-    expect(facets(mk(TICKET))).toEqual({ frontier: true, blockedBy: 0 });
+    expect(facets(mk(TICKET))).toEqual({ frontier: true, blockedBy: 0, needsMe: false });
   });
 
   it('is not any other type, however open and unblocked', () => {
@@ -86,19 +92,20 @@ describe('frontier', () => {
         mk(BLOCKER, { status: 'done', blocks: [TICKET] }),
         mk(OTHER, { status: 'active', blocks: [TICKET] }),
       );
-      expect(result).toEqual({ frontier: false, blockedBy: 1 });
+      expect(result).toEqual({ frontier: false, blockedBy: 1, needsMe: false });
     });
 
     it('ignores a relation that is not a blocks edge', () => {
       const relating = mk(OTHER, { status: 'active' });
       relating.fm.edges = [{ to: TICKET, type: 'relates' }];
-      expect(facets(mk(TICKET), relating)).toEqual({ frontier: true, blockedBy: 0 });
+      expect(facets(mk(TICKET), relating)).toEqual({ frontier: true, blockedBy: 0, needsMe: false });
     });
 
     it('ignores an outgoing blocks edge — blocking is not being blocked', () => {
       expect(facets(mk(TICKET, { blocks: [OTHER] }), mk(OTHER))).toEqual({
         frontier: true,
         blockedBy: 0,
+        needsMe: false,
       });
     });
   });
@@ -126,6 +133,61 @@ describe('blockedBy', () => {
       facets(mk(TICKET, { type: 'feature' }), mk(BLOCKER, { type: 'doc', blocks: [TICKET] }))
         .blockedBy,
     ).toBe(1);
+  });
+});
+
+describe('needs me', () => {
+  const hitl = (over: Parameters<typeof mk>[1] = {}) =>
+    mk(TICKET, { meta: { [HITL_KEY]: 'yes' }, ...over });
+
+  it('is the flag and the frontier together', () => {
+    expect(facets(hitl())).toEqual({ frontier: true, blockedBy: 0, needsMe: true });
+  });
+
+  it('is not the flag on a ticket something is blocking', () => {
+    // The intersection is the whole point: a flagged ticket three blockers deep
+    // is not something anybody can act on today, and a "needs you" that keeps
+    // showing it is a "needs you" people stop reading.
+    expect(facets(hitl(), mk(BLOCKER, { status: 'active', blocks: [TICKET] })).needsMe).toBe(
+      false,
+    );
+  });
+
+  it('comes back once the blocker closes', () => {
+    expect(facets(hitl(), mk(BLOCKER, { status: 'done', blocks: [TICKET] })).needsMe).toBe(true);
+  });
+
+  it('is not the flag on a ticket already claimed or resolved', () => {
+    for (const status of NODE_STATUSES) {
+      expect(facets(hitl({ status })).needsMe, status).toBe(status === 'idea');
+    }
+  });
+
+  it('is not the flag on a type that has no frontier', () => {
+    expect(facets(hitl({ type: 'feature' })).needsMe).toBe(false);
+  });
+
+  it('is not a frontier ticket that never asked for anyone', () => {
+    expect(facets(mk(TICKET)).needsMe).toBe(false);
+    expect(facets(mk(TICKET, { meta: { ticket: 'research' } })).needsMe).toBe(false);
+  });
+
+  it.each([
+    ['yes', true],
+    ['YES', true],
+    ['  yes  ', true],
+    ['true', true],
+    [true, true],
+    ['no', false],
+    [false, false],
+    ['', false],
+    ['maybe', false],
+    [1, false],
+  ])('reads %o as %s', (value, expected) => {
+    // `yes` as written in the ruling, plus the boolean someone gets by writing
+    // `hitl: true` — a flag that meant nothing because of the quoting is the
+    // kind of thing nobody ever finds.
+    expect(facets(mk(TICKET, { meta: { [HITL_KEY]: value } })).needsMe).toBe(expected);
   });
 });
 

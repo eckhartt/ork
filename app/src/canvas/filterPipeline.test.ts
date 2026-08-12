@@ -59,12 +59,24 @@ const fullCounts = descendantStatusCounts(tree);
 
 const filter = (over: Partial<FilterState> = {}): FilterState => ({ ...NO_FILTER, ...over });
 
-/** Everything the canvas does between a snapshot and a rendered array. */
-async function render(state: FilterState, collapsed: ReadonlySet<string> = new Set()) {
-  const projection = projectTree(tree, state);
+/**
+ * Everything the canvas does between a snapshot and a rendered array.
+ *
+ * The graph is a parameter so a test about one predicate can bring the nodes
+ * that predicate is about, without adding them to the fixture above and
+ * renumbering every count in the file.
+ */
+async function render(
+  state: FilterState,
+  collapsed: ReadonlySet<string> = new Set(),
+  source: GraphSnapshot = snapshot,
+) {
+  const world = source === snapshot ? tree : buildTree(source);
+  const worldCounts = source === snapshot ? fullCounts : descendantStatusCounts(world);
+  const projection = projectTree(world, state);
   const viewTree = projection.tree;
   const { visible, representative } = resolveVisibility(viewTree, collapsed);
-  const edges = composeEdges(snapshot, representative);
+  const edges = composeEdges(source, representative);
   const counts = descendantStatusCounts(viewTree);
   const laid = await new ELK().layout(
     structuredClone(buildElkGraph({ tree: viewTree, visible, collapsed, edges })),
@@ -77,8 +89,8 @@ async function render(state: FilterState, collapsed: ReadonlySet<string> = new S
     positions: new Map(Object.entries(collectPositions(laid))),
     selectedId: null,
     contextOnly: projection.contextOnly,
-    hiddenDescendants: hiddenDescendantCounts(fullCounts, counts),
-    hiddenRelations: hiddenRelationCounts(snapshot, tree, new Set(viewTree.byId.keys())),
+    hiddenDescendants: hiddenDescendantCounts(worldCounts, counts),
+    hiddenRelations: hiddenRelationCounts(source, world, new Set(viewTree.byId.keys())),
   });
   return { nodes, edges, projection };
 }
@@ -172,6 +184,55 @@ describe('a match brings its ancestors, and they are drawn as context', () => {
         expect(containmentBreaks(nodes), JSON.stringify({ ...state, statuses: [...state.statuses], types: [...state.types] })).toEqual([]);
       }
     }
+  });
+});
+
+describe('the needs-you facet through the pipeline', () => {
+  /**
+   *   map ─ ready    decision, hitl, unblocked  ← the only match
+   *       ├ stuck    decision, hitl, blocked by `wall`
+   *       └ quiet    decision, no flag
+   *   wall           blocks `stuck`
+   */
+  const waiting: GraphSnapshot = graph(
+    node('map', { type: 'group', title: 'the map' }),
+    node('ready', { parent: 'map', type: 'decision', meta: { hitl: 'yes' }, title: 'palette' }),
+    node('stuck', {
+      parent: 'map',
+      type: 'decision',
+      meta: { hitl: 'yes' },
+      blockers: ['wall'],
+      title: 'schema',
+    }),
+    node('quiet', { parent: 'map', type: 'decision', title: 'naming' }),
+    node('wall', { type: 'feature', status: 'active', edges: [{ to: 'stuck', type: 'blocks' }] }),
+  );
+
+  it('keeps the one startable ticket and the group holding it up', async () => {
+    const { nodes, projection } = await render(filter({ needsMe: true }), new Set(), waiting);
+    // The map is on screen because xyflow cannot place a child without its
+    // parent — as context, not as a result. That is the projection doing its
+    // ordinary job for a predicate it knows nothing about.
+    expect(idsOf(nodes)).toEqual(['map', 'ready']);
+    expect([...projection.matched]).toEqual(['ready']);
+    expect([...projection.contextOnly]).toEqual(['map']);
+  });
+
+  it('emits no card whose parent it left out, and none outside its group', async () => {
+    for (const collapsed of [new Set<string>(), new Set(['map'])]) {
+      const { nodes } = await render(filter({ needsMe: true }), collapsed, waiting);
+      const emitted = new Set(nodes.map((n) => n.id));
+      for (const flow of nodes) {
+        if (flow.parentId) expect(emitted.has(flow.parentId)).toBe(true);
+      }
+      expect(containmentBreaks(nodes)).toEqual([]);
+    }
+  });
+
+  it('draws nothing at all when it is on and nothing is waiting', async () => {
+    const none = graph(node('map', { type: 'group' }), node('quiet', { parent: 'map', type: 'decision' }));
+    const { nodes } = await render(filter({ needsMe: true }), new Set(), none);
+    expect(nodes).toEqual([]);
   });
 });
 

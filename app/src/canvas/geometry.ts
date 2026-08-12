@@ -1,4 +1,5 @@
 import type { NodeSnapshot } from '@ork/core/types';
+import { facetsOf } from './wayfinder.js';
 
 export interface XY {
   x: number;
@@ -81,10 +82,15 @@ export interface CardChrome {
  */
 export function cardSize(snap: NodeSnapshot, chrome: CardChrome = {}): Size {
   const titleLines = Math.max(1, Math.ceil(snap.fm.title.length / TITLE_CHARS_PER_LINE));
+  // Derived from the node rather than handed in, unlike everything in `chrome`:
+  // "needs a person and could start today" is a fact about the graph, so every
+  // caller that has the snapshot already has this — and none of them can forget
+  // to pass it.
   const chips =
     (snap.derived.blocked ? 1 : 0) +
     (snap.derived.superseded ? 1 : 0) +
     (snap.fm.bindings?.pr ? 1 : 0) +
+    (facetsOf(snap).needsMe ? 1 : 0) +
     (chrome.metaChips ?? 0) +
     ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0);
   const strip = Math.ceil(chips / CHIPS_PER_ROW) * CHIP_ROW;

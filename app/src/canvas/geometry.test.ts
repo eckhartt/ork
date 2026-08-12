@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { NodeSnapshot } from '@ork/core/types';
 import { NODE_WIDTH, cardSize, type CardChrome } from './geometry.js';
 import { node } from './fixture.js';
+import { facetsOf } from './wayfinder.js';
 
 /**
  * The card estimate, which is the one number the canvas cannot get wrong
@@ -49,6 +50,7 @@ function renderedHeight(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   const title = Math.max(1, titleLines) * 20;
   const chips =
     [
+      facetsOf(snap).needsMe,
       snap.derived.blocked,
       snap.derived.superseded,
       Boolean(snap.fm.bindings?.pr),
@@ -158,6 +160,31 @@ describe('cardSize', () => {
         expect(cardSize(titled('title'), { metaChips: undefined }).height).toBe(plain);
       });
     });
+
+    describe('and the needs-you chip', () => {
+      // Read off the node rather than handed in, so there is no caller that can
+      // forget it — and nothing to pass here to prove that.
+      const needy = (over: Parameters<typeof node>[1] = {}) =>
+        node('a', { title: 'title', type: 'decision', meta: { hitl: 'yes' }, ...over });
+
+      it('leaves a row for a card that is waiting on a person', () => {
+        expect(cardSize(needy()).height).toBe(cardSize(titled('title')).height + 24);
+      });
+
+      it('leaves none for a flagged ticket nobody can start yet', () => {
+        // Blocked or claimed, the chip is not drawn, so the row is not left.
+        const plain = cardSize(titled('title')).height;
+        expect(cardSize(needy({ status: 'active' })).height).toBe(plain);
+        expect(cardSize(needy({ blocked: true })).height).toBe(plain + 24); // the blocked chip
+        expect(cardSize(node('a', { title: 'title', type: 'decision' })).height).toBe(plain);
+      });
+
+      it('shares the strip with the chips already there', () => {
+        expect(cardSize(needy(), { metaChips: 1 }).height).toBe(
+          cardSize(titled('title')).height + 24,
+        );
+      });
+    });
   });
 
   it('never comes in under the card that actually draws', () => {
@@ -170,6 +197,9 @@ describe('cardSize', () => {
         for (const superseded of flags) {
           for (const pr of flags) {
             for (const hiddenRelations of [0, 3]) {
+              // `chipped` builds a feature, which is never needs-you; the
+              // needs-you crossing is its own corpus below, where the node has
+              // to be a ticket for the chip to exist at all.
               // Meta chips are in the crossing because they are the one kind of
               // chip a *repo* adds: the corpus has to cover a card carrying
               // several of them on top of everything else it already drew.
@@ -179,6 +209,37 @@ describe('cardSize', () => {
                 expect(
                   cardSize(snap, chrome).height,
                   `title ${title.length} blocked=${blocked} superseded=${superseded} pr=${pr} hidden=${hiddenRelations} meta=${metaChips}`,
+                ).toBeGreaterThanOrEqual(renderedHeight(snap, chrome));
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('never comes in under a ticket card either', () => {
+    // The same second opinion over the states only a ticket can be in. Every
+    // combination is reachable: a flagged ticket can be blocked, superseded,
+    // bound to a PR and chipped by its config all at once.
+    const titles = ['x', 'x'.repeat(31), 'x'.repeat(95)];
+    for (const title of titles) {
+      for (const hitl of [false, true]) {
+        for (const status of ['idea', 'active'] as const) {
+          for (const blocked of [false, true]) {
+            for (const metaChips of [0, 2]) {
+              for (const hiddenRelations of [0, 3]) {
+                const snap = node('a', {
+                  title,
+                  type: 'decision',
+                  status,
+                  blocked,
+                  ...(hitl ? { meta: { hitl: 'yes' } } : {}),
+                });
+                const chrome = { hiddenRelations, metaChips };
+                expect(
+                  cardSize(snap, chrome).height,
+                  `title ${title.length} hitl=${hitl} status=${status} blocked=${blocked} meta=${metaChips} hidden=${hiddenRelations}`,
                 ).toBeGreaterThanOrEqual(renderedHeight(snap, chrome));
               }
             }

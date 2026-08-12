@@ -25,6 +25,30 @@ import type { GraphSnapshot, NodeSnapshot, OrkConfig } from '@ork/core/types';
  */
 export const TICKET_TYPE = 'decision';
 
+/**
+ * The `meta:` flag for a ticket only a person can resolve — a taste call, an
+ * approval, something with no right answer to look up.
+ *
+ * The one meta key this file names, and it is named because the *state* is
+ * defined in terms of it, not because the canvas wanted to draw it. Keys that
+ * are merely worth seeing go through `chips:` in the config instead, and no
+ * code knows what they are.
+ */
+export const HITL_KEY = 'hitl';
+
+/**
+ * `hitl: yes` as written, plus the two ways someone will write it by accident.
+ * YAML 1.2 reads bare `yes` as the string it looks like, but a config written
+ * `hitl: true` parses as a boolean, and a flag that silently meant nothing
+ * because of the quoting is the kind of thing nobody finds.
+ */
+function flagged(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value !== 'string') return false;
+  const text = value.trim().toLowerCase();
+  return text === 'yes' || text === 'true';
+}
+
 export interface NodeFacets {
   /**
    * An open question nothing is holding up: the work that could start now.
@@ -39,13 +63,22 @@ export interface NodeFacets {
    * server-side so that no client re-derives it and disagrees.
    */
   blockedBy: number;
+  /**
+   * Flagged for a person *and* actually startable — an intersection, not the
+   * flag on its own. A `hitl` ticket three blockers deep is not something
+   * anybody can act on today, and a view that put it in front of you every
+   * session is a view you stop reading.
+   */
+  needsMe: boolean;
 }
 
 export function facetsOf(snap: NodeSnapshot): NodeFacets {
+  const frontier =
+    snap.fm.type === TICKET_TYPE && snap.fm.status === 'idea' && !snap.derived.blocked;
   return {
-    frontier:
-      snap.fm.type === TICKET_TYPE && snap.fm.status === 'idea' && !snap.derived.blocked,
+    frontier,
     blockedBy: snap.derived.blockers.length,
+    needsMe: frontier && flagged(snap.fm.meta?.[HITL_KEY]),
   };
 }
 

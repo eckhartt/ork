@@ -487,7 +487,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * already `focusId`'s job.
    */
   const applyFilter = useCallback((next: FilterState) => {
-    setPredicates({ statuses: next.statuses, types: next.types, text: next.text, root: ROOT });
+    setPredicates({
+      statuses: next.statuses,
+      types: next.types,
+      needsMe: next.needsMe,
+      text: next.text,
+      root: ROOT,
+    });
     setSubtree(next.root !== ROOT);
   }, []);
 

@@ -207,6 +207,33 @@ const DROP_TARGET_COLOR = 'var(--color-status-active)';
 const READY_COLOR = 'var(--color-ready)';
 
 /**
+ * A tier above the frontier accent, for the frontier tickets that are waiting
+ * on a person rather than on a session. Amber against the frontier's teal, and
+ * the only chip on a card that is filled rather than outlined — because the
+ * question it answers is "is anything waiting on me?", asked while scanning
+ * a canvas of a hundred cards, and a subtle answer to that is a wrong one.
+ */
+const NEEDS_ME_COLOR = 'var(--color-needs-me)';
+
+/**
+ * The loud half of the treatment. In the badge strip rather than the header
+ * row, which is the difference between a chip that is measured and one that is
+ * not: the strip is what `cardSize` counts, and the header row has a fixed
+ * budget that a wrapped line would silently overrun.
+ */
+function NeedsMeChip() {
+  return (
+    <span
+      className="rounded px-1.5 py-0.5 font-medium"
+      style={{ background: NEEDS_ME_COLOR, color: 'var(--color-ink-950)' }}
+      title="flagged for a person, and nothing is blocking it"
+    >
+      needs you
+    </span>
+  );
+}
+
+/**
  * How much of a blocked card is left. Dimmer than an ordinary card and brighter
  * than an archived one (0.55), because blocked is a state the graph can leave
  * on its own — the moment the blocker closes — and archived is not.
@@ -248,7 +275,13 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
   // Suppressed on a context card for the same reason its type and title are
   // muted there: it is on screen to hold a child up, not as an answer, and a
   // ready ring around it would have the filter overstating its own result.
-  const accent = context || !facets.frontier ? null : READY_COLOR;
+  const accent = context
+    ? null
+    : facets.needsMe
+      ? NEEDS_ME_COLOR
+      : facets.frontier
+        ? READY_COLOR
+        : null;
   const edgeColor = receiving
     ? DROP_TARGET_COLOR
     : selected
@@ -302,12 +335,14 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       <div className="mt-1 text-sm leading-snug" style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}>
         {snap.fm.title}
       </div>
-      {(snap.derived.blocked ||
+      {(facets.needsMe ||
+        snap.derived.blocked ||
         snap.derived.superseded ||
         snap.fm.bindings?.pr ||
         chips.length > 0 ||
         hiddenRelations > 0) && (
         <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
+          {facets.needsMe && <NeedsMeChip />}
           {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
           {snap.derived.superseded && (
             <span className="rounded bg-ink-800 px-1.5 py-0.5 text-type-decision">↯ superseded</span>
@@ -348,7 +383,13 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   // A ticket with something filed under it is still a ticket, so it reads the
   // same facets — the container is just where it happens to be drawn today.
   const facets = facetsOf(snap);
-  const accent = context || !facets.frontier ? null : READY_COLOR;
+  const accent = context
+    ? null
+    : facets.needsMe
+      ? NEEDS_ME_COLOR
+      : facets.frontier
+        ? READY_COLOR
+        : null;
   return (
     <div
       className="group h-full w-full rounded-xl border"
@@ -394,6 +435,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
         <StatusBadge counts={counts} hidden={hiddenDescendants} />
         {/* The strip hangs above the box on `absolute`, so everything on it is
             free of the container's own size. */}
+        {facets.needsMe && <NeedsMeChip />}
         {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
         {chips.map((chip) => (
           <MetaChipView key={chip.key} chip={chip} />
