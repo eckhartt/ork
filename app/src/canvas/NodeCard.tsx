@@ -24,7 +24,12 @@ const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
 
 const DIMMED_OPACITY = 0.18;
 
-const handleClass = '!h-1.5 !w-1.5 !border-0 !bg-ink-700';
+/**
+ * Edges float — they anchor wherever the line to the other end crosses the card
+ * — so these exist only because xyflow wants a connection anchor in its store.
+ * Nothing connects by hand, so they are invisible and inert rather than drawn.
+ */
+const handleClass = '!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0';
 
 /**
  * What a collapsed group shows instead of the subtree it is hiding: how much is

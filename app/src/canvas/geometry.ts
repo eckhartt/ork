@@ -21,14 +21,6 @@ export const NODE_WIDTH = 240;
  */
 export const CONTAINER_PADDING = { top: 36, right: 20, bottom: 20, left: 20 } as const;
 
-/**
- * Slack kept to the right of and below a container's contents. Container size
- * is derived from the child bounding box, and `extent: 'parent'` clamps a child
- * to that box — without slack a child could never be dragged outward. With it,
- * the box grows under the cursor and the slack reappears.
- */
-export const CONTAINER_SLACK = 64;
-
 export const CONTAINER_MIN_SIZE: Size = { width: NODE_WIDTH + 40, height: 96 };
 
 /**

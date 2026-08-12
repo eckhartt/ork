@@ -1,33 +1,21 @@
 import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
-import {
-  CONTAINER_PADDING,
-  CONTAINER_SLACK,
-  boundsOf,
-  cardSize,
-  type Rect,
-  type Size,
-  type XY,
-} from './geometry.js';
+import { CONTAINER_PADDING, cardSize, type XY } from './geometry.js';
 import type { ComposedEdge } from './compose.js';
 import type { GraphTree } from './tree.js';
 
-/** Vertical air between a container's placed nodes and freshly filled ones. */
-const GAP_FILL_MARGIN = 70;
-
 /**
- * The padding ELK is told about must be the padding we actually render, drag
- * slack included — otherwise ELK sizes every container smaller than it ends up
- * being drawn and spaces siblings to the wrong boxes, so an auto-arrange leaves
- * containers overlapping by exactly the slack.
+ * The padding ELK is told about must be the padding we actually draw. If the
+ * two disagree, ELK sizes every container to a different box than the one on
+ * screen and spaces siblings to the wrong outline, so containers overlap by
+ * exactly the difference. A test pins them together.
  */
-const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${
-  CONTAINER_PADDING.bottom + CONTAINER_SLACK
-},right=${CONTAINER_PADDING.right + CONTAINER_SLACK}]`;
+const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${CONTAINER_PADDING.bottom},right=${CONTAINER_PADDING.right}]`;
 
 /**
- * Same graph in, same layout out — a layout that wandered between runs would
- * turn every load into a commit on the data branch.
+ * Same graph in, same layout out. Nothing stores positions any more, so this is
+ * the only thing keeping the picture stable: a layout that wandered between
+ * runs would reshuffle the canvas on every reload with nothing to blame.
  */
 const LAYOUT_OPTIONS: Record<string, string> = {
   'elk.algorithm': 'layered',
@@ -112,58 +100,4 @@ export function collectPositions(laid: ElkNode): Record<string, XY> {
   };
   walk(laid);
   return out;
-}
-
-export interface GapFillInput {
-  tree: GraphTree;
-  visible: ReadonlySet<string>;
-  /** Positions a human placed (or a previous gap-fill committed). */
-  stored: ReadonlyMap<string, XY>;
-  /** What ELK proposed for the whole tree. */
-  auto: ReadonlyMap<string, XY>;
-  sizes: ReadonlyMap<string, Size>;
-}
-
-/**
- * Auto-layout fills gaps; it never moves a node someone placed. Within a
- * container that already holds placed nodes, the never-placed ones keep ELK's
- * arrangement among themselves and move as one rigid block to sit clear below
- * the placed bounding box — so a new node lands somewhere sensible without
- * disturbing the arrangement around it.
- *
- * Returns positions for the never-placed nodes only.
- */
-export function gapFill(input: GapFillInput): Map<string, XY> {
-  const { tree, visible, stored, auto, sizes } = input;
-  const filled = new Map<string, XY>();
-  const parents = [ROOT, ...tree.ordered.map((n) => n.fm.id)];
-  for (const parent of parents) {
-    const children = (tree.childrenOf.get(parent) ?? []).filter((c) => visible.has(c.fm.id));
-    if (children.length === 0) continue;
-
-    const unplaced = children.filter((c) => !stored.has(c.fm.id) && auto.has(c.fm.id));
-    if (unplaced.length === 0) continue;
-    const placed = children.filter((c) => stored.has(c.fm.id));
-    if (placed.length === 0) {
-      for (const child of unplaced) filled.set(child.fm.id, auto.get(child.fm.id)!);
-      continue;
-    }
-
-    const rectsFor = (list: typeof children, from: ReadonlyMap<string, XY>): Rect[] =>
-      list.map((child) => {
-        const p = from.get(child.fm.id)!;
-        const s = sizes.get(child.fm.id) ?? cardSize(child);
-        return { x: p.x, y: p.y, width: s.width, height: s.height };
-      });
-
-    const placedBounds = boundsOf(rectsFor(placed, stored))!;
-    const autoBounds = boundsOf(rectsFor(unplaced, auto))!;
-    const dx = placedBounds.x - autoBounds.x;
-    const dy = placedBounds.y + placedBounds.height + GAP_FILL_MARGIN - autoBounds.y;
-    for (const child of unplaced) {
-      const p = auto.get(child.fm.id)!;
-      filled.set(child.fm.id, { x: Math.round(p.x + dx), y: Math.round(p.y + dy) });
-    }
-  }
-  return filled;
 }
