@@ -274,6 +274,24 @@ describe('ork backlinks', () => {
   });
 });
 
+describe('archived visibility', () => {
+  it('--status archived returns archived nodes without --all, for ls and search', async () => {
+    const gone = await orkJson(['create', 'doc', 'Frobnicator by request']);
+    await orkJson(['archive', gone.id]);
+
+    const listed = await orkJson(['ls', '--status', 'archived']);
+    expect(listed.nodes.map((n: any) => n.id)).toContain(gone.id);
+    expect(listed.nodes.every((n: any) => n.status === 'archived')).toBe(true);
+
+    const found = await orkJson(['search', 'frobnicator', '--status', 'archived']);
+    expect(found.results.map((r: any) => r.id)).toEqual([gone.id]);
+
+    // Naming the status is what opens the gate; the plain listing still hides it.
+    expect((await orkJson(['ls'])).nodes.map((n: any) => n.id)).not.toContain(gone.id);
+    expect((await orkJson(['search', 'frobnicator'])).count).toBe(0);
+  });
+});
+
 describe('ork write-skill', () => {
   it('renders the taxonomy from live config, not a hardcoded copy', async () => {
     const fresh = await mkdtemp(join(tmpdir(), 'ork-skill-'));

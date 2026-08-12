@@ -64,11 +64,16 @@ interface Filters {
   status?: string;
 }
 
-/** Shared listing filters: archived is hidden unless asked for. */
+/**
+ * Shared listing filters: archived is hidden unless asked for, and asking by
+ * `--status archived` counts as asking. Returning nothing to a caller who
+ * named the status is a trap, not a semantic.
+ */
 function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
+  const wantsArchived = !!opts.all || opts.status === 'archived';
   return nodes.filter(
     (node) =>
-      (opts.all || node.fm.status !== 'archived') &&
+      (wantsArchived || node.fm.status !== 'archived') &&
       (!opts.type || node.fm.type === opts.type) &&
       (!opts.status || node.fm.status === opts.status),
   );
