@@ -46,6 +46,15 @@ const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly strin
  * throw escapes the 'request' emit as an uncaughtException and takes the whole
  * daemon down with it. Every parse of `req.url` in this file goes through here.
  */
+/**
+ * Ceiling on a buffered /rpc body. The payloads this API carries are node
+ * frontmatter, bodies and canvas layouts — kilobytes, tens of kilobytes for a
+ * large graph — so a client that reaches this is malfunctioning, not working.
+ * Without it the daemon grows its heap to whatever a caller sends before it
+ * has looked at a single byte.
+ */
+export const MAX_RPC_BODY_BYTES = 10 * 1024 * 1024;
+
 function parseTarget(target: string | undefined): URL | null {
   try {
     return new URL(target ?? '/', 'http://localhost');
@@ -157,9 +166,34 @@ export class OrkDaemon {
       return;
     }
     if (url.pathname === '/rpc' && req.method === 'POST') {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
+      let chunks: Buffer[] = [];
+      let size = 0;
+      let refused = false;
+      req.on('data', (c: Buffer) => {
+        // Past the cap the rest of the upload is read to the floor rather than
+        // buffered, so the client can finish sending and read the answer while
+        // the daemon holds nothing.
+        if (refused) return;
+        size += c.length;
+        if (size > MAX_RPC_BODY_BYTES) {
+          refused = true;
+          chunks = [];
+          res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: 'ORK_TOO_LARGE',
+                message: `/rpc body exceeds the ${MAX_RPC_BODY_BYTES}-byte limit`,
+              },
+            }),
+          );
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', () => {
+        if (refused) return;
         void this.handleRpc(Buffer.concat(chunks).toString('utf8')).then((response) => {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify(response));

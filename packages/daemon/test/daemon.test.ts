@@ -7,14 +7,15 @@ import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { OrkStore, serializeNodeFile, newUlid, type ServerEvent, type GraphSnapshot } from '@ork/core';
-import { OrkDaemon } from '../src/server.js';
+import { MAX_RPC_BODY_BYTES, OrkDaemon } from '../src/server.js';
 
 const execFileP = promisify(execFile);
 
 let repo: string;
 let daemon: OrkDaemon;
 
-async function rpc(op: string, args: unknown[] = []): Promise<any> {
+/** POST a body to /rpc over the unix socket, status code and all. */
+async function postSocket(body: string): Promise<{ status: number; body: any }> {
   const http = await import('node:http');
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -22,12 +23,18 @@ async function rpc(op: string, args: unknown[] = []): Promise<any> {
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString())));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString()) }),
+        );
       },
     );
     req.on('error', reject);
-    req.end(JSON.stringify({ op, args }));
+    req.end(body);
   });
+}
+
+async function rpc(op: string, args: unknown[] = []): Promise<any> {
+  return (await postSocket(JSON.stringify({ op, args }))).body;
 }
 
 /**
@@ -153,6 +160,35 @@ describe('OrkDaemon', () => {
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
     expect(body.ok).toBe(true);
+  });
+});
+
+describe('/rpc body cap', () => {
+  it('refuses an oversized body on both transports and keeps serving', async () => {
+    const huge = 'x'.repeat(MAX_RPC_BODY_BYTES + 1024);
+
+    const overSocket = await postSocket(huge);
+    expect(overSocket.status).toBe(413);
+    expect(overSocket.body.error.code).toBe('ORK_TOO_LARGE');
+
+    const { port, token } = daemon.uiEndpoint!;
+    const overTcp = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: huge,
+    });
+    expect(overTcp.status).toBe(413);
+    expect(((await overTcp.json()) as any).error.code).toBe('ORK_TOO_LARGE');
+
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('accepts a body under the cap', async () => {
+    const body = 'y'.repeat(MAX_RPC_BODY_BYTES - 1024);
+    const answer = await postSocket(JSON.stringify({ op: 'setBody', args: ['nope', body] }));
+    expect(answer.status).toBe(200);
+    // Refused for the reason the op itself gives, never for its size.
+    expect(answer.body.error.code).not.toBe('ORK_TOO_LARGE');
   });
 });
 
