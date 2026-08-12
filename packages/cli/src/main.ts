@@ -96,6 +96,39 @@ function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
   );
 }
 
+/**
+ * `--pr` off the command line, or a clear error. `none` clears the binding.
+ *
+ * Number() is not a validator: Number('14x') is NaN and Number('0x10') is 16.
+ * NaN was the dangerous one, because it did not fail the same way on both
+ * transports — the direct client tripped frontmatter validation, but
+ * JSON.stringify turns NaN into null on the wire and the daemon reads null as
+ * "delete this key", so `--pr 14x` against a running daemon silently DELETED
+ * the pr binding and printed the success line. Digits only, checked here,
+ * before either transport is chosen.
+ */
+function parsePr(value: string): number | null {
+  if (value === 'none') return null;
+  const pr = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(pr) || pr <= 0) {
+    throw new Error(`--pr expects a positive PR number or 'none', got '${value}'`);
+  }
+  return pr;
+}
+
+/**
+ * Client-side validation, reported the way the command it guards would report
+ * it. Runs before a client is opened, so a rejected value never reaches a
+ * transport at all — the divergence being fixed lived in the transports.
+ */
+function validated<T>(json: boolean, run: () => T): T {
+  try {
+    return run();
+  } catch (err) {
+    fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_VALIDATION');
+  }
+}
+
 function parseMeta(pairs: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const pair of pairs) {
@@ -329,8 +362,11 @@ program
   .option('--pr <number>', 'bindings.pr')
   .option('--branch <name>', 'bindings.branch')
   .option('--json', 'machine-readable output')
-  .action(async (type: string, title: string, opts: Record<string, any>) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (type: string, title: string, opts: Record<string, any>) => {
+    // Same gate as `bind`, and for the same reason: no transport ever sees a
+    // --pr that is not a PR number.
+    const pr = validated(!!opts.json, () => (opts.pr === undefined ? null : parsePr(opts.pr)));
+    return withClient(!!opts.json, async ({ client, json }) => {
       const body = await bodyFromFlags({
         stdin: opts.bodyStdin,
         file: opts.bodyFile,
@@ -344,7 +380,7 @@ program
         edges.push({ type: spec.slice(0, colon), to: target.fm.id });
       }
       const bindings: Record<string, number | string> = {};
-      if (opts.pr) bindings.pr = Number(opts.pr);
+      if (pr !== null) bindings.pr = pr;
       if (opts.branch) bindings.branch = opts.branch;
       const node = await client.create({
         type,
@@ -358,8 +394,8 @@ program
       });
       if (json) printJson(nodeJson(node));
       else process.stdout.write(`${node.fm.id}  ${node.file}\n`);
-    }),
-  );
+    });
+  });
 
 const simpleMutations: [string, string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
   ['status <ref> <status>', 'set status (idea|active|done|archived)', (c, id, s) => c.setStatus(id, s as NodeStatus)],
@@ -424,18 +460,21 @@ program
   .option('--pr <number>', 'PR number or none')
   .option('--branch <name>', 'branch name or none')
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { pr?: string; branch?: string; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (ref: string, opts: { pr?: string; branch?: string; json?: boolean }) => {
+    const patch = validated(!!opts.json, () => {
+      const built: Record<string, number | string | null> = {};
+      if (opts.pr !== undefined) built.pr = parsePr(opts.pr);
+      if (opts.branch !== undefined) built.branch = opts.branch === 'none' ? null : opts.branch;
+      if (Object.keys(built).length === 0) throw new Error('pass --pr and/or --branch');
+      return built;
+    });
+    return withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
-      const patch: Record<string, number | string | null> = {};
-      if (opts.pr !== undefined) patch.pr = opts.pr === 'none' ? null : Number(opts.pr);
-      if (opts.branch !== undefined) patch.branch = opts.branch === 'none' ? null : opts.branch;
-      if (Object.keys(patch).length === 0) throw new Error('pass --pr and/or --branch');
       const updated = await client.setBindings(node.fm.id, patch);
       if (json) printJson(nodeJson(updated));
       else process.stdout.write(`${nodeLine(updated)}\n`);
-    }),
-  );
+    });
+  });
 
 program
   .command('meta <ref> <pairs...>')

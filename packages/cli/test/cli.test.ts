@@ -16,12 +16,15 @@ interface RunResult {
   code: number;
 }
 
-async function ork(args: string[], opts: { input?: string; cwd?: string } = {}): Promise<RunResult> {
+async function ork(
+  args: string[],
+  opts: { input?: string; cwd?: string; env?: Record<string, string> } = {},
+): Promise<RunResult> {
   return new Promise((resolvePromise) => {
     const child = execFile(
       process.execPath,
       [CLI, ...args],
-      { cwd: opts.cwd ?? repo },
+      { cwd: opts.cwd ?? repo, env: { ...process.env, ...opts.env } },
       (err, stdout, stderr) => {
         resolvePromise({
           stdout,
@@ -159,6 +162,54 @@ describe('ork CLI', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toMatch(/^---\nname: ork\n/);
     expect(result.stdout).toMatch(/session close/);
+  });
+});
+
+describe('ork bind --pr', () => {
+  it('refuses anything that is not a PR number, leaving the binding alone', async () => {
+    const node = await orkJson(['create', 'feature', 'PR bound', '--pr', '12']);
+    expect(node.bindings.pr).toBe(12);
+
+    for (const bad of ['14x', '0x10', '1e3', '-3', '0', ' 12', '911992547409934871']) {
+      const result = await ork(['bind', node.id, '--pr', bad]);
+      expect(result.code, bad).toBe(1);
+      expect(result.stderr, bad).toMatch(/--pr expects a positive PR number/);
+      // The silent-delete repro: a rejected --pr must not touch the binding.
+      expect((await orkJson(['show', node.id])).bindings.pr, bad).toBe(12);
+    }
+
+    const cleared = await orkJson(['bind', node.id, '--pr', 'none']);
+    expect(cleared.bindings.pr).toBeUndefined();
+    const reset = await orkJson(['bind', node.id, '--pr', '14']);
+    expect(reset.bindings.pr).toBe(14);
+  });
+
+  it('reports the refusal as JSON under --json', async () => {
+    const node = await orkJson(['create', 'feature', 'PR bound json']);
+    const result = await ork(['bind', node.id, '--pr', '14x', '--json']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).error.code).toBe('ORK_VALIDATION');
+  });
+
+  it('refuses before a transport is chosen, so both transports agree', async () => {
+    // ORK_SOCKET naming a socket nothing serves is a hard error the moment the
+    // CLI opens a client. Seeing the --pr message instead is the proof that the
+    // value was rejected before either transport had a chance to interpret it —
+    // the daemon read NaN off the wire as null and deleted the binding.
+    const dead = join(tmpdir(), 'ork-no-such-daemon.sock');
+    const node = await orkJson(['create', 'feature', 'PR transport check', '--pr', '9']);
+    const result = await ork(['bind', node.id, '--pr', '14x'], { env: { ORK_SOCKET: dead } });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/--pr expects a positive PR number/);
+    expect(result.stderr).not.toMatch(/no daemon answered/);
+    expect((await orkJson(['show', node.id])).bindings.pr).toBe(9);
+  });
+
+  it('applies the same gate to create --pr', async () => {
+    const result = await ork(['create', 'feature', 'Never created', '--pr', '14x']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/--pr expects a positive PR number/);
+    expect((await orkJson(['search', 'Never created'])).count).toBe(0);
   });
 });
 
