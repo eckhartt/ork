@@ -67,6 +67,20 @@ describe('Graph', () => {
     expect(pending.isSuperseded(C)).toBe(false);
   });
 
+  it('gives a duplicated id to the lowest path and reports the shadowed file', () => {
+    const first: OrkNode = { ...mk({ id: A, title: 'winner' }), file: 'nodes/a-first.md' };
+    const second: OrkNode = { ...mk({ id: A, title: 'shadowed' }), file: 'nodes/b-second.md' };
+    for (const order of [[first, second], [second, first]]) {
+      const g = Graph.fromNodes(order);
+      expect(g.nodes.size).toBe(1);
+      expect(g.get(A)?.fm.title).toBe('winner'); // not read-order dependent
+      expect(g.problems).toHaveLength(1);
+      expect(g.problems[0]?.file).toBe('nodes/b-second.md');
+      expect(g.problems[0]?.message).toContain(A);
+      expect(g.problems[0]?.message).toContain('nodes/a-first.md');
+    }
+  });
+
   it('evicts a self-parented node instead of hiding it from every listing', () => {
     const g = Graph.fromNodes([mk({ id: A, parent: A }), mk({ id: B })]);
     expect(g.has(A)).toBe(false);

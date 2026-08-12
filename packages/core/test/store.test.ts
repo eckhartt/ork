@@ -139,6 +139,22 @@ describe('node lifecycle', () => {
     await expect(store.resolve('zzzznope')).rejects.toThrow(/no node/);
   });
 
+  it('reports a second file claiming a live node id instead of shadowing it', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'original' });
+    const copy = `nodes/${node.fm.id}-zz-stale-copy.md`;
+    await writeFile(
+      join(store.dataDir, copy),
+      `---\nid: ${node.fm.id}\ntype: doc\ntitle: stale copy\nstatus: idea\n---\n`,
+    );
+
+    const graph = await store.load(true);
+    expect(graph.nodes.size).toBe(1);
+    expect(graph.get(node.fm.id)?.fm.title).toBe('original');
+    expect(graph.problems).toHaveLength(1);
+    expect(graph.problems[0]?.file).toBe(copy);
+    expect(graph.problems[0]?.message).toContain(node.file);
+  });
+
   it('reports hand-written parent cycles rather than losing the nodes silently', async () => {
     const write = async (id: string, parent: string, slug: string) => {
       await writeFile(

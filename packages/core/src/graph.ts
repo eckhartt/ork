@@ -20,10 +20,41 @@ export class Graph {
   static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = []): Graph {
     const g = new Graph();
     g.problems.push(...problems);
-    for (const node of nodes) g.nodes.set(node.fm.id, node);
+    g.absorb(nodes);
     g.evictParentCycles();
     g.reindex();
     return g;
+  }
+
+  /**
+   * Insert nodes, at most one per id. Two files claiming the same id used to
+   * be a silent last-writer-wins decided by directory read order: the
+   * shadowed file stayed committed and invisible, ready to resurrect stale
+   * content the day the winner was renamed. The lowest path now wins — an
+   * arbitrary rule, but one that does not depend on read order — and every
+   * shadowed file is reported, so a load with no problems guarantees that
+   * ids are unique across the branch.
+   */
+  private absorb(nodes: OrkNode[]): void {
+    const claims = new Map<string, OrkNode[]>();
+    for (const node of nodes) {
+      const claimants = claims.get(node.fm.id);
+      if (claimants) claimants.push(node);
+      else claims.set(node.fm.id, [node]);
+    }
+    for (const [id, claimants] of claims) {
+      claimants.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+      const [winner, ...shadowed] = claimants as [OrkNode, ...OrkNode[]];
+      this.nodes.set(id, winner);
+      for (const loser of shadowed) {
+        this.problems.push({
+          file: loser.file,
+          message:
+            `duplicate node id ${id}: ${winner.file} also declares it and wins (lowest path) — ` +
+            `this file is shadowed and must be given a new id or removed`,
+        });
+      }
+    }
   }
 
   /**
