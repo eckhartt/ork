@@ -440,6 +440,143 @@ describe('ork backlinks', () => {
   });
 });
 
+describe('ork frontier', () => {
+  /**
+   * One map carrying every case the frontier has to separate. Edges are wired
+   * before any status moves, because a done `decision` is frozen and cannot
+   * grow an edge afterwards.
+   */
+  let map: any;
+  let ids: Record<string, string>;
+
+  beforeAll(async () => {
+    map = await orkJson(['create', 'group', 'Wayfinder map']);
+    const ticket = async (title: string, args: string[] = []) =>
+      orkJson(['create', 'decision', title, '--parent', map.id, ...args]);
+
+    const free = await ticket('Free ticket');
+    const openGate = await ticket('Open gate');
+    const waiting = await ticket('Waiting on open gate');
+    const doneGate = await ticket('Done gate');
+    const afterDone = await ticket('Unblocked by done gate');
+    const archivedGate = await ticket('Archived gate');
+    const afterArchived = await ticket('Unblocked by archived gate');
+    const claimed = await ticket('Claimed ticket', ['--meta', 'claimed=warboss']);
+    const active = await ticket('Active ticket');
+    const claimedBlocked = await ticket('Claimed but blocked');
+    const sub = await orkJson(['create', 'decision', 'Sub ticket', '--parent', free.id]);
+
+    await orkJson(['edge', 'add', openGate.id, 'blocks', waiting.id]);
+    await orkJson(['edge', 'add', openGate.id, 'blocks', claimedBlocked.id]);
+    await orkJson(['edge', 'add', doneGate.id, 'blocks', afterDone.id]);
+    await orkJson(['edge', 'add', archivedGate.id, 'blocks', afterArchived.id]);
+
+    await orkJson(['body', doneGate.id, '--text', 'resolved before freezing']);
+    await orkJson(['status', doneGate.id, 'done']);
+    await orkJson(['archive', archivedGate.id]);
+    await orkJson(['status', active.id, 'active']);
+    await orkJson(['status', claimedBlocked.id, 'active']);
+
+    ids = {
+      free: free.id,
+      openGate: openGate.id,
+      waiting: waiting.id,
+      afterDone: afterDone.id,
+      afterArchived: afterArchived.id,
+      claimed: claimed.id,
+      active: active.id,
+      claimedBlocked: claimedBlocked.id,
+      sub: sub.id,
+    };
+  });
+
+  it('takes idea, unblocked and unclaimed — and nothing else', async () => {
+    const result = await orkJson(['frontier', map.id]);
+    expect(result.map).toBe(map.id);
+    expect(result.mode).toBe('frontier');
+    // A blocker that is itself takeable stays on the frontier: `Open gate`.
+    expect(result.nodes.map((n: any) => n.id)).toEqual([
+      ids.free,
+      ids.openGate,
+      ids.afterDone,
+      ids.afterArchived,
+    ]);
+    expect(result.count).toBe(4);
+    // The exclusions, named: an open blocker blocks, a claim reserves, and a
+    // status past `idea` is no longer on offer.
+    const excluded = result.nodes.map((n: any) => n.id);
+    expect(excluded).not.toContain(ids.waiting);
+    expect(excluded).not.toContain(ids.claimed);
+    expect(excluded).not.toContain(ids.active);
+  });
+
+  it('a done or archived blocker stops blocking; an open one does not', async () => {
+    const ready = (await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id);
+    expect(ready).toContain(ids.afterDone);
+    expect(ready).toContain(ids.afterArchived);
+    expect(ready).not.toContain(ids.waiting);
+
+    // Same graph, read the other way: `Waiting on open gate` is waiting on the
+    // one gate still open, and the CLI says which.
+    const blocked = await orkJson(['frontier', map.id, '--blocked']);
+    expect(blocked.mode).toBe('blocked');
+    expect(blocked.nodes.map((n: any) => n.id)).toEqual([ids.waiting, ids.claimedBlocked]);
+    expect(blocked.nodes[0].blockers).toEqual([ids.openGate]);
+
+    const human = await ork(['frontier', map.id, '--blocked']);
+    expect(human.stdout).toContain(`blocked by ${ids.openGate.slice(0, 10).toLowerCase()}  Open gate`);
+  });
+
+  it('gives --json exactly the set it prints, with and without --tree', async () => {
+    for (const args of [[], ['--tree'], ['--blocked'], ['--tree', '--blocked']]) {
+      const label = args.join(' ') || '(bare)';
+      const json = await orkJson(['frontier', map.id, ...args]);
+      const printed = await ork(['frontier', map.id, ...args]);
+      const listed = printed.stdout
+        .trimEnd()
+        .split('\n')
+        .filter((line) => !line.startsWith(' '))
+        .map((line) => line.split(/\s+/)[0]);
+      expect(listed, label).toEqual(
+        json.nodes.map((n: any) => n.id.slice(0, 10).toLowerCase()),
+      );
+    }
+  });
+
+  it('--tree reaches tickets a level down; the bare form does not', async () => {
+    const shallow = await orkJson(['frontier', map.id]);
+    expect(shallow.nodes.map((n: any) => n.id)).not.toContain(ids.sub);
+    const deep = await orkJson(['frontier', map.id, '--tree']);
+    expect(deep.nodes.map((n: any) => n.id)).toContain(ids.sub);
+  });
+
+  it('claiming removes a ticket from the frontier, releasing it puts it back', async () => {
+    const before = await orkJson(['frontier', map.id]);
+    expect(before.nodes.map((n: any) => n.id)).toContain(ids.free);
+
+    await orkJson(['meta', ids.free, 'claimed=warboss']);
+    const during = await orkJson(['frontier', map.id]);
+    expect(during.nodes.map((n: any) => n.id)).not.toContain(ids.free);
+    // A claim is a claim regardless of status: still `idea`, still unblocked.
+    expect((await orkJson(['show', ids.free])).status).toBe('idea');
+
+    await orkJson(['meta', ids.free, 'claimed=']);
+    const after = await orkJson(['frontier', map.id]);
+    expect(after.nodes.map((n: any) => n.id)).toContain(ids.free);
+  });
+
+  it('says (none) for an empty frontier and errors on an unknown map', async () => {
+    const empty = await orkJson(['create', 'group', 'Nothing charted yet']);
+    expect((await orkJson(['frontier', empty.id])).count).toBe(0);
+    expect((await ork(['frontier', empty.id])).stdout).toBe('(none)\n');
+    expect((await ork(['frontier', empty.id, '--blocked'])).stdout).toBe('(none)\n');
+
+    const missing = await ork(['frontier', 'zzz-nope', '--json']);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
 /** Run the CLI with the reader hanging up before the first write, as `| head` does. */
 async function orkClosedStdout(args: string[]): Promise<{ code: number; stderr: string }> {
   return new Promise((resolvePromise) => {

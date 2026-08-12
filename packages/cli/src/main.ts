@@ -13,7 +13,7 @@ import {
 } from '@ork/core';
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
-import { backlinksOf, searchNodes } from './query.js';
+import { backlinksOf, frontierOf, searchNodes } from './query.js';
 import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
 
 /**
@@ -353,6 +353,41 @@ program
       }
       for (const link of links) {
         process.stdout.write(`←${link.edgeType.padEnd(11)} ${nodeLine(link.node)}\n`);
+      }
+    }),
+  );
+
+program
+  .command('frontier <ref>')
+  .description('takeable children of a map: status idea, no open blocker, unclaimed')
+  .option('--tree', 'the whole subtree under the map, not just direct children')
+  .option('--blocked', 'the complement: open children that are blocked, and by what')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { tree?: boolean; blocked?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const map = await client.resolve(ref);
+      const snapshot = await client.snapshot();
+      const entries = frontierOf(snapshot, map.fm.id, { tree: opts.tree, blocked: opts.blocked });
+      // One walk, two renderings: a script reading --json sees the set the
+      // terminal printed, down to the order.
+      if (json) {
+        printJson({
+          map: map.fm.id,
+          mode: opts.blocked ? 'blocked' : 'frontier',
+          count: entries.length,
+          nodes: entries.map((entry) => nodeJson(entry.node)),
+        });
+        return;
+      }
+      if (entries.length === 0) {
+        process.stdout.write('(none)\n');
+        return;
+      }
+      for (const entry of entries) {
+        process.stdout.write(`${nodeLine(entry.node)}\n`);
+        for (const blocker of entry.blockers) {
+          process.stdout.write(`    blocked by ${shortId(blocker.fm.id)}  ${blocker.fm.title}\n`);
+        }
       }
     }),
   );
