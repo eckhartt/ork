@@ -111,6 +111,34 @@ describe('stable emission order', () => {
     expect(child(elkGraph(), 'a')?.layoutOptions).toEqual(options);
   });
 
+  it('gives ELK no edge naming a node it was never given', () => {
+    // A dangling endpoint is not a bad layout, it is an exception out of the
+    // worker, and the canvas answers that by logging once and never updating a
+    // position again. Collapse is the way to reach it, so collapse everything.
+    for (const collapsed of [new Set(['a']), new Set(['a', 'b']), new Set(['b'])]) {
+      const root = elkGraph(collapsed);
+      const present = new Set<string>();
+      const walk = (n: ElkNode) => {
+        for (const c of n.children ?? []) {
+          present.add(c.id);
+          walk(c);
+        }
+      };
+      walk(root);
+      const check = (n: ElkNode) => {
+        for (const edge of n.edges ?? []) {
+          for (const end of [...(edge.sources ?? []), ...(edge.targets ?? [])]) {
+            expect(present.has(end), `${end} via ${edge.id} with ${[...collapsed]} collapsed`).toBe(
+              true,
+            );
+          }
+        }
+        for (const c of n.children ?? []) check(c);
+      };
+      check(root);
+    }
+  });
+
   it('separates connected components, and can be asked not to', () => {
     // Measured, not assumed — see the benchmark. Packing costs churn and buys a
     // canvas a fifth as wide.
@@ -123,5 +151,85 @@ describe('stable emission order', () => {
       tuning: { separateComponents: false },
     });
     expect(loose.layoutOptions?.['elk.separateConnectedComponents']).toBe('false');
+  });
+});
+
+/**
+ * Promotion to the lowest common ancestor. Not switched on — the gate it was
+ * built for failed, and `bench/hierarchy.test.ts` records why — but the
+ * placement rule is the part worth keeping correct, because it is what any
+ * future attempt rests on and it is testable without the engine.
+ */
+describe('hierarchical edge promotion', () => {
+  const deep = graph(
+    node('a'),
+    node('a1', { parent: 'a' }),
+    node('a2', { parent: 'a1', edges: [{ to: 'b2', type: 'blocks' }] }),
+    node('a3', { parent: 'a1', edges: [{ to: 'a1', type: 'relates' }] }),
+    node('b'),
+    node('b1', { parent: 'b' }),
+    node('b2', { parent: 'b1', edges: [{ to: 'a3', type: 'relates' }] }),
+  );
+  const deepTree = buildTree(deep);
+
+  function promoted(): ElkNode {
+    const { visible, representative } = resolveVisibility(deepTree, new Set());
+    return buildElkGraph({
+      tree: deepTree,
+      visible,
+      collapsed: new Set(),
+      edges: composeEdges(deep, representative),
+      tuning: { hierarchical: true },
+    });
+  }
+
+  const edgeIds = (n: ElkNode | undefined) => (n?.edges ?? []).map((e) => e.id).sort();
+
+  it('lifts a relation between containers to the root, which is their ancestor', () => {
+    expect(edgeIds(promoted())).toEqual(['a2|blocks|b2', 'b2|relates|a3']);
+  });
+
+  it('leaves a relation between siblings where it already was', () => {
+    const local = graph(
+      node('c'),
+      node('c1', { parent: 'c', edges: [{ to: 'c2', type: 'relates' }] }),
+      node('c2', { parent: 'c' }),
+    );
+    const localTree = buildTree(local);
+    const { visible, representative } = resolveVisibility(localTree, new Set());
+    const root = buildElkGraph({
+      tree: localTree,
+      visible,
+      collapsed: new Set(),
+      edges: composeEdges(local, representative),
+      tuning: { hierarchical: true },
+    });
+    expect(edgeIds(root)).toEqual([]);
+    expect(edgeIds(child(root, 'c'))).toEqual(['c1|relates|c2']);
+  });
+
+  it('puts a relation to an ancestor in that ancestor', () => {
+    // a3 → a1, and a1 is a3's own parent: the ancestor is the meeting point.
+    expect(edgeIds(child(child(promoted(), 'a')!, 'a1'))).toEqual(['a3|relates|a1']);
+  });
+
+  it('tells the root, and only the root, to include children', () => {
+    const root = promoted();
+    expect(root.layoutOptions?.['elk.hierarchyHandling']).toBe('INCLUDE_CHILDREN');
+    expect(child(root, 'a')?.layoutOptions?.['elk.hierarchyHandling']).toBeUndefined();
+  });
+
+  it('hands ELK every relation instead of the few that stayed home', () => {
+    const { visible, representative } = resolveVisibility(deepTree, new Set());
+    const siblingOnly = buildElkGraph({
+      tree: deepTree,
+      visible,
+      collapsed: new Set(),
+      edges: composeEdges(deep, representative),
+    });
+    const total = (n: ElkNode): number =>
+      (n.edges?.length ?? 0) + (n.children ?? []).reduce((sum, c) => sum + total(c), 0);
+    expect(total(siblingOnly)).toBe(0);
+    expect(total(promoted())).toBe(3);
   });
 });

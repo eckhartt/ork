@@ -25,10 +25,25 @@ export interface LayoutTuning {
    * see the benchmark.
    */
   separateComponents: boolean;
+  /**
+   * Whether relations that cross container boundaries get a say. Off, ELK is
+   * handed one bounded problem per container and never sees them; on, it is
+   * handed one problem and every relation is in it. The benchmark measures
+   * what that costs.
+   */
+  hierarchical: boolean;
+  /**
+   * Whether ELK is asked to honour the order we emit. On in production — it is
+   * the whole of stage 1 — and a knob only so the benchmark can tell a cost of
+   * hierarchy apart from a cost of the two combined.
+   */
+  modelOrder: boolean;
 }
 
 export const DEFAULT_TUNING: LayoutTuning = {
   separateComponents: true,
+  hierarchical: false,
+  modelOrder: true,
 };
 
 /**
@@ -52,9 +67,22 @@ function layoutOptions(tuning: LayoutTuning): Record<string, string> {
     'elk.spacing.nodeNode': '48',
     'elk.padding': PADDING,
     'elk.randomSeed': '1',
-    'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+    'elk.layered.considerModelOrder.strategy': tuning.modelOrder ? 'NODES_AND_EDGES' : 'NONE',
     'elk.separateConnectedComponents': String(tuning.separateComponents),
   };
+}
+
+/**
+ * `hierarchyHandling` is set on the root and nowhere else. Its default is
+ * INHERIT, so every container below takes the root's answer — and a root left
+ * on INHERIT means SEPARATE_CHILDREN, which is the per-container independent
+ * runs we get without it. Setting it at each level as well would say the same
+ * thing twice and invite the two copies to disagree.
+ */
+function rootLayoutOptions(tuning: LayoutTuning): Record<string, string> {
+  const options = layoutOptions(tuning);
+  if (tuning.hierarchical) options['elk.hierarchyHandling'] = 'INCLUDE_CHILDREN';
+  return options;
 }
 
 export interface ElkGraphInput {
@@ -67,10 +95,61 @@ export interface ElkGraphInput {
 }
 
 /**
- * The ELK mirror of the rendered tree. Only edges whose endpoints are siblings
- * are handed over — ELK places an edge in its endpoints' common container, and
- * making cross-level relations pull on the layout is a separate piece of work
- * (relation-aware layout), deliberately not done here.
+ * Which node's edge list an edge belongs in: the lowest common ancestor of its
+ * two endpoints. ELK requires that, and it is also the whole mechanism behind
+ * relation-aware layout — an edge sitting in the root's list is an edge the
+ * root's own layout run has to account for, which is how two nodes in different
+ * containers finally pull on each other.
+ *
+ * Depths are known for every node, and the tree is shallow, so this is a couple
+ * of steps up each side rather than anything that needs precomputing.
+ */
+function lowestCommonAncestor(
+  tree: GraphTree,
+  depthOf: ReadonlyMap<string, number>,
+  a: string,
+  b: string,
+): string {
+  let left = a;
+  let right = b;
+  let leftDepth = depthOf.get(left) ?? 0;
+  let rightDepth = depthOf.get(right) ?? 0;
+  while (leftDepth > rightDepth) {
+    left = tree.parentOf.get(left) ?? ROOT;
+    leftDepth -= 1;
+  }
+  while (rightDepth > leftDepth) {
+    right = tree.parentOf.get(right) ?? ROOT;
+    rightDepth -= 1;
+  }
+  while (left !== right && leftDepth > 0) {
+    left = tree.parentOf.get(left) ?? ROOT;
+    right = tree.parentOf.get(right) ?? ROOT;
+    leftDepth -= 1;
+  }
+  return left === right ? left : ROOT;
+}
+
+/** Distance from ROOT, which is 0. Parents come first, so one pass does it. */
+function depths(tree: GraphTree): Map<string, number> {
+  const out = new Map<string, number>([[ROOT, 0]]);
+  for (const snap of tree.ordered) {
+    const parent = tree.parentOf.get(snap.fm.id) ?? ROOT;
+    out.set(snap.fm.id, (out.get(parent) ?? 0) + 1);
+  }
+  return out;
+}
+
+/**
+ * The ELK mirror of the rendered tree.
+ *
+ * Where an edge is placed decides whether it counts. ELK lays out each
+ * container as its own problem, so an edge handed to a container is an edge
+ * that container's layout can act on and an edge handed to nobody is invisible.
+ * Hierarchical mode promotes every relation to the lowest common ancestor of
+ * its endpoints, which for most cross-container relations is the root — one
+ * problem containing every relation, instead of one bounded problem per
+ * container containing only the relations that happen to stay inside it.
  *
  * Children and edges are emitted in id order at every level. That order is what
  * model order preserves, so it has to be a property of this function rather
@@ -81,14 +160,21 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
   const { tree, visible, collapsed, edges } = input;
   const tuning = { ...DEFAULT_TUNING, ...input.tuning };
   const options = layoutOptions(tuning);
+  const depthOf = tuning.hierarchical ? depths(tree) : null;
 
   const byContainer = new Map<string, ComposedEdge[]>();
   for (const edge of edges) {
     const parent = tree.parentOf.get(edge.source);
-    if (!parent || parent !== tree.parentOf.get(edge.target)) continue;
-    const list = byContainer.get(parent);
+    if (!parent) continue;
+    const container = depthOf
+      ? lowestCommonAncestor(tree, depthOf, edge.source, edge.target)
+      : parent === tree.parentOf.get(edge.target)
+        ? parent
+        : null;
+    if (!container) continue;
+    const list = byContainer.get(container);
     if (list) list.push(edge);
-    else byContainer.set(parent, [edge]);
+    else byContainer.set(container, [edge]);
   }
   for (const list of byContainer.values()) list.sort((a, b) => a.id.localeCompare(b.id));
 
@@ -98,16 +184,15 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       .map((c) => c.fm.id)
       .sort();
 
-  const elkEdges = (id: string) =>
-    (byContainer.get(id) ?? []).map((edge) => ({
-      id: edge.id,
-      sources: [edge.source],
-      targets: [edge.target],
-    }));
-
+  // Nodes first, edges after. An edge naming a node that was never emitted is
+  // not a bad layout, it is an exception out of the worker — and the canvas
+  // answers that by logging a warning and never updating a position again, so
+  // it must not be reachable by any collapse state.
+  const emitted = new Map<string, ElkNode>();
   const build = (id: string): ElkNode => {
     const children = childIds(id);
     const node: ElkNode = { id, layoutOptions: options };
+    emitted.set(id, node);
     if (children.length === 0) {
       const snap = tree.byId.get(id);
       const size = snap ? cardSize(snap) : { width: 240, height: 96 };
@@ -116,16 +201,32 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       return node;
     }
     node.children = children.map(build);
-    node.edges = elkEdges(id);
     return node;
   };
 
-  return {
+  const root: ElkNode = {
     id: ROOT,
-    layoutOptions: options,
+    layoutOptions: rootLayoutOptions(tuning),
     children: childIds(ROOT).map(build),
-    edges: elkEdges(ROOT),
+    edges: [],
   };
+
+  for (const [container, list] of byContainer) {
+    const holder = container === ROOT ? root : emitted.get(container);
+    // A container whose children are hidden is drawn as a card, and a card has
+    // no interior to hold anything.
+    if (!holder || (holder !== root && !holder.children)) continue;
+    for (const edge of list) {
+      if (!isDrawn(edge.source, root, emitted) || !isDrawn(edge.target, root, emitted)) continue;
+      holder.edges = holder.edges ?? [];
+      holder.edges.push({ id: edge.id, sources: [edge.source], targets: [edge.target] });
+    }
+  }
+  return root;
+}
+
+function isDrawn(id: string, root: ElkNode, emitted: ReadonlyMap<string, ElkNode>): boolean {
+  return id === root.id || emitted.has(id);
 }
 
 /**

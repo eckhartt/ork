@@ -36,6 +36,15 @@ export interface LayoutRun {
    * is a mile wide.
    */
   extent: Size;
+  /**
+   * Containers whose ELK box and drawn box disagree, and by how much. The
+   * canvas derives container sizes from what they hold rather than reading
+   * ELK's; the two agree today, and a mode where they stop agreeing is one
+   * where ELK spaces siblings to an outline nobody draws and the containers
+   * overlap by exactly the difference. `breaks` cannot see this — the derived
+   * box grows to fit whatever it was given, so it is always self-consistent.
+   */
+  boxMismatch: { count: number; worst: number };
 }
 
 function median(values: number[]): number {
@@ -48,6 +57,21 @@ export function countElkEdges(graph: ElkNode): number {
   let total = graph.edges?.length ?? 0;
   for (const child of graph.children ?? []) total += countElkEdges(child);
   return total;
+}
+
+/** Every box ELK sized, by id — the other half of the size agreement. */
+export function collectBoxes(laid: ElkNode): Map<string, Size> {
+  const out = new Map<string, Size>();
+  const walk = (node: ElkNode) => {
+    for (const child of node.children ?? []) {
+      if (typeof child.width === 'number' && typeof child.height === 'number') {
+        out.set(child.id, { width: child.width, height: child.height });
+      }
+      walk(child);
+    }
+  };
+  walk(laid);
+  return out;
 }
 
 export function elkDepth(graph: ElkNode): number {
@@ -103,6 +127,24 @@ export async function layoutOnce(
   const sizes = sizesOf(nodes);
   const bounds = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
 
+  const boxes = collectBoxes(laid!);
+  let mismatched = 0;
+  let worst = 0;
+  for (const node of nodes) {
+    if (node.type !== 'orkGroup') continue;
+    const elkBox = boxes.get(node.id);
+    const drawn = sizes.get(node.id)!;
+    if (!elkBox) continue;
+    const delta = Math.max(
+      Math.abs(elkBox.width - drawn.width),
+      Math.abs(elkBox.height - drawn.height),
+    );
+    if (delta > 0.5) {
+      mismatched += 1;
+      worst = Math.max(worst, delta);
+    }
+  }
+
   return {
     layoutMs: median(layoutTimes),
     buildMs: median(buildTimes),
@@ -112,6 +154,7 @@ export async function layoutOnce(
     elkEdgeCount: countElkEdges(input!),
     depth: elkDepth(input!),
     extent: bounds ? { width: bounds.width, height: bounds.height } : { width: 0, height: 0 },
+    boxMismatch: { count: mismatched, worst },
   };
 }
 
@@ -194,5 +237,6 @@ export function formatRun(label: string, run: LayoutRun): string {
     `layout=${run.layoutMs.toFixed(1).padStart(8)}ms`,
     `extent=${Math.round(run.extent.width)}x${Math.round(run.extent.height)}`,
     `breaks=${run.breaks.length}`,
+    `boxes off by=${run.boxMismatch.count}/${run.boxMismatch.worst.toFixed(0)}px`,
   ].join('  ');
 }

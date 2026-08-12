@@ -17,9 +17,26 @@ import { BENCH_SPEC, addCrossEdge, addNode, blockNode, flipStatus, syntheticGrap
  * disturbs.
  */
 
+/**
+ * Note what is missing: hierarchical with model order on. It is not an omission
+ * and not a slow arm — elkjs 0.12.0 throws on it for any graph with a container
+ * holding a child that no edge inside that container touches, which is most
+ * graphs. `hierarchyCrash.test.ts` pins the exact shape. So the arms below are
+ * the choice as it actually stands: relations that pull, or a canvas that
+ * holds still.
+ */
 const ARMS: { label: string; tuning: Partial<LayoutTuning> }[] = [
-  { label: 'components separated', tuning: { separateComponents: true } },
-  { label: 'components together', tuning: { separateComponents: false } },
+  // Shipped today.
+  { label: 'siblings + model order', tuning: { hierarchical: false, modelOrder: true } },
+  // The same without stage 1, to price what model order bought.
+  { label: 'siblings, no model order', tuning: { hierarchical: false, modelOrder: false } },
+  // Every relation promoted to the lowest common ancestor: one layout problem
+  // instead of one per container, and no model order, because it cannot have it.
+  { label: 'hierarchical, packed', tuning: { hierarchical: true, modelOrder: false } },
+  {
+    label: 'hierarchical, unpacked',
+    tuning: { hierarchical: true, modelOrder: false, separateComponents: false },
+  },
 ];
 
 const MUTATIONS: { label: string; apply: (g: GraphSnapshot) => GraphSnapshot }[] = [
@@ -42,12 +59,19 @@ describe.runIf(process.env.ORK_BENCH)('layout benchmark', () => {
         lines.push(formatRun(arm.label, baseline));
         // A layout that puts a child outside its parent is not a slower
         // layout, it is a broken canvas — the numbers below only mean
-        // anything if this stays empty.
-        expect(baseline.breaks, `${arm.label} containment`).toEqual([]);
+        // anything if this stays empty. Reported rather than asserted for the
+        // hierarchical arms: whether they hold is the question being gated,
+        // and a thrown assertion would take the numbers down with it.
+        if (!arm.tuning.hierarchical) expect(baseline.breaks, `${arm.label} containment`).toEqual([]);
+        if (baseline.breaks.length > 0) {
+          lines.push(`  !! ${baseline.breaks.length} containment breaks, first: ${baseline.breaks[0]}`);
+        }
 
         for (const mutation of MUTATIONS) {
           const after = await layoutOnce(mutation.apply(base), { tuning: arm.tuning, repeats: 1 });
-          expect(after.breaks, `${arm.label} / ${mutation.label} containment`).toEqual([]);
+          if (!arm.tuning.hierarchical) {
+            expect(after.breaks, `${arm.label} / ${mutation.label} containment`).toEqual([]);
+          }
           lines.push(`  ${formatChurn(mutation.label, churn(baseline.absolute, after.absolute))}`);
         }
         lines.push('');
