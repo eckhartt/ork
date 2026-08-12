@@ -155,14 +155,19 @@ export class OrkDaemon {
       );
       return;
     }
-    if (url.pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
-      return;
-    }
     if (!this.authorized(req, ui, url)) {
       res.writeHead(401, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: { code: 'ORK_AUTH', message: 'bad token' } }));
+      return;
+    }
+    // Behind the token, like every other route. The listener is loopback but
+    // CORS-open, so an unauthenticated /health handed any page the browser
+    // happened to load the daemon's pid and the branch it is serving. On the
+    // unix socket authorized() is always true, which keeps the claim protocol's
+    // liveness probe (claim.ts daemonAlive) working without a token.
+    if (url.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
       return;
     }
     if (url.pathname === '/rpc' && req.method === 'POST') {

@@ -163,6 +163,39 @@ describe('OrkDaemon', () => {
   });
 });
 
+describe('/health', () => {
+  it('stays open on the unix socket, so the claim probe needs no token', async () => {
+    const { daemonAlive } = await import('../src/claim.js');
+    expect(await daemonAlive(daemon.socketPath)).toBe(true);
+  });
+
+  it('needs the token on the loopback listener', async () => {
+    const { port, token } = daemon.uiEndpoint!;
+    const anonymous = await fetch(`http://127.0.0.1:${port}/health`);
+    expect(anonymous.status).toBe(401);
+    // Nothing about the repo leaks to a page that never had the token.
+    const refused = (await anonymous.json()) as any;
+    expect(refused).not.toHaveProperty('pid');
+    expect(refused).not.toHaveProperty('branch');
+
+    const authorized = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(authorized.status).toBe(200);
+    expect(((await authorized.json()) as any).branch).toBe('orchestrator');
+  });
+
+  it('still answers a CORS preflight without auth', async () => {
+    const { port } = daemon.uiEndpoint!;
+    const preflight = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'OPTIONS',
+      headers: { origin: 'http://localhost:1421' },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('authorization');
+  });
+});
+
 describe('/rpc body cap', () => {
   it('refuses an oversized body on both transports and keeps serving', async () => {
     const huge = 'x'.repeat(MAX_RPC_BODY_BYTES + 1024);
