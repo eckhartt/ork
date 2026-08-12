@@ -25,17 +25,18 @@ const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
 const DIMMED_OPACITY = 0.18;
 
 /**
- * Edges float — they anchor wherever the line to the other end crosses the card
- * — so this pair exists only because xyflow wants a connection anchor in its
- * store: an edge whose handle it cannot resolve is an edge it refuses to draw.
- * Both stay id-less, which is what an edge carrying no handle id resolves to.
+ * The incoming anchor, drawn nowhere. Edges float — they meet the card wherever
+ * the line to the other end crosses it — so this exists only because xyflow
+ * refuses to draw an edge whose handle it cannot resolve. It is deliberately
+ * id-less, which is what an edge carrying no handle id resolves to; the drop
+ * target below carries an id so it can never take that role instead.
  */
 const anchorClass = '!h-0 !w-0 !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0';
 
 /**
- * The grab point for drag-to-connect: a dot on the card's right edge, faint
- * until the pointer is on the card. Static at every step — the spike's rule is
- * that nothing on this canvas animates.
+ * The outgoing anchor, and the grab point for drag-to-connect: a dot on the
+ * card's right edge, faint until the pointer is on the card. Static at every
+ * step — the spike's rule is that nothing on this canvas animates.
  */
 const grabClass =
   '!h-2.5 !w-2.5 !border !border-ink-600 !bg-ink-700 !opacity-30 group-hover:!opacity-100';

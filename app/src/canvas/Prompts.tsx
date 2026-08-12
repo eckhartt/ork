@@ -222,6 +222,10 @@ export interface CreateBodyProps {
 export function CreateBody({ types, onSubmit, onCancel }: CreateBodyProps) {
   const [type, setType] = useState(() => (types.includes('feature') ? 'feature' : (types[0] ?? '')));
   const [title, setTitle] = useState('');
+  // The taxonomy arrives with the connection, so there is a moment where it is
+  // not known — and a type picker with nothing in it would take a title and
+  // then quietly do nothing with it.
+  if (types.length === 0) return <NoteBody text="Waiting for the daemon's node types." />;
   return (
     <div className="flex flex-col gap-1.5">
       <select
