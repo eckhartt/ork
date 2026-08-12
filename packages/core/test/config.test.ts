@@ -51,6 +51,50 @@ describe('parseConfig', () => {
     );
   });
 
+  describe('chips', () => {
+    it('reads a list of meta keys in the order it was written', () => {
+      // Declaration order is render order, so it round-trips as written rather
+      // than sorted: a repo that wants the ticket flavour read first says so by
+      // putting it first.
+      expect(
+        parseConfig(withFeature('    chips: [ticket, claimed, hitl]')).types.feature?.chips,
+      ).toEqual(['ticket', 'claimed', 'hitl']);
+    });
+
+    it('leaves the field off a type that never mentioned it', () => {
+      // The requirement that keeps every existing config drawing exactly what it
+      // draws today: no chips field, no chips, nothing else touched.
+      expect(parseConfig(withFeature('    freezeAtDone: true')).types.feature?.chips).toBe(
+        undefined,
+      );
+      expect(parseConfig(DEFAULT_CONFIG_YML).types.decision?.chips).toBe(undefined);
+    });
+
+    it('rejects a scalar rather than spelling it one chip per letter', () => {
+      // `chips: claimed` is the string 'claimed'. Cast blindly it is the list of
+      // meta keys c, l, a, i, m, e, d — seven empty chips on every card.
+      const err = errorOf(withFeature('    chips: claimed'));
+      expect(err.code).toBe('ORK_CONFIG');
+      expect(err.message).toContain('types.feature.chips');
+      expect(err.message).toContain('"claimed"');
+      expect(err.message).toMatch(/list of meta key strings/);
+    });
+
+    it('rejects a list holding anything but non-empty strings', () => {
+      for (const value of ['[ticket, 7]', '[ticket, [nested]]', '[ticket, null]', '[""]']) {
+        const err = errorOf(withFeature(`    chips: ${value}`));
+        expect(err.code, value).toBe('ORK_CONFIG');
+        expect(err.message, value).toContain('types.feature.chips');
+      }
+    });
+
+    it('rejects a mapping, which is how a key-to-label table would be written', () => {
+      expect(errorOf(withFeature('    chips:\n      ticket: flavour')).message).toContain(
+        'types.feature.chips',
+      );
+    });
+  });
+
   it('rejects YAML 1.2 boolean-ish strings and names the trap', () => {
     // `freezeAtDone: no` is the truthy STRING 'no' — it used to ENABLE the freeze.
     for (const value of ['no', 'off', 'yes', 'on', 'No', 'OFF']) {

@@ -67,6 +67,55 @@ describe('matchNodes', () => {
     expect(ids(matchNodes(tree, state))).toEqual([]);
   });
 
+  describe('needs me', () => {
+    /**
+     * Four tickets and a decoy: flagged and startable, flagged but blocked,
+     * flagged but already claimed, unflagged, and a flagged node of a type that
+     * has no frontier at all.
+     */
+    const waiting = buildTree(
+      graph(
+        node('ready', { type: 'decision', meta: { hitl: 'yes' }, title: 'pick a palette' }),
+        node('stuck', { type: 'decision', meta: { hitl: 'yes' }, blocked: true }),
+        node('claimed', { type: 'decision', status: 'active', meta: { hitl: 'yes' } }),
+        node('quiet', { type: 'decision' }),
+        node('feat', { type: 'feature', meta: { hitl: 'yes' } }),
+      ),
+    );
+
+    it('keeps only what is flagged and startable', () => {
+      expect(ids(matchNodes(waiting, filter({ needsMe: true })))).toEqual(['ready']);
+    });
+
+    it('keeps everything when it is off, which is the resting state', () => {
+      expect(NO_FILTER.needsMe).toBe(false);
+      expect(ids(matchNodes(waiting, NO_FILTER))).toEqual([
+        'claimed',
+        'feat',
+        'quiet',
+        'ready',
+        'stuck',
+      ]);
+    });
+
+    it('intersects with the other facets rather than widening them', () => {
+      // Composed, not special-cased: with a status facet that excludes the one
+      // needs-you ticket the answer is nothing, not "and the needs-you ones".
+      expect(
+        ids(matchNodes(waiting, filter({ needsMe: true, statuses: statuses('active') }))),
+      ).toEqual([]);
+      expect(
+        ids(matchNodes(waiting, filter({ needsMe: true, types: new Set(['feature']) }))),
+      ).toEqual([]);
+      expect(ids(matchNodes(waiting, filter({ needsMe: true, text: 'palette' })))).toEqual([
+        'ready',
+      ]);
+      expect(ids(matchNodes(waiting, filter({ needsMe: true, text: 'nothing here' })))).toEqual(
+        [],
+      );
+    });
+  });
+
   it('never looks outside the scope it was given', () => {
     expect(ids(matchNodes(tree, filter({ types: new Set(['feature']) }), new Set(['c'])))).toEqual([
       'c',
@@ -139,6 +188,13 @@ describe('hasPredicates and isNarrowed', () => {
 
   it('does not count whitespace as a search', () => {
     expect(hasPredicates(filter({ text: '   ' }))).toBe(false);
+  });
+
+  it('counts the needs-you facet, which drops nodes like any other predicate', () => {
+    // It has to be here or the projection would keep every node and only the
+    // count in the corner would change.
+    expect(hasPredicates(filter({ needsMe: true }))).toBe(true);
+    expect(isNarrowed(filter({ needsMe: true }))).toBe(true);
   });
 
   it('counts a focus root as narrowed, but not as a predicate', () => {

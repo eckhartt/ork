@@ -1,22 +1,31 @@
 import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { subtreeIds, type GraphTree, type StatusCounts } from './tree.js';
+import { facetsOf } from './wayfinder.js';
 
 /**
  * What the canvas is currently showing less than everything for. Workspace
  * state exactly like the collapse set: never committed, never in the graph,
  * gone on reload.
  *
- * The four narrowings compose as an intersection — a node is on screen only if
- * it is inside the focused subtree AND its status is wanted AND its type is
- * wanted AND its text matches. An empty set means "every one of these", not
- * "none of them", so the resting state narrows nothing.
+ * The narrowings compose as an intersection — a node is on screen only if it is
+ * inside the focused subtree AND its status is wanted AND its type is wanted
+ * AND it needs a person, if that is being asked, AND its text matches. An empty
+ * set means "every one of these", not "none of them", so the resting state
+ * narrows nothing.
  */
 export interface FilterState {
   /** Statuses to keep. Empty keeps every status. */
   statuses: ReadonlySet<NodeStatus>;
   /** Node types to keep. Empty keeps every type. */
   types: ReadonlySet<string>;
+  /**
+   * Keep only what is waiting on a person and could start today. Off is the
+   * resting state and keeps everything, like an empty facet above — a boolean
+   * rather than a set because the predicate is derived rather than chosen from
+   * a list of values.
+   */
+  needsMe: boolean;
   /** Case-insensitive substring over title and body. Blank searches nothing. */
   text: string;
   /**
@@ -30,13 +39,19 @@ export interface FilterState {
 export const NO_FILTER: FilterState = {
   statuses: new Set(),
   types: new Set(),
+  needsMe: false,
   text: '',
   root: ROOT,
 };
 
 /** True when the predicates drop anything. Focus is not a predicate — see below. */
 export function hasPredicates(state: FilterState): boolean {
-  return state.statuses.size > 0 || state.types.size > 0 || state.text.trim().length > 0;
+  return (
+    state.statuses.size > 0 ||
+    state.types.size > 0 ||
+    state.needsMe ||
+    state.text.trim().length > 0
+  );
 }
 
 /** True when anything at all is narrowed, focus included. */
@@ -82,6 +97,10 @@ export function facetSummary(
 function matches(snap: NodeSnapshot, state: FilterState, needle: string): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
+  // One more clause in the same conjunction rather than a pathway of its own:
+  // it composes with the facets above by construction, and the projection below
+  // goes on being the only thing that decides what stays on screen.
+  if (state.needsMe && !facetsOf(snap).needsMe) return false;
   if (needle.length === 0) return true;
   // Body as well as title: the snapshot already holds every body in memory, so
   // this is a scan over what we have rather than a fetch or an index, and a

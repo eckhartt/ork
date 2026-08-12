@@ -264,6 +264,17 @@ export function FilterBar({
         selected={state.types}
         onToggle={(type) => onChange({ ...state, types: toggleFacet(state.types, type) })}
       />
+      {/* A facet with one value, so it is a button rather than a dropdown — but
+          the same kind of thing as the two above and in the same intersection:
+          turned on beside a status facet you get the needs-you tickets *of that
+          status*, not the union of the two. */}
+      <ToolbarButton
+        onClick={() => onChange({ ...state, needsMe: !state.needsMe })}
+        active={state.needsMe}
+        title="only what is flagged for a person and has nothing blocking it"
+      >
+        needs you
+      </ToolbarButton>
       {focusTitle !== null && (
         <span
           className="flex items-center gap-1 rounded border border-ink-700 bg-ink-800 px-1.5 py-1 text-ink-50"

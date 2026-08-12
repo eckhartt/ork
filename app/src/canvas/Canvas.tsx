@@ -80,6 +80,7 @@ import {
   type Mutation,
   type NodeBox,
 } from './writer.js';
+import { chipsBySnapshot } from './wayfinder.js';
 
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
@@ -246,13 +247,23 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     () => composeEdges(snapshot ?? { nodes: [], problems: [] }, representative),
     [snapshot, representative],
   );
+  /**
+   * Which `meta:` entries each card draws, resolved against the repo's config
+   * once per broadcast. Not per card: the layout engine sizes boxes from the
+   * count before anything is drawn, so both it and the cards have to be reading
+   * one answer.
+   */
+  const chips = useMemo(
+    () => chipsBySnapshot(snapshot ?? { nodes: [], problems: [] }, info?.config ?? null),
+    [snapshot, info],
+  );
 
   // The worker reply lands outside React's data flow, so what it needs is
   // mirrored here — after commit, never during render. Both trees: the layout
   // reasons about the projection, and every write reasons about the real graph.
-  const view = useRef({ tree, viewTree, visible, collapsed, edges, hiddenRelations });
+  const view = useRef({ tree, viewTree, visible, collapsed, edges, hiddenRelations, chips });
   useEffect(() => {
-    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations };
+    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations, chips };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -272,13 +283,28 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     }
     // The projected tree, not the real one: the engine is handed exactly the
     // graph that is on screen and reflows to it.
-    const { viewTree: t, visible: v, collapsed: c, edges: e, hiddenRelations: h } = view.current;
+    const {
+      viewTree: t,
+      visible: v,
+      collapsed: c,
+      edges: e,
+      hiddenRelations: h,
+      chips: m,
+    } = view.current;
     if (v.size === 0) return;
     runningRef.current = true;
-    // `hiddenRelations` goes with it: those cards draw a chip, and a card the
-    // engine sizes short is a card that overlaps the row under it.
+    // `hiddenRelations` and the meta chips go with it: those cards draw an extra
+    // chip each, and a card the engine sizes short is a card that overlaps the
+    // row under it.
     void computeLayout(
-      buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e, hiddenRelations: h }),
+      buildElkGraph({
+        tree: t,
+        visible: v,
+        collapsed: c,
+        edges: e,
+        hiddenRelations: h,
+        chips: m,
+      }),
     )
       .then((laid) => {
         setPositions(laid);
@@ -302,8 +328,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     const timer = setTimeout(relayout, RELAYOUT_DEBOUNCE_MS);
     return () => clearTimeout(timer);
     // Collapsing reflows, filtering reflows, and so does any change to the
-    // graph itself.
-  }, [viewTree, visible, collapsed, edges, relayout]);
+    // graph itself. `chips` is in here for the case the others miss: a config
+    // that arrives after the graph changes what every card is sized to without
+    // changing a single node.
+  }, [viewTree, visible, collapsed, edges, chips, relayout]);
 
   // ── the flow arrays ──────────────────────────────────────────────────
 
@@ -319,6 +347,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         contextOnly: projection.contextOnly,
         hiddenDescendants,
         hiddenRelations,
+        chips,
       }),
     );
   }, [
@@ -331,6 +360,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     projection,
     hiddenDescendants,
     hiddenRelations,
+    chips,
   ]);
 
   /**
@@ -457,7 +487,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * already `focusId`'s job.
    */
   const applyFilter = useCallback((next: FilterState) => {
-    setPredicates({ statuses: next.statuses, types: next.types, text: next.text, root: ROOT });
+    setPredicates({
+      statuses: next.statuses,
+      types: next.types,
+      needsMe: next.needsMe,
+      text: next.text,
+      root: ROOT,
+    });
     setSubtree(next.root !== ROOT);
   }, []);
 
