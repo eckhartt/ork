@@ -1,6 +1,5 @@
 import http from 'node:http';
-import { chmod, mkdir, unlink } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -16,6 +15,7 @@ import {
   type RpcResponse,
   type ServerEvent,
 } from '@ork/core';
+import { listenClaimed, unlinkClaimed } from './claim.js';
 
 export interface DaemonOptions {
   repoRoot: string;
@@ -41,6 +41,8 @@ export class OrkDaemon {
   private watcher: FSWatcher | null = null;
   private broadcastTimer: NodeJS.Timeout | null = null;
   private sockets = new Set<WebSocket>();
+  /** The inode we published at socketPath; what makes our unlink on the way out ours. */
+  private socketIno = 0;
   uiEndpoint: UiEndpoint | null = null;
 
   private constructor(
@@ -58,21 +60,6 @@ export class OrkDaemon {
     const socketPath =
       opts.socketPath ?? socketPathFor(isAbsolute(common) ? common : resolve(opts.repoRoot, common));
 
-    if (existsSync(socketPath)) {
-      const alive = await new Promise<boolean>((resolve) => {
-        const req = http.request({ socketPath, path: '/health', timeout: 500 }, (res) =>
-          resolve(res.statusCode === 200),
-        );
-        req.on('error', () => resolve(false));
-        req.on('timeout', () => {
-          req.destroy();
-          resolve(false);
-        });
-        req.end();
-      });
-      if (alive) throw new Error(`another ork daemon is already serving ${socketPath}`);
-      await unlink(socketPath);
-    }
     await mkdir(dirname(socketPath), { recursive: true });
 
     const daemon = new OrkDaemon(
@@ -83,12 +70,10 @@ export class OrkDaemon {
       opts.ui ? http.createServer((req, res) => daemon.handleHttp(req, res, true)) : null,
     );
 
-    await new Promise<void>((resolve, reject) => {
-      daemon.unixServer.once('error', reject);
-      daemon.unixServer.listen(socketPath, resolve);
-    });
-    // Hardening: the full-privilege socket is owner-only.
-    await chmod(socketPath, 0o600);
+    // Takes the name over from a daemon that died without cleaning up, and
+    // refuses if one is still serving it. See claim.ts for why this is not
+    // simply "unlink the stale file and bind".
+    daemon.socketIno = await listenClaimed(daemon.unixServer, socketPath);
     daemon.attachWs(daemon.unixServer, false);
 
     if (daemon.uiServer) {
@@ -266,6 +251,6 @@ export class OrkDaemon {
     await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
     if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
     await this.store.idle();
-    await unlink(this.socketPath).catch(() => {});
+    await unlinkClaimed(this.socketPath, this.socketIno);
   }
 }
