@@ -27,6 +27,19 @@ import { randomBytes } from 'node:crypto';
 /** How many passes at the claim before we call the contention pathological. */
 const ATTEMPTS = 24;
 
+/**
+ * Capacity of `sun_path` in `struct sockaddr_un`: 104 bytes on darwin, 108 on
+ * Linux. The last byte is reserved for the terminator — darwin's kernel does
+ * accept a path filling the field exactly, since BSD carries the length in
+ * `sun_len`, but libuv is not guaranteed to copy one in, so the portable bound
+ * is the one worth holding the daemon to.
+ */
+const SUN_PATH_BYTES = process.platform === 'darwin' ? 104 : 108;
+const MAX_SOCKET_BYTES = SUN_PATH_BYTES - 1;
+
+/** Bytes in the scratch basename below. Hex, so two per random byte. */
+const SCRATCH_BYTES = 8;
+
 /** Pause between passes; a claim only ever loops when starts are racing. */
 const RETRY_MS = 10;
 
@@ -58,6 +71,48 @@ const tryLink = async (from: string, to: string): Promise<boolean> => {
 };
 
 /**
+ * The name a starting daemon binds before it claims the public one. Named
+ * beside the real socket rather than derived from it, and a fixed width — the
+ * same width as 'ork.sock' — so that a path the public name fits in is a path
+ * this one fits in too. `assertSocketPathFits` measures rather than assumes
+ * that, so widening this costs socket-path headroom, not correctness.
+ */
+function scratchPathFor(socketPath: string): string {
+  return join(dirname(socketPath), randomBytes(SCRATCH_BYTES / 2).toString('hex'));
+}
+
+/**
+ * Refuse a socket path too long for `sun_path` before anything tries to bind
+ * it.
+ *
+ * libuv does not reject an over-length path — it silently truncates it, so the
+ * daemon binds a name that is a *prefix* of the one it reports, and the next
+ * daemon to start in the same repo truncates to that same prefix and fails
+ * EADDRINUSE. That error reads exactly like "another ork daemon is already
+ * serving this repo" while nothing is serving at all, and it names a path that
+ * was never bound. Saying what is actually wrong costs one length comparison.
+ *
+ * The budget is measured against the longest name the claim can generate, not
+ * against `socketPath` alone: a check the public name passes and the scratch
+ * bind then dies on has only moved the misleading error one step deeper. The
+ * grave names are deliberately not counted — they are only ever link(2),
+ * stat(2) and unlink(2) targets, bounded by PATH_MAX rather than by sun_path.
+ */
+export function assertSocketPathFits(socketPath: string): void {
+  const bytes = Buffer.byteLength(socketPath);
+  // Measured from the generator itself rather than assumed, so changing the
+  // scratch format cannot silently outgrow this check.
+  const overhead = Buffer.byteLength(scratchPathFor(socketPath)) - bytes;
+  const limit = MAX_SOCKET_BYTES - Math.max(overhead, 0);
+  if (bytes <= limit) return;
+  throw new Error(
+    `socket path is ${bytes} bytes, over the ${limit}-byte limit for a unix socket on ` +
+      `${process.platform} (sun_path holds ${SUN_PATH_BYTES}): ${socketPath} — ` +
+      `move the repository to a shorter path`,
+  );
+}
+
+/**
  * Is a daemon actually answering on this socket? A connect that succeeds only
  * proves a listener exists mid-shutdown; /health proves one that is serving.
  */
@@ -81,11 +136,9 @@ export async function daemonAlive(socketPath: string): Promise<boolean> {
  * live daemon holds it.
  */
 export async function listenClaimed(server: http.Server, socketPath: string): Promise<number> {
-  // Named beside the real socket rather than derived from it, and exactly as
-  // long as 'ork.sock': a bound unix socket path has to fit in sun_path (104
-  // bytes on macOS), so a scratch name that grew could fail to bind on a deep
-  // repo path where the daemon works today.
-  const scratch = join(dirname(socketPath), randomBytes(4).toString('hex'));
+  // The one place this daemon binds, so the one place the length has to hold.
+  assertSocketPathFits(socketPath);
+  const scratch = scratchPathFor(socketPath);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(scratch, resolve);
