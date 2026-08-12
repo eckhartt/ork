@@ -1,4 +1,4 @@
-import { NODE_STATUSES, type GraphSnapshot, type NodeSnapshot, type NodeStatus } from '@ork/core';
+import { NODE_STATUSES, type GraphSnapshot, type NodeSnapshot, type NodeStatus } from '@ork/core/types';
 
 /**
  * A graph the size of the one we promise to draw, generated rather than

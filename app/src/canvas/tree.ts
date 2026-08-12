@@ -1,4 +1,4 @@
-import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core';
+import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 
 /**

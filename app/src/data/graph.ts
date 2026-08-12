@@ -1,4 +1,4 @@
-import type { GraphSnapshot, NodeSnapshot } from '@ork/core';
+import type { GraphSnapshot, NodeSnapshot } from '@ork/core/types';
 
 /**
  * The virtual parent of every top-level node. The canvas renders the whole

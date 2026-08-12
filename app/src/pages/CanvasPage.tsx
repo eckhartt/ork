@@ -1,5 +1,5 @@
 import { Link, useNavigate } from '@tanstack/react-router';
-import type { NodeSnapshot } from '@ork/core';
+import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { lineage, nodesById, ROOT } from '../data/graph.js';
 import { Canvas } from '../canvas/Canvas.js';

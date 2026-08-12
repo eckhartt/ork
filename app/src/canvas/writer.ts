@@ -1,4 +1,4 @@
-import type { ClientOp, OrkConfig } from '@ork/core';
+import type { ClientOp, OrkConfig } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { absolutePositionsOf, sizesOf, type ComposedEdge, type OrkFlowNode } from './compose.js';
 import type { Rect, XY } from './geometry.js';

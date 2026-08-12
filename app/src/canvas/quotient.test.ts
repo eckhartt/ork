@@ -1,4 +1,4 @@
-import type { GraphSnapshot } from '@ork/core';
+import type { GraphSnapshot } from '@ork/core/types';
 import { describe, expect, it } from 'vitest';
 import { composeEdges } from './compose.js';
 import { graph, node } from './fixture.js';

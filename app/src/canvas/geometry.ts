@@ -1,4 +1,4 @@
-import type { NodeSnapshot } from '@ork/core';
+import type { NodeSnapshot } from '@ork/core/types';
 
 export interface XY {
   x: number;

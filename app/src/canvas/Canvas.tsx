@@ -14,7 +14,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { NodeSnapshot } from '@ork/core';
+import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
 import {

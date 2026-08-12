@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import type { NodeSnapshot } from '@ork/core';
+import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 
 /**

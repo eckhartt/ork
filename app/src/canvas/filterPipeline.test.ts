@@ -1,6 +1,6 @@
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { describe, expect, it } from 'vitest';
-import type { GraphSnapshot } from '@ork/core';
+import type { GraphSnapshot } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { buildElkGraph, collectPositions } from './autoLayout.js';
 import { composeEdges, composeNodes } from './compose.js';
