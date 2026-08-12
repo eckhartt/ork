@@ -2,25 +2,53 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   MiniMap,
+  Panel,
   ReactFlow,
+  ReactFlowProvider,
   applyNodeChanges,
+  useReactFlow,
   type Edge,
   type NodeChange,
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { NodeSnapshot } from '@ork/core';
 import { useOrk } from '../data/connection.js';
-import { childCounts, childrenOf } from '../data/graph.js';
-import { NodeCard, type OrkFlowNode } from './NodeCard.js';
+import { ROOT } from '../data/graph.js';
+import { CanvasActionsContext, type CanvasActions } from './actions.js';
+import { buildElkGraph, gapFill } from './autoLayout.js';
+import {
+  composeEdges,
+  composeNodes,
+  effectivePositions,
+  sizesOf,
+  withContainerSizes,
+  type ComposedEdge,
+  type OrkFlowNode,
+} from './compose.js';
+import { computeLayout } from './elkClient.js';
+import { boundsOf, expandTo, type XY } from './geometry.js';
+import {
+  TREE_CANVAS_ID,
+  absolutePositions,
+  migrateLegacyLayouts,
+  mergePositions,
+  positionsFromLayout,
+  sanitizeLayout,
+  type LegacyLayoutFile,
+  type TreeLayout,
+} from './layout.js';
+import { GroupCard, NodeCard } from './NodeCard.js';
+import {
+  ancestorsOf,
+  buildTree,
+  descendantStatusCounts,
+  resolveVisibility,
+  subtreeIds,
+  type GraphTree,
+} from './tree.js';
 
 // Module scope: xyflow remounts every node if this object identity changes.
-const nodeTypes: NodeTypes = { ork: NodeCard };
-
-/** Layout schema cribs JSON Canvas field names (design doc §Data model). */
-export interface CanvasLayout {
-  nodes?: Record<string, { x: number; y: number; width?: number; height?: number }>;
-}
+const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
 
 // Static edge styling only — the spike's second finding: dash-offset
 // animation repaints the world in WKWebView. Relation kinds are colors.
@@ -31,10 +59,13 @@ const EDGE_STYLE: Record<string, { stroke: string; strokeWidth: number; dash?: s
   blocks: { stroke: 'oklch(0.6 0.19 25)', strokeWidth: 2 },
 };
 
-function gridPosition(index: number, count: number): { x: number; y: number } {
-  const columns = Math.max(1, Math.ceil(Math.sqrt(count * 1.6)));
-  return { x: (index % columns) * 300, y: Math.floor(index / columns) * 150 };
-}
+/** A relation that ends inside something collapsed: same colour, dashed, counted. */
+const LIFTED_DASH = '2 5';
+const DIMMED_EDGE_OPACITY = 0.15;
+
+const LAYOUT_IDLE_MS = 4000;
+/** How much canvas a focus move keeps in shot around a small target. */
+const FOCUS_MIN_VIEW = { width: 900, height: 620 };
 
 export interface CanvasProps {
   focusId: string;
@@ -43,146 +74,362 @@ export interface CanvasProps {
   onDrillIn: (id: string) => void;
 }
 
-const LAYOUT_IDLE_MS = 4000;
+export function Canvas(props: CanvasProps) {
+  // The provider outlives every focus change: focus is a camera move on one
+  // persistent canvas now, so nothing here remounts and the viewport survives.
+  return (
+    <ReactFlowProvider>
+      <CanvasBody {...props} />
+    </ReactFlowProvider>
+  );
+}
 
-export function Canvas({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
-  const { snapshot, rpc } = useOrk();
-  const [layout, setLayout] = useState<CanvasLayout | null>(null);
+/** Probe the old per-focus layout files. There is no list op, but the graph
+ *  names every canvas that could have one: a parent id, or ROOT. */
+async function readLegacyLayouts(
+  read: (canvasId: string) => Promise<unknown>,
+  canvasIds: string[],
+): Promise<LegacyLayoutFile[]> {
+  const out: LegacyLayoutFile[] = [];
+  for (let i = 0; i < canvasIds.length; i += 8) {
+    const batch = canvasIds.slice(i, i + 8);
+    const layouts = await Promise.all(
+      batch.map((canvasId) =>
+        read(canvasId)
+          .then((raw) => sanitizeLayout(raw))
+          .catch(() => null),
+      ),
+    );
+    batch.forEach((canvasId, index) => out.push({ canvasId, layout: layouts[index]! }));
+  }
+  return out;
+}
+
+function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
+  const { snapshot, rpc, rpcOnUnload } = useOrk();
+  const { fitBounds, fitView } = useReactFlow();
+
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [isolate, setIsolate] = useState(false);
+  /** Every position we consider placed: loaded from the file, dragged, or filled. */
+  const [placed, setPlaced] = useState<ReadonlyMap<string, XY>>(() => new Map());
   const [layoutReady, setLayoutReady] = useState(false);
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
 
-  // Coalesced layout persistence: spatial arrangement is user intent and
-  // must survive reinstalls, but its churn must not pollute semantic diffs —
-  // write on idle or canvas close, never per drag.
-  const pendingRef = useRef<Record<string, { x: number; y: number }> | null>(null);
+  // The provider hands out a new `rpc` on every graph broadcast. Nothing here
+  // may depend on its identity: a callback that did would tear down and rerun
+  // its effect — including the unmount flush — on every keystroke elsewhere.
+  const rpcRef = useRef(rpc);
+  useEffect(() => {
+    rpcRef.current = rpc;
+  }, [rpc]);
+
+  const tree = useMemo<GraphTree>(
+    () => buildTree(snapshot ?? { nodes: [], problems: [] }),
+    [snapshot],
+  );
+  const { visible, representative } = useMemo(
+    () => resolveVisibility(tree, collapsed),
+    [tree, collapsed],
+  );
+  const counts = useMemo(() => descendantStatusCounts(tree), [tree]);
+  const edges = useMemo<ComposedEdge[]>(
+    () => composeEdges(snapshot ?? { nodes: [], problems: [] }, representative),
+    [snapshot, representative],
+  );
+  const dimmed = useMemo<ReadonlySet<string>>(() => {
+    if (!isolate || focusId === ROOT) return new Set<string>();
+    const inFocus = subtreeIds(tree, focusId);
+    return new Set([...visible].filter((id) => !inFocus.has(id)));
+  }, [isolate, focusId, tree, visible]);
+
+  // Callbacks below run outside React's data flow (timers, unload, worker
+  // replies), so what they need is mirrored here rather than closed over.
+  const view = useRef({ tree, visible, collapsed, edges, placed });
+  view.current = { tree, visible, collapsed, edges, placed };
+  const nodesRef = useRef<OrkFlowNode[]>(nodes);
+  nodesRef.current = nodes;
+
+  // ── layout persistence ──────────────────────────────────────────────
+  // Spatial arrangement is user intent and must survive reinstalls, but its
+  // churn must not pollute semantic diffs — write on idle or canvas close.
+
+  const layoutRef = useRef<TreeLayout | null>(null);
+  const pendingRef = useRef(new Map<string, XY>());
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const flushLayout = useCallback(() => {
+
+  const flushLayout = useCallback((onUnload = false) => {
     if (idleTimerRef.current) {
       clearTimeout(idleTimerRef.current);
       idleTimerRef.current = null;
     }
-    const positions = pendingRef.current;
-    if (!positions) return;
-    pendingRef.current = null;
-    const data: CanvasLayout = {
-      nodes: Object.fromEntries(
-        Object.entries(positions).map(([id, p]) => [id, { x: Math.round(p.x), y: Math.round(p.y) }]),
-      ),
-    };
-    void rpc('writeLayout', [focusId, data]).catch(() => {});
-  }, [focusId, rpc]);
+    if (pendingRef.current.size === 0) return;
+    // Merge, never replace: a wholesale write would drop the position of every
+    // node inside a collapsed subtree, plus sizes and any hand-authored field.
+    const merged = mergePositions(layoutRef.current, pendingRef.current);
+    pendingRef.current = new Map();
+    layoutRef.current = merged;
+    if (onUnload) rpcOnUnload('writeLayout', [TREE_CANVAS_ID, merged]);
+    else void rpcRef.current('writeLayout', [TREE_CANVAS_ID, merged]).catch(() => {});
+  }, [rpcOnUnload]);
 
-  useEffect(() => {
-    return flushLayout; // canvas close / focus change flushes
+  const scheduleFlush = useCallback(() => {
+    if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+    idleTimerRef.current = setTimeout(() => flushLayout(), LAYOUT_IDLE_MS);
   }, [flushLayout]);
+
+  useEffect(() => () => flushLayout(), [flushLayout]);
   useEffect(() => {
-    const onUnload = () => flushLayout();
+    // A dying document cannot await a fetch; this path goes out on a beacon.
+    const onUnload = () => flushLayout(true);
     window.addEventListener('beforeunload', onUnload);
     return () => window.removeEventListener('beforeunload', onUnload);
   }, [flushLayout]);
 
+  const commit = useCallback(
+    (positions: Iterable<[string, XY]>) => {
+      const entries = [...positions];
+      if (entries.length === 0) return;
+      setPlaced((previous) => new Map([...previous, ...entries]));
+      for (const [id, p] of entries) pendingRef.current.set(id, p);
+      scheduleFlush();
+    },
+    [scheduleFlush],
+  );
+
+  // ── load, migrating the old per-focus files once ─────────────────────
+
+  const bootedRef = useRef(false);
   useEffect(() => {
-    setLayoutReady(false);
+    if (bootedRef.current || !snapshot) return;
+    bootedRef.current = true;
     let cancelled = false;
-    rpc<CanvasLayout | null>('readLayout', [focusId])
-      .then((data) => {
-        if (cancelled) return;
-        setLayout(data);
-        setLayoutReady(true);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setLayout(null);
-        setLayoutReady(true);
-      });
+    void (async () => {
+      const read = (canvasId: string) => rpcRef.current<unknown>('readLayout', [canvasId]);
+      let layout = await read(TREE_CANVAS_ID)
+        .then((raw) => sanitizeLayout(raw))
+        .catch(() => null);
+
+      if (!layout) {
+        // First run on the single-tree model. The old files are already
+        // parent-local, so folding them in preserves each arrangement exactly;
+        // they are left on disk, so this stays reversible.
+        const legacy = await readLegacyLayouts(read, [...view.current.tree.childrenOf.keys()]);
+        const migrated = migrateLegacyLayouts(view.current.tree, legacy);
+        if (Object.keys(migrated.nodes ?? {}).length > 0) {
+          layout = migrated;
+          void rpcRef.current('writeLayout', [TREE_CANVAS_ID, migrated]).catch(() => {});
+        }
+      }
+      if (cancelled) return;
+      layoutRef.current = layout;
+      setPlaced(positionsFromLayout(layout));
+      setLayoutReady(true);
+    })();
     return () => {
       cancelled = true;
     };
-  }, [focusId, rpc]);
+  }, [snapshot]);
 
-  const children = useMemo(
-    () => (snapshot ? childrenOf(snapshot, focusId) : []),
-    [snapshot, focusId],
-  );
-  const counts = useMemo(() => (snapshot ? childCounts(snapshot) : new Map()), [snapshot]);
+  // ── auto-layout: fill gaps, never move a placed node ─────────────────
 
-  // Rebuild flow nodes when graph/layout change, preserving in-session drags.
+  const runningRef = useRef(false);
+  const attemptedRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!layoutReady) return;
-    setNodes((previous) => {
-      const dragged = new Map(previous.map((n) => [n.id, n.position]));
-      return children.map((snap: NodeSnapshot, index) => ({
-        id: snap.fm.id,
-        type: 'ork' as const,
-        position:
-          dragged.get(snap.fm.id) ??
-          layout?.nodes?.[snap.fm.id] ??
-          gridPosition(index, children.length),
-        data: { snap, childCount: counts.get(snap.fm.id) ?? 0 },
-        selected: snap.fm.id === selectedId,
-      }));
-    });
-  }, [children, counts, layout, layoutReady, selectedId]);
+    if (!layoutReady || runningRef.current) return;
+    const missing = [...visible].filter(
+      (id) => !placed.has(id) && !attemptedRef.current.has(id),
+    );
+    if (missing.length === 0) return;
+    for (const id of missing) attemptedRef.current.add(id);
+    runningRef.current = true;
+    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
+    void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
+      .then((auto) => {
+        commit(
+          gapFill({
+            tree: t,
+            visible: v,
+            stored: view.current.placed,
+            auto,
+            sizes: sizesOf(nodesRef.current),
+          }),
+        );
+      })
+      .catch(() => {})
+      .finally(() => {
+        runningRef.current = false;
+      });
+  }, [layoutReady, visible, placed, commit]);
 
-  const edges = useMemo<Edge[]>(() => {
-    const visible = new Set(children.map((n) => n.fm.id));
-    const out: Edge[] = [];
-    for (const node of children) {
-      for (const edge of node.fm.edges ?? []) {
-        if (!visible.has(edge.to)) continue;
-        const style = EDGE_STYLE[edge.type] ?? EDGE_STYLE.relates!;
-        out.push({
-          id: `${node.fm.id}:${edge.type}:${edge.to}`,
-          source: node.fm.id,
-          target: edge.to,
-          label: edge.type,
+  const autoArrange = useCallback(() => {
+    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
+    void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
+      .then((auto) => commit(auto))
+      .catch(() => {});
+  }, [commit]);
+
+  // ── the flow arrays ──────────────────────────────────────────────────
+
+  const draggingRef = useRef(new Set<string>());
+  useEffect(() => {
+    setNodes((previous) => {
+      const positions = effectivePositions(tree, visible, placed);
+      // A graph broadcast mid-drag must not yank the node from under the cursor.
+      for (const node of previous) {
+        if (draggingRef.current.has(node.id)) positions.set(node.id, node.position);
+      }
+      return composeNodes({ tree, visible, collapsed, counts, positions, selectedId, dimmed });
+    });
+  }, [tree, visible, collapsed, counts, placed, selectedId, dimmed]);
+
+  const flowEdges = useMemo<Edge[]>(
+    () =>
+      edges.map((edge) => {
+        const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
+        const faded = dimmed.has(edge.source) || dimmed.has(edge.target);
+        return {
+          id: edge.id,
+          source: edge.source,
+          target: edge.target,
+          label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind,
           labelStyle: { fill: 'var(--color-ink-400)', fontSize: 9 },
           labelBgStyle: { fill: 'var(--color-ink-950)' },
           style: {
             stroke: style.stroke,
             strokeWidth: style.strokeWidth,
-            strokeDasharray: style.dash,
+            strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
+            opacity: faded ? DIMMED_EDGE_OPACITY : 1,
           },
-        });
-      }
-    }
-    return out;
-  }, [children]);
-
-  const onNodesChange = useCallback(
-    (changes: NodeChange<OrkFlowNode>[]) => {
-      setNodes((current) => {
-        const next = applyNodeChanges(changes, current);
-        if (changes.some((c) => c.type === 'position' && c.dragging === false)) {
-          pendingRef.current = Object.fromEntries(next.map((n) => [n.id, n.position]));
-          if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
-          idleTimerRef.current = setTimeout(flushLayout, LAYOUT_IDLE_MS);
-        }
-        return next;
-      });
-    },
-    [flushLayout],
+        };
+      }),
+    [edges, dimmed],
   );
 
+  const onNodesChange = useCallback((changes: NodeChange<OrkFlowNode>[]) => {
+    setNodes((current) => withContainerSizes(applyNodeChanges(changes, current)));
+  }, []);
+
+  const onDragStop = useCallback(
+    (_event: unknown, _node: OrkFlowNode, dragged: OrkFlowNode[]) => {
+      for (const node of dragged) draggingRef.current.delete(node.id);
+      // Only what was actually dragged is committed — never a sweep of every
+      // on-screen node, which would bake computed positions in as user intent.
+      commit(dragged.map((node) => [node.id, node.position] as [string, XY]));
+    },
+    [commit],
+  );
+
+  // ── focus is a camera move ───────────────────────────────────────────
+
+  const cameraRef = useRef<string | null>(null);
+  useEffect(() => {
+    // Focusing something inside a collapsed group opens the way to it.
+    if (focusId === ROOT || visible.has(focusId) || !tree.byId.has(focusId)) return;
+    const shut = ancestorsOf(tree, focusId).filter((id) => collapsed.has(id));
+    if (shut.length === 0) return;
+    setCollapsed((previous) => {
+      const next = new Set(previous);
+      for (const id of shut) next.delete(id);
+      return next;
+    });
+  }, [focusId, tree, visible, collapsed]);
+
+  useEffect(() => {
+    if (nodes.length === 0 || cameraRef.current === focusId) return;
+    if (focusId !== ROOT && !visible.has(focusId)) return;
+    cameraRef.current = focusId;
+    if (focusId === ROOT) {
+      void fitView({ padding: 0.12, duration: 0 });
+      return;
+    }
+    const absolute = absolutePositions(tree, new Map(nodes.map((n) => [n.id, n.position])));
+    const sizes = sizesOf(nodes);
+    const at = absolute.get(focusId);
+    const size = sizes.get(focusId);
+    if (!at || !size) return;
+    const bounds = boundsOf([{ ...at, ...size }]);
+    if (bounds) fitBounds(expandTo(bounds, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), { duration: 0 });
+  }, [focusId, nodes, visible, tree, fitBounds, fitView]);
+
+  // ── collapse is workspace state: local, never committed, never in the URL ──
+
+  const actions = useMemo<CanvasActions>(
+    () => ({
+      toggleCollapse: (id) =>
+        setCollapsed((previous) => {
+          const next = new Set(previous);
+          if (!next.delete(id)) next.add(id);
+          return next;
+        }),
+    }),
+    [],
+  );
+
+  const collapseAll = useCallback(() => {
+    setCollapsed(
+      new Set(
+        view.current.tree.ordered
+          .map((n) => n.fm.id)
+          .filter((id) => (view.current.tree.childrenOf.get(id)?.length ?? 0) > 0),
+      ),
+    );
+  }, []);
+
   return (
-    <ReactFlow
-      nodes={nodes}
-      edges={edges}
-      nodeTypes={nodeTypes}
-      onNodesChange={onNodesChange}
-      onNodeClick={(_, node) => onSelect(node.id)}
-      onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
-      onPaneClick={() => onSelect(null)}
-      fitView
-      minZoom={0.15}
-      maxZoom={2}
-      onlyRenderVisibleElements
-      proOptions={{ hideAttribution: false }}
-      colorMode="dark"
-      key={focusId /* refit the viewport per drill-in */}
+    <CanvasActionsContext.Provider value={actions}>
+      <ReactFlow
+        nodes={nodes}
+        edges={flowEdges}
+        nodeTypes={nodeTypes}
+        onNodesChange={onNodesChange}
+        onNodeDragStart={(_event, node) => draggingRef.current.add(node.id)}
+        onNodeDragStop={onDragStop}
+        onNodeClick={(_, node) => onSelect(node.id)}
+        onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
+        onPaneClick={() => onSelect(null)}
+        fitView
+        minZoom={0.05}
+        maxZoom={2}
+        onlyRenderVisibleElements
+        proOptions={{ hideAttribution: false }}
+        colorMode="dark"
+      >
+        <Panel position="top-left" className="flex gap-1 text-[11px]">
+          <ToolbarButton onClick={collapseAll}>collapse all</ToolbarButton>
+          <ToolbarButton onClick={() => setCollapsed(new Set())}>expand all</ToolbarButton>
+          <ToolbarButton onClick={() => setIsolate((on) => !on)} active={isolate}>
+            isolate
+          </ToolbarButton>
+          <ToolbarButton onClick={autoArrange}>auto-arrange</ToolbarButton>
+        </Panel>
+        <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
+        <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
+      </ReactFlow>
+    </CanvasActionsContext.Provider>
+  );
+}
+
+function ToolbarButton({
+  onClick,
+  active,
+  children,
+}: {
+  onClick: () => void;
+  active?: boolean;
+  children: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rounded border border-ink-800 px-2 py-1 text-ink-400 hover:text-ink-50"
+      style={{
+        background: active ? 'var(--color-ink-800)' : 'var(--color-ink-900)',
+        color: active ? 'var(--color-ink-50)' : undefined,
+      }}
     >
-      <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
-      <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
-    </ReactFlow>
+      {children}
+    </button>
   );
 }
