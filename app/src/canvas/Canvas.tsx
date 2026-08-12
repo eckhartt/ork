@@ -538,6 +538,15 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               if (!(event.target as HTMLElement).classList.contains('react-flow__pane')) return;
               openCreate({ x: event.clientX, y: event.clientY }, null);
             }}
+            // The chassis is a WKWebView, which answers a right-click with the
+            // system menu unless someone says otherwise. The handlers below
+            // already suppress it on a node, an edge and the pane; this is the
+            // backstop for everything else the canvas draws — the toolbar, the
+            // minimap, the popovers. It cannot swallow those handlers: xyflow
+            // binds them as ordinary React props and none of them stops
+            // propagation, so each runs on its own surface first and this runs
+            // after.
+            onContextMenu={(event) => event.preventDefault()}
           >
             <ReactFlow
               nodes={nodes}
