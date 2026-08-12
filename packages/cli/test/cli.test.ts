@@ -440,6 +440,57 @@ describe('ork backlinks', () => {
   });
 });
 
+describe('ork prompt', () => {
+  it('prints a seeded template verbatim, so a map body can start from one', async () => {
+    const printed = await ork(['prompt', 'wayfinder-map.md']);
+    expect(printed.code).toBe(0);
+    expect(printed.stdout).toMatch(/^## Destination/);
+    for (const heading of ['## Notes', '## Not yet specified', '## Out of scope']) {
+      expect(printed.stdout).toContain(heading);
+    }
+    expect(printed.stdout).not.toContain('## Decisions so far');
+
+    const json = await orkJson(['prompt', 'wayfinder-map.md']);
+    expect(json.name).toBe('wayfinder-map.md');
+    expect(json.source).toBe('graph');
+    expect(json.body).toBe(printed.stdout);
+  });
+
+  /**
+   * Templates are seeded once, by `init`. Every repo initialized before this
+   * template existed — the live one included — has no branch copy of it, so
+   * without the fallback a shipped template is unreachable exactly where it is
+   * needed. The note goes to stderr so `ork prompt … > map.md` stays clean.
+   */
+  it('falls back to the seed default when the branch has no copy', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-prompt-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const seeded = join(info.dataDir, 'prompts', 'wayfinder-map.md');
+    const onBranch = await readFile(seeded, 'utf8');
+    await rm(seeded);
+
+    const result = await ork(['prompt', 'wayfinder-map.md'], { cwd: fresh });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toMatch(/built-in default/);
+    expect(result.stdout).toBe(onBranch);
+    const json = JSON.parse((await ork(['prompt', 'wayfinder-map.md', '--json'], { cwd: fresh })).stdout);
+    expect(json.source).toBe('defaults');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  it('reports a template that is not there instead of printing nothing', async () => {
+    const missing = await ork(['prompt', 'no-such-template.md', '--json']);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
 describe('ork frontier', () => {
   /**
    * One map carrying every case the frontier has to separate. Edges are wired

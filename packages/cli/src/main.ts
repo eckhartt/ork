@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import {
   DEFAULT_CONFIG_YML,
+  DEFAULT_PROMPTS,
   OrkStore,
   parseConfig,
   parseNodeHistory,
@@ -389,6 +390,33 @@ program
           process.stdout.write(`    blocked by ${shortId(blocker.fm.id)}  ${blocker.fm.title}\n`);
         }
       }
+    }),
+  );
+
+program
+  .command('prompt <name>')
+  .description('print a template from the data branch (wayfinder-map.md, close.md, feature.md …)')
+  .option('--json', 'machine-readable output')
+  .action(async (name: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      // Templates are seeded once, by `init`. A repo initialized before a
+      // template existed has no branch copy of it, and the template being
+      // unreachable in every existing repo would make shipping a new one
+      // pointless — so the seed default stands in, announced on stderr and
+      // never on stdout. The branch copy still wins wherever there is one.
+      let body: string;
+      let source: 'graph' | 'defaults' = 'graph';
+      try {
+        body = await client.readPrompt(name);
+      } catch (err) {
+        const seed = DEFAULT_PROMPTS[name];
+        if (seed === undefined) throw err;
+        body = seed;
+        source = 'defaults';
+        process.stderr.write(`note: '${name}' is not on the data branch — built-in default\n`);
+      }
+      if (json) printJson({ name, source, body });
+      else process.stdout.write(body + (body.endsWith('\n') ? '' : '\n'));
     }),
   );
 
