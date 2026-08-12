@@ -120,6 +120,45 @@ export function MenuBody({ items }: { items: readonly MenuItem[] }) {
   );
 }
 
+export interface EdgeKind {
+  name: string;
+  /** The stroke the canvas draws this relation in — the picker shows the line
+   *  you are about to get, not just its name. */
+  color: string;
+  dash?: string;
+}
+
+export function EdgeKindBody({
+  kinds,
+  onPick,
+}: {
+  kinds: readonly EdgeKind[];
+  onPick: (kind: string) => void;
+}) {
+  return (
+    <div className="flex flex-col">
+      {kinds.map((kind) => (
+        <PromptButton key={kind.name} onClick={() => onPick(kind.name)}>
+          <span className="flex items-center gap-2">
+            <svg width="22" height="6" viewBox="0 0 22 6" aria-hidden>
+              <line
+                x1="0"
+                y1="3"
+                x2="22"
+                y2="3"
+                stroke={kind.color}
+                strokeWidth="2"
+                strokeDasharray={kind.dash}
+              />
+            </svg>
+            {kind.name}
+          </span>
+        </PromptButton>
+      ))}
+    </div>
+  );
+}
+
 export interface CreateBodyProps {
   types: readonly string[];
   onSubmit: (draft: { type: string; title: string }) => void;

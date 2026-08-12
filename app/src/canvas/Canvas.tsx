@@ -31,7 +31,14 @@ import { computeLayout } from './elkClient.js';
 import { expandTo, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
-import { CreateBody, MenuBody, PromptShell, type MenuItem } from './Prompts.js';
+import {
+  CreateBody,
+  EdgeKindBody,
+  MenuBody,
+  PromptShell,
+  type EdgeKind,
+  type MenuItem,
+} from './Prompts.js';
 import {
   ancestorsOf,
   buildTree,
@@ -41,7 +48,7 @@ import {
   subtreeIds,
   type GraphTree,
 } from './tree.js';
-import { createMutation, creatableTypes, type Mutation } from './writer.js';
+import { connectMutation, createMutation, creatableTypes, edgeKinds, type Mutation } from './writer.js';
 
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
@@ -97,7 +104,18 @@ export interface CanvasProps {
 type Prompt =
   | { kind: 'menu'; at: XY; items: MenuItem[] }
   /** `parent` is the container the gesture happened in; null is top level. */
-  | { kind: 'create'; at: XY; parent: string | null };
+  | { kind: 'create'; at: XY; parent: string | null }
+  /** A connection was dragged from one card to another; the relation is missing. */
+  | { kind: 'connect'; at: XY; source: string; target: string };
+
+/** Where a gesture happened, whichever kind of pointer reported it. */
+function clientPointOf(event: MouseEvent | TouchEvent): XY {
+  if ('changedTouches' in event) {
+    const touch = event.changedTouches[0];
+    return { x: touch?.clientX ?? 0, y: touch?.clientY ?? 0 };
+  }
+  return { x: event.clientX, y: event.clientY };
+}
 
 export function Canvas(props: CanvasProps) {
   // The provider outlives every focus change: focus is a camera move on one
@@ -308,6 +326,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   const types = useMemo(() => (info ? creatableTypes(info.config) : []), [info]);
+  const kinds = useMemo<EdgeKind[]>(
+    () =>
+      (info ? edgeKinds(info.config) : []).map((name) => {
+        const style = EDGE_STYLE[name] ?? EDGE_STYLE.relates!;
+        return { name, color: style.stroke, dash: style.dash };
+      }),
+    [info],
+  );
 
   const closePrompt = useCallback(() => {
     setPrompt(null);
@@ -344,6 +370,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     [openCreate],
   );
 
+  /**
+   * The drop lands in two callbacks: `onConnect` is the only one that says the
+   * connection was legal, `onConnectEnd` is the only one that says where the
+   * pointer was. xyflow fires them in that order, so the pair is complete by
+   * the time the picker opens.
+   */
+  const connected = useRef<{ source: string; target: string } | null>(null);
+
   return (
     <CanvasActionsContext.Provider value={actions}>
       <div
@@ -368,9 +402,19 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           onPaneClick={() => onSelect(null)}
           onNodeContextMenu={(event, node) => openMenu(event, node.id)}
           onPaneContextMenu={(event) => openMenu(event, null)}
+          onConnect={(connection) => {
+            connected.current = { source: connection.source, target: connection.target };
+          }}
+          onConnectEnd={(event) => {
+            const pair = connected.current;
+            connected.current = null;
+            if (!pair) return;
+            setWriteError(null);
+            setPrompt({ kind: 'connect', at: clientPointOf(event), ...pair });
+          }}
           onError={onFlowError}
           nodesDraggable={false}
-          nodesConnectable={false}
+          nodesConnectable
           // Double-click drills in. It has to be off: d3-zoom's own dblclick
           // handler sits on the pane, above every node and below React's root
           // listener, and ends with stopImmediatePropagation — so with it on,
@@ -405,7 +449,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             at={prompt.at}
             heading={
               prompt.parent
-                ? `new node in “${short(view.current.tree.byId.get(prompt.parent)?.fm.title ?? prompt.parent)}”`
+                ? `new node in “${short(titleOf(view.current.tree, prompt.parent))}”`
                 : 'new node'
             }
             error={writeError}
@@ -421,6 +465,23 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                   // Type and title is all this asked for; the panel is where the
                   // rest of a new node gets written.
                   onSelect(made.fm.id);
+                });
+              }}
+            />
+          </PromptShell>
+        )}
+        {prompt?.kind === 'connect' && (
+          <PromptShell
+            at={prompt.at}
+            heading={`${short(titleOf(view.current.tree, prompt.source))} → ${short(titleOf(view.current.tree, prompt.target))}`}
+            error={writeError}
+            onDismiss={closePrompt}
+          >
+            <EdgeKindBody
+              kinds={kinds}
+              onPick={(kind) => {
+                void commit(connectMutation(prompt.source, prompt.target, kind)).then((made) => {
+                  if (made) closePrompt();
                 });
               }}
             />
@@ -446,6 +507,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 /** Node titles are a sentence; a menu label is not. */
 function short(title: string): string {
   return title.length > 28 ? `${title.slice(0, 27)}…` : title;
+}
+
+function titleOf(tree: GraphTree, id: string): string {
+  return tree.byId.get(id)?.fm.title ?? id;
 }
 
 function ToolbarButton({
