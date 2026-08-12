@@ -26,6 +26,7 @@ types:
       relates: 0.5
       blocks: 0.9
     contextWeight: 0.7
+    chips: [claimed, ticket]
 
   doc:
     traversal:
@@ -59,6 +60,7 @@ types:
     freezeAtDone: true
     mandatoryContext: true
     contextWeight: 1.0
+    chips: [ticket, claimed, hitl]
     traversal:
       supersedes: 1.0
 `;

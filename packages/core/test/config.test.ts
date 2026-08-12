@@ -67,7 +67,15 @@ describe('parseConfig', () => {
       expect(parseConfig(withFeature('    freezeAtDone: true')).types.feature?.chips).toBe(
         undefined,
       );
-      expect(parseConfig(DEFAULT_CONFIG_YML).types.decision?.chips).toBe(undefined);
+    });
+
+    it('ships wayfinder chips in the default config', () => {
+      // A fresh `ork init` shows planning state on cards out of the box:
+      // ticket flavour, claimant and the hitl flag on decisions, claimant on
+      // features. A repo that wants none deletes the lines.
+      const config = parseConfig(DEFAULT_CONFIG_YML);
+      expect(config.types.decision?.chips).toEqual(['ticket', 'claimed', 'hitl']);
+      expect(config.types.feature?.chips).toEqual(['claimed', 'ticket']);
     });
 
     it('rejects a scalar rather than spelling it one chip per letter', () => {
