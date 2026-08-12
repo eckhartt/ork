@@ -706,11 +706,120 @@ describe('ork write-skill', () => {
     const dir = await mkdtemp(join(tmpdir(), 'ork-skilldir-'));
     const result = await orkJson(['write-skill', '--dir', dir]);
     expect(result.source).toBe('graph');
-    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    // Two skills: the CLI reference, and the wayfinder workflow that uses it.
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder']);
+    expect(result.written).toEqual([
+      join(dir, 'ork', 'SKILL.md'),
+      join(dir, 'ork-wayfinder', 'SKILL.md'),
+    ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
     expect(written).toContain('Edge types: `relates`');
+    expect(await readFile(join(dir, 'ork-wayfinder', 'SKILL.md'), 'utf8')).toContain(
+      'name: ork-wayfinder',
+    );
     await rm(dir, { recursive: true, force: true });
+  });
+
+  it('spells the wayfinder workflow out in full, for an agent holding nothing else', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-wayfinder\n/);
+
+    // The ordering rule this whole workflow turns on: a decision freezes at
+    // done, so an empty frozen body is a resolution nothing can repair.
+    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    const closeAt = skill.indexOf('ork status <ticket> done');
+    expect(writeAt).toBeGreaterThan(-1);
+    expect(closeAt).toBeGreaterThan(writeAt);
+    expect(skill).toContain('bricked');
+
+    // Claiming, both halves of it.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork status <ticket> active');
+    // Out of scope is triage, not a resolution.
+    expect(skill).toContain('ork archive <ticket>');
+    expect(skill).toContain('scope=out');
+    // Flavors, the HITL flag, and the one-per-session constraint.
+    for (const flavor of ['research', 'prototype', 'grilling', 'task']) {
+      expect(skill, flavor).toContain(`\`ticket=${flavor}\``);
+    }
+    expect(skill).toContain('hitl=yes');
+    expect(skill).toMatch(/never resolve more than one ticket per session/i);
+    expect(skill).toMatch(/research tickets excepted/i);
+    // Second pass, fog as prose, and no index in the map body.
+    expect(skill).toContain('second pass');
+    expect(skill).toContain('Not yet specified');
+    expect(skill).toContain('no "Decisions so far" index');
+    // Never a bare ULID.
+    expect(skill).toMatch(/short id/);
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /**
+   * The names in the workflow are the live taxonomy's, not a second copy of it.
+   * A repo that calls its container an `epic` and its ticket a `verdict` must
+   * get a skill that says so — otherwise the drift lands on whoever follows the
+   * instructions, which is the failure this generation exists to prevent.
+   */
+  it('takes the wayfinder type and edge names from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-wfdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+
+    const before = (await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh })).stdout;
+    expect(before).toContain('ork create group "<destination in a phrase>"');
+    expect(before).toContain('a `decision` node, child of the map');
+
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original.replace(/^  group:$/m, '  epic:').replace(/^  decision:$/m, '  verdict:'),
+    );
+    const after = (await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh })).stdout;
+    expect(after).toContain('ork create epic "<destination in a phrase>"');
+    expect(after).toContain('a `verdict` node, child of the map');
+    expect(after).not.toContain('`decision` node');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
+   * Blocking is the frontier's spine. A taxonomy without it cannot express
+   * wayfinding at all, and half a workflow is worse than none — so the skill is
+   * not generated rather than generated wrong.
+   */
+  it('generates no wayfinder skill when the taxonomy cannot express one', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-wfnone-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(configPath, original.replace(/^  - blocks$/m, ''));
+
+    const missing = await ork(['write-skill', '--print', 'ork-wayfinder'], { cwd: fresh });
+    expect(missing.code).toBe(1);
+    expect(missing.stderr).toMatch(/no skill 'ork-wayfinder'/);
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
+    const result = JSON.parse(
+      (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
+    );
+    expect(result.skills).toEqual(['ork']);
+    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    // And the CLI skill stops pointing at a workflow this repo cannot run.
+    expect(await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8')).not.toContain('ork-wayfinder');
+    await rm(dir, { recursive: true, force: true });
+    await rm(fresh, { recursive: true, force: true });
   });
 
   it('falls back to the seed taxonomy outside an ork repo, note on stderr', async () => {

@@ -15,7 +15,7 @@ import {
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
-import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
+import { defaultSkillDirs, renderSkill, renderWayfinderSkill, writeSkill } from './skill.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -692,25 +692,39 @@ async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 
 
 program
   .command('write-skill')
-  .description('install the ork skill file (taxonomy generated from live config)')
+  .description('install the ork skill files (generated from live config)')
   .option('--dir <path...>', 'explicit target skill directories')
-  .option('--print', 'print the skill file instead of writing')
+  .option('--print [skill]', 'print one skill file instead of writing (default: ork)')
   .option('--json', 'machine-readable output')
-  .action(async (opts: { dir?: string[]; print?: boolean; json?: boolean }) => {
+  .action(async (opts: { dir?: string[]; print?: boolean | string; json?: boolean }) => {
     try {
       const { config, source } = await taxonomyConfig();
       if (source === 'defaults') {
         process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
       }
-      const skill = renderSkill(config);
-      if (opts.print) {
-        process.stdout.write(skill);
+      // A taxonomy that cannot express wayfinding — no `blocks` edge, or no
+      // type frozen at done — generates no wayfinder skill at all. Shipping
+      // half a workflow would be worse than shipping none.
+      const wayfinder = renderWayfinderSkill(config);
+      const skills: Record<string, string> = {
+        ork: renderSkill(config),
+        ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
+      };
+      if (opts.print !== undefined) {
+        const name = opts.print === true ? 'ork' : String(opts.print);
+        const text = skills[name];
+        if (text === undefined) {
+          throw new Error(
+            `no skill '${name}' for this taxonomy — generated here: ${Object.keys(skills).join(', ')}`,
+          );
+        }
+        process.stdout.write(text);
         return;
       }
       const repoRoot = await OrkStore.repoRootOf(process.cwd()).catch(() => process.cwd());
       const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
-      const result = await writeSkill(dirs, skill);
-      if (opts.json) printJson({ ...result, source });
+      const result = await writeSkill(dirs, skills);
+      if (opts.json) printJson({ ...result, source, skills: Object.keys(skills) });
       else for (const file of result.written) process.stdout.write(`wrote ${file}\n`);
     } catch (err) {
       fail((err as Error).message, !!opts.json);

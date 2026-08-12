@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { NODE_STATUSES, type OrkConfig, type TypeRule } from '@ork/core';
+import { NODE_STATUSES, type NodeStatus, type OrkConfig, type TypeRule } from '@ork/core';
 
 /**
  * `ork write-skill` installs the tool's skill file into per-agent skill
@@ -75,6 +75,8 @@ ork ls <ref> --tree        # subtree under a node
 ork show <ref> --body      # one node with its markdown body
 ork search <query>         # substring match over titles and bodies
 ork backlinks <ref>        # every node whose edges point AT this one
+ork frontier <ref>         # children that are takeable now: open, unblocked, unclaimed
+ork prompt <name>          # a body/session template from the data branch
 ork export                 # the whole graph as one JSON document
 ork log <ref>              # git history of a node
 \`\`\`
@@ -91,7 +93,17 @@ ork bind <ref> --pr 142 --branch feat/x
 
 Notes:
 ${rules.join('\n')}
+${
+  wayfinderTaxonomy(config)
+    ? `
+## Planning something too big for one session
 
+Do not try to hold it all at once. The \`ork-wayfinder\` skill charts an oversized
+effort as a map of decision tickets on this graph and resolves them one at a
+time, and \`ork frontier <map>\` is how a session finds what it may take.
+`
+    : ''
+}
 ## Closing a session (required)
 
 Before you finish, write a close-out summary. Blank summaries are refused:
@@ -111,18 +123,382 @@ EOF
 `;
 }
 
+/**
+ * The node and edge names the wayfinder workflow needs, taken from live config
+ * by the behavior each one is chosen for rather than by its name — so a repo
+ * that renames a type gets a correct skill, and a repo that drops the behavior
+ * gets no wayfinder skill instead of one that lies.
+ */
+export interface WayfinderTaxonomy {
+  /** Container the map itself is. */
+  map: string;
+  /** Ticket type: frozen at done, so its body is the durable resolution. */
+  ticket: string;
+  /** Read-only type a research ticket hangs its findings on, if the repo has one. */
+  research: string | null;
+  /** The edge that orders the map. Without it there is no frontier. */
+  blocks: string;
+  /** How a resolved ticket is revised, if the repo has the edge for it. */
+  supersedes: string | null;
+}
+
+const authorable = (rule: TypeRule): boolean => rule.humanAuthored !== false;
+
+/**
+ * The map is a plain container: authorable, spawns no session, holds no
+ * bindings, gets no worktree, and is not the ticket type. The concept mapping
+ * fixes it as `group`, so that name wins when it is present; the fallback picks
+ * the lightest such type by context weight, which is what a container is —
+ * the node that contributes least on its own because its children carry it.
+ */
+function containerType(config: OrkConfig, ticket: string): string | null {
+  const candidates = Object.entries(config.types).filter(
+    ([name, rule]) =>
+      name !== ticket &&
+      authorable(rule) &&
+      !rule.session &&
+      !rule.bindings?.length &&
+      !rule.worktree &&
+      !rule.freezeAtDone,
+  );
+  if (candidates.length === 0) return null;
+  const byName = candidates.find(([name]) => name === 'group');
+  if (byName) return byName[0];
+  return candidates.reduce((best, entry) =>
+    (entry[1].contextWeight ?? 1) < (best[1].contextWeight ?? 1) ? entry : best,
+  )[0];
+}
+
+export function wayfinderTaxonomy(config: OrkConfig): WayfinderTaxonomy | null {
+  if (!config.edgeTypes.includes('blocks')) return null;
+  const ticket = Object.entries(config.types).find(([, rule]) => rule.freezeAtDone)?.[0];
+  if (!ticket) return null;
+  const map = containerType(config, ticket);
+  if (!map) return null;
+  return {
+    map,
+    ticket,
+    research:
+      Object.entries(config.types).find(
+        ([, rule]) => rule.session?.permissionMode === 'readOnly',
+      )?.[0] ?? null,
+    blocks: 'blocks',
+    supersedes: config.edgeTypes.includes('supersedes') ? 'supersedes' : null,
+  };
+}
+
+/**
+ * What each status means to a map. Keying it by NodeStatus is the drift guard
+ * that matters most here: adding or renaming a status stops the build rather
+ * than shipping a workflow that silently skips it.
+ */
+const STATUS_ROLE: Record<NodeStatus, string> = {
+  idea: '**open**. The question is asked and nobody has taken it.',
+  active: '**claimed**. A session is resolving it right now.',
+  done: '**resolved**, and frozen: the body is the answer, permanently.',
+  archived: '**out of scope**. Ruled past the destination; never graduates.',
+};
+
+/**
+ * The wayfinder workflow in ork verbs. Its own skill rather than a section of
+ * the ork skill, because charting a map is a heavyweight ritual a user asks
+ * for — every session that just wants `ork ls` should not carry it.
+ *
+ * Null when this repo's taxonomy cannot express wayfinding: no `blocks` edge
+ * leaves the frontier undefined, and no type frozen at done leaves a
+ * resolution nothing can be recorded in. Half a workflow is worse than none.
+ */
+export function renderWayfinderSkill(config: OrkConfig): string | null {
+  const t = wayfinderTaxonomy(config);
+  if (!t) return null;
+
+  const statuses = NODE_STATUSES.map((status) => `- \`${status}\` — ${STATUS_ROLE[status]}`).join(
+    '\n',
+  );
+
+  const researchFlavor = t.research
+    ? `- \`ticket=research\` (AFK) — a fact outside this working directory that a
+  decision waits on: docs, a third-party API, prior art. Resolve it with a
+  subagent, then park the findings on their own \`${t.research}\` node parented to
+  the ticket, and put the answer the decision needs in the ticket body.
+  Research is the one flavor exempt from one-ticket-per-session: fire them in
+  parallel.`
+    : `- \`ticket=research\` (AFK) — a fact outside this working directory that a
+  decision waits on. Resolve it with a subagent and write the findings into the
+  ticket body. Research is the one flavor exempt from one-ticket-per-session:
+  fire them in parallel.`;
+
+  const revision = t.supersedes
+    ? `Changed your mind about a resolved ticket? You cannot edit it — it is frozen.
+Create a new \`${t.ticket}\` carrying the new answer and point it at the old one:
+\`ork edge add <new> ${t.supersedes} <old>\`. The old ticket stays as the record of what
+was believed, and when.`
+    : `A resolved ticket is frozen and cannot be edited. Record a change of mind as
+a new \`${t.ticket}\` that says what it replaces.`;
+
+  return `---
+name: ork-wayfinder
+description: Plan an effort too big for one agent session as a map of decision tickets on the ork graph, then resolve them one at a time until the way to the destination is clear. Use when the user asks to chart a wayfinder map, work through one, or plan something too large to hold in one session.
+---
+
+# ork-wayfinder
+
+A loose idea has arrived — too big for one session, and wrapped in fog: the way
+from here to the **destination** is not visible yet. Wayfinding is about finding
+that way, not charging at the destination. This skill charts the way as a **map**
+on the ork context graph, then works its **decision tickets** — questions whose
+resolution is a decision, not slices of a build to execute — one at a time until
+the route is clear.
+
+The destination varies per effort, and naming it is the first act of charting:
+it might be a spec to hand off, a decision to lock before planning starts, or a
+change made in place. Naming it fixes the scope, so it is settled first.
+
+## Plan, don't do
+
+Wayfinder is **planning** by default: each ticket resolves a decision, and the
+map is done when nothing is left to decide before someone goes and builds. The
+pull to just do the work is usually the signal you have reached the edge of the
+map and it is time to hand off. An effort can override this in its **Notes** —
+carrying execution into the map itself — but absent that, produce decisions, not
+deliverables.
+
+## Refer by name
+
+Every node has a title and a short id. In everything a human reads — narration,
+map prose, commit messages — name the node and give its short id: "Choose the
+store (\`01kz9v2q3r\`)". Never a bare ULID. A wall of ids is illegible; titles read
+at a glance. \`ork\` accepts the short id, a unique id prefix, or a slug fragment
+wherever a ref is wanted, so the readable form is also the usable one.
+
+## What the map is made of
+
+| wayfinder | ork |
+| --- | --- |
+| the map | a \`${t.map}\` node |
+| a ticket | a \`${t.ticket}\` node, child of the map |
+| the question | the ticket's body, while it is open |
+| the resolution | the same body, rewritten before the ticket is closed |
+| blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
+| the frontier | \`ork frontier <map>\` |
+| a claim | \`claimed\` meta, plus status \`active\` |
+| the fog | prose in the map body, under "Not yet specified" |
+| out of scope | an archived ticket, plus a line in the map body |
+
+Ticket status is the whole lifecycle:
+
+${statuses}
+
+## The map body
+
+The whole effort at low resolution, loaded once per session. Start from the
+shipped template:
+
+\`\`\`sh
+ork prompt wayfinder-map.md
+\`\`\`
+
+Its sections are **Destination**, **Notes**, **Not yet specified** and **Out of
+scope**. There is deliberately **no "Decisions so far" index**: the listing of
+the map's resolved children is the index, and each resolved ticket's frozen body
+is the detail.
+
+\`\`\`sh
+ork ls <map> --status done     # the index — every decision made, in order
+ork ls <map>                   # every live ticket under the map
+\`\`\`
+
+Never restate a resolution in the map body. Two copies of an answer is one copy
+too many, and the one you forget to update is the one the next session reads.
+
+## Tickets
+
+A ticket's body is **the question**, sized to one session — nothing else. The
+answer is not in the body while the ticket is open; it *replaces* the body when
+the ticket is resolved.
+
+\`\`\`sh
+ork create ${t.ticket} "Which store backs the queue?" --parent <map> --body-stdin
+\`\`\`
+
+Every ticket carries a flavor in meta, and is either **HITL** — worked *with* a
+human who speaks for themselves — or **AFK**, driven by the agent alone. A HITL
+ticket only resolves through that live exchange; an agent that answers the
+human's side of it has broken the ticket, not resolved it.
+
+${researchFlavor}
+- \`ticket=prototype\` (HITL) — build something cheap and concrete to react to
+  when "how should it look" or "how should it behave" is the real question.
+- \`ticket=grilling\` (HITL) — conversation. The default case.
+- \`ticket=task\` (HITL or AFK) — manual work that must happen before a decision
+  can be made: provisioning access, moving data so its shape can be seen. The
+  one flavor that *does* rather than decides, and it earns its place only by
+  unblocking a decision.
+
+\`\`\`sh
+ork meta <ticket> ticket=grilling hitl=yes
+\`\`\`
+
+Mark every HITL ticket \`hitl=yes\` when you create it. It is the flag that tells
+a later session it may not resolve this one alone.
+
+## Blocking and the frontier
+
+Wire blocking in a **second pass**, after the tickets exist — nodes need ids
+before they can reference each other.
+
+\`\`\`sh
+ork edge add <blocker> ${t.blocks} <blocked>
+\`\`\`
+
+\`\`\`sh
+ork frontier <map>              # takeable now: open, unblocked, unclaimed
+ork frontier <map> --blocked    # what is waiting, and on what
+ork frontier <map> --tree       # widen past direct children
+\`\`\`
+
+A ticket leaves the frontier the moment it is claimed, blocked, or resolved. A
+blocker stops blocking when it reaches \`done\` or \`archived\` — resolving a ticket
+and ruling one out of scope both open the way past it.
+
+## Fog of war
+
+The map is *deliberately* incomplete: do not chart what you cannot yet see.
+Beyond the live tickets lies the fog — decisions you can tell are coming but
+cannot pin down, because they hang on questions still open. The map body's **Not
+yet specified** section is where that dim view is written, as prose. It is not
+tickets, and it is not nodes.
+
+**Fog or ticket?** The test is whether you can state the question *now* — not
+whether you can answer it now.
+
+- **Ticket** when the question is already sharp, even if it is blocked.
+- **Fog** when you cannot yet phrase it that sharply. Do not pre-slice fog into
+  ticket-sized pieces: one patch may graduate into several tickets, or none.
+
+Resolving a ticket clears the fog ahead of it. Graduate whatever is now
+specifiable into fresh tickets and delete that patch from **Not yet specified**,
+so it lives in exactly one place.
+
+## Out of scope
+
+Fog only ever gathers *toward* the destination, so work beyond the destination
+is not fog — it is out of scope, and it never graduates. When a ticket turns out
+to sit past the destination, do not resolve it:
+
+\`\`\`sh
+ork archive <ticket>
+ork meta <ticket> scope=out reason="past the destination — separate effort"
+\`\`\`
+
+Then leave one line in the map body's **Out of scope** section: the gist, why it
+is out, and the ticket's title and short id. Archiving is a scoping act, not a
+step on the route, which is why it does not belong in the index of decisions.
+
+Rule a ticket out **while it is still open**. Once it reaches \`done\` it is
+frozen, and a frozen ticket will not take the scope note — which is the right
+answer, because a resolved ticket was on the route.
+
+## Chart the map
+
+The user arrives with a loose idea.
+
+1. **Name the destination.** Interview the user until you can state in one or
+   two lines what reaching the end of this map looks like.
+2. **Map the frontier**, breadth-first: fan out across the whole space rather
+   than deep on any one thread, surfacing the open decisions and the first steps
+   takeable now. **If this surfaces no fog** — the way is already clear and the
+   whole journey fits one session — say so and stop. There is nothing to chart.
+3. **Create the map** from the template, with Destination and Notes filled in
+   and the fog sketched into "Not yet specified":
+   \`\`\`sh
+   ork prompt wayfinder-map.md > /tmp/map.md   # then edit it
+   ork create ${t.map} "<destination in a phrase>" --body-file /tmp/map.md
+   \`\`\`
+4. **Create the tickets you can specify now** as children of the map, each body
+   the question and each with its flavor meta.
+5. **Wire the \`${t.blocks}\` edges in a second pass.** Wiring is what sorts the
+   tickets into the frontier and the blocked.
+6. **Fire the research tickets** — they are the exception to one per session.
+7. **Stop.** Charting resolves nothing. Report the map's title and short id, the
+   frontier, and what is still fog.
+
+## Work through the map
+
+The user arrives with a map. Without a named ticket, you pick the next one.
+
+1. **Load the map body** — the low-resolution view. Not every ticket body.
+2. **Choose a ticket**: the one the user named, else the first from
+   \`ork frontier <map>\`. **Claim it before any work**, so concurrent sessions
+   skip it:
+   \`\`\`sh
+   ork meta <ticket> claimed=<your name>
+   ork status <ticket> active
+   \`\`\`
+3. **Check the flag.** \`hitl=yes\` means the human resolves it with you. If they
+   are not here, release the claim (\`ork meta <ticket> claimed=\`), set it back
+   to \`idea\`, and say so. Do not answer it for them.
+4. **Resolve it.** Zoom as needed: \`ork show <ref> --body\` on any related or
+   resolved ticket, \`ork backlinks <ref>\` for what points at it. Follow whatever
+   the map's **Notes** section tells you to.
+5. **Write the resolution into the ticket body, and only then close it:**
+   \`\`\`sh
+   ork body <ticket> --stdin      # the answer, and what it rules out
+   ork status <ticket> done       # freezes the body — irreversibly
+   \`\`\`
+   **This order is not a style preference.** A \`${t.ticket}\` freezes the instant it
+   reaches \`done\`. Close first and the body is frozen as the question, with no
+   way to ever write the answer into it — the resolution is bricked, and the
+   only repair is a whole new ticket. Write, verify with \`ork body <ticket>\`,
+   then close.
+6. **Update the map.** Graduate the fog this answer made specifiable into new
+   tickets (create, then wire \`${t.blocks}\` in a second pass) and clear those
+   patches from "Not yet specified". If the answer put a ticket past the
+   destination, archive it out of scope rather than resolving it. Do not append
+   anything to a "Decisions so far" list — there is none, by design.
+7. **Close the session** with \`ork session close --node <ticket> --stdin\`.
+
+**Never resolve more than one ticket per session** — research tickets excepted.
+Each resolution changes what the next question should be, and a session that
+resolves three has answered the second and third against a map it stopped
+reading after the first.
+
+${revision}
+
+## The ork facts this workflow assumes
+
+- A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
+  takes \`--json\`; failures exit 1.
+- \`ork ls <ref>\`, \`ork show <ref> --body\`, \`ork search <query>\`,
+  \`ork backlinks <ref>\` read; \`ork create\`, \`ork body\`, \`ork status\`,
+  \`ork meta\`, \`ork edge add\`, \`ork archive\` write.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
+  claim is released.
+- **There is no delete.** \`ork archive\` is the only removal, and archived nodes
+  stay readable with \`--all\`.
+- Concurrent sessions may be working the same map. The claim is what keeps you
+  off each other's tickets, so claim first and release what you do not finish.
+`;
+}
+
 export interface WriteSkillResult {
   written: string[];
 }
 
-export async function writeSkill(dirs: string[], skill: string): Promise<WriteSkillResult> {
+/** One directory per agent, one subdirectory per skill, each holding a SKILL.md. */
+export async function writeSkill(
+  dirs: string[],
+  skills: Record<string, string>,
+): Promise<WriteSkillResult> {
   const written: string[] = [];
   for (const dir of dirs) {
-    const target = join(dir, 'ork');
-    await mkdir(target, { recursive: true });
-    const file = join(target, 'SKILL.md');
-    await writeFile(file, skill);
-    written.push(file);
+    for (const [name, content] of Object.entries(skills)) {
+      const target = join(dir, name);
+      await mkdir(target, { recursive: true });
+      const file = join(target, 'SKILL.md');
+      await writeFile(file, content);
+      written.push(file);
+    }
   }
   return { written };
 }
