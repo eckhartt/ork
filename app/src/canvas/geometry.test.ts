@@ -53,7 +53,7 @@ function renderedHeight(snap: NodeSnapshot, chrome: CardChrome = {}): number {
       snap.derived.superseded,
       Boolean(snap.fm.bindings?.pr),
       (chrome.hiddenRelations ?? 0) > 0,
-    ].filter(Boolean).length;
+    ].filter(Boolean).length + (chrome.metaChips ?? 0);
   const strip = chips === 0 ? 0 : 4 + Math.ceil(chips / 2) * 20;
   return padding + header + titleGap + title + strip;
 }
@@ -132,6 +132,32 @@ describe('cardSize', () => {
       expect(cardSize(titled('title'), { hiddenRelations: 0 }).height).toBe(plain);
       expect(cardSize(titled('title'), { hiddenRelations: undefined }).height).toBe(plain);
     });
+
+    describe('and the meta chips the repo configured', () => {
+      it('leaves a row for two of them', () => {
+        const plain = cardSize(titled('title')).height;
+        expect(cardSize(titled('title'), { metaChips: 1 }).height).toBe(plain + 24);
+        expect(cardSize(titled('title'), { metaChips: 2 }).height).toBe(plain + 24);
+        expect(cardSize(titled('title'), { metaChips: 3 }).height).toBe(plain + 48);
+      });
+
+      it('adds them to the chips the card already had rather than beside them', () => {
+        // They share one wrapping strip, so a card with a blocked chip and one
+        // meta chip is a single row — not one row each.
+        const plain = cardSize(titled('title')).height;
+        const blocked = chipped('title', { blocked: true });
+        expect(cardSize(blocked, { metaChips: 1 }).height).toBe(plain + 24);
+        expect(cardSize(blocked, { metaChips: 2 }).height).toBe(plain + 48);
+      });
+
+      it('counts nothing for a repo that configured none', () => {
+        // Absent `chips:` has to render byte-identically to before the field
+        // existed, and the estimate is half of what that means.
+        const plain = cardSize(titled('title')).height;
+        expect(cardSize(titled('title'), { metaChips: 0 }).height).toBe(plain);
+        expect(cardSize(titled('title'), { metaChips: undefined }).height).toBe(plain);
+      });
+    });
   });
 
   it('never comes in under the card that actually draws', () => {
@@ -144,12 +170,17 @@ describe('cardSize', () => {
         for (const superseded of flags) {
           for (const pr of flags) {
             for (const hiddenRelations of [0, 3]) {
-              const snap = chipped(title, { blocked, superseded, pr });
-              const estimate = cardSize(snap, { hiddenRelations }).height;
-              expect(
-                estimate,
-                `title ${title.length} blocked=${blocked} superseded=${superseded} pr=${pr} hidden=${hiddenRelations}`,
-              ).toBeGreaterThanOrEqual(renderedHeight(snap, { hiddenRelations }));
+              // Meta chips are in the crossing because they are the one kind of
+              // chip a *repo* adds: the corpus has to cover a card carrying
+              // several of them on top of everything else it already drew.
+              for (const metaChips of [0, 1, 3]) {
+                const snap = chipped(title, { blocked, superseded, pr });
+                const chrome = { hiddenRelations, metaChips };
+                expect(
+                  cardSize(snap, chrome).height,
+                  `title ${title.length} blocked=${blocked} superseded=${superseded} pr=${pr} hidden=${hiddenRelations} meta=${metaChips}`,
+                ).toBeGreaterThanOrEqual(renderedHeight(snap, chrome));
+              }
             }
           }
         }

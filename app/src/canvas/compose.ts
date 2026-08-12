@@ -12,6 +12,7 @@ import {
   type XY,
 } from './geometry.js';
 import type { GraphTree, StatusCounts } from './tree.js';
+import { NO_CHIPS, type MetaChip } from './wayfinder.js';
 
 export interface OrkNodeData extends Record<string, unknown> {
   snap: NodeSnapshot;
@@ -31,6 +32,12 @@ export interface OrkNodeData extends Record<string, unknown> {
   hiddenDescendants: number;
   /** Relations whose far end the filter removed, counted on this end. */
   hiddenRelations: number;
+  /**
+   * The `meta:` chips this node's type asked for. Resolved against the repo's
+   * config upstream and carried here rather than looked up in the card, so the
+   * chips the box was sized for are the chips the card draws.
+   */
+  chips: readonly MetaChip[];
 }
 
 export type OrkCardNode = Node<OrkNodeData, 'ork'>;
@@ -68,10 +75,17 @@ export interface ComposeInput {
   hiddenDescendants?: ReadonlyMap<string, number>;
   /** Relations the filter took the far end of, per node. */
   hiddenRelations?: ReadonlyMap<string, number>;
+  /**
+   * Config-driven meta chips, per node. Sparse: a repo that declares no `chips:`
+   * on any type hands in an empty map, and every card composes exactly as it did
+   * before the field existed.
+   */
+  chips?: ReadonlyMap<string, readonly MetaChip[]>;
 }
 
 const NONE: ReadonlySet<string> = new Set();
 const NO_COUNTS: ReadonlyMap<string, number> = new Map();
+const NO_CHIP_MAP: ReadonlyMap<string, readonly MetaChip[]> = new Map();
 
 /**
  * The flow node array. Order is `tree.ordered` filtered to what renders, which
@@ -88,6 +102,7 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
   const contextOnly = input.contextOnly ?? NONE;
   const hiddenDescendants = input.hiddenDescendants ?? NO_COUNTS;
   const hiddenRelations = input.hiddenRelations ?? NO_COUNTS;
+  const chips = input.chips ?? NO_CHIP_MAP;
   const out: OrkFlowNode[] = [];
   /** Emitted so far. `tree.ordered` is parents-first, so a parent is decided
    *  before any of its children are considered. */
@@ -114,6 +129,7 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
       context: contextOnly.has(id),
       hiddenDescendants: hiddenDescendants.get(id) ?? 0,
       hiddenRelations: hiddenRelations.get(id) ?? 0,
+      chips: chips.get(id) ?? NO_CHIPS,
     };
     const node = {
       id,
@@ -140,7 +156,7 @@ function styleSize(node: OrkFlowNode): Size | null {
  * cannot disagree about what is on it.
  */
 function chromeOf(node: OrkFlowNode): CardChrome {
-  return { hiddenRelations: node.data.hiddenRelations };
+  return { hiddenRelations: node.data.hiddenRelations, metaChips: node.data.chips.length };
 }
 
 /** Each node's box, whether it came from the card estimate or a derived container. */

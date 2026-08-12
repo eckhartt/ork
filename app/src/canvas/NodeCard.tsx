@@ -3,7 +3,7 @@ import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
 import type { StatusCounts } from './tree.js';
-import { facetsOf } from './wayfinder.js';
+import { facetsOf, type MetaChip } from './wayfinder.js';
 
 const TYPE_COLOR: Record<string, string> = {
   feature: 'var(--color-type-feature)',
@@ -148,6 +148,29 @@ function OutsideViewChip({ count }: { count: number }) {
 }
 
 /**
+ * One `meta:` entry the repo's config asked to see.
+ *
+ * The width cap is not cosmetic. Every other chip in this strip has text this
+ * file wrote, so the size estimate could be tuned to it; a meta value is
+ * whatever the repo put in the file, and one long enough to push a two-chip row
+ * onto three is a card drawn taller than the box measured for it. `max-w-24` is
+ * the number `CHIPS_PER_ROW` is derived from — two capped chips are 196px in a
+ * ~211px interior — so the two move together or not at all. The full value is
+ * still on the tooltip.
+ */
+function MetaChipView({ chip }: { chip: MetaChip }) {
+  return (
+    <span
+      className="flex max-w-24 items-center gap-1 rounded bg-ink-800 px-1.5 py-0.5"
+      title={`${chip.key}: ${chip.value}`}
+    >
+      <span className="shrink-0 text-ink-400">{chip.key}</span>
+      <span className="truncate text-ink-200">{chip.value}</span>
+    </span>
+  );
+}
+
+/**
  * A card whose children the filter took, rather than a collapse. It looks like
  * a leaf and is not one, so it says so — with no expand control, because there
  * is nothing here that expanding would bring back.
@@ -216,7 +239,7 @@ function BlockedChip({ count }: { count: number }) {
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
 export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
-  const { snap, counts, collapsed, context, hiddenDescendants, hiddenRelations } = data;
+  const { snap, counts, collapsed, context, hiddenDescendants, hiddenRelations, chips } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const archived = snap.fm.status === 'archived';
@@ -282,6 +305,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       {(snap.derived.blocked ||
         snap.derived.superseded ||
         snap.fm.bindings?.pr ||
+        chips.length > 0 ||
         hiddenRelations > 0) && (
         <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
           {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
@@ -291,6 +315,13 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           {snap.fm.bindings?.pr && (
             <span className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-200">PR #{snap.fm.bindings.pr}</span>
           )}
+          {/* Config order, so a repo decides which of its own keys reads first.
+              After the node's own state and before the filter's chrome: these
+              are facts about the node, and "n outside" is a fact about the
+              view. */}
+          {chips.map((chip) => (
+            <MetaChipView key={chip.key} chip={chip} />
+          ))}
           {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
         </div>
       )}
@@ -310,7 +341,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
  * usable and a child dragged to the top-left corner cannot bury the label.
  */
 export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
-  const { snap, counts, context, hiddenDescendants, hiddenRelations } = data;
+  const { snap, counts, context, hiddenDescendants, hiddenRelations, chips } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const receiving = useDropTarget() === id;
@@ -364,6 +395,9 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
         {/* The strip hangs above the box on `absolute`, so everything on it is
             free of the container's own size. */}
         {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
+        {chips.map((chip) => (
+          <MetaChipView key={chip.key} chip={chip} />
+        ))}
         {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
       </div>
       <Handle

@@ -37,6 +37,17 @@ export interface TypeRule {
   contextWeight?: number;
   /** Accepted decisions in lineage are near-obligatory context. */
   mandatoryContext?: boolean;
+  /**
+   * `meta:` keys the canvas draws on this type's cards, in this order.
+   *
+   * `meta:` is the one open surface in the schema, which has always meant that
+   * whatever a repo keeps there is invisible on the canvas — every UI reader is
+   * a closed set of core fields. This is the general answer rather than another
+   * special case: a repo says which of its own keys are worth a chip and the
+   * canvas draws whichever of them a node actually carries. Absent is no chips,
+   * which is every existing config.
+   */
+  chips?: string[];
 }
 
 export interface OrkConfig {
@@ -114,6 +125,13 @@ function checkTypeRule(name: string, rule: Record<string, unknown>): void {
   const bindings = rule.bindings;
   if (bindings !== undefined && bindings !== null && !isStringList(bindings)) {
     badField(at('bindings'), bindings, 'a list of binding key strings, e.g. [pr, branch]');
+  }
+
+  // Same trap as `bindings`: `chips: claimed` is the string 'claimed', which a
+  // blind cast turns into the seven single-letter meta keys c, l, a, i, m, e, d.
+  const chips = rule.chips;
+  if (chips !== undefined && chips !== null && !isStringList(chips)) {
+    badField(at('chips'), chips, 'a list of meta key strings, e.g. [ticket, claimed]');
   }
 
   const contextWeight = rule.contextWeight;

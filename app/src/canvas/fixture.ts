@@ -13,6 +13,7 @@ export function node(
     blocked?: boolean;
     /** The open blockers by id, for a test that cares how many there are. */
     blockers?: string[];
+    meta?: Record<string, unknown>;
   } = {},
 ): NodeSnapshot {
   // Both come off the same walk in the daemon, so `blocked` is never true over
@@ -27,6 +28,7 @@ export function node(
       status: options.status ?? 'idea',
       ...(options.parent ? { parent: options.parent } : {}),
       ...(options.edges ? { edges: options.edges } : {}),
+      ...(options.meta ? { meta: options.meta } : {}),
     },
     body: '',
     file: `nodes/${id}.md`,

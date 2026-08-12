@@ -32,8 +32,15 @@ const TITLE_CHARS_PER_LINE = 30;
 const CHIP_ROW = 24;
 /**
  * Chips per row before the strip wraps. The strip is `flex-wrap` in a card
- * ~213px wide inside its padding, and the chips run 55–85px, so two always fit
- * and three sometimes do — assuming two is the estimate that rounds up.
+ * ~211px wide inside its padding and border, and the chips run 55–95px, so two
+ * always fit and three sometimes do — assuming two is the estimate that rounds
+ * up.
+ *
+ * "Two always fit" used to be an observation about chips whose text this file
+ * could see. A config-driven meta chip carries whatever a repo puts in `meta:`,
+ * so NodeCard caps one at `max-w-24` (96px) and two capped chips come to 196px
+ * — still inside 211. That cap is what keeps this number true, and it is the
+ * reason it exists.
  */
 const CHIPS_PER_ROW = 2;
 
@@ -46,6 +53,13 @@ const CHIPS_PER_ROW = 2;
 export interface CardChrome {
   /** Relations whose far end the filter removed: one chip in the badge strip. */
   hiddenRelations?: number;
+  /**
+   * Meta chips this card's type asked for and this node carries — one each in
+   * the same strip. Handed in for the same reason as the count above: which
+   * keys get a chip is in the repo's config, not in the snapshot, so nothing
+   * here can work it out on its own.
+   */
+  metaChips?: number;
 }
 
 /**
@@ -71,6 +85,7 @@ export function cardSize(snap: NodeSnapshot, chrome: CardChrome = {}): Size {
     (snap.derived.blocked ? 1 : 0) +
     (snap.derived.superseded ? 1 : 0) +
     (snap.fm.bindings?.pr ? 1 : 0) +
+    (chrome.metaChips ?? 0) +
     ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0);
   const strip = Math.ceil(chips / CHIPS_PER_ROW) * CHIP_ROW;
   return { width: NODE_WIDTH, height: CARD_HEADER + titleLines * TITLE_LINE + strip };

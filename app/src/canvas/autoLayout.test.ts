@@ -40,6 +40,24 @@ describe('buildElkGraph', () => {
     expect(child(root, 'a')?.width).toBeUndefined();
   });
 
+  it('leaves room for the meta chips the repo configured', () => {
+    // The engine spaces siblings by these numbers, so a card sized without its
+    // chips is a card the row beneath it is drawn on top of. Which keys get a
+    // chip is a fact about the config rather than about the node, which is the
+    // whole reason it has to be handed in here.
+    const { visible, representative } = resolveVisibility(tree, new Set());
+    const root = buildElkGraph({
+      tree,
+      visible,
+      collapsed: new Set(),
+      edges: composeEdges(snapshot, representative),
+      chips: new Map([['a1', [{ key: 'ticket', value: 'research' }]]]),
+    });
+    const chipped = child(child(root, 'a')!, 'a1')!;
+    const plain = child(child(elkGraph(), 'a')!, 'a1')!;
+    expect(chipped.height).toBe(Number(plain.height) + 24);
+  });
+
   it('puts an edge in the container both its ends live in', () => {
     const root = elkGraph();
     expect(child(root, 'a')?.edges?.map((e) => e.sources)).toEqual([['a1']]);

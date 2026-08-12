@@ -179,7 +179,25 @@ describe('composeNodes', () => {
       expect(node.data.context).toBe(false);
       expect(node.data.hiddenDescendants).toBe(0);
       expect(node.data.hiddenRelations).toBe(0);
+      expect(node.data.chips).toEqual([]);
     }
+  });
+
+  it('carries the meta chips each card was given, and only those', () => {
+    const { visible } = resolveVisibility(tree, new Set());
+    const nodes = composeNodes({
+      tree,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: null,
+      chips: new Map([['a1', [{ key: 'ticket', value: 'research' }]]]),
+    });
+    expect(nodes.find((n) => n.id === 'a1')?.data.chips).toEqual([
+      { key: 'ticket', value: 'research' },
+    ]);
+    expect(nodes.find((n) => n.id === 'a2')?.data.chips).toEqual([]);
   });
 });
 
@@ -189,6 +207,26 @@ describe('withContainerSizes', () => {
     const card = cardSize(snapshot.nodes[1]!);
     expect(container.style?.width).toBe(320 + card.width + CONTAINER_PADDING.right);
     expect(container.style?.height).toBe(36 + card.height + CONTAINER_PADDING.bottom);
+  });
+
+  it('grows to hold a child the config gave meta chips to', () => {
+    // The containment invariant, on the one input the snapshot cannot supply.
+    // A container measured from a chipless estimate is a container the chipped
+    // card hangs out through the bottom of.
+    const { visible } = resolveVisibility(tree, new Set());
+    const withChips = composeNodes({
+      tree,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: null,
+      chips: new Map([['a2', [{ key: 'ticket', value: 'research' }]]]),
+    });
+    const plain = compose().find((n) => n.id === 'a')!;
+    const grown = withChips.find((n) => n.id === 'a')!;
+    expect(grown.style?.height).toBe(Number(plain.style?.height) + 24);
+    expect(containmentBreaks(withChips)).toEqual([]);
   });
 
   it('measures nested containers from the inside out', () => {

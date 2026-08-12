@@ -1,4 +1,4 @@
-import type { NodeSnapshot } from '@ork/core/types';
+import type { GraphSnapshot, NodeSnapshot, OrkConfig } from '@ork/core/types';
 
 /**
  * The planning states the canvas draws and the graph never stores.
@@ -47,4 +47,82 @@ export function facetsOf(snap: NodeSnapshot): NodeFacets {
       snap.fm.type === TICKET_TYPE && snap.fm.status === 'idea' && !snap.derived.blocked,
     blockedBy: snap.derived.blockers.length,
   };
+}
+
+// ── config-driven meta chips ─────────────────────────────────────────────
+
+/** One `meta:` entry, as the card draws it. */
+export interface MetaChip {
+  key: string;
+  value: string;
+}
+
+/**
+ * A meta value as a chip's worth of text.
+ *
+ * Primitives are themselves. Anything else is a mapping or a list, which is not
+ * chip material but is also not something to drop silently — a key the config
+ * asked for and the node carries has to appear — so it goes on compactly and the
+ * card truncates it. `JSON.stringify` cannot loop here: the snapshot arrived as
+ * JSON over the wire, so there is nothing cyclic left in it.
+ */
+function chipText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return JSON.stringify(value) ?? '';
+}
+
+/**
+ * The chips one card draws: the meta keys this node's *type* asks for, in the
+ * order the config lists them, filtered to the ones this node actually carries.
+ *
+ * No meta key is named here or anywhere else in the app. The canvas draws
+ * whatever the repo's config.yml declares, which is the whole point — `meta:` is
+ * the schema's one open surface, and the alternative to this is a code change
+ * every time a repo invents a key worth seeing.
+ */
+export function metaChips(snap: NodeSnapshot, config: OrkConfig | null): MetaChip[] {
+  const keys = config?.types[snap.fm.type]?.chips;
+  const meta = snap.fm.meta;
+  if (!keys || keys.length === 0 || !meta) return [];
+  const out: MetaChip[] = [];
+  for (const key of keys) {
+    const value = meta[key];
+    // A key the node does not carry draws nothing. `null` counts as absent:
+    // `claimed:` with nothing after it is YAML for "this key is empty", and a
+    // chip reading "claimed: null" would say the opposite of what it means.
+    if (value === undefined || value === null) continue;
+    const text = chipText(value);
+    if (text.length > 0) out.push({ key, value: text });
+  }
+  return out;
+}
+
+/** Nothing to draw. Shared so an unconfigured card is not a fresh allocation. */
+export const NO_CHIPS: readonly MetaChip[] = [];
+
+/**
+ * Every card's chips, in one pass over the snapshot.
+ *
+ * Sparse on purpose — only nodes with at least one chip are in it — so a repo
+ * that configures none gets an empty map, every lookup misses, and the canvas
+ * behaves exactly as it did before this existed.
+ *
+ * Computed once per broadcast rather than per card because two independent
+ * consumers need the same answer: the layout engine sizes boxes from the chip
+ * count before anything is drawn, and the card then draws these very chips. A
+ * card that renders one more chip than the box was measured for is a card
+ * hanging out through the bottom of its group.
+ */
+export function chipsBySnapshot(
+  snapshot: GraphSnapshot,
+  config: OrkConfig | null,
+): Map<string, MetaChip[]> {
+  const out = new Map<string, MetaChip[]>();
+  if (!config) return out;
+  for (const snap of snapshot.nodes) {
+    const chips = metaChips(snap, config);
+    if (chips.length > 0) out.set(snap.fm.id, chips);
+  }
+  return out;
 }

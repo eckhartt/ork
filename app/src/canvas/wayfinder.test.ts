@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { Graph, NODE_STATUSES, toSnapshot, type NodeStatus, type OrkNode } from '@ork/core/types';
-import { facetsOf, TICKET_TYPE } from './wayfinder.js';
+import {
+  Graph,
+  NODE_STATUSES,
+  toSnapshot,
+  type NodeStatus,
+  type OrkConfig,
+  type OrkNode,
+} from '@ork/core/types';
+import { graph, node } from './fixture.js';
+import { chipsBySnapshot, facetsOf, metaChips, TICKET_TYPE } from './wayfinder.js';
 
 /**
  * The derivation the canvas draws its planning states from.
@@ -118,5 +126,104 @@ describe('blockedBy', () => {
       facets(mk(TICKET, { type: 'feature' }), mk(BLOCKER, { type: 'doc', blocks: [TICKET] }))
         .blockedBy,
     ).toBe(1);
+  });
+});
+
+describe('meta chips', () => {
+  const configWith = (chips: Record<string, string[] | undefined>): OrkConfig => ({
+    edgeTypes: ['relates', 'blocks'],
+    types: Object.fromEntries(
+      Object.entries(chips).map(([type, keys]) => [type, keys ? { chips: keys } : {}]),
+    ),
+  });
+
+  const ticketConfig = configWith({ decision: ['ticket', 'claimed'], feature: undefined });
+
+  it('draws the keys the type asked for, in the order it asked for them', () => {
+    const snap = node('a', {
+      type: 'decision',
+      meta: { claimed: 'opus-3', ticket: 'research' },
+    });
+    // Config order, not the order the node happens to store them in — the repo
+    // decides which of its own keys reads first.
+    expect(metaChips(snap, ticketConfig)).toEqual([
+      { key: 'ticket', value: 'research' },
+      { key: 'claimed', value: 'opus-3' },
+    ]);
+  });
+
+  it('skips a listed key the node does not carry', () => {
+    const snap = node('a', { type: 'decision', meta: { ticket: 'grilling' } });
+    expect(metaChips(snap, ticketConfig)).toEqual([{ key: 'ticket', value: 'grilling' }]);
+  });
+
+  it('treats an empty value as absent', () => {
+    // `claimed:` with nothing after it is YAML for an empty key, and a chip
+    // reading "claimed: null" would say the opposite of what that means.
+    const snap = node('a', {
+      type: 'decision',
+      meta: { ticket: null, claimed: '' },
+    });
+    expect(metaChips(snap, ticketConfig)).toEqual([]);
+  });
+
+  it('draws nothing for a type that listed no chips', () => {
+    const snap = node('a', { type: 'feature', meta: { ticket: 'task', claimed: 'me' } });
+    expect(metaChips(snap, ticketConfig)).toEqual([]);
+  });
+
+  it('draws nothing for a type the config has never heard of', () => {
+    const snap = node('a', { type: 'invented', meta: { ticket: 'task' } });
+    expect(metaChips(snap, ticketConfig)).toEqual([]);
+  });
+
+  it('draws nothing before the daemon has said hello', () => {
+    expect(metaChips(node('a', { type: 'decision', meta: { ticket: 'task' } }), null)).toEqual([]);
+  });
+
+  it('renders non-string values rather than dropping them', () => {
+    const snap = node('a', {
+      type: 'decision',
+      meta: { ticket: 7, claimed: true },
+    });
+    expect(metaChips(snap, ticketConfig)).toEqual([
+      { key: 'ticket', value: '7' },
+      { key: 'claimed', value: 'true' },
+    ]);
+  });
+
+  it('renders a nested value compactly instead of as [object Object]', () => {
+    const snap = node('a', { type: 'decision', meta: { ticket: { by: 'me' } } });
+    expect(metaChips(snap, ticketConfig)).toEqual([{ key: 'ticket', value: '{"by":"me"}' }]);
+  });
+
+  describe('across a snapshot', () => {
+    it('holds only the nodes with something to draw', () => {
+      const chips = chipsBySnapshot(
+        graph(
+          node('a', { type: 'decision', meta: { ticket: 'task' } }),
+          node('b', { type: 'decision' }),
+          node('c', { type: 'feature', meta: { ticket: 'task' } }),
+        ),
+        ticketConfig,
+      );
+      expect([...chips.keys()]).toEqual(['a']);
+    });
+
+    it('is empty for a config that declares no chips anywhere', () => {
+      // The requirement behind "absent field renders exactly as today": every
+      // lookup downstream misses, so every card composes and sizes as before.
+      const chips = chipsBySnapshot(
+        graph(node('a', { type: 'decision', meta: { ticket: 'task' } })),
+        configWith({ decision: undefined }),
+      );
+      expect(chips.size).toBe(0);
+    });
+
+    it('is empty with no config at all', () => {
+      expect(
+        chipsBySnapshot(graph(node('a', { type: 'decision', meta: { ticket: 'x' } })), null).size,
+      ).toBe(0);
+    });
   });
 });
