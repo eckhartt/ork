@@ -29,6 +29,16 @@ export function creatableTypes(config: OrkConfig): string[] {
     .map(([name]) => name);
 }
 
+/**
+ * Node types a filter may select, which is every declared type rather than
+ * every creatable one: session records cannot be written by hand, but they are
+ * on the canvas like anything else and hiding them is a reasonable thing to
+ * want. Same declaration order.
+ */
+export function filterableTypes(config: OrkConfig): string[] {
+  return Object.keys(config.types);
+}
+
 /** Relation kinds, straight from config — the canvas never names its own. */
 export function edgeKinds(config: OrkConfig): string[] {
   return [...config.edgeTypes];

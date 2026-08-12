@@ -12,6 +12,7 @@ import {
   dropMutation,
   edgeKinds,
   edgeRemovalBlock,
+  filterableTypes,
   isDeliberateDrag,
   nodeAt,
   removeEdgeMutation,
@@ -51,6 +52,12 @@ describe('the taxonomy comes from config', () => {
 
   it('leaves out app-generated types', () => {
     expect(creatableTypes(config)).not.toContain('session');
+  });
+
+  it('offers every declared type to the filter, creatable or not', () => {
+    // A session cannot be written by hand, but it is on the canvas like
+    // anything else and hiding it is a reasonable thing to want.
+    expect(filterableTypes(config)).toEqual(['feature', 'group', 'session', 'decision']);
   });
 
   it('passes the configured edge kinds through', () => {
@@ -266,7 +273,6 @@ describe('drop targets on real composed geometry', () => {
     counts: descendantStatusCounts(tree),
     positions,
     selectedId: null,
-    dimmed: new Set(),
   });
   const boxes = boxesOf(nodes);
 

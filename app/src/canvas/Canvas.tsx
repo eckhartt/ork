@@ -34,6 +34,14 @@ import {
   type OrkFlowNode,
 } from './compose.js';
 import { computeLayout } from './elkClient.js';
+import {
+  NO_FILTER,
+  hiddenDescendantCounts,
+  hiddenRelationCounts,
+  projectTree,
+  type FilterState,
+} from './filter.js';
+import { FilterBar } from './FilterBar.js';
 import { expandTo, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
@@ -64,6 +72,7 @@ import {
   dropMutation,
   edgeKinds,
   edgeRemovalBlock,
+  filterableTypes,
   isDeliberateDrag,
   nodeAt,
   removeEdgeMutation,
@@ -94,7 +103,6 @@ const EDGE_STYLE: Record<string, { stroke: string; strokeWidth: number; dash?: s
  * stopping 20px short in mid-air. More on than off keeps the ending legible.
  */
 const LIFTED_DASH = '4 3';
-const DIMMED_EDGE_OPACITY = 0.15;
 
 /**
  * A burst of CLI writes arrives as a burst of graph broadcasts. Laying out on
@@ -167,7 +175,18 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const { fitBounds, fitView, screenToFlowPosition } = useReactFlow();
 
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  const [isolate, setIsolate] = useState(false);
+  /** Status, type and text. The focus root is not stored here — see below. */
+  const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
+  /**
+   * Whether the focused node is the whole canvas or just where the camera is
+   * pointed. This is the entire difference between drill-in and focus, and it
+   * is why there are two concepts here rather than three: `focusId` says where
+   * you are — it is the route, the breadcrumb and the camera target — and this
+   * says whether anything outside it exists. Isolate-by-dimming was the same
+   * idea done with opacity, which kept the noise on screen *and* in the layout;
+   * absence is what the ruling asks for and it reflows as well.
+   */
+  const [subtree, setSubtree] = useState(false);
   /** Straight from the layout engine, relative to each node's parent. */
   const [positions, setPositions] = useState<ReadonlyMap<string, XY>>(() => new Map());
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
@@ -181,26 +200,59 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     () => buildTree(snapshot ?? { nodes: [], problems: [] }),
     [snapshot],
   );
-  const { visible, representative } = useMemo(
-    () => resolveVisibility(tree, collapsed),
-    [tree, collapsed],
+
+  /**
+   * The filter, assembled rather than stored: the focus root is `focusId` when
+   * subtree mode is on, so navigating the breadcrumb while focused re-roots to
+   * wherever you navigated instead of leaving a second, stale idea of "here".
+   */
+  const filter = useMemo<FilterState>(
+    () => ({ ...predicates, root: subtree ? focusId : ROOT }),
+    [predicates, subtree, focusId],
   );
-  const counts = useMemo(() => descendantStatusCounts(tree), [tree]);
+
+  /**
+   * The whole point of the projection: everything downstream — visibility,
+   * composition, the ELK input — runs on a smaller *graph*, not on the real one
+   * with things marked hidden. Filtering therefore changes what is laid out and
+   * nothing about how, and the layout engine never learns filters exist.
+   */
+  const projection = useMemo(() => projectTree(tree, filter), [tree, filter]);
+  const viewTree = projection.tree;
+
+  const { visible, representative } = useMemo(
+    () => resolveVisibility(viewTree, collapsed),
+    [viewTree, collapsed],
+  );
+  // Two sets of counts: what a card is holding now, and what it would be
+  // holding unfiltered. A badge that showed the second while expanding revealed
+  // the first would be the one lie a filter must not tell.
+  const counts = useMemo(() => descendantStatusCounts(viewTree), [viewTree]);
+  const fullCounts = useMemo(() => descendantStatusCounts(tree), [tree]);
+  const hiddenDescendants = useMemo(
+    () => hiddenDescendantCounts(fullCounts, counts),
+    [fullCounts, counts],
+  );
+  const hiddenRelations = useMemo(
+    () =>
+      hiddenRelationCounts(
+        snapshot ?? { nodes: [], problems: [] },
+        tree,
+        new Set(viewTree.byId.keys()),
+      ),
+    [snapshot, tree, viewTree],
+  );
   const edges = useMemo<ComposedEdge[]>(
     () => composeEdges(snapshot ?? { nodes: [], problems: [] }, representative),
     [snapshot, representative],
   );
-  const dimmed = useMemo<ReadonlySet<string>>(() => {
-    if (!isolate || focusId === ROOT) return new Set<string>();
-    const inFocus = subtreeIds(tree, focusId);
-    return new Set([...visible].filter((id) => !inFocus.has(id)));
-  }, [isolate, focusId, tree, visible]);
 
   // The worker reply lands outside React's data flow, so what it needs is
-  // mirrored here — after commit, never during render.
-  const view = useRef({ tree, visible, collapsed, edges });
+  // mirrored here — after commit, never during render. Both trees: the layout
+  // reasons about the projection, and every write reasons about the real graph.
+  const view = useRef({ tree, viewTree, visible, collapsed, edges });
   useEffect(() => {
-    view.current = { tree, visible, collapsed, edges };
+    view.current = { tree, viewTree, visible, collapsed, edges };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -218,7 +270,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       staleRef.current = true;
       return;
     }
-    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
+    // The projected tree, not the real one: the engine is handed exactly the
+    // graph that is on screen and reflows to it.
+    const { viewTree: t, visible: v, collapsed: c, edges: e } = view.current;
     if (v.size === 0) return;
     runningRef.current = true;
     void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
@@ -243,14 +297,37 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   useEffect(() => {
     const timer = setTimeout(relayout, RELAYOUT_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-    // Collapsing reflows, and so does any change to the graph itself.
-  }, [tree, visible, collapsed, edges, relayout]);
+    // Collapsing reflows, filtering reflows, and so does any change to the
+    // graph itself.
+  }, [viewTree, visible, collapsed, edges, relayout]);
 
   // ── the flow arrays ──────────────────────────────────────────────────
 
   useEffect(() => {
-    setNodes(composeNodes({ tree, visible, collapsed, counts, positions, selectedId, dimmed }));
-  }, [tree, visible, collapsed, counts, positions, selectedId, dimmed]);
+    setNodes(
+      composeNodes({
+        tree: viewTree,
+        visible,
+        collapsed,
+        counts,
+        positions,
+        selectedId,
+        contextOnly: projection.contextOnly,
+        hiddenDescendants,
+        hiddenRelations,
+      }),
+    );
+  }, [
+    viewTree,
+    visible,
+    collapsed,
+    counts,
+    positions,
+    selectedId,
+    projection,
+    hiddenDescendants,
+    hiddenRelations,
+  ]);
 
   /**
    * The edge a prompt is currently about. Edge selection is not xyflow's here —
@@ -264,7 +341,6 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     () =>
       edges.map((edge) => {
         const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
-        const faded = dimmed.has(edge.source) || dimmed.has(edge.target);
         const picked = edge.id === pickedEdge;
         return {
           id: edge.id,
@@ -276,11 +352,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             stroke: style.stroke,
             strokeWidth: picked ? style.strokeWidth + 2 : style.strokeWidth,
             strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
-            opacity: faded && !picked ? DIMMED_EDGE_OPACITY : 1,
           },
         };
       }),
-    [edges, dimmed, pickedEdge],
+    [edges, pickedEdge],
   );
 
   /**
@@ -311,6 +386,24 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       return next;
     });
   }, [focusId, tree, visible, collapsed]);
+
+  /**
+   * Navigating home is leaving the subtree, so the mode goes with it. Without
+   * this it would sit armed and invisible — the chip has nothing to name at the
+   * root — and the next drill-in would re-root the canvas out of nowhere.
+   */
+  useEffect(() => {
+    if (subtree && focusId === ROOT) setSubtree(false);
+  }, [subtree, focusId]);
+
+  /**
+   * A filter reflows the whole canvas, and the camera was framing the old one —
+   * narrow to three nodes and they can easily be off screen entirely. Clearing
+   * the latch asks the effect below for a fresh frame once the layout lands.
+   */
+  useEffect(() => {
+    cameraRef.current = null;
+  }, [filter]);
 
   useEffect(() => {
     if (nodes.length === 0 || cameraRef.current === focusId) return;
@@ -345,9 +438,23 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     [],
   );
 
+  /** What is on screen, not what exists: the button sits beside the filter. */
   const collapseAll = useCallback(() => {
-    const { tree: t } = view.current;
+    const { viewTree: t } = view.current;
     setCollapsed(new Set(t.ordered.map((n) => n.fm.id).filter((id) => isContainer(t, id))));
+  }, []);
+
+  /**
+   * Filter and focus are workspace state too — same rules as the collapse set
+   * above, and the same reason: none of it is a fact about the graph.
+   *
+   * The bar hands back one whole `FilterState`; the root in it is not stored,
+   * it is turned back into "is subtree mode on", because where you are is
+   * already `focusId`'s job.
+   */
+  const applyFilter = useCallback((next: FilterState) => {
+    setPredicates({ statuses: next.statuses, types: next.types, text: next.text, root: ROOT });
+    setSubtree(next.root !== ROOT);
   }, []);
 
   // ── writing ──────────────────────────────────────────────────────────
@@ -373,6 +480,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   const types = useMemo(() => (info ? creatableTypes(info.config) : []), [info]);
+  const filterTypes = useMemo(() => (info ? filterableTypes(info.config) : []), [info]);
   const kinds = useMemo<EdgeKind[]>(
     () =>
       (info ? edgeKinds(info.config) : []).map((name) => {
@@ -410,6 +518,20 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           onSelect: () => openCreate(at, inside?.fm.id ?? null),
         },
       ];
+      // Focus makes this node the whole canvas: it becomes the root, its
+      // descendants are the graph, and everything else stops existing rather
+      // than fading. It is the strong form of the drill-in that double-click
+      // already does, so it moves the same `focusId` — one idea of "here".
+      if (inside) {
+        items.push({
+          label: `focus on “${short(inside.fm.title)}”`,
+          onSelect: () => {
+            setPrompt(null);
+            setSubtree(true);
+            onDrillIn(inside.fm.id);
+          },
+        });
+      }
       // The only way out of a group. A drag onto open canvas deliberately does
       // nothing, so detaching has to be chosen by name.
       if (inside && (tree.parentOf.get(inside.fm.id) ?? ROOT) !== ROOT) {
@@ -423,7 +545,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       }
       setPrompt({ kind: 'menu', at, items });
     },
-    [commit, openCreate],
+    [commit, openCreate, onDrillIn],
   );
 
   /**
@@ -599,12 +721,19 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               proOptions={{ hideAttribution: false }}
               colorMode="dark"
             >
-              <Panel position="top-left" className="flex gap-1 text-[11px]">
-                <ToolbarButton onClick={collapseAll}>collapse all</ToolbarButton>
-                <ToolbarButton onClick={() => setCollapsed(new Set())}>expand all</ToolbarButton>
-                <ToolbarButton onClick={() => setIsolate((on) => !on)} active={isolate}>
-                  isolate
-                </ToolbarButton>
+              <Panel position="top-left">
+                <FilterBar
+                  state={filter}
+                  onChange={applyFilter}
+                  types={filterTypes}
+                  focusTitle={
+                    projection.root === ROOT ? null : titleOf(tree, projection.root)
+                  }
+                  onUnfocus={() => setSubtree(false)}
+                  showing={{ shown: viewTree.ordered.length, total: tree.ordered.length }}
+                  onCollapseAll={collapseAll}
+                  onExpandAll={() => setCollapsed(new Set())}
+                />
               </Panel>
               <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
               <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
@@ -708,28 +837,4 @@ function short(title: string): string {
 
 function titleOf(tree: GraphTree, id: string): string {
   return tree.byId.get(id)?.fm.title ?? id;
-}
-
-function ToolbarButton({
-  onClick,
-  active,
-  children,
-}: {
-  onClick: () => void;
-  active?: boolean;
-  children: string;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="rounded border border-ink-800 px-2 py-1 text-ink-400 hover:text-ink-50"
-      style={{
-        background: active ? 'var(--color-ink-800)' : 'var(--color-ink-900)',
-        color: active ? 'var(--color-ink-50)' : undefined,
-      }}
-    >
-      {children}
-    </button>
-  );
 }
