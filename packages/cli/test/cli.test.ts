@@ -706,17 +706,22 @@ describe('ork write-skill', () => {
     const dir = await mkdtemp(join(tmpdir(), 'ork-skilldir-'));
     const result = await orkJson(['write-skill', '--dir', dir]);
     expect(result.source).toBe('graph');
-    // Two skills: the CLI reference, and the wayfinder workflow that uses it.
-    expect(result.skills).toEqual(['ork', 'ork-wayfinder']);
+    // Three skills: the CLI reference, the wayfinder workflow that uses it, and
+    // the interview loop that resolves the tickets a map is made of.
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview']);
     expect(result.written).toEqual([
       join(dir, 'ork', 'SKILL.md'),
       join(dir, 'ork-wayfinder', 'SKILL.md'),
+      join(dir, 'ork-interview', 'SKILL.md'),
     ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
     expect(written).toContain('Edge types: `relates`');
     expect(await readFile(join(dir, 'ork-wayfinder', 'SKILL.md'), 'utf8')).toContain(
       'name: ork-wayfinder',
+    );
+    expect(await readFile(join(dir, 'ork-interview', 'SKILL.md'), 'utf8')).toContain(
+      'name: ork-interview',
     );
     await rm(dir, { recursive: true, force: true });
   });
@@ -789,11 +794,137 @@ describe('ork write-skill', () => {
   });
 
   /**
+   * Grilling is also a standalone act — "grill me about X", with no map
+   * anywhere — which is why the interview is its own skill rather than a
+   * section of the wayfinder ritual. The ritual points at it from the one
+   * flavor that means "this ticket is a conversation".
+   */
+  it('cross-references the interview skill from the grilling flavor', async () => {
+    const wayfinder = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
+    const flavorAt = wayfinder.indexOf('`ticket=grilling`');
+    expect(flavorAt).toBeGreaterThan(-1);
+    // In the flavor bullet itself, not in some unrelated paragraph.
+    expect(wayfinder.slice(flavorAt, flavorAt + 240)).toContain('ork-interview');
+  });
+
+  it('spells the interview loop out in full, for an agent holding nothing else', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-interview'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-interview\n/);
+
+    // Rounds: the whole frontier at once, numbered and titled, recommendation
+    // first — an interview with no recommendation hands the work back.
+    expect(skill).toContain('Ask the whole frontier in one round');
+    expect(skill).toContain('Q1 — <short title>');
+    expect(skill).toMatch(/recommended answer, first/i);
+    expect(skill).toContain('Recommended:');
+    expect(skill).toMatch(/belongs to a later round/);
+
+    // Facts are the agent's job, and a running lookup blocks only its own
+    // branch — the rest of the frontier is still askable.
+    expect(skill).toContain('Facts are your job. Decisions are theirs.');
+    expect(skill).toContain('sub-agent');
+    expect(skill).toContain('unsettled prerequisite');
+
+    // Overflow graduates into a ticket under the map, or is named in the
+    // resolution when there is no map to hang it on.
+    expect(skill).toContain('ork create decision');
+    expect(skill).toContain('ork edge add <new> blocks');
+    expect(skill).toContain('second pass');
+    expect(skill).toMatch(/resolution summary as an open question/);
+
+    // Completion is an ACK, not an empty queue.
+    expect(skill).toContain('The frontier is empty');
+    expect(skill).toContain('explicitly ACKed');
+    expect(skill).toContain('Take no action on the decision before that ACK');
+    expect(skill).toMatch(/silence is not agreement/i);
+
+    // The freeze ordering: a decision frozen at done cannot be given its answer
+    // afterwards, so the write must come first.
+    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    const closeAt = skill.indexOf('ork status <ticket> done');
+    expect(writeAt).toBeGreaterThan(-1);
+    expect(closeAt).toBeGreaterThan(writeAt);
+
+    // HITL discipline: claim both halves, release both halves, never answer
+    // the human's side.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toMatch(/ork meta <ticket> claimed=\s+#/);
+    expect(skill).toContain('ork status <ticket> idea');
+    expect(skill).toMatch(/has broken it/);
+
+    // Domain modeling, all four session behaviors.
+    expect(skill).toContain('Challenge terminology that contradicts the glossary');
+    expect(skill).toContain('Refine fuzzy terms');
+    expect(skill).toContain('Stress-test boundaries with concrete scenarios');
+    expect(skill).toContain('Cross-reference the code');
+
+    // The glossary is found by title, never by a pasted id, and is updated the
+    // moment a term resolves rather than in a batch that never comes.
+    expect(skill).toContain('ork search "domain glossary" --type doc');
+    expect(skill).toMatch(/never\s+hardcode an id/);
+    expect(skill).toContain('Update it the moment a term resolves');
+    expect(skill).toContain('ork body <glossary> --stdin');
+    expect(skill).toMatch(/No glossary yet\?/);
+    expect(skill).toContain('ork create doc "domain glossary" --status active');
+
+    // The ADR bar, all three clauses — and what happens below it.
+    expect(skill).toContain('Reversal costs something real');
+    expect(skill).toContain('A future reader needs the context');
+    expect(skill).toContain('Genuine alternatives existed');
+    expect(skill).toMatch(/lives where the work is/);
+
+    // Never a bare ULID, same as the wayfinder skill.
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /**
+   * The glossary type is derived the same way the map's is — by behavior, from
+   * live config — so a repo that calls its documents something else gets a
+   * skill naming its own type. `doc` wins when it exists; otherwise the
+   * heaviest plain type does, a document being the opposite of a container.
+   */
+  it('takes the interview type names from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-ivdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+
+    const before = (await ork(['write-skill', '--print', 'ork-interview'], { cwd: fresh })).stdout;
+    expect(before).toContain('ork search "domain glossary" --type doc');
+    expect(before).toContain('ork create decision "<the question, sharply phrased>"');
+
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original
+        .replace(/^  doc:$/m, '  handbook:')
+        .replace(/^  group:$/m, '  epic:')
+        .replace(/^  decision:$/m, '  verdict:'),
+    );
+    const after = (await ork(['write-skill', '--print', 'ork-interview'], { cwd: fresh })).stdout;
+    // The document type is picked by weight, not by falling back to the map.
+    expect(after).toContain('ork search "domain glossary" --type handbook');
+    expect(after).toContain('ork create handbook "domain glossary" --status active');
+    expect(after).not.toContain('--type doc');
+    expect(after).not.toContain('--type epic');
+    expect(after).toContain('ork create verdict "<the question, sharply phrased>"');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
    * Blocking is the frontier's spine. A taxonomy without it cannot express
    * wayfinding at all, and half a workflow is worse than none — so the skill is
-   * not generated rather than generated wrong.
+   * not generated rather than generated wrong. The interview skill is gated on
+   * exactly the same condition: it is how a ticket gets resolved, so no ticket
+   * type and no `blocks` edge leaves it nothing to resolve or to graduate into.
    */
-  it('generates no wayfinder skill when the taxonomy cannot express one', async () => {
+  it('generates neither workflow skill when the taxonomy cannot express one', async () => {
     const fresh = await mkdtemp(join(tmpdir(), 'ork-wfnone-'));
     await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
     await execFileP(
@@ -810,14 +941,20 @@ describe('ork write-skill', () => {
     expect(missing.code).toBe(1);
     expect(missing.stderr).toMatch(/no skill 'ork-wayfinder'/);
 
+    const noInterview = await ork(['write-skill', '--print', 'ork-interview'], { cwd: fresh });
+    expect(noInterview.code).toBe(1);
+    expect(noInterview.stderr).toMatch(/no skill 'ork-interview'/);
+
     const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
     );
     expect(result.skills).toEqual(['ork']);
     expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
-    // And the CLI skill stops pointing at a workflow this repo cannot run.
-    expect(await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8')).not.toContain('ork-wayfinder');
+    // And the CLI skill stops pointing at workflows this repo cannot run.
+    const cli = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
+    expect(cli).not.toContain('ork-wayfinder');
+    expect(cli).not.toContain('ork-interview');
     await rm(dir, { recursive: true, force: true });
     await rm(fresh, { recursive: true, force: true });
   });

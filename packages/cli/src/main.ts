@@ -15,7 +15,13 @@ import {
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
-import { defaultSkillDirs, renderSkill, renderWayfinderSkill, writeSkill } from './skill.js';
+import {
+  defaultSkillDirs,
+  renderInterviewSkill,
+  renderSkill,
+  renderWayfinderSkill,
+  writeSkill,
+} from './skill.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -703,12 +709,15 @@ program
         process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
       }
       // A taxonomy that cannot express wayfinding — no `blocks` edge, or no
-      // type frozen at done — generates no wayfinder skill at all. Shipping
-      // half a workflow would be worse than shipping none.
+      // type frozen at done — generates no wayfinder skill at all, and no
+      // interview skill either, since the interview is how a ticket resolves.
+      // Shipping half a workflow would be worse than shipping none.
       const wayfinder = renderWayfinderSkill(config);
+      const interview = renderInterviewSkill(config);
       const skills: Record<string, string> = {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
+        ...(interview ? { 'ork-interview': interview } : {}),
       };
       if (opts.print !== undefined) {
         const name = opts.print === true ? 'ork' : String(opts.print);
