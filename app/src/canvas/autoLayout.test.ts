@@ -61,3 +61,67 @@ describe('buildElkGraph', () => {
     expect(JSON.stringify(elkGraph())).toEqual(JSON.stringify(elkGraph()));
   });
 });
+
+/**
+ * Model order is what keeps a graph that gained a node from reshuffling the
+ * nodes it already had, and it only works if the order we emit means something.
+ * Ids are creation-ordered, so emitting in id order is emitting oldest-first
+ * and a new node sorts last. The two callers upstream both sort today; these
+ * pin the property here, where the layout actually depends on it.
+ */
+describe('stable emission order', () => {
+  const unsorted = graph(
+    node('m'),
+    node('m3', { parent: 'm', edges: [{ to: 'm1', type: 'relates' }] }),
+    node('m1', { parent: 'm', edges: [{ to: 'm2', type: 'blocks' }] }),
+    node('m2', { parent: 'm' }),
+  );
+
+  function shuffled(): ElkNode {
+    const shuffledTree = buildTree(unsorted);
+    const { visible, representative } = resolveVisibility(shuffledTree, new Set());
+    // Hand the builder its input backwards, which is what a change to
+    // `buildTree` or `composeEdges` would amount to.
+    for (const [parent, children] of shuffledTree.childrenOf) {
+      shuffledTree.childrenOf.set(parent, [...children].reverse());
+    }
+    return buildElkGraph({
+      tree: shuffledTree,
+      visible,
+      collapsed: new Set(),
+      edges: [...composeEdges(unsorted, representative)].reverse(),
+    });
+  }
+
+  it('sorts children by id however they arrive', () => {
+    expect(child(shuffled(), 'm')?.children?.map((c) => c.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('sorts edges by id however they arrive', () => {
+    expect(child(shuffled(), 'm')?.edges?.map((e) => e.id)).toEqual([
+      'm1|blocks|m2',
+      'm3|relates|m1',
+    ]);
+  });
+
+  it('tells ELK to honour that order', () => {
+    const options = elkGraph().layoutOptions!;
+    expect(options['elk.layered.considerModelOrder.strategy']).toBe('NODES_AND_EDGES');
+    // Set on every container, not just the root: each one is its own layout run.
+    expect(child(elkGraph(), 'a')?.layoutOptions).toEqual(options);
+  });
+
+  it('separates connected components, and can be asked not to', () => {
+    // Measured, not assumed — see the benchmark. Packing costs churn and buys a
+    // canvas a fifth as wide.
+    expect(elkGraph().layoutOptions?.['elk.separateConnectedComponents']).toBe('true');
+    const loose = buildElkGraph({
+      tree,
+      visible: resolveVisibility(tree, new Set()).visible,
+      collapsed: new Set(),
+      edges: [],
+      tuning: { separateComponents: false },
+    });
+    expect(loose.layoutOptions?.['elk.separateConnectedComponents']).toBe('false');
+  });
+});

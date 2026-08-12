@@ -13,24 +13,57 @@ import type { GraphTree } from './tree.js';
 const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${CONTAINER_PADDING.bottom},right=${CONTAINER_PADDING.right}]`;
 
 /**
+ * The knobs the benchmark drives both sides of. Everything else about the
+ * layout is fixed; these are the ones a measurement decided, and the harness in
+ * `bench/` needs to be able to ask for the losing side to keep showing its work.
+ */
+export interface LayoutTuning {
+  /**
+   * ELK lays out disconnected components apart and packs them afterwards. It
+   * draws tighter, and it is also a churn source: one new edge joining two
+   * components repacks the whole canvas. Measured, and it earns its place —
+   * see the benchmark.
+   */
+  separateComponents: boolean;
+}
+
+export const DEFAULT_TUNING: LayoutTuning = {
+  separateComponents: true,
+};
+
+/**
  * Same graph in, same layout out. Nothing stores positions any more, so this is
  * the only thing keeping the picture stable: a layout that wandered between
  * runs would reshuffle the canvas on every reload with nothing to blame.
+ *
+ * Model order is the other half of that. Determinism alone only promises the
+ * same graph lays out the same way twice; it says nothing about a graph that
+ * gained a node. `considerModelOrder` makes ELK treat the order we emit as the
+ * order it should keep, and because we emit in id order and ids are
+ * creation-ordered, a new node sorts last and lands last instead of shuffling
+ * its elders. It is the only stability lever left once positions are never
+ * stored — ELK's interactive mode wants the previous coordinates back.
  */
-const LAYOUT_OPTIONS: Record<string, string> = {
-  'elk.algorithm': 'layered',
-  'elk.direction': 'DOWN',
-  'elk.layered.spacing.nodeNodeBetweenLayers': '70',
-  'elk.spacing.nodeNode': '48',
-  'elk.padding': PADDING,
-  'elk.randomSeed': '1',
-};
+function layoutOptions(tuning: LayoutTuning): Record<string, string> {
+  return {
+    'elk.algorithm': 'layered',
+    'elk.direction': 'DOWN',
+    'elk.layered.spacing.nodeNodeBetweenLayers': '70',
+    'elk.spacing.nodeNode': '48',
+    'elk.padding': PADDING,
+    'elk.randomSeed': '1',
+    'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+    'elk.separateConnectedComponents': String(tuning.separateComponents),
+  };
+}
 
 export interface ElkGraphInput {
   tree: GraphTree;
   visible: ReadonlySet<string>;
   collapsed: ReadonlySet<string>;
   edges: readonly ComposedEdge[];
+  /** Benchmark seam. Production always takes the defaults. */
+  tuning?: Partial<LayoutTuning>;
 }
 
 /**
@@ -38,23 +71,43 @@ export interface ElkGraphInput {
  * are handed over — ELK places an edge in its endpoints' common container, and
  * making cross-level relations pull on the layout is a separate piece of work
  * (relation-aware layout), deliberately not done here.
+ *
+ * Children and edges are emitted in id order at every level. That order is what
+ * model order preserves, so it has to be a property of this function rather
+ * than a habit of the two callers upstream: `buildTree` and `composeEdges` both
+ * happen to sort today, and neither knows that layout stability now rests on it.
  */
 export function buildElkGraph(input: ElkGraphInput): ElkNode {
   const { tree, visible, collapsed, edges } = input;
-  const bySource = new Map<string, ComposedEdge[]>();
+  const tuning = { ...DEFAULT_TUNING, ...input.tuning };
+  const options = layoutOptions(tuning);
+
+  const byContainer = new Map<string, ComposedEdge[]>();
   for (const edge of edges) {
     const parent = tree.parentOf.get(edge.source);
     if (!parent || parent !== tree.parentOf.get(edge.target)) continue;
-    const list = bySource.get(parent);
+    const list = byContainer.get(parent);
     if (list) list.push(edge);
-    else bySource.set(parent, [edge]);
+    else byContainer.set(parent, [edge]);
   }
+  for (const list of byContainer.values()) list.sort((a, b) => a.id.localeCompare(b.id));
+
+  const childIds = (id: string): string[] =>
+    (collapsed.has(id) ? [] : (tree.childrenOf.get(id) ?? []))
+      .filter((c) => visible.has(c.fm.id))
+      .map((c) => c.fm.id)
+      .sort();
+
+  const elkEdges = (id: string) =>
+    (byContainer.get(id) ?? []).map((edge) => ({
+      id: edge.id,
+      sources: [edge.source],
+      targets: [edge.target],
+    }));
 
   const build = (id: string): ElkNode => {
-    const children = collapsed.has(id)
-      ? []
-      : (tree.childrenOf.get(id) ?? []).filter((c) => visible.has(c.fm.id));
-    const node: ElkNode = { id, layoutOptions: LAYOUT_OPTIONS };
+    const children = childIds(id);
+    const node: ElkNode = { id, layoutOptions: options };
     if (children.length === 0) {
       const snap = tree.byId.get(id);
       const size = snap ? cardSize(snap) : { width: 240, height: 96 };
@@ -62,25 +115,16 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       node.height = size.height;
       return node;
     }
-    node.children = children.map((child) => build(child.fm.id));
-    node.edges = (bySource.get(id) ?? []).map((edge) => ({
-      id: edge.id,
-      sources: [edge.source],
-      targets: [edge.target],
-    }));
+    node.children = children.map(build);
+    node.edges = elkEdges(id);
     return node;
   };
 
-  const top = (tree.childrenOf.get(ROOT) ?? []).filter((c) => visible.has(c.fm.id));
   return {
     id: ROOT,
-    layoutOptions: LAYOUT_OPTIONS,
-    children: top.map((child) => build(child.fm.id)),
-    edges: (bySource.get(ROOT) ?? []).map((edge) => ({
-      id: edge.id,
-      sources: [edge.source],
-      targets: [edge.target],
-    })),
+    layoutOptions: options,
+    children: childIds(ROOT).map(build),
+    edges: elkEdges(ROOT),
   };
 }
 
