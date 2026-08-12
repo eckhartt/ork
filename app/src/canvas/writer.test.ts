@@ -9,6 +9,7 @@ import {
   connectMutation,
   createMutation,
   creatableTypes,
+  dropMutation,
   edgeKinds,
   edgeRemovalBlock,
   isDeliberateDrag,
@@ -190,6 +191,24 @@ describe('reparentMutation', () => {
   });
 });
 
+describe('dropMutation is narrower than reparentMutation', () => {
+  const tree = buildTree(graph(node('g'), node('g1', { parent: 'g' }), node('h')));
+
+  it('never detaches, however the miss is spelled', () => {
+    // Detaching is real, but it is the context menu's to offer: a drag that
+    // missed its container is indistinguishable from a drag onto open canvas.
+    expect(reparentMutation('g1', null, tree)).not.toBeNull();
+    expect(dropMutation('g1', null, tree)).toBeNull();
+    expect(dropMutation('g1', 'root', tree)).toBeNull();
+  });
+
+  it('otherwise defers to the same guards', () => {
+    expect(dropMutation('g1', 'h', tree)).toEqual({ op: 'setParent', args: ['g1', 'h'] });
+    expect(dropMutation('g1', 'g', tree)).toBeNull();
+    expect(dropMutation('g', 'g1', tree)).toBeNull();
+  });
+});
+
 describe('the drop target under the cursor', () => {
   const boxes = [
     box('outer', 0, 0, 400, 400),
@@ -270,16 +289,13 @@ describe('drop targets on real composed geometry', () => {
     expect(nodeAt({ x: 600, y: 300 }, boxes)).toBeNull();
   });
 
-  it('turns a drop on open canvas into a detach', () => {
-    expect(reparentMutation('leaf', nodeAt({ x: 600, y: 300 }, boxes), tree)).toEqual({
-      op: 'setParent',
-      args: ['leaf', null],
-    });
+  it('writes nothing at all for a drop on open canvas', () => {
+    expect(dropMutation('leaf', nodeAt({ x: 600, y: 300 }, boxes), tree)).toBeNull();
   });
 
   it('turns a drop on a distant card into a move under it', () => {
     const onAway = { x: positions.get('away')!.x + 10, y: positions.get('away')!.y + 10 };
-    expect(reparentMutation('leaf', nodeAt(onAway, boxes), tree)).toEqual({
+    expect(dropMutation('leaf', nodeAt(onAway, boxes), tree)).toEqual({
       op: 'setParent',
       args: ['leaf', 'away'],
     });
@@ -288,7 +304,7 @@ describe('drop targets on real composed geometry', () => {
   it('ignores a drop back inside the group the card came from', () => {
     const onInnerPadding = { x: 25, y: 40 };
     expect(nodeAt(onInnerPadding, boxes, new Set(['leaf']))).toBe('inner');
-    expect(reparentMutation('leaf', nodeAt(onInnerPadding, boxes, new Set(['leaf'])), tree)).toBeNull();
+    expect(dropMutation('leaf', nodeAt(onInnerPadding, boxes, new Set(['leaf'])), tree)).toBeNull();
   });
 
   it('grows a container box far enough that its padding is a drop target', () => {

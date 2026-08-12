@@ -56,6 +56,7 @@ import {
   connectMutation,
   createMutation,
   creatableTypes,
+  dropMutation,
   edgeKinds,
   edgeRemovalBlock,
   isDeliberateDrag,
@@ -403,9 +404,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           onSelect: () => openCreate(at, inside?.fm.id ?? null),
         },
       ];
-      // The keyboard-free half of the drag: getting a node out of a group means
-      // dragging it onto open canvas, which is awkward when the group fills the
-      // screen.
+      // The only way out of a group. A drag onto open canvas deliberately does
+      // nothing, so detaching has to be chosen by name.
       if (inside && (tree.parentOf.get(inside.fm.id) ?? ROOT) !== ROOT) {
         items.push({
           label: 'move out to the top level',
@@ -475,7 +475,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     // The card is under the cursor at the moment of the drop, and nothing can
     // be dropped inside its own subtree.
     const target = nodeAt(point, boxesOf(nodes), subtreeIds(tree, dragged.id));
-    void commit(reparentMutation(dragged.id, target, tree));
+    // `dropMutation`, not `reparentMutation`: nothing under the cursor means
+    // nothing happens, because a drag that missed its container is
+    // indistinguishable from one aimed at open canvas.
+    void commit(dropMutation(dragged.id, target, tree));
   };
 
   return (

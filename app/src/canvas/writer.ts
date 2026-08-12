@@ -107,9 +107,9 @@ export function removeEdgeMutation(edge: ComposedEdge): Mutation | null {
 // ── reparent ─────────────────────────────────────────────────────────────
 
 /**
- * Dropping a card on a container reparents it; dropping it on open canvas
- * detaches it to the top level. `null` back means the gesture writes nothing —
- * it landed where it started, or somewhere that cannot hold it.
+ * Where a node goes. `target` is the node that is to hold it, or null for the
+ * top level; `null` back means the move writes nothing — it is already there,
+ * or the destination cannot hold it.
  *
  * The cycle guard is not the store's ORK_CYCLE made redundant: a drop onto a
  * node's own descendant is a normal mis-aim, and refusing it silently is
@@ -127,6 +127,21 @@ export function reparentMutation(
   if ((current === undefined || current === ROOT ? null : current) === parent) return null;
   if (parent && ancestorsOf(tree, parent).includes(id)) return null;
   return { op: 'setParent', args: [id, parent] };
+}
+
+/**
+ * What a *drag* is allowed to mean, which is narrower than what a move can be:
+ * a drop that lands on open canvas commits nothing at all.
+ *
+ * Detaching a node to the top level is a real operation, but it is not this
+ * gesture's to perform. A drag that misses the container it was aimed at looks
+ * exactly like a drag onto open canvas, and with no undo in the graph the far
+ * cheaper mistake is the one that does nothing. Detaching lives in the context
+ * menu instead, where it has to be chosen by name.
+ */
+export function dropMutation(id: string, target: string | null, tree: GraphTree): Mutation | null {
+  if (!target || target === ROOT) return null;
+  return reparentMutation(id, target, tree);
 }
 
 /**
