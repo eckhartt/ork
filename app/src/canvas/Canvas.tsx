@@ -278,7 +278,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const draggingRef = useRef(new Set<string>());
   useEffect(() => {
     setNodes((previous) => {
-      const positions = effectivePositions(tree, visible, placed);
+      const positions = effectivePositions(tree, visible, collapsed, placed);
       // A graph broadcast mid-drag must not yank the node from under the cursor.
       for (const node of previous) {
         if (draggingRef.current.has(node.id)) positions.set(node.id, node.position);

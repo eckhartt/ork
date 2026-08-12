@@ -26,7 +26,7 @@ function compose(collapsed = new Set<string>(), positions?: Map<string, { x: num
     visible,
     collapsed,
     counts: descendantStatusCounts(tree),
-    positions: positions ?? effectivePositions(tree, visible, new Map()),
+    positions: positions ?? effectivePositions(tree, visible, new Set(), new Map()),
     selectedId: null,
     dimmed: new Set(),
   });
@@ -35,21 +35,83 @@ function compose(collapsed = new Set<string>(), positions?: Map<string, { x: num
 describe('effectivePositions', () => {
   it('prefers a placed position over the grid', () => {
     const { visible } = resolveVisibility(tree, new Set());
-    const positions = effectivePositions(tree, visible, new Map([['a1', { x: 7, y: 9 }]]));
+    const positions = effectivePositions(tree, visible, new Set(), new Map([['a1', { x: 7, y: 9 }]]));
     expect(positions.get('a1')).toEqual({ x: 7, y: 9 });
   });
 
   it('drops never-placed children onto the grid inside their container', () => {
     const { visible } = resolveVisibility(tree, new Set());
-    const positions = effectivePositions(tree, visible, new Map());
+    const positions = effectivePositions(tree, visible, new Set(), new Map());
     expect(positions.get('a1')).toEqual({ x: CONTAINER_PADDING.left, y: CONTAINER_PADDING.top });
     expect(positions.get('a')).toEqual({ x: 0, y: 0 });
   });
 
   it('covers only what is visible', () => {
     const { visible } = resolveVisibility(tree, new Set(['a']));
-    const positions = effectivePositions(tree, visible, new Map());
+    const positions = effectivePositions(tree, visible, new Set(), new Map());
     expect(positions.has('a1')).toBe(false);
+  });
+});
+
+describe('fallbackLayout', () => {
+  // A graph with enough siblings to wrap, and containers of very different
+  // sizes — the shape a fixed grid step lays on top of itself.
+  const wide = graph(
+    node('a'),
+    node('b'),
+    node('c'),
+    ...Array.from({ length: 7 }, (_, i) => node(`a${i}`, { parent: 'a' })),
+    ...Array.from({ length: 2 }, (_, i) => node(`b${i}`, { parent: 'b' })),
+    node('a0x', { parent: 'a0' }),
+  );
+  const wideTree = buildTree(wide);
+  const { visible } = resolveVisibility(wideTree, new Set());
+  const nodes = composeNodes({
+    tree: wideTree,
+    visible,
+    collapsed: new Set(),
+    counts: descendantStatusCounts(wideTree),
+    positions: effectivePositions(wideTree, visible, new Set(), new Map()),
+    selectedId: null,
+    dimmed: new Set(),
+  });
+  const sizes = sizesOf(nodes);
+
+  it('never overlaps two siblings, at any depth', () => {
+    const byParent = new Map<string, OrkFlowNode[]>();
+    for (const n of nodes) {
+      const key = n.parentId ?? 'root';
+      byParent.set(key, [...(byParent.get(key) ?? []), n]);
+    }
+    for (const siblings of byParent.values()) {
+      for (const one of siblings) {
+        for (const two of siblings) {
+          if (one.id >= two.id) continue;
+          const a = { ...one.position, ...sizes.get(one.id)! };
+          const b = { ...two.position, ...sizes.get(two.id)! };
+          const clear =
+            a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+          expect(clear, `${one.id} overlaps ${two.id}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('keeps every child inside its container', () => {
+    for (const child of nodes) {
+      if (!child.parentId) continue;
+      const box = sizes.get(child.parentId)!;
+      const size = sizes.get(child.id)!;
+      expect(child.position.x).toBeGreaterThanOrEqual(0);
+      expect(child.position.y).toBeGreaterThanOrEqual(0);
+      expect(child.position.x + size.width).toBeLessThanOrEqual(box.width);
+      expect(child.position.y + size.height).toBeLessThanOrEqual(box.height);
+    }
+  });
+
+  it('is the same layout every time', () => {
+    const again = effectivePositions(wideTree, visible, new Set(), new Map());
+    expect([...again]).toEqual([...effectivePositions(wideTree, visible, new Set(), new Map())]);
   });
 });
 
@@ -93,7 +155,7 @@ describe('composeNodes', () => {
       visible,
       collapsed: new Set(),
       counts: descendantStatusCounts(tree),
-      positions: effectivePositions(tree, visible, new Map()),
+      positions: effectivePositions(tree, visible, new Set(), new Map()),
       selectedId: 'a1',
       dimmed: new Set(['b']),
     });
