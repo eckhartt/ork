@@ -23,16 +23,57 @@ export const CONTAINER_PADDING = { top: 36, right: 20, bottom: 20, left: 20 } as
 
 export const CONTAINER_MIN_SIZE: Size = { width: NODE_WIDTH + 40, height: 96 };
 
+/** Type, status and the header's own chips — one row, whatever is in it. */
+const CARD_HEADER = 46;
+/** `text-sm leading-snug` on a card this wide. */
+const TITLE_LINE = 20;
+const TITLE_CHARS_PER_LINE = 30;
+/** One row of the wrapping badge strip under the title. */
+const CHIP_ROW = 24;
+/**
+ * Chips per row before the strip wraps. The strip is `flex-wrap` in a card
+ * ~213px wide inside its padding, and the chips run 55–85px, so two always fit
+ * and three sometimes do — assuming two is the estimate that rounds up.
+ */
+const CHIPS_PER_ROW = 2;
+
+/**
+ * What a card draws on top of its own content. Filter chrome is not in the
+ * snapshot — it is a fact about the current view — so it has to be handed in,
+ * and every caller that lays out or sizes a filtered card must hand it in or
+ * the estimate silently under-counts.
+ */
+export interface CardChrome {
+  /** Relations whose far end the filter removed: one chip in the badge strip. */
+  hiddenRelations?: number;
+}
+
 /**
  * Layout has to be deterministic and computable off-screen, so card heights are
  * estimated from content rather than measured. Over-estimating costs whitespace;
  * under-estimating costs overlap, so the estimate rounds up.
+ *
+ * Two things have to stay true here, and both have been false: the title is
+ * rendered in full, so the line count cannot be capped — a capped estimate put
+ * a six-line title in a three-line box and the row below it overlapped, because
+ * the shortfall outgrew the 48px ELK leaves between siblings. And the badge
+ * strip appears for filter chrome as well as for the node's own state, so a
+ * card carrying only an "outside this view" chip still has the strip. That one
+ * costs containment rather than spacing: a container is sized from these same
+ * numbers, so a card estimated short pokes out through the bottom of its group.
+ *
+ * The card's hidden-descendant chip is deliberately not here. It renders inside
+ * the header row rather than under it, so it costs no height.
  */
-export function cardSize(snap: NodeSnapshot): Size {
-  const titleLines = Math.min(3, Math.max(1, Math.ceil(snap.fm.title.length / 30)));
-  const badges =
-    snap.derived.blocked || snap.derived.superseded || snap.fm.bindings?.pr ? 24 : 0;
-  return { width: NODE_WIDTH, height: 46 + titleLines * 20 + badges };
+export function cardSize(snap: NodeSnapshot, chrome: CardChrome = {}): Size {
+  const titleLines = Math.max(1, Math.ceil(snap.fm.title.length / TITLE_CHARS_PER_LINE));
+  const chips =
+    (snap.derived.blocked ? 1 : 0) +
+    (snap.derived.superseded ? 1 : 0) +
+    (snap.fm.bindings?.pr ? 1 : 0) +
+    ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0);
+  const strip = Math.ceil(chips / CHIPS_PER_ROW) * CHIP_ROW;
+  return { width: NODE_WIDTH, height: CARD_HEADER + titleLines * TITLE_LINE + strip };
 }
 
 export function boundsOf(rects: Iterable<Rect>): Rect | null {

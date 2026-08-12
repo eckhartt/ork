@@ -6,6 +6,7 @@ import {
   CONTAINER_PADDING,
   boundsOf,
   cardSize,
+  type CardChrome,
   type Rect,
   type Size,
   type XY,
@@ -133,9 +134,20 @@ function styleSize(node: OrkFlowNode): Size | null {
   return typeof width === 'number' && typeof height === 'number' ? { width, height } : null;
 }
 
+/**
+ * The filter chrome this card is drawing, in the shape the size estimate wants.
+ * Read off the composed data rather than recomputed, so the box and the card
+ * cannot disagree about what is on it.
+ */
+function chromeOf(node: OrkFlowNode): CardChrome {
+  return { hiddenRelations: node.data.hiddenRelations };
+}
+
 /** Each node's box, whether it came from the card estimate or a derived container. */
 export function sizesOf(nodes: readonly OrkFlowNode[]): Map<string, Size> {
-  return new Map(nodes.map((node) => [node.id, styleSize(node) ?? cardSize(node.data.snap)]));
+  return new Map(
+    nodes.map((node) => [node.id, styleSize(node) ?? cardSize(node.data.snap, chromeOf(node))]),
+  );
 }
 
 /**
@@ -160,11 +172,11 @@ export function withContainerSizes(nodes: readonly OrkFlowNode[]): OrkFlowNode[]
   for (let i = out.length - 1; i >= 0; i -= 1) {
     const node = out[i]!;
     if (node.type !== 'orkGroup') {
-      sizes.set(node.id, cardSize(node.data.snap));
+      sizes.set(node.id, cardSize(node.data.snap, chromeOf(node)));
       continue;
     }
     const rects: Rect[] = (childrenOf.get(node.id) ?? []).map((child) => {
-      const size = sizes.get(child.id) ?? cardSize(child.data.snap);
+      const size = sizes.get(child.id) ?? cardSize(child.data.snap, chromeOf(child));
       return { x: child.position.x, y: child.position.y, ...size };
     });
     // Measured from the container's own origin, not from the child bounding

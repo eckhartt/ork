@@ -99,6 +99,13 @@ export interface ElkGraphInput {
   visible: ReadonlySet<string>;
   collapsed: ReadonlySet<string>;
   edges: readonly ComposedEdge[];
+  /**
+   * Relations per node whose far end the filter removed. Those cards draw a
+   * chip the engine has to leave room for, and the count is a fact about the
+   * current view rather than about the node, so it cannot be read off the
+   * snapshot here. Absent means an unfiltered canvas, where no card has one.
+   */
+  hiddenRelations?: ReadonlyMap<string, number>;
   /** Benchmark seam. Production always takes the defaults. */
   tuning?: Partial<LayoutTuning>;
 }
@@ -166,7 +173,7 @@ function depths(tree: GraphTree): Map<string, number> {
  * happen to sort today, and neither knows that layout stability now rests on it.
  */
 export function buildElkGraph(input: ElkGraphInput): ElkNode {
-  const { tree, visible, collapsed, edges } = input;
+  const { tree, visible, collapsed, edges, hiddenRelations } = input;
   const tuning = { ...DEFAULT_TUNING, ...input.tuning };
   const options = layoutOptions(tuning);
   const depthOf = tuning.hierarchical ? depths(tree) : null;
@@ -204,7 +211,9 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
     emitted.set(id, node);
     if (children.length === 0) {
       const snap = tree.byId.get(id);
-      const size = snap ? cardSize(snap) : { width: 240, height: 96 };
+      const size = snap
+        ? cardSize(snap, { hiddenRelations: hiddenRelations?.get(id) })
+        : { width: 240, height: 96 };
       node.width = size.width;
       node.height = size.height;
       return node;

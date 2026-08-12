@@ -250,9 +250,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   // The worker reply lands outside React's data flow, so what it needs is
   // mirrored here — after commit, never during render. Both trees: the layout
   // reasons about the projection, and every write reasons about the real graph.
-  const view = useRef({ tree, viewTree, visible, collapsed, edges });
+  const view = useRef({ tree, viewTree, visible, collapsed, edges, hiddenRelations });
   useEffect(() => {
-    view.current = { tree, viewTree, visible, collapsed, edges };
+    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -272,10 +272,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     }
     // The projected tree, not the real one: the engine is handed exactly the
     // graph that is on screen and reflows to it.
-    const { viewTree: t, visible: v, collapsed: c, edges: e } = view.current;
+    const { viewTree: t, visible: v, collapsed: c, edges: e, hiddenRelations: h } = view.current;
     if (v.size === 0) return;
     runningRef.current = true;
-    void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
+    // `hiddenRelations` goes with it: those cards draw a chip, and a card the
+    // engine sizes short is a card that overlaps the row under it.
+    void computeLayout(
+      buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e, hiddenRelations: h }),
+    )
       .then((laid) => {
         setPositions(laid);
         if (!settledRef.current) {
