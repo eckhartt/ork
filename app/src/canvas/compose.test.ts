@@ -39,7 +39,6 @@ function compose(
     counts: descendantStatusCounts(tree),
     positions,
     selectedId: null,
-    dimmed: new Set(),
   });
 }
 
@@ -102,7 +101,6 @@ describe('composeNodes', () => {
       counts: descendantStatusCounts(moved),
       positions: laidOut, // laid out before 'c' existed
       selectedId: null,
-      dimmed: new Set(),
     });
     expect(nodes.map((n) => n.id)).toEqual(['a', 'a2', 'b']);
     expect(containmentBreaks(nodes)).toEqual([]);
@@ -140,7 +138,6 @@ describe('composeNodes', () => {
         counts: descendantStatusCounts(deep),
         positions: placed,
         selectedId: null,
-        dimmed: new Set(),
       });
       expect(containmentBreaks(nodes), `collapsed: ${[...collapsed].join(',') || 'none'}`).toEqual(
         [],
@@ -148,7 +145,7 @@ describe('composeNodes', () => {
     }
   });
 
-  it('carries selection and isolate dimming onto the node data', () => {
+  it('carries selection and the filter’s own marks onto the node data', () => {
     const { visible } = resolveVisibility(tree, new Set());
     const nodes = composeNodes({
       tree,
@@ -157,11 +154,32 @@ describe('composeNodes', () => {
       counts: descendantStatusCounts(tree),
       positions: laidOut,
       selectedId: 'a1',
-      dimmed: new Set(['b']),
+      contextOnly: new Set(['a']),
+      hiddenDescendants: new Map([['a', 3]]),
+      hiddenRelations: new Map([['b', 2]]),
     });
     expect(nodes.find((n) => n.id === 'a1')?.selected).toBe(true);
-    expect(nodes.find((n) => n.id === 'b')?.data.dimmed).toBe(true);
-    expect(nodes.find((n) => n.id === 'a1')?.data.dimmed).toBe(false);
+    expect(nodes.find((n) => n.id === 'a')?.data.context).toBe(true);
+    expect(nodes.find((n) => n.id === 'a1')?.data.context).toBe(false);
+    expect(nodes.find((n) => n.id === 'a')?.data.hiddenDescendants).toBe(3);
+    expect(nodes.find((n) => n.id === 'b')?.data.hiddenRelations).toBe(2);
+  });
+
+  it('leaves every filter mark clear when nothing is filtered', () => {
+    const { visible } = resolveVisibility(tree, new Set());
+    const nodes = composeNodes({
+      tree,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: null,
+    });
+    for (const node of nodes) {
+      expect(node.data.context).toBe(false);
+      expect(node.data.hiddenDescendants).toBe(0);
+      expect(node.data.hiddenRelations).toBe(0);
+    }
   });
 });
 
@@ -189,7 +207,6 @@ describe('withContainerSizes', () => {
         ['a1x', { x: 20, y: 36 }],
       ]),
       selectedId: null,
-      dimmed: new Set(),
     });
     const outer = nodes.find((n) => n.id === 'a')!.style!;
     const inner = nodes.find((n) => n.id === 'a1')!.style!;
@@ -234,7 +251,6 @@ describe('absolutePositionsOf', () => {
         ['a1x', { x: 20, y: 36 }],
       ]),
       selectedId: null,
-      dimmed: new Set(),
     });
     const absolute = absolutePositionsOf(nodes);
     expect(absolute.get('a')).toEqual({ x: 100, y: 50 });

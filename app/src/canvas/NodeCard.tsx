@@ -22,7 +22,14 @@ const STATUS_COLOR: Record<string, string> = {
 
 const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
 
-const DIMMED_OPACITY = 0.18;
+/**
+ * A card the filter kept only because something under it matched. It is on
+ * screen because xyflow cannot place a child without its parent, not because it
+ * is part of the answer — so it is drawn as the container it is: dashed, and
+ * with its type and title muted to the colour of everything else that is not a
+ * result. Drawing it like a match would make the filter overstate itself.
+ */
+const CONTEXT_COLOR = 'var(--color-ink-600)';
 
 /**
  * The incoming anchor, drawn nowhere. Edges float — they meet the card wherever
@@ -83,11 +90,21 @@ function DropTarget({ id }: { id: string }) {
  * What a collapsed group shows instead of the subtree it is hiding: how much is
  * in there and what state it is in. Static swatches — the spike's rule is that
  * state is colors and glyphs, never motion.
+ *
+ * The count is of the *filtered* subtree, so it is exactly what expanding this
+ * card reveals — and when a filter is holding some of them back, the real total
+ * follows it in a quieter colour. A badge that kept saying 12 while expanding
+ * showed 3 would be the one thing a filter must not do.
  */
-function StatusBadge({ counts }: { counts: StatusCounts }) {
+function StatusBadge({ counts, hidden }: { counts: StatusCounts; hidden: number }) {
   return (
     <span className="flex items-center gap-1 rounded bg-ink-800 px-1.5 py-0.5 text-[10px] text-ink-200">
       <span>{counts.total}</span>
+      {hidden > 0 && (
+        <span style={{ color: CONTEXT_COLOR }} title={`${hidden} more hidden by the filter`}>
+          /{counts.total + hidden}
+        </span>
+      )}
       {STATUS_ORDER.filter((status) => counts.byStatus[status] > 0).map((status) => (
         <span key={status} className="flex items-center gap-0.5" title={`${status}`}>
           <span
@@ -107,6 +124,46 @@ function swallow(event: { stopPropagation: () => void }) {
 }
 
 /**
+ * Relations whose far end the filter removed.
+ *
+ * They are not drawn, and this is why they are not lost. A relation into a
+ * *collapsed* group lifts onto the group and stays a line, honestly — the group
+ * really does contain the far end. A relation into a *filtered-out* node has no
+ * such stand-in: the nearest surviving ancestor may itself only be on screen as
+ * a container, and drawing the line onto it would credit it with a relation it
+ * does not have. So the line goes and the count stays, on the end still
+ * standing: "this is blocked by something you filtered out" is exactly the
+ * thing a view must not quietly drop.
+ */
+function OutsideViewChip({ count }: { count: number }) {
+  return (
+    <span
+      className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-400"
+      title={`${count} relation${count === 1 ? '' : 's'} to nodes outside this view`}
+    >
+      ⇢ {count} outside
+    </span>
+  );
+}
+
+/**
+ * A card whose children the filter took, rather than a collapse. It looks like
+ * a leaf and is not one, so it says so — with no expand control, because there
+ * is nothing here that expanding would bring back.
+ */
+function FilteredChip({ count }: { count: number }) {
+  return (
+    <span
+      className="ml-auto rounded bg-ink-800 px-1.5 py-0.5 text-[10px]"
+      style={{ color: CONTEXT_COLOR }}
+      title={`${count} node${count === 1 ? '' : 's'} inside, hidden by the filter`}
+    >
+      {count} filtered
+    </span>
+  );
+}
+
+/**
  * What a card that is about to receive a dragged node looks like: a plain
  * colour swap, no transition, no glow. It matters more than it looks: a drop
  * onto open canvas now does nothing at all, so this outline is how the gesture
@@ -120,9 +177,9 @@ const DROP_TARGET_COLOR = 'var(--color-status-active)';
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
 export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
-  const { snap, counts, collapsed, dimmed } = data;
+  const { snap, counts, collapsed, context, hiddenDescendants, hiddenRelations } = data;
   const { toggleCollapse } = useCanvasActions();
-  const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
+  const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const archived = snap.fm.status === 'archived';
   const receiving = useDropTarget() === id;
   const edgeColor = receiving ? DROP_TARGET_COLOR : selected ? typeColor : 'var(--color-ink-700)';
@@ -138,7 +195,8 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
         borderBottomColor: edgeColor,
         borderLeftColor: receiving ? DROP_TARGET_COLOR : typeColor,
         borderLeftWidth: 3,
-        opacity: dimmed ? DIMMED_OPACITY : archived ? 0.55 : 1,
+        borderStyle: context ? 'dashed' : 'solid',
+        opacity: archived ? 0.55 : 1,
       }}
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
@@ -150,7 +208,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           style={{ background: STATUS_COLOR[snap.fm.status] }}
         />
         <span>{snap.fm.status}</span>
-        {collapsed && (
+        {collapsed ? (
           <button
             type="button"
             className="ml-auto flex items-center gap-1 rounded hover:bg-ink-800"
@@ -161,12 +219,19 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
             title="expand group"
           >
             <span className="text-ink-400">▸</span>
-            <StatusBadge counts={counts} />
+            <StatusBadge counts={counts} hidden={hiddenDescendants} />
           </button>
+        ) : (
+          hiddenDescendants > 0 && <FilteredChip count={hiddenDescendants} />
         )}
       </div>
-      <div className="mt-1 text-sm leading-snug text-ink-50">{snap.fm.title}</div>
-      {(snap.derived.blocked || snap.derived.superseded || snap.fm.bindings?.pr) && (
+      <div className="mt-1 text-sm leading-snug" style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}>
+        {snap.fm.title}
+      </div>
+      {(snap.derived.blocked ||
+        snap.derived.superseded ||
+        snap.fm.bindings?.pr ||
+        hiddenRelations > 0) && (
         <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
           {snap.derived.blocked && (
             <span className="rounded bg-ink-800 px-1.5 py-0.5" style={{ color: 'var(--color-danger)' }}>
@@ -179,6 +244,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           {snap.fm.bindings?.pr && (
             <span className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-200">PR #{snap.fm.bindings.pr}</span>
           )}
+          {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
         </div>
       )}
       <Handle
@@ -197,9 +263,9 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
  * usable and a child dragged to the top-left corner cannot bury the label.
  */
 export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
-  const { snap, counts, dimmed } = data;
+  const { snap, counts, context, hiddenDescendants, hiddenRelations } = data;
   const { toggleCollapse } = useCanvasActions();
-  const typeColor = TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)';
+  const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const receiving = useDropTarget() === id;
   return (
     <div
@@ -210,10 +276,10 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           : selected
             ? typeColor
             : 'var(--color-ink-800)',
+        borderStyle: context ? 'dashed' : 'solid',
         background: receiving
           ? 'color-mix(in oklch, var(--color-status-active) 8%, var(--color-ink-900))'
           : 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
-        opacity: dimmed ? DIMMED_OPACITY : 1,
       }}
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
@@ -237,8 +303,14 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
           style={{ background: STATUS_COLOR[snap.fm.status] }}
         />
-        <span className="truncate text-ink-50">{snap.fm.title}</span>
-        <StatusBadge counts={counts} />
+        <span
+          className="truncate"
+          style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}
+        >
+          {snap.fm.title}
+        </span>
+        <StatusBadge counts={counts} hidden={hiddenDescendants} />
+        {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
       </div>
       <Handle
         type="source"

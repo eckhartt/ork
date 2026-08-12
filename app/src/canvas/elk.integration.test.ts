@@ -90,7 +90,6 @@ describe('elk', () => {
       counts: descendantStatusCounts(tree),
       positions: new Map(Object.entries(positions)),
       selectedId: null,
-      dimmed: new Set(),
     });
     const drawn = sizesOf(nodes);
     for (const id of ['a', 'a2']) {
@@ -155,7 +154,6 @@ describe('elk', () => {
       counts: descendantStatusCounts(chainedTree),
       positions: new Map(Object.entries(collectPositions(laid))),
       selectedId: null,
-      dimmed: new Set(),
     });
     expect(nodes.map((n) => n.id)).toContain('loner');
     expect(containmentBreaks(nodes)).toEqual([]);

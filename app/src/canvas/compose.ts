@@ -6,6 +6,7 @@ import {
   CONTAINER_PADDING,
   boundsOf,
   cardSize,
+  type CardChrome,
   type Rect,
   type Size,
   type XY,
@@ -14,12 +15,22 @@ import type { GraphTree, StatusCounts } from './tree.js';
 
 export interface OrkNodeData extends Record<string, unknown> {
   snap: NodeSnapshot;
-  /** Descendants at every depth — the badge a collapsed card shows. */
+  /**
+   * Descendants at every depth — the badge a collapsed card shows. Counted on
+   * the filtered view, so it is exactly what expanding this card reveals.
+   */
   counts: StatusCounts;
   collapsed: boolean;
   container: boolean;
-  /** Outside the isolated subtree: static opacity, never a transition. */
-  dimmed: boolean;
+  /**
+   * On screen to hold a match rather than as one: xyflow cannot place a child
+   * without its parent, so a filter drags containers along. Drawn as context.
+   */
+  context: boolean;
+  /** Descendants the filter removed — the rest of what `counts` would not say. */
+  hiddenDescendants: number;
+  /** Relations whose far end the filter removed, counted on this end. */
+  hiddenRelations: number;
 }
 
 export type OrkCardNode = Node<OrkNodeData, 'ork'>;
@@ -48,9 +59,19 @@ export interface ComposeInput {
   counts: ReadonlyMap<string, StatusCounts>;
   positions: ReadonlyMap<string, XY>;
   selectedId: string | null;
-  /** Nodes outside the isolated subtree; empty when isolate is off. */
-  dimmed: ReadonlySet<string>;
+  // The three below describe what a filter took away, and all three are absent
+  // in the canvas's resting state — an unfiltered composition should not have
+  // to say "nothing, nothing, and nothing".
+  /** Kept only to hold a match; empty when no predicate is narrowing. */
+  contextOnly?: ReadonlySet<string>;
+  /** Descendants the filter removed, per node. */
+  hiddenDescendants?: ReadonlyMap<string, number>;
+  /** Relations the filter took the far end of, per node. */
+  hiddenRelations?: ReadonlyMap<string, number>;
 }
+
+const NONE: ReadonlySet<string> = new Set();
+const NO_COUNTS: ReadonlyMap<string, number> = new Map();
 
 /**
  * The flow node array. Order is `tree.ordered` filtered to what renders, which
@@ -63,7 +84,10 @@ export interface ComposeInput {
  * it — see below.
  */
 export function composeNodes(input: ComposeInput): OrkFlowNode[] {
-  const { tree, visible, collapsed, counts, positions, selectedId, dimmed } = input;
+  const { tree, visible, collapsed, counts, positions, selectedId } = input;
+  const contextOnly = input.contextOnly ?? NONE;
+  const hiddenDescendants = input.hiddenDescendants ?? NO_COUNTS;
+  const hiddenRelations = input.hiddenRelations ?? NO_COUNTS;
   const out: OrkFlowNode[] = [];
   /** Emitted so far. `tree.ordered` is parents-first, so a parent is decided
    *  before any of its children are considered. */
@@ -87,7 +111,9 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
       counts: counts.get(id) ?? { total: 0, byStatus: { idea: 0, active: 0, done: 0, archived: 0 } },
       collapsed: collapsed.has(id),
       container: hasVisibleChildren,
-      dimmed: dimmed.has(id),
+      context: contextOnly.has(id),
+      hiddenDescendants: hiddenDescendants.get(id) ?? 0,
+      hiddenRelations: hiddenRelations.get(id) ?? 0,
     };
     const node = {
       id,
@@ -108,9 +134,20 @@ function styleSize(node: OrkFlowNode): Size | null {
   return typeof width === 'number' && typeof height === 'number' ? { width, height } : null;
 }
 
+/**
+ * The filter chrome this card is drawing, in the shape the size estimate wants.
+ * Read off the composed data rather than recomputed, so the box and the card
+ * cannot disagree about what is on it.
+ */
+function chromeOf(node: OrkFlowNode): CardChrome {
+  return { hiddenRelations: node.data.hiddenRelations };
+}
+
 /** Each node's box, whether it came from the card estimate or a derived container. */
 export function sizesOf(nodes: readonly OrkFlowNode[]): Map<string, Size> {
-  return new Map(nodes.map((node) => [node.id, styleSize(node) ?? cardSize(node.data.snap)]));
+  return new Map(
+    nodes.map((node) => [node.id, styleSize(node) ?? cardSize(node.data.snap, chromeOf(node))]),
+  );
 }
 
 /**
@@ -135,11 +172,11 @@ export function withContainerSizes(nodes: readonly OrkFlowNode[]): OrkFlowNode[]
   for (let i = out.length - 1; i >= 0; i -= 1) {
     const node = out[i]!;
     if (node.type !== 'orkGroup') {
-      sizes.set(node.id, cardSize(node.data.snap));
+      sizes.set(node.id, cardSize(node.data.snap, chromeOf(node)));
       continue;
     }
     const rects: Rect[] = (childrenOf.get(node.id) ?? []).map((child) => {
-      const size = sizes.get(child.id) ?? cardSize(child.data.snap);
+      const size = sizes.get(child.id) ?? cardSize(child.data.snap, chromeOf(child));
       return { x: child.position.x, y: child.position.y, ...size };
     });
     // Measured from the container's own origin, not from the child bounding
