@@ -14,3 +14,18 @@ export const CanvasActionsContext = createContext<CanvasActions>({ toggleCollaps
 export function useCanvasActions(): CanvasActions {
   return useContext(CanvasActionsContext);
 }
+
+/**
+ * The node a connection is currently being dragged from, or null.
+ *
+ * Every card needs this to know whether to offer itself as a drop target, and
+ * xyflow will tell each of them directly — but a store subscription per card
+ * runs its selector on every store update, not just on connections, and there
+ * can be a great many cards. One subscription at the top, passed down, changes
+ * twice per drag instead.
+ */
+export const ConnectingContext = createContext<string | null>(null);
+
+export function useConnectingFrom(): string | null {
+  return useContext(ConnectingContext);
+}

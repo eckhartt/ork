@@ -6,6 +6,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   applyNodeChanges,
+  useConnection,
   useReactFlow,
   type Edge,
   type EdgeTypes,
@@ -16,7 +17,7 @@ import '@xyflow/react/dist/style.css';
 import type { NodeSnapshot } from '@ork/core';
 import { useOrk } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
-import { CanvasActionsContext, type CanvasActions } from './actions.js';
+import { CanvasActionsContext, ConnectingContext, type CanvasActions } from './actions.js';
 import { buildElkGraph } from './autoLayout.js';
 import {
   absolutePositionsOf,
@@ -421,6 +422,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * the time the picker opens.
    */
   const connected = useRef<{ source: string; target: string } | null>(null);
+  /** Read once here rather than in every card — see `ConnectingContext`. */
+  const connectingFrom = useConnection((connection) =>
+    connection.inProgress ? connection.fromNode.id : null,
+  );
 
   const openEdge = useCallback(
     (event: { clientX: number; clientY: number; preventDefault: () => void }, id: string) => {
@@ -471,166 +476,168 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   return (
     <CanvasActionsContext.Provider value={actions}>
-      <div
-        ref={frame}
-        className="relative h-full w-full"
-        // The pane has no double-click of its own — xyflow offers no
-        // `onPaneDoubleClick` — and it is the only surface where one is free:
-        // on a node it drills in, and zoom-on-double-click is off.
-        onDoubleClick={(event) => {
-          if (!(event.target as HTMLElement).classList.contains('react-flow__pane')) return;
-          openCreate({ x: event.clientX, y: event.clientY }, null);
-        }}
-      >
-        <ReactFlow
-          nodes={nodes}
-          edges={flowEdges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          onNodesChange={onNodesChange}
-          onNodeClick={(_, node) => onSelect(node.id)}
-          onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
-          onPaneClick={() => onSelect(null)}
-          onNodeContextMenu={(event, node) => openMenu(event, node.id)}
-          onPaneContextMenu={(event) => openMenu(event, null)}
-          onEdgeClick={(event, edge) => openEdge(event, edge.id)}
-          onEdgeContextMenu={(event, edge) => openEdge(event, edge.id)}
-          onConnect={(connection) => {
-            connected.current = { source: connection.source, target: connection.target };
+      <ConnectingContext.Provider value={connectingFrom}>
+        <div
+          ref={frame}
+          className="relative h-full w-full"
+          // The pane has no double-click of its own — xyflow offers no
+          // `onPaneDoubleClick` — and it is the only surface where one is free:
+          // on a node it drills in, and zoom-on-double-click is off.
+          onDoubleClick={(event) => {
+            if (!(event.target as HTMLElement).classList.contains('react-flow__pane')) return;
+            openCreate({ x: event.clientX, y: event.clientY }, null);
           }}
-          onConnectEnd={(event) => {
-            const pair = connected.current;
-            connected.current = null;
-            if (!pair) return;
-            setWriteError(null);
-            setPrompt({ kind: 'connect', at: clientPointOf(event), ...pair });
-          }}
-          onNodeDragStart={(_, node) => {
-            dragging.current = true;
-            grabbed.current = node.position;
-          }}
-          onNodeDragStop={onDragStop}
-          onError={onFlowError}
-          // Drag exists only to say what a card belongs inside. Positions are
-          // still never stored and never read back — `onNodeDragStop` puts the
-          // card back where the layout engine had it before anything else
-          // happens, so there is no second source of geometry.
-          nodesDraggable
-          nodesConnectable
-          // Double-click drills in. It has to be off: d3-zoom's own dblclick
-          // handler sits on the pane, above every node and below React's root
-          // listener, and ends with stopImmediatePropagation — so with it on,
-          // the browser's dblclick zooms the viewport and React never dispatches
-          // it, taking `onNodeDoubleClick` with it.
-          zoomOnDoubleClick={false}
-          // Nothing is removed by a keystroke. xyflow's own delete key would
-          // drop the node from the local array without asking and without
-          // telling the daemon, which is a lie until the next relayout; and
-          // with no undo in the graph, a real removal has to be confirmed.
-          deleteKeyCode={null}
-          fitView
-          minZoom={0.05}
-          maxZoom={2}
-          onlyRenderVisibleElements
-          proOptions={{ hideAttribution: false }}
-          colorMode="dark"
         >
-          <Panel position="top-left" className="flex gap-1 text-[11px]">
-            <ToolbarButton onClick={collapseAll}>collapse all</ToolbarButton>
-            <ToolbarButton onClick={() => setCollapsed(new Set())}>expand all</ToolbarButton>
-            <ToolbarButton onClick={() => setIsolate((on) => !on)} active={isolate}>
-              isolate
-            </ToolbarButton>
-          </Panel>
-          <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
-          <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
-        </ReactFlow>
+          <ReactFlow
+            nodes={nodes}
+            edges={flowEdges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onNodesChange={onNodesChange}
+            onNodeClick={(_, node) => onSelect(node.id)}
+            onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
+            onPaneClick={() => onSelect(null)}
+            onNodeContextMenu={(event, node) => openMenu(event, node.id)}
+            onPaneContextMenu={(event) => openMenu(event, null)}
+            onEdgeClick={(event, edge) => openEdge(event, edge.id)}
+            onEdgeContextMenu={(event, edge) => openEdge(event, edge.id)}
+            onConnect={(connection) => {
+              connected.current = { source: connection.source, target: connection.target };
+            }}
+            onConnectEnd={(event) => {
+              const pair = connected.current;
+              connected.current = null;
+              if (!pair) return;
+              setWriteError(null);
+              setPrompt({ kind: 'connect', at: clientPointOf(event), ...pair });
+            }}
+            onNodeDragStart={(_, node) => {
+              dragging.current = true;
+              grabbed.current = node.position;
+            }}
+            onNodeDragStop={onDragStop}
+            onError={onFlowError}
+            // Drag exists only to say what a card belongs inside. Positions are
+            // still never stored and never read back — `onNodeDragStop` puts the
+            // card back where the layout engine had it before anything else
+            // happens, so there is no second source of geometry.
+            nodesDraggable
+            nodesConnectable
+            // Double-click drills in. It has to be off: d3-zoom's own dblclick
+            // handler sits on the pane, above every node and below React's root
+            // listener, and ends with stopImmediatePropagation — so with it on,
+            // the browser's dblclick zooms the viewport and React never dispatches
+            // it, taking `onNodeDoubleClick` with it.
+            zoomOnDoubleClick={false}
+            // Nothing is removed by a keystroke. xyflow's own delete key would
+            // drop the node from the local array without asking and without
+            // telling the daemon, which is a lie until the next relayout; and
+            // with no undo in the graph, a real removal has to be confirmed.
+            deleteKeyCode={null}
+            fitView
+            minZoom={0.05}
+            maxZoom={2}
+            onlyRenderVisibleElements
+            proOptions={{ hideAttribution: false }}
+            colorMode="dark"
+          >
+            <Panel position="top-left" className="flex gap-1 text-[11px]">
+              <ToolbarButton onClick={collapseAll}>collapse all</ToolbarButton>
+              <ToolbarButton onClick={() => setCollapsed(new Set())}>expand all</ToolbarButton>
+              <ToolbarButton onClick={() => setIsolate((on) => !on)} active={isolate}>
+                isolate
+              </ToolbarButton>
+            </Panel>
+            <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
+            <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
+          </ReactFlow>
 
-        {prompt?.kind === 'menu' && (
-          <PromptShell at={prompt.at} heading="canvas" onDismiss={closePrompt}>
-            <MenuBody items={prompt.items} />
-          </PromptShell>
-        )}
-        {prompt?.kind === 'create' && (
-          <PromptShell
-            at={prompt.at}
-            heading={
-              prompt.parent
-                ? `new node in “${short(titleOf(view.current.tree, prompt.parent))}”`
-                : 'new node'
-            }
-            error={writeError}
-            onDismiss={closePrompt}
-          >
-            <CreateBody
-              types={types}
-              onCancel={closePrompt}
-              onSubmit={(draft) => {
-                void commit(createMutation({ ...draft, parent: prompt.parent })).then((made) => {
-                  if (!made) return;
-                  closePrompt();
-                  // Type and title is all this asked for; the panel is where the
-                  // rest of a new node gets written.
-                  onSelect(made.fm.id);
-                });
-              }}
-            />
-          </PromptShell>
-        )}
-        {prompt?.kind === 'connect' && (
-          <PromptShell
-            at={prompt.at}
-            heading={`${short(titleOf(view.current.tree, prompt.source))} → ${short(titleOf(view.current.tree, prompt.target))}`}
-            error={writeError}
-            onDismiss={closePrompt}
-          >
-            <EdgeKindBody
-              kinds={kinds}
-              onPick={(kind) => {
-                void commit(connectMutation(prompt.source, prompt.target, kind)).then((made) => {
-                  if (made) closePrompt();
-                });
-              }}
-            />
-          </PromptShell>
-        )}
-        {prompt?.kind === 'edge' && (
-          <PromptShell
-            at={prompt.at}
-            heading={`${prompt.edge.kind} relation`}
-            error={writeError}
-            onDismiss={closePrompt}
-          >
-            {edgeBlock ? (
-              <NoteBody text={edgeBlock} />
-            ) : (
-              <ConfirmBody
-                question={`Remove the ${prompt.edge.kind} relation from “${short(titleOf(view.current.tree, prompt.edge.source))}” to “${short(titleOf(view.current.tree, prompt.edge.target))}”?`}
-                note="There is no undo."
-                confirmLabel="remove"
+          {prompt?.kind === 'menu' && (
+            <PromptShell at={prompt.at} heading="canvas" onDismiss={closePrompt}>
+              <MenuBody items={prompt.items} />
+            </PromptShell>
+          )}
+          {prompt?.kind === 'create' && (
+            <PromptShell
+              at={prompt.at}
+              heading={
+                prompt.parent
+                  ? `new node in “${short(titleOf(view.current.tree, prompt.parent))}”`
+                  : 'new node'
+              }
+              error={writeError}
+              onDismiss={closePrompt}
+            >
+              <CreateBody
+                types={types}
                 onCancel={closePrompt}
-                onConfirm={() => {
-                  void commit(removeEdgeMutation(prompt.edge)).then((done) => {
-                    if (done) closePrompt();
+                onSubmit={(draft) => {
+                  void commit(createMutation({ ...draft, parent: prompt.parent })).then((made) => {
+                    if (!made) return;
+                    closePrompt();
+                    // Type and title is all this asked for; the panel is where the
+                    // rest of a new node gets written.
+                    onSelect(made.fm.id);
                   });
                 }}
               />
-            )}
-          </PromptShell>
-        )}
-        {!prompt && writeError && (
-          <div className="absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded border border-ink-700 bg-ink-900 px-2 py-1 text-[11px] shadow-lg">
-            <span style={{ color: 'var(--color-danger)' }}>{writeError}</span>
-            <button
-              type="button"
-              onClick={() => setWriteError(null)}
-              className="ml-2 text-ink-400 hover:text-ink-50"
+            </PromptShell>
+          )}
+          {prompt?.kind === 'connect' && (
+            <PromptShell
+              at={prompt.at}
+              heading={`${short(titleOf(view.current.tree, prompt.source))} → ${short(titleOf(view.current.tree, prompt.target))}`}
+              error={writeError}
+              onDismiss={closePrompt}
             >
-              ✕
-            </button>
-          </div>
-        )}
-      </div>
+              <EdgeKindBody
+                kinds={kinds}
+                onPick={(kind) => {
+                  void commit(connectMutation(prompt.source, prompt.target, kind)).then((made) => {
+                    if (made) closePrompt();
+                  });
+                }}
+              />
+            </PromptShell>
+          )}
+          {prompt?.kind === 'edge' && (
+            <PromptShell
+              at={prompt.at}
+              heading={`${prompt.edge.kind} relation`}
+              error={writeError}
+              onDismiss={closePrompt}
+            >
+              {edgeBlock ? (
+                <NoteBody text={edgeBlock} />
+              ) : (
+                <ConfirmBody
+                  question={`Remove the ${prompt.edge.kind} relation from “${short(titleOf(view.current.tree, prompt.edge.source))}” to “${short(titleOf(view.current.tree, prompt.edge.target))}”?`}
+                  note="There is no undo."
+                  confirmLabel="remove"
+                  onCancel={closePrompt}
+                  onConfirm={() => {
+                    void commit(removeEdgeMutation(prompt.edge)).then((done) => {
+                      if (done) closePrompt();
+                    });
+                  }}
+                />
+              )}
+            </PromptShell>
+          )}
+          {!prompt && writeError && (
+            <div className="absolute left-1/2 top-3 z-20 -translate-x-1/2 rounded border border-ink-700 bg-ink-900 px-2 py-1 text-[11px] shadow-lg">
+              <span style={{ color: 'var(--color-danger)' }}>{writeError}</span>
+              <button
+                type="button"
+                onClick={() => setWriteError(null)}
+                className="ml-2 text-ink-400 hover:text-ink-50"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+        </div>
+      </ConnectingContext.Provider>
     </CanvasActionsContext.Provider>
   );
 }

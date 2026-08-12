@@ -1,6 +1,6 @@
-import { Handle, Position, useConnection, type NodeProps } from '@xyflow/react';
+import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core';
-import { useCanvasActions } from './actions.js';
+import { useCanvasActions, useConnectingFrom } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
 import type { StatusCounts } from './tree.js';
 
@@ -50,11 +50,6 @@ const grabClass =
 const dropClass =
   '!absolute !inset-0 !h-full !w-full !translate-x-0 !translate-y-0 !rounded-lg ' +
   '!border-0 !bg-transparent !opacity-0';
-
-/** The id of the node a connection is currently being dragged from, if any. */
-function useConnectingFrom(): string | null {
-  return useConnection((connection) => (connection.inProgress ? connection.fromNode.id : null));
-}
 
 /**
  * The drop target, mounted only for the duration of someone else's connection
