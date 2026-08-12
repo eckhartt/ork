@@ -17,7 +17,37 @@ class RpcError extends Error {
   }
 }
 
-function post(socketPath: string, body: RpcRequest, timeoutMs = 30_000): Promise<RpcResponse> {
+/**
+ * How long the CLI waits on an op before it gives up on hearing the answer.
+ *
+ * The deadline is the CLI's alone: hanging up does not cancel anything. The
+ * daemon holds the work in its own queue and runs it to completion, so a
+ * deadline that is too short does not stop a slow op — it only makes the CLI
+ * lie about it, exiting 1 while the daemon commits, pulls and pushes.
+ */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * Ops that legitimately outlast the default. `sync` is `git pull --rebase`
+ * plus `git push`: it waits on a network peer, a credential helper, an ssh
+ * agent, sometimes a hardware key the user has to physically touch. Thirty
+ * seconds of that is normal and ten minutes is not impossible, so the CLI
+ * waits ten minutes before it is willing to call it a failure.
+ */
+const OP_TIMEOUT_MS: Partial<Record<ClientOp, number>> = {
+  sync: 10 * 60_000,
+};
+
+export function timeoutFor(op: ClientOp): number {
+  return OP_TIMEOUT_MS[op] ?? DEFAULT_TIMEOUT_MS;
+}
+
+/** The one place an RPC crosses the socket. Exported so the deadline is testable. */
+export function post(
+  socketPath: string,
+  body: RpcRequest,
+  timeoutMs = timeoutFor(body.op),
+): Promise<RpcResponse> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -40,7 +70,17 @@ function post(socketPath: string, body: RpcRequest, timeoutMs = 30_000): Promise
       },
     );
     req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('daemon rpc timeout')));
+    req.on('timeout', () =>
+      // Say what a timeout here does and does not mean. The old message —
+      // 'daemon rpc timeout' — read as "it did not happen", which for a sync
+      // that the daemon went on to finish was the opposite of the truth.
+      req.destroy(
+        new Error(
+          `gave up waiting for the daemon to answer '${body.op}' after ${Math.round(timeoutMs / 1000)}s — ` +
+            `it may still be completing: check the daemon before retrying`,
+        ),
+      ),
+    );
     req.end(JSON.stringify(body));
   });
 }

@@ -16,12 +16,15 @@ interface RunResult {
   code: number;
 }
 
-async function ork(args: string[], opts: { input?: string; cwd?: string } = {}): Promise<RunResult> {
+async function ork(
+  args: string[],
+  opts: { input?: string; cwd?: string; env?: Record<string, string> } = {},
+): Promise<RunResult> {
   return new Promise((resolvePromise) => {
     const child = execFile(
       process.execPath,
       [CLI, ...args],
-      { cwd: opts.cwd ?? repo },
+      { cwd: opts.cwd ?? repo, env: { ...process.env, ...opts.env } },
       (err, stdout, stderr) => {
         resolvePromise({
           stdout,
@@ -159,6 +162,142 @@ describe('ork CLI', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toMatch(/^---\nname: ork\n/);
     expect(result.stdout).toMatch(/session close/);
+  });
+});
+
+describe('ork meta', () => {
+  it('keeps a value a number only when the number prints back the same', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta typing']);
+    const set = await orkJson([
+      'meta',
+      node.id,
+      'issue=911992547409934871',
+      'ticket=007',
+      'count=12',
+      'negative=-3',
+      'minuszero=-0',
+      'exponent=1e3',
+      'done=true',
+      'label=hello',
+    ]);
+    // The digits are an id, not an arithmetic quantity: as a float it would
+    // have been stored as 911992547409934800.
+    expect(set.meta.issue).toBe('911992547409934871');
+    expect(set.meta.ticket).toBe('007');
+    expect(set.meta.count).toBe(12);
+    expect(set.meta.negative).toBe(-3);
+    expect(set.meta.minuszero).toBe('-0');
+    expect(set.meta.exponent).toBe('1e3');
+    expect(set.meta.done).toBe(true);
+    expect(set.meta.label).toBe('hello');
+
+    // And the file on disk agrees with what the command reported.
+    const onDisk = await orkJson(['show', node.id]);
+    expect(onDisk.meta).toEqual(set.meta);
+  });
+
+  it('refuses prototype keys instead of dropping them silently', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta proto']);
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const result = await ork(['meta', node.id, `${key}=5`]);
+      expect(result.code, key).toBe(1);
+      expect(result.stderr, key).toMatch(/is not allowed/);
+    }
+    expect((await orkJson(['show', node.id])).meta).toEqual({});
+
+    const created = await ork(['create', 'doc', 'Meta proto create', '--meta', '__proto__=5']);
+    expect(created.code).toBe(1);
+    expect(created.stderr).toMatch(/is not allowed/);
+  });
+
+  it('still deletes a key on an empty value', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta delete']);
+    await orkJson(['meta', node.id, 'temp=1']);
+    const cleared = await orkJson(['meta', node.id, 'temp=']);
+    expect(cleared.meta.temp).toBeUndefined();
+  });
+});
+
+describe('ork ls --tree', () => {
+  it('gives --json the same subtree it prints, three levels down', async () => {
+    const root = await orkJson(['create', 'group', 'Tree root']);
+    const child = await orkJson(['create', 'feature', 'Tree child', '--parent', root.id]);
+    const grandchild = await orkJson(['create', 'doc', 'Tree grandchild', '--parent', child.id]);
+
+    const shallow = await orkJson(['ls', root.id]);
+    expect(shallow.nodes.map((n: any) => n.id)).toEqual([child.id]);
+
+    const deep = await orkJson(['ls', root.id, '--tree']);
+    expect(deep.nodes.map((n: any) => n.id)).toEqual([child.id, grandchild.id]);
+
+    // The human listing is the reference: same flags, same nodes, same order.
+    const printed = await ork(['ls', root.id, '--tree']);
+    const ids = printed.stdout
+      .trimEnd()
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/)[0]);
+    expect(ids).toEqual(deep.nodes.map((n: any) => n.id.slice(0, 10).toLowerCase()));
+  });
+
+  it('applies filters to the whole subtree, in both modes', async () => {
+    const root = await orkJson(['create', 'group', 'Filtered root']);
+    const child = await orkJson(['create', 'feature', 'Filtered child', '--parent', root.id]);
+    const gone = await orkJson(['create', 'doc', 'Filtered grandchild', '--parent', child.id]);
+    await orkJson(['archive', gone.id]);
+
+    const hidden = await orkJson(['ls', root.id, '--tree']);
+    expect(hidden.nodes.map((n: any) => n.id)).toEqual([child.id]);
+    const shown = await orkJson(['ls', root.id, '--tree', '--all']);
+    expect(shown.nodes.map((n: any) => n.id)).toEqual([child.id, gone.id]);
+    expect((await ork(['ls', root.id, '--tree'])).stdout).not.toContain('Filtered grandchild');
+  });
+});
+
+describe('ork bind --pr', () => {
+  it('refuses anything that is not a PR number, leaving the binding alone', async () => {
+    const node = await orkJson(['create', 'feature', 'PR bound', '--pr', '12']);
+    expect(node.bindings.pr).toBe(12);
+
+    for (const bad of ['14x', '0x10', '1e3', '-3', '0', ' 12', '911992547409934871']) {
+      const result = await ork(['bind', node.id, '--pr', bad]);
+      expect(result.code, bad).toBe(1);
+      expect(result.stderr, bad).toMatch(/--pr expects a positive PR number/);
+      // The silent-delete repro: a rejected --pr must not touch the binding.
+      expect((await orkJson(['show', node.id])).bindings.pr, bad).toBe(12);
+    }
+
+    const cleared = await orkJson(['bind', node.id, '--pr', 'none']);
+    expect(cleared.bindings.pr).toBeUndefined();
+    const reset = await orkJson(['bind', node.id, '--pr', '14']);
+    expect(reset.bindings.pr).toBe(14);
+  });
+
+  it('reports the refusal as JSON under --json', async () => {
+    const node = await orkJson(['create', 'feature', 'PR bound json']);
+    const result = await ork(['bind', node.id, '--pr', '14x', '--json']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).error.code).toBe('ORK_VALIDATION');
+  });
+
+  it('refuses before a transport is chosen, so both transports agree', async () => {
+    // ORK_SOCKET naming a socket nothing serves is a hard error the moment the
+    // CLI opens a client. Seeing the --pr message instead is the proof that the
+    // value was rejected before either transport had a chance to interpret it —
+    // the daemon read NaN off the wire as null and deleted the binding.
+    const dead = join(tmpdir(), 'ork-no-such-daemon.sock');
+    const node = await orkJson(['create', 'feature', 'PR transport check', '--pr', '9']);
+    const result = await ork(['bind', node.id, '--pr', '14x'], { env: { ORK_SOCKET: dead } });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/--pr expects a positive PR number/);
+    expect(result.stderr).not.toMatch(/no daemon answered/);
+    expect((await orkJson(['show', node.id])).bindings.pr).toBe(9);
+  });
+
+  it('applies the same gate to create --pr', async () => {
+    const result = await ork(['create', 'feature', 'Never created', '--pr', '14x']);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/--pr expects a positive PR number/);
+    expect((await orkJson(['search', 'Never created'])).count).toBe(0);
   });
 });
 

@@ -37,6 +37,32 @@ export interface UiEndpoint {
 
 const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
 
+/**
+ * The request-target, or null when it is not one a URL can be built from.
+ *
+ * llhttp accepts targets the WHATWG parser rejects — `//[`, `/\`, `//%5B` —
+ * so `new URL(req.url, …)` is a throw sitting on the front of every request,
+ * ahead of any auth check and reachable from the loopback UI listener. The
+ * throw escapes the 'request' emit as an uncaughtException and takes the whole
+ * daemon down with it. Every parse of `req.url` in this file goes through here.
+ */
+/**
+ * Ceiling on a buffered /rpc body. The payloads this API carries are node
+ * frontmatter, bodies and canvas layouts — kilobytes, tens of kilobytes for a
+ * large graph — so a client that reaches this is malfunctioning, not working.
+ * Without it the daemon grows its heap to whatever a caller sends before it
+ * has looked at a single byte.
+ */
+export const MAX_RPC_BODY_BYTES = 10 * 1024 * 1024;
+
+function parseTarget(target: string | undefined): URL | null {
+  try {
+    return new URL(target ?? '/', 'http://localhost');
+  } catch {
+    return null;
+  }
+}
+
 export class OrkDaemon {
   private watcher: FSWatcher | null = null;
   private broadcastTimer: NodeJS.Timeout | null = null;
@@ -94,17 +120,15 @@ export class OrkDaemon {
 
   // ── http ────────────────────────────────────────────────────────────
 
-  private authorized(req: http.IncomingMessage, ui: boolean): boolean {
+  private authorized(req: http.IncomingMessage, ui: boolean, url: URL): boolean {
     if (!ui) return true; // unix socket: filesystem mode 0600 is the gate
     const token = this.uiEndpoint?.token;
     const header = req.headers.authorization;
     if (header === `Bearer ${token}`) return true;
-    const url = new URL(req.url ?? '/', 'http://localhost');
     return url.searchParams.get('token') === token;
   }
 
   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse, ui: boolean): void {
-    const url = new URL(req.url ?? '/', 'http://localhost');
     if (ui) {
       // The webview page (tauri://, vite dev, preview) is cross-origin to
       // this loopback listener; the bearer token is the gate, CORS is not —
@@ -120,20 +144,61 @@ export class OrkDaemon {
         return;
       }
     }
+    const url = parseTarget(req.url);
+    if (!url) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: { code: 'ORK_BAD_REQUEST', message: 'malformed request target' },
+        }),
+      );
+      return;
+    }
+    if (!this.authorized(req, ui, url)) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'ORK_AUTH', message: 'bad token' } }));
+      return;
+    }
+    // Behind the token, like every other route. The listener is loopback but
+    // CORS-open, so an unauthenticated /health handed any page the browser
+    // happened to load the daemon's pid and the branch it is serving. On the
+    // unix socket authorized() is always true, which keeps the claim protocol's
+    // liveness probe (claim.ts daemonAlive) working without a token.
     if (url.pathname === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
       return;
     }
-    if (!this.authorized(req, ui)) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: { code: 'ORK_AUTH', message: 'bad token' } }));
-      return;
-    }
     if (url.pathname === '/rpc' && req.method === 'POST') {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
+      let chunks: Buffer[] = [];
+      let size = 0;
+      let refused = false;
+      req.on('data', (c: Buffer) => {
+        // Past the cap the rest of the upload is read to the floor rather than
+        // buffered, so the client can finish sending and read the answer while
+        // the daemon holds nothing.
+        if (refused) return;
+        size += c.length;
+        if (size > MAX_RPC_BODY_BYTES) {
+          refused = true;
+          chunks = [];
+          res.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: 'ORK_TOO_LARGE',
+                message: `/rpc body exceeds the ${MAX_RPC_BODY_BYTES}-byte limit`,
+              },
+            }),
+          );
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', () => {
+        if (refused) return;
         void this.handleRpc(Buffer.concat(chunks).toString('utf8')).then((response) => {
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify(response));
@@ -180,7 +245,13 @@ export class OrkDaemon {
   private attachWs(server: http.Server, ui: boolean): void {
     const wss = new WebSocketServer({ noServer: true });
     server.on('upgrade', (req, socket, head) => {
-      if (!this.authorized(req, ui)) {
+      const url = parseTarget(req.url);
+      if (!url) {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!this.authorized(req, ui, url)) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;

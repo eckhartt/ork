@@ -1,19 +1,21 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { OrkStore, serializeNodeFile, newUlid, type ServerEvent, type GraphSnapshot } from '@ork/core';
-import { OrkDaemon } from '../src/server.js';
+import { MAX_RPC_BODY_BYTES, OrkDaemon } from '../src/server.js';
 
 const execFileP = promisify(execFile);
 
 let repo: string;
 let daemon: OrkDaemon;
 
-async function rpc(op: string, args: unknown[] = []): Promise<any> {
+/** POST a body to /rpc over the unix socket, status code and all. */
+async function postSocket(body: string): Promise<{ status: number; body: any }> {
   const http = await import('node:http');
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -21,11 +23,50 @@ async function rpc(op: string, args: unknown[] = []): Promise<any> {
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString())));
+        res.on('end', () =>
+          resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString()) }),
+        );
       },
     );
     req.on('error', reject);
-    req.end(JSON.stringify({ op, args }));
+    req.end(body);
+  });
+}
+
+async function rpc(op: string, args: unknown[] = []): Promise<any> {
+  return (await postSocket(JSON.stringify({ op, args }))).body;
+}
+
+/**
+ * A request written byte for byte. Node's HTTP client sanitizes the targets
+ * these tests are about, and llhttp on the server side accepts them, so the
+ * only way to send one is to speak the protocol directly.
+ */
+function raw(
+  to: { port: number } | { socketPath: string },
+  requestLine: string,
+  headers = '',
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket =
+      'port' in to ? net.connect(to.port, '127.0.0.1') : net.connect(to.socketPath);
+    socket.on('connect', () =>
+      socket.write(`${requestLine}\r\nHost: 127.0.0.1\r\n${headers}Connection: close\r\n\r\n`),
+    );
+    let data = '';
+    const timer = setTimeout(() => {
+      socket.destroy();
+      resolve(data);
+    }, 2000);
+    socket.on('data', (chunk: Buffer) => (data += chunk.toString()));
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve(data);
+    });
+    socket.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
   });
 }
 
@@ -119,5 +160,107 @@ describe('OrkDaemon', () => {
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
     expect(body.ok).toBe(true);
+  });
+});
+
+describe('/health', () => {
+  it('stays open on the unix socket, so the claim probe needs no token', async () => {
+    const { daemonAlive } = await import('../src/claim.js');
+    expect(await daemonAlive(daemon.socketPath)).toBe(true);
+  });
+
+  it('needs the token on the loopback listener', async () => {
+    const { port, token } = daemon.uiEndpoint!;
+    const anonymous = await fetch(`http://127.0.0.1:${port}/health`);
+    expect(anonymous.status).toBe(401);
+    // Nothing about the repo leaks to a page that never had the token.
+    const refused = (await anonymous.json()) as any;
+    expect(refused).not.toHaveProperty('pid');
+    expect(refused).not.toHaveProperty('branch');
+
+    const authorized = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(authorized.status).toBe(200);
+    expect(((await authorized.json()) as any).branch).toBe('orchestrator');
+  });
+
+  it('still answers a CORS preflight without auth', async () => {
+    const { port } = daemon.uiEndpoint!;
+    const preflight = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'OPTIONS',
+      headers: { origin: 'http://localhost:1421' },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('authorization');
+  });
+});
+
+describe('/rpc body cap', () => {
+  it('refuses an oversized body on both transports and keeps serving', async () => {
+    const huge = 'x'.repeat(MAX_RPC_BODY_BYTES + 1024);
+
+    const overSocket = await postSocket(huge);
+    expect(overSocket.status).toBe(413);
+    expect(overSocket.body.error.code).toBe('ORK_TOO_LARGE');
+
+    const { port, token } = daemon.uiEndpoint!;
+    const overTcp = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: huge,
+    });
+    expect(overTcp.status).toBe(413);
+    expect(((await overTcp.json()) as any).error.code).toBe('ORK_TOO_LARGE');
+
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('accepts a body under the cap', async () => {
+    const body = 'y'.repeat(MAX_RPC_BODY_BYTES - 1024);
+    const answer = await postSocket(JSON.stringify({ op: 'setBody', args: ['nope', body] }));
+    expect(answer.status).toBe(200);
+    // Refused for the reason the op itself gives, never for its size.
+    expect(answer.body.error.code).not.toBe('ORK_TOO_LARGE');
+  });
+});
+
+/**
+ * Targets llhttp forwards and the WHATWG URL parser refuses. Unguarded, each
+ * one is an uncaughtException on the front of the request path — pre-auth, and
+ * fatal to the process serving every other client.
+ */
+const MALFORMED_TARGETS = ['//[', '/\\', '//%5B'];
+
+describe('malformed request targets', () => {
+  it('answers 400 on the loopback listener and keeps serving', async () => {
+    const { port } = daemon.uiEndpoint!;
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ port }, `GET ${target} HTTP/1.1`);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('answers 400 on the unix socket and keeps serving', async () => {
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ socketPath: daemon.socketPath }, `GET ${target} HTTP/1.1`);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
+  });
+
+  it('refuses a websocket upgrade with one and keeps serving', async () => {
+    const { port } = daemon.uiEndpoint!;
+    const upgrade =
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+      'Sec-WebSocket-Version: 13\r\n';
+    for (const target of MALFORMED_TARGETS) {
+      const response = await raw({ port }, `GET ${target} HTTP/1.1`, upgrade);
+      expect(response, target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await rpc('info')).ok).toBe(true);
   });
 });

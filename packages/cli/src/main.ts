@@ -12,7 +12,7 @@ import {
   type OrkConfig,
 } from '@ork/core';
 import { openClient } from './open.js';
-import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
+import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, searchNodes } from './query.js';
 import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
 
@@ -96,17 +96,79 @@ function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
   );
 }
 
+/**
+ * `--pr` off the command line, or a clear error. `none` clears the binding.
+ *
+ * Number() is not a validator: Number('14x') is NaN and Number('0x10') is 16.
+ * NaN was the dangerous one, because it did not fail the same way on both
+ * transports — the direct client tripped frontmatter validation, but
+ * JSON.stringify turns NaN into null on the wire and the daemon reads null as
+ * "delete this key", so `--pr 14x` against a running daemon silently DELETED
+ * the pr binding and printed the success line. Digits only, checked here,
+ * before either transport is chosen.
+ */
+function parsePr(value: string): number | null {
+  if (value === 'none') return null;
+  const pr = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(pr) || pr <= 0) {
+    throw new Error(`--pr expects a positive PR number or 'none', got '${value}'`);
+  }
+  return pr;
+}
+
+/**
+ * Client-side validation, reported the way the command it guards would report
+ * it. Runs before a client is opened, so a rejected value never reaches a
+ * transport at all — the divergence being fixed lived in the transports.
+ */
+function validated<T>(json: boolean, run: () => T): T {
+  try {
+    return run();
+  } catch (err) {
+    fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_VALIDATION');
+  }
+}
+
+/**
+ * Meta keys the CLI refuses. `__proto__` is the one that bit: assigning it on
+ * an object literal reaches Object.prototype's setter instead of creating an
+ * entry, so the pair vanished and the command reported success. `constructor`
+ * and `prototype` do land, but a graph carrying them is a trap for anything
+ * downstream that reads meta back into an object, and no real key is called
+ * that.
+ */
+const UNSAFE_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * A meta value's type, when the text says so unambiguously.
+ *
+ * The rule is round-tripping: a value becomes a number only if printing that
+ * number gives back exactly what was typed. `Number()` alone silently rewrote
+ * the input — `issue=911992547409934871` stored 911992547409934800, past
+ * MAX_SAFE_INTEGER, and `ticket=007` stored 7. Both now stay strings, which is
+ * what they were: an id that cannot survive a float is not a number, and a
+ * zero-padded ticket is a label.
+ */
+function metaValue(value: string): unknown {
+  if (value === '') return null;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  const asNumber = Number(value);
+  // Integers only, as before — 1.5 and 1e3 have always stayed strings.
+  if (/^-?\d+$/.test(value) && Number.isSafeInteger(asNumber) && String(asNumber) === value) {
+    return asNumber;
+  }
+  return value;
+}
+
 function parseMeta(pairs: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const pair of pairs) {
     const eq = pair.indexOf('=');
     if (eq === -1) throw new Error(`--meta expects key=value, got '${pair}'`);
     const key = pair.slice(0, eq);
-    const value = pair.slice(eq + 1);
-    if (value === '') out[key] = null;
-    else if (/^-?\d+$/.test(value)) out[key] = Number(value);
-    else if (value === 'true' || value === 'false') out[key] = value === 'true';
-    else out[key] = value;
+    if (UNSAFE_META_KEYS.has(key)) throw new Error(`meta key '${key}' is not allowed`);
+    out[key] = metaValue(pair.slice(eq + 1));
   }
   return out;
 }
@@ -168,17 +230,18 @@ program
       snapshot.nodes = visible(snapshot.nodes, opts as Filters);
       let rootId: string | null = null;
       if (ref) rootId = (await client.resolve(ref)).fm.id;
+      // Both output modes enumerate the same walk, so --tree means the same
+      // thing to a script as it does on a terminal.
+      const maxDepth = opts.tree ? Infinity : 0;
       if (json) {
-        const ids = new Set(snapshot.nodes.map((n) => n.fm.id));
-        const listed = snapshot.nodes.filter((n) =>
-          rootId === null
-            ? !n.fm.parent || !ids.has(n.fm.parent)
-            : n.fm.parent === rootId,
-        );
-        printJson({ nodes: listed.map((n) => nodeJson(n)), problems: snapshot.problems });
+        const listed = walkTree(snapshot, rootId, maxDepth);
+        printJson({
+          nodes: listed.map((entry) => nodeJson(entry.node)),
+          problems: snapshot.problems,
+        });
         return;
       }
-      const lines = renderTree(snapshot, rootId, 0, opts.tree ? Infinity : 0);
+      const lines = renderTree(snapshot, rootId, 0, maxDepth);
       process.stdout.write(lines.length ? lines.join('\n') + '\n' : '(empty)\n');
       for (const problem of snapshot.problems) {
         process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
@@ -329,8 +392,11 @@ program
   .option('--pr <number>', 'bindings.pr')
   .option('--branch <name>', 'bindings.branch')
   .option('--json', 'machine-readable output')
-  .action(async (type: string, title: string, opts: Record<string, any>) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (type: string, title: string, opts: Record<string, any>) => {
+    // Same gate as `bind`, and for the same reason: no transport ever sees a
+    // --pr that is not a PR number.
+    const pr = validated(!!opts.json, () => (opts.pr === undefined ? null : parsePr(opts.pr)));
+    return withClient(!!opts.json, async ({ client, json }) => {
       const body = await bodyFromFlags({
         stdin: opts.bodyStdin,
         file: opts.bodyFile,
@@ -344,7 +410,7 @@ program
         edges.push({ type: spec.slice(0, colon), to: target.fm.id });
       }
       const bindings: Record<string, number | string> = {};
-      if (opts.pr) bindings.pr = Number(opts.pr);
+      if (pr !== null) bindings.pr = pr;
       if (opts.branch) bindings.branch = opts.branch;
       const node = await client.create({
         type,
@@ -358,8 +424,8 @@ program
       });
       if (json) printJson(nodeJson(node));
       else process.stdout.write(`${node.fm.id}  ${node.file}\n`);
-    }),
-  );
+    });
+  });
 
 const simpleMutations: [string, string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
   ['status <ref> <status>', 'set status (idea|active|done|archived)', (c, id, s) => c.setStatus(id, s as NodeStatus)],
@@ -424,18 +490,21 @@ program
   .option('--pr <number>', 'PR number or none')
   .option('--branch <name>', 'branch name or none')
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { pr?: string; branch?: string; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (ref: string, opts: { pr?: string; branch?: string; json?: boolean }) => {
+    const patch = validated(!!opts.json, () => {
+      const built: Record<string, number | string | null> = {};
+      if (opts.pr !== undefined) built.pr = parsePr(opts.pr);
+      if (opts.branch !== undefined) built.branch = opts.branch === 'none' ? null : opts.branch;
+      if (Object.keys(built).length === 0) throw new Error('pass --pr and/or --branch');
+      return built;
+    });
+    return withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
-      const patch: Record<string, number | string | null> = {};
-      if (opts.pr !== undefined) patch.pr = opts.pr === 'none' ? null : Number(opts.pr);
-      if (opts.branch !== undefined) patch.branch = opts.branch === 'none' ? null : opts.branch;
-      if (Object.keys(patch).length === 0) throw new Error('pass --pr and/or --branch');
       const updated = await client.setBindings(node.fm.id, patch);
       if (json) printJson(nodeJson(updated));
       else process.stdout.write(`${nodeLine(updated)}\n`);
-    }),
-  );
+    });
+  });
 
 program
   .command('meta <ref> <pairs...>')
