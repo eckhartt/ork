@@ -1,0 +1,198 @@
+import type { GraphSnapshot } from '@ork/core';
+import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
+import { buildElkGraph, collectPositions, type LayoutTuning } from '../autoLayout.js';
+import { absolutePositionsOf, composeEdges, composeNodes, sizesOf } from '../compose.js';
+import { containmentBreaks } from '../fixture.js';
+import { boundsOf, type Size, type XY } from '../geometry.js';
+import { buildTree, descendantStatusCounts, resolveVisibility } from '../tree.js';
+
+/**
+ * The measurement side of the gate. Everything here runs the same builder the
+ * app runs, through `elk.bundled.js` under node rather than ELK's web worker —
+ * the worker entry claims `self.onmessage` at load and cannot be driven from
+ * node without wrapping it, which is the one thing we have promised never to
+ * do. Same engine, same options, same graph; what the worker adds is a fixed
+ * postMessage cost on a graph whose size barely differs between the arms being
+ * compared, so it cancels out of every number below.
+ */
+
+export interface LayoutRun {
+  /** Median wall-clock of the ELK call itself, across repeats. */
+  layoutMs: number;
+  /** Median wall-clock of building the ELK input — pure, main-thread work. */
+  buildMs: number;
+  /** Absolute canvas coordinates, which is what a reader actually sees move. */
+  absolute: Map<string, XY>;
+  /** Empty means every nested node is drawn inside the box of its parent. */
+  breaks: string[];
+  nodeCount: number;
+  /** Relation edges that reached ELK — the ones with a say in the layout. */
+  elkEdgeCount: number;
+  /** Deepest nesting ELK was handed. */
+  depth: number;
+  /**
+   * The whole drawing's bounding box. Packing options trade churn against this:
+   * a layout that never repacks can also be one nobody can navigate because it
+   * is a mile wide.
+   */
+  extent: Size;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
+}
+
+export function countElkEdges(graph: ElkNode): number {
+  let total = graph.edges?.length ?? 0;
+  for (const child of graph.children ?? []) total += countElkEdges(child);
+  return total;
+}
+
+export function elkDepth(graph: ElkNode): number {
+  let deepest = 0;
+  for (const child of graph.children ?? []) deepest = Math.max(deepest, elkDepth(child) + 1);
+  return deepest;
+}
+
+export interface RunOptions {
+  tuning?: Partial<LayoutTuning>;
+  collapsed?: ReadonlySet<string>;
+  /** Timing is the noisy part; the median of a few runs is the honest number. */
+  repeats?: number;
+}
+
+export async function layoutOnce(
+  snapshot: GraphSnapshot,
+  options: RunOptions = {},
+): Promise<LayoutRun> {
+  const { tuning, collapsed = new Set<string>(), repeats = 3 } = options;
+  const tree = buildTree(snapshot);
+  const { visible, representative } = resolveVisibility(tree, collapsed);
+  const edges = composeEdges(snapshot, representative);
+
+  const buildTimes: number[] = [];
+  const layoutTimes: number[] = [];
+  let laid: ElkNode | null = null;
+  let input: ElkNode | null = null;
+  for (let i = 0; i < repeats; i += 1) {
+    const t0 = performance.now();
+    input = buildElkGraph({ tree, visible, collapsed, edges, tuning });
+    const t1 = performance.now();
+    // ELK writes coordinates onto the graph it is given, so each repeat gets
+    // its own copy — a second run over an already-laid-out graph is a
+    // different problem and would time as one.
+    laid = (await new ELK().layout(structuredClone(input))) as ElkNode;
+    layoutTimes.push(performance.now() - t1);
+    buildTimes.push(t1 - t0);
+  }
+
+  const positions = new Map(Object.entries(collectPositions(laid!)));
+  const nodes = composeNodes({
+    tree,
+    visible,
+    collapsed,
+    counts: descendantStatusCounts(tree),
+    positions,
+    selectedId: null,
+    dimmed: new Set(),
+  });
+
+  const absolute = absolutePositionsOf(nodes);
+  const sizes = sizesOf(nodes);
+  const bounds = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
+
+  return {
+    layoutMs: median(layoutTimes),
+    buildMs: median(buildTimes),
+    absolute,
+    breaks: containmentBreaks(nodes),
+    nodeCount: nodes.length,
+    elkEdgeCount: countElkEdges(input!),
+    depth: elkDepth(input!),
+    extent: bounds ? { width: bounds.width, height: bounds.height } : { width: 0, height: 0 },
+  };
+}
+
+export interface Churn {
+  /** Nodes present in both layouts — the ones an edit did not touch. */
+  compared: number;
+  /** Share of those that moved at all. */
+  movedFraction: number;
+  /** Mean pixels moved, exactly as drawn. */
+  meanRaw: number;
+  /**
+   * Mean pixels moved once the whole-canvas shift is taken out. A layout that
+   * slid sideways by 40px moved every node by 40px and rearranged nothing;
+   * this separates "the picture shifted" from "the picture changed".
+   */
+  meanRelative: number;
+  p95Relative: number;
+  maxRelative: number;
+}
+
+function medianOf(values: number[]): number {
+  return values.length === 0 ? 0 : median(values);
+}
+
+/**
+ * How much of the canvas an edit disturbed. Only nodes in both layouts count:
+ * a node that was added has nothing to be compared against, and one that was
+ * removed is not churn, it is the edit.
+ */
+export function churn(before: Map<string, XY>, after: Map<string, XY>): Churn {
+  const dx: number[] = [];
+  const dy: number[] = [];
+  for (const [id, from] of before) {
+    const to = after.get(id);
+    if (!to) continue;
+    dx.push(to.x - from.x);
+    dy.push(to.y - from.y);
+  }
+  const shiftX = medianOf(dx);
+  const shiftY = medianOf(dy);
+  const raw: number[] = [];
+  const relative: number[] = [];
+  for (let i = 0; i < dx.length; i += 1) {
+    raw.push(Math.hypot(dx[i]!, dy[i]!));
+    relative.push(Math.hypot(dx[i]! - shiftX, dy[i]! - shiftY));
+  }
+  const sortedRelative = [...relative].sort((a, b) => a - b);
+  const mean = (values: number[]) =>
+    values.length === 0 ? 0 : values.reduce((a, b) => a + b, 0) / values.length;
+  return {
+    compared: raw.length,
+    movedFraction: raw.length === 0 ? 0 : raw.filter((d) => d > 0.5).length / raw.length,
+    meanRaw: mean(raw),
+    meanRelative: mean(relative),
+    p95Relative: sortedRelative[Math.floor(sortedRelative.length * 0.95)] ?? 0,
+    maxRelative: sortedRelative[sortedRelative.length - 1] ?? 0,
+  };
+}
+
+/** One line per measurement, so a benchmark run reads as a table in the log. */
+export function formatChurn(label: string, result: Churn): string {
+  return [
+    label.padEnd(28),
+    `n=${String(result.compared).padStart(5)}`,
+    `moved=${(result.movedFraction * 100).toFixed(1).padStart(5)}%`,
+    `mean=${result.meanRelative.toFixed(1).padStart(7)}px`,
+    `p95=${result.p95Relative.toFixed(1).padStart(7)}px`,
+    `max=${result.maxRelative.toFixed(1).padStart(8)}px`,
+    `raw=${result.meanRaw.toFixed(1).padStart(7)}px`,
+  ].join('  ');
+}
+
+export function formatRun(label: string, run: LayoutRun): string {
+  return [
+    label.padEnd(28),
+    `nodes=${String(run.nodeCount).padStart(5)}`,
+    `elkEdges=${String(run.elkEdgeCount).padStart(5)}`,
+    `depth=${run.depth}`,
+    `build=${run.buildMs.toFixed(1).padStart(7)}ms`,
+    `layout=${run.layoutMs.toFixed(1).padStart(8)}ms`,
+    `extent=${Math.round(run.extent.width)}x${Math.round(run.extent.height)}`,
+    `breaks=${run.breaks.length}`,
+  ].join('  ');
+}
