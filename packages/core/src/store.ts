@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -62,10 +62,22 @@ function slugOf(file: string): string {
   return (SLUG_RE.exec(file)?.[1] ?? '').toLowerCase();
 }
 
+/**
+ * Residue of a writeFileAtomic that died between the write and the rename.
+ * Nothing else in the tree is named this way, so a match is always ork's own
+ * half-written file — and `git add -A` would otherwise commit it.
+ */
+const TMP_RESIDUE_RE = /\.tmp-\d+-[0-9a-f]{8}$/;
+
 async function writeFileAtomic(path: string, content: string): Promise<void> {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   await writeFile(tmp, content, 'utf8');
-  await rename(tmp, path);
+  try {
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -152,6 +164,7 @@ export class OrkStore {
       return head === branch || symbolic === branch;
     };
 
+    let claimed = false;
     if (!(await worktreeOk())) {
       if (existsSync(dataDir)) {
         throw new OrkError(
@@ -162,31 +175,79 @@ export class OrkStore {
       await git(repoRoot, 'worktree', 'prune');
       await mkdir(join(common, 'ork'), { recursive: true });
       if (creating) {
-        // Orphan sequence that works on any modern git: detached worktree,
-        // then switch --orphan for an empty tree + unborn branch.
-        await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
-        await git(dataDir, 'switch', '--orphan', branch);
+        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch);
       } else {
+        // Adding the worktree is a permanent claim on the branch: it becomes
+        // checked out under .git, where the user cannot see it, and their own
+        // `git switch <branch>` is refused from then on. So a branch that only
+        // shares ork's name — somebody's own 'orchestrator' — has to be turned
+        // away before the claim, not after it.
+        if (!(await gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
+          throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
+        }
         await git(repoRoot, 'worktree', 'add', dataDir, branch);
       }
+      claimed = true;
     }
 
-    // Config is data: read from the branch once attached (may not exist yet mid-init).
-    let config: OrkConfig;
-    const configPath = join(dataDir, 'config.yml');
-    if (existsSync(configPath)) {
-      config = parseConfig(await readFile(configPath, 'utf8'));
-    } else if (creating) {
-      config = parseConfig(DEFAULT_CONFIG_YML);
-    } else {
-      throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
-    }
+    try {
+      // Config is data: read from the branch once attached (may not exist yet mid-init).
+      let config: OrkConfig;
+      const configPath = join(dataDir, 'config.yml');
+      if (existsSync(configPath)) {
+        config = parseConfig(await readFile(configPath, 'utf8'));
+      } else if (creating) {
+        config = parseConfig(DEFAULT_CONFIG_YML);
+      } else {
+        throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
+      }
 
-    const store = new OrkStore(repoRoot, dataDir, branch, config);
-    if (!(await gitOk(dataDir, 'config', 'user.email'))) {
-      store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
+      const store = new OrkStore(repoRoot, dataDir, branch, config);
+      if (!(await gitOk(dataDir, 'config', 'user.email'))) {
+        store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
+      }
+      return store;
+    } catch (err) {
+      // What can only be judged after the checkout — an unparseable config.yml,
+      // say — still has to hand the branch back before it reports.
+      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir);
+      throw err;
     }
-    return store;
+  }
+
+  /**
+   * The data worktree on an unborn orphan branch. `--orphan` (git 2.42) is
+   * the only form that never resolves HEAD, which is what a repository with
+   * no commits cannot do: `git init && ork init` used to die on `invalid
+   * reference: HEAD` even though an orphan branch needs nothing from the host
+   * history. Older git keeps the original two-step, which does need a commit.
+   */
+  private static async addOrphanWorktree(
+    repoRoot: string,
+    dataDir: string,
+    branch: string,
+  ): Promise<void> {
+    if (await OrkStore.gitAtLeast(repoRoot, 2, 42)) {
+      await git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
+      return;
+    }
+    await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
+    await git(dataDir, 'switch', '--orphan', branch);
+  }
+
+  /** `git version 2.42.0`, `git version 2.39.3 (Apple Git-146)`. */
+  private static async gitAtLeast(cwd: string, major: number, minor: number): Promise<boolean> {
+    const version = /\b(\d+)\.(\d+)/.exec(await git(cwd, '--version').catch(() => ''));
+    if (!version) return false;
+    const [haveMajor, haveMinor] = [Number(version[1]), Number(version[2])];
+    return haveMajor > major || (haveMajor === major && haveMinor >= minor);
+  }
+
+  /** Give back a worktree we claimed but turned out not to be able to use. */
+  private static async releaseWorktree(repoRoot: string, dataDir: string): Promise<void> {
+    if (await gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
+    await rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await gitOk(repoRoot, 'worktree', 'prune');
   }
 
   private async seed(): Promise<void> {
@@ -222,11 +283,79 @@ export class OrkStore {
   // ── commits ─────────────────────────────────────────────────────────
 
   private async commitAll(message: string): Promise<boolean> {
-    const status = await git(this.dataDir, 'status', '--porcelain');
+    let status = await git(this.dataDir, 'status', '--porcelain');
+    if (await this.sweepTmpResidue(status)) {
+      status = await git(this.dataDir, 'status', '--porcelain');
+    }
     if (status === '') return false;
     await git(this.dataDir, 'add', '-A');
     await git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
     return true;
+  }
+
+  /** Delete atomic-write leftovers so `add -A` cannot commit them. */
+  private async sweepTmpResidue(status: string): Promise<boolean> {
+    const stray = status
+      .split('\n')
+      .filter((line) => line.startsWith('?? '))
+      .map((line) => line.slice(3))
+      .filter((file) => TMP_RESIDUE_RE.test(file));
+    if (stray.length === 0) return false;
+    await Promise.all(stray.map((file) => rm(join(this.dataDir, file), { force: true })));
+    return true;
+  }
+
+  /**
+   * Write one file and commit it as a unit. A commit can fail for reasons
+   * that have nothing to do with the caller — a locked signing key, an
+   * index.lock left by another git, a full disk — and the write must not
+   * outlive the rejection: the file would stay on disk contradicting the
+   * graph the caller was told it still had, and the next mutation's
+   * `git add -A` would launder it into an unrelated commit's message.
+   * So a failed commit puts the file back exactly as it was found, and the
+   * original error is what the caller sees.
+   */
+  private async writeAndCommit(file: string, content: string, message: string): Promise<boolean> {
+    const path = join(this.dataDir, file);
+    const before = await readFile(path, 'utf8').catch(() => null);
+    await writeFileAtomic(path, content);
+    try {
+      return await this.commitAll(message);
+    } catch (err) {
+      await this.rollback(file, before);
+      throw err;
+    }
+  }
+
+  /** Undo one writeAndCommit. Best effort: the caller's failure is the news. */
+  private async rollback(file: string, before: string | null): Promise<void> {
+    try {
+      const path = join(this.dataDir, file);
+      if (before === null) await rm(path, { force: true });
+      else await writeFileAtomic(path, before);
+      // commitAll staged the write before failing, so restoring the worktree
+      // alone would leave the edit in the index for the next commit to carry.
+      // gitOk, not git: an unborn branch has no HEAD to reset the entry to.
+      await gitOk(this.dataDir, 'reset', '--quiet', '--', file);
+    } catch {
+      // Nothing left to try; the mutation's own error is already on its way up.
+    }
+  }
+
+  /**
+   * Every node mutation runs here: serialized against the others, and the
+   * cached graph never outlives it. Dropping the cache on the failure paths
+   * too is what keeps reads from diverging from disk — a rollback is itself
+   * best effort, so after a failed mutation only disk is authoritative.
+   */
+  private async mutate<T>(op: () => Promise<T>): Promise<T> {
+    return this.queue.run(async () => {
+      try {
+        return await op();
+      } finally {
+        this.cached = null;
+      }
+    });
   }
 
   // ── reading ─────────────────────────────────────────────────────────
@@ -298,7 +427,7 @@ export class OrkStore {
   }
 
   async createNode(input: CreateNodeInput): Promise<OrkNode> {
-    return this.queue.run(async () => {
+    return this.mutate(async () => {
       const graph = await this.load(true);
       const raw: Record<string, unknown> = {
         id: newUlid(),
@@ -321,9 +450,11 @@ export class OrkStore {
       }
       const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
       const node: OrkNode = { fm, body: (input.body ?? '').replace(/\s+$/, ''), file };
-      await writeFileAtomic(join(this.dataDir, file), serializeNodeFile(node.fm, node.body));
-      await this.commitAll(`node: create ${fm.id} ${slugify(fm.title)}`);
-      this.cached = null;
+      await this.writeAndCommit(
+        file,
+        serializeNodeFile(node.fm, node.body),
+        `node: create ${fm.id} ${slugify(fm.title)}`,
+      );
       return node;
     });
   }
@@ -334,7 +465,7 @@ export class OrkStore {
     apply: (node: OrkNode, graph: Graph) => void,
     opts: { allowFrozen?: boolean } = {},
   ): Promise<OrkNode> {
-    return this.queue.run(async () => {
+    return this.mutate(async () => {
       const graph = await this.load(true);
       const existing = graph.get(id);
       if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
@@ -360,9 +491,7 @@ export class OrkStore {
       }
 
       const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
-      await writeFileAtomic(join(this.dataDir, node.file), serializeNodeFile(node.fm, node.body));
-      await this.commitAll(message);
-      this.cached = null;
+      await this.writeAndCommit(node.file, serializeNodeFile(node.fm, node.body), message);
       return node;
     });
   }
@@ -474,12 +603,13 @@ export class OrkStore {
     if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
     return this.queue.run(async () => {
       await mkdir(join(this.dataDir, 'layout'), { recursive: true });
-      const path = join(this.dataDir, 'layout', `${canvasId}.json`);
+      const file = `layout/${canvasId}.json`;
       const next = JSON.stringify(data, null, 2) + '\n';
-      const current = await readFile(path, 'utf8').catch(() => null);
+      const current = await readFile(join(this.dataDir, file), 'utf8').catch(() => null);
       if (current === next) return false;
-      await writeFileAtomic(path, next);
-      return this.commitAll(`layout: ${canvasId}`);
+      // Not a node write, so the graph cache stays: invalidating it here would
+      // re-read every node file on each canvas save.
+      return this.writeAndCommit(file, next, `layout: ${canvasId}`);
     });
   }
 
@@ -513,21 +643,31 @@ export class OrkStore {
         '--quiet',
         `refs/remotes/origin/${this.branch}`,
       );
-      if (remoteHas) {
-        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-        result.pulled = true;
-      }
       try {
-        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
-        result.pushed = true;
-      } catch {
-        await git(this.dataDir, 'fetch', '--quiet', 'origin');
-        await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-        await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
-        result.pulled = true;
-        result.pushed = true;
+        if (remoteHas) {
+          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          result.pulled = true;
+        }
+        try {
+          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          result.pushed = true;
+        } catch {
+          await git(this.dataDir, 'fetch', '--quiet', 'origin');
+          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          result.pulled = true;
+          result.pushed = true;
+        }
+      } catch (err) {
+        // Whatever failed, a pull may already have rewritten the worktree —
+        // including config.yml, which nothing else re-reads. invalidate()
+        // drops the graph before it parses the config, so a corrupt pulled
+        // config still leaves a clean cache; swallowing its error keeps the
+        // sync failure, not a parse error, as what the caller is told.
+        await this.invalidate().catch(() => {});
+        throw err;
       }
-      this.cached = null;
+      await this.invalidate();
       return result;
     });
   }

@@ -42,6 +42,72 @@ async function discoverEndpoint(): Promise<Endpoint> {
 
 export type ConnectionStatus = 'connecting' | 'online' | 'offline';
 
+/** The part of WebSocket the connection drives, so a test can stand in for it. */
+interface Socket {
+  onmessage: ((message: { data: unknown }) => void) | null;
+  onclose: (() => void) | null;
+  onerror: (() => void) | null;
+  close: () => void;
+}
+
+export interface ConnectionHooks {
+  discover: () => Promise<Endpoint>;
+  onEvent: (event: ServerEvent) => void;
+  /** Went offline; the message is the reason, or null when the socket just dropped. */
+  onOffline: (error: string | null) => void;
+  open?: (url: string) => Socket;
+}
+
+const RETRY_AFTER_CLOSE = 1500;
+const RETRY_AFTER_DISCOVERY = 2500;
+
+/**
+ * One socket at a time, reopened after a close, and the disposer that ends it.
+ *
+ * This lives outside the effect because the case that matters cannot be
+ * reached from inside one. Disposal can land while `discover` is still in
+ * flight: there is no socket to close yet, so the disposer closes nothing,
+ * and the continuation then opens a socket that nobody holds a reference to —
+ * it is never closed, never retried after it drops, and goes on dispatching
+ * every broadcast it receives. StrictMode mounts twice on every development
+ * load, so that is not an edge case there; it is the default.
+ */
+export function openConnection(hooks: ConnectionHooks): () => void {
+  const open = hooks.open ?? ((url: string) => new WebSocket(url) as unknown as Socket);
+  let disposed = false;
+  let ws: Socket | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = async () => {
+    try {
+      const endpoint = await hooks.discover();
+      if (disposed) return;
+      const socket = open(`ws://127.0.0.1:${endpoint.port}/ws?token=${endpoint.token}`);
+      ws = socket;
+      socket.onmessage = (message) => {
+        hooks.onEvent(JSON.parse(message.data as string) as ServerEvent);
+      };
+      socket.onclose = () => {
+        if (disposed) return;
+        hooks.onOffline(null);
+        retry = setTimeout(connect, RETRY_AFTER_CLOSE);
+      };
+      socket.onerror = () => socket.close();
+    } catch (err) {
+      if (disposed) return;
+      hooks.onOffline((err as Error).message);
+      retry = setTimeout(connect, RETRY_AFTER_DISCOVERY);
+    }
+  };
+  void connect();
+
+  return () => {
+    disposed = true;
+    if (retry) clearTimeout(retry);
+    ws?.close();
+  };
+}
+
 export interface OrkConnection {
   status: ConnectionStatus;
   error: string | null;
@@ -81,18 +147,15 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const endpointRef = useRef<Endpoint | null>(null);
   const listenersRef = useRef(new Set<(event: ServerEvent) => void>());
 
-  useEffect(() => {
-    let disposed = false;
-    let ws: WebSocket | null = null;
-    let retry: ReturnType<typeof setTimeout> | null = null;
-
-    const connect = async () => {
-      try {
-        const endpoint = endpointRef.current ?? (await discoverEndpoint());
-        endpointRef.current = endpoint;
-        ws = new WebSocket(`ws://127.0.0.1:${endpoint.port}/ws?token=${endpoint.token}`);
-        ws.onmessage = (msg) => {
-          const event = JSON.parse(msg.data as string) as ServerEvent;
+  useEffect(
+    () =>
+      openConnection({
+        discover: async () => {
+          const endpoint = endpointRef.current ?? (await discoverEndpoint());
+          endpointRef.current = endpoint;
+          return endpoint;
+        },
+        onEvent: (event) => {
           if (event.type === 'hello') {
             setInfo(event.info);
             setSnapshot(event.snapshot);
@@ -102,27 +165,14 @@ export function OrkProvider({ children }: { children: ReactNode }) {
             setSnapshot(event.snapshot);
           }
           for (const listener of listenersRef.current) listener(event);
-        };
-        ws.onclose = () => {
-          if (disposed) return;
+        },
+        onOffline: (message) => {
           setStatus('offline');
-          retry = setTimeout(connect, 1500);
-        };
-        ws.onerror = () => ws?.close();
-      } catch (err) {
-        if (disposed) return;
-        setStatus('offline');
-        setError((err as Error).message);
-        retry = setTimeout(connect, 2500);
-      }
-    };
-    void connect();
-    return () => {
-      disposed = true;
-      if (retry) clearTimeout(retry);
-      ws?.close();
-    };
-  }, []);
+          if (message !== null) setError(message);
+        },
+      }),
+    [],
+  );
 
   // Stable identity on purpose: unload handlers are registered once and must
   // not be torn down and re-added on every broadcast.

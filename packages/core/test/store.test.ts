@@ -1,20 +1,42 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { git, parseNodeHistory } from '../src/git.js';
+import { git, gitOk, parseNodeHistory } from '../src/git.js';
 import { newUlid } from '../src/ids.js';
 import { OrkStore } from '../src/store.js';
 import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
 
 let repo: string;
 let store: OrkStore;
+/** Every directory a test made, removed together afterwards. */
+let scratch: string[] = [];
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  scratch.push(dir);
+  return dir;
+}
 
 async function makeHostRepo(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'ork-test-'));
+  const dir = await tempDir('ork-test-');
   await git(dir, 'init', '-b', 'main');
   await git(dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init');
   return dir;
+}
+
+async function makeBareOrigin(): Promise<string> {
+  const dir = await tempDir('ork-origin-');
+  await git(dir, 'init', '--bare');
+  return dir;
+}
+
+/** A second checkout of the same origin: the other machine in a sync test. */
+async function makePeer(origin: string): Promise<OrkStore> {
+  const dir = await tempDir('ork-peer-');
+  await git(dir, 'clone', '--quiet', origin, dir);
+  return OrkStore.open(dir);
 }
 
 beforeEach(async () => {
@@ -23,7 +45,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(repo, { recursive: true, force: true });
+  for (const dir of scratch) await rm(dir, { recursive: true, force: true });
+  scratch = [];
 });
 
 describe('OrkStore.init', () => {
@@ -50,6 +73,58 @@ describe('OrkStore.init', () => {
     const bare = await makeHostRepo();
     await expect(OrkStore.open(bare)).rejects.toThrow(OrkNotInitializedError);
     await rm(bare, { recursive: true, force: true });
+  });
+
+  it('works on a repository that has no commits yet', async () => {
+    // The data branch is an orphan, so it needs nothing from the host's
+    // history — including a history. `git init && ork init` is the first
+    // thing anyone types.
+    const fresh = await tempDir('ork-unborn-');
+    await git(fresh, 'init', '-b', 'main');
+
+    const fresher = await OrkStore.init(fresh);
+    const node = await fresher.createNode({ type: 'doc', title: 'first' });
+    expect((await fresher.load(true)).get(node.fm.id)?.fm.title).toBe('first');
+    expect(await git(fresh, 'ls-tree', '--name-only', 'orchestrator')).toContain('config.yml');
+    // Nothing was invented on the host branch to make room for ork.
+    expect(await gitOk(fresh, 'rev-parse', '--verify', '--quiet', 'refs/heads/main')).toBe(false);
+  });
+});
+
+describe('a branch that only shares ork’s name', () => {
+  it('is refused without being claimed into the hidden worktree', async () => {
+    const host = await makeHostRepo();
+    await git(host, 'branch', 'orchestrator');
+
+    await expect(OrkStore.open(host)).rejects.toThrow(/config\.yml missing/);
+    // The claim is what does the damage: a worktree checkout the user cannot
+    // see, and their own branch refused to them from then on.
+    expect(existsSync(join(host, '.git', 'ork', 'worktree'))).toBe(false);
+    await git(host, 'switch', '--quiet', 'orchestrator');
+    expect(await git(host, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('orchestrator');
+  });
+
+  it('is given back when only the checkout could show it was unusable', async () => {
+    // config.yml is on the branch, so nothing short of parsing it can tell.
+    await writeFile(join(store.dataDir, 'config.yml'), 'edgeTypes: []\ntypes: {}\n');
+    await git(store.dataDir, 'add', '-A');
+    await git(
+      store.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'break the config',
+    );
+    await git(repo, 'worktree', 'remove', '--force', store.dataDir);
+
+    await expect(OrkStore.open(repo)).rejects.toThrow(/edgeTypes/);
+    expect(existsSync(store.dataDir)).toBe(false);
+    await git(repo, 'switch', '--quiet', 'orchestrator');
+    expect(await git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('orchestrator');
   });
 });
 
@@ -215,6 +290,66 @@ describe('node lifecycle', () => {
   });
 });
 
+describe('a mutation whose commit fails', () => {
+  /**
+   * Signing with a gpg that does not exist: `git add` succeeds, `git commit`
+   * dies, and the edit is left staged — the same shape as a locked signing
+   * key, an index.lock another git is holding, or a full disk.
+   */
+  const breakCommits = async () => {
+    await git(store.dataDir, 'config', 'commit.gpgSign', 'true');
+    await git(store.dataDir, 'config', 'gpg.program', join(repo, 'no-such-gpg'));
+  };
+  const repairCommits = async () => {
+    await git(store.dataDir, 'config', 'commit.gpgSign', 'false');
+  };
+
+  it('rolls an edit back instead of leaving it for the next commit to launder', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'original' });
+    await breakCommits();
+
+    await expect(store.setTitle(node.fm.id, 'renamed')).rejects.toThrow();
+    // Disk is as the mutation found it — nothing modified, nothing staged.
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+    expect(await readFile(join(store.dataDir, node.file), 'utf8')).toContain('title: original');
+    // …and the graph the caller can still read agrees with disk, not with the
+    // write that was rejected.
+    expect((await store.load()).get(node.fm.id)?.fm.title).toBe('original');
+
+    await repairCommits();
+    const next = await store.createNode({ type: 'doc', title: 'unrelated' });
+    const files = await git(store.dataDir, 'show', '--name-only', '--format=', 'HEAD');
+    expect(files.trim()).toBe(next.file);
+  });
+
+  it('leaves no half-created node behind', async () => {
+    await breakCommits();
+    await expect(store.createNode({ type: 'doc', title: 'never born' })).rejects.toThrow();
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+    expect(await readdir(join(store.dataDir, 'nodes'))).toEqual(['.gitkeep']);
+    expect((await store.load()).nodes.size).toBe(0);
+  });
+
+  it('surfaces the git failure rather than a rollback error', async () => {
+    await breakCommits();
+    await expect(store.createNode({ type: 'doc', title: 'x' })).rejects.toThrow(/gpg|sign/i);
+  });
+});
+
+describe('atomic-write residue', () => {
+  it('is swept instead of committed', async () => {
+    // What a process killed between writeFile and rename leaves behind.
+    const litter = `nodes/${newUlid()}-crashed.md.tmp-424242-deadbeef`;
+    await writeFile(join(store.dataDir, litter), 'half a node');
+
+    const node = await store.createNode({ type: 'doc', title: 'after the crash' });
+    const files = await git(store.dataDir, 'show', '--name-only', '--format=', 'HEAD');
+    expect(files.trim()).toBe(node.file);
+    expect(existsSync(join(store.dataDir, litter))).toBe(false);
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+  });
+});
+
 describe('hook environment', () => {
   it('commits to the data branch with GIT_DIR and friends exported', async () => {
     // What a git hook exports. Inherited, they aim the child git at another
@@ -281,5 +416,54 @@ describe('sync', () => {
   it('reports no remote gracefully', async () => {
     const result = await store.sync();
     expect(result.note).toBe('no origin remote');
+  });
+
+  it('serves what the pull brought even when the push then fails', async () => {
+    const origin = await makeBareOrigin();
+    await git(repo, 'remote', 'add', 'origin', origin);
+    await store.sync();
+
+    const peer = await makePeer(origin);
+    const theirs = await peer.createNode({ type: 'doc', title: 'from the peer' });
+    await peer.sync();
+
+    // The pull lands and rewrites the worktree; the push cannot. The cached
+    // graph is stale from the moment the pull returns, whatever happens next.
+    await git(repo, 'config', 'remote.origin.pushurl', join(repo, 'no-such-remote.git'));
+    await store.load();
+    await expect(store.sync()).rejects.toThrow();
+    expect((await store.load()).get(theirs.fm.id)?.fm.title).toBe('from the peer');
+  });
+
+  it('honors a config.yml that arrived with the pull', async () => {
+    const origin = await makeBareOrigin();
+    await git(repo, 'remote', 'add', 'origin', origin);
+    await store.sync();
+
+    const peer = await makePeer(origin);
+    await writeFile(
+      join(peer.dataDir, 'config.yml'),
+      'edgeTypes: [relates]\ntypes:\n  doc:\n  telemetry:\n',
+    );
+    await git(peer.dataDir, 'add', '-A');
+    await git(
+      peer.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'config: add telemetry',
+    );
+    await peer.sync();
+
+    await store.load();
+    await store.sync();
+    // The taxonomy is data too: a type that did not exist locally before the
+    // pull has to validate after it.
+    const node = await store.createNode({ type: 'telemetry', title: 'ingest lag' });
+    expect(node.fm.type).toBe('telemetry');
   });
 });
