@@ -1,13 +1,29 @@
 import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
-import { CONTAINER_PADDING, boundsOf, cardSize, type Rect, type Size, type XY } from './geometry.js';
+import {
+  CONTAINER_PADDING,
+  CONTAINER_SLACK,
+  boundsOf,
+  cardSize,
+  type Rect,
+  type Size,
+  type XY,
+} from './geometry.js';
 import type { ComposedEdge } from './compose.js';
 import type { GraphTree } from './tree.js';
 
 /** Vertical air between a container's placed nodes and freshly filled ones. */
 const GAP_FILL_MARGIN = 70;
 
-const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${CONTAINER_PADDING.bottom},right=${CONTAINER_PADDING.right}]`;
+/**
+ * The padding ELK is told about must be the padding we actually render, drag
+ * slack included — otherwise ELK sizes every container smaller than it ends up
+ * being drawn and spaces siblings to the wrong boxes, so an auto-arrange leaves
+ * containers overlapping by exactly the slack.
+ */
+const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${
+  CONTAINER_PADDING.bottom + CONTAINER_SLACK
+},right=${CONTAINER_PADDING.right + CONTAINER_SLACK}]`;
 
 /**
  * Same graph in, same layout out — a layout that wandered between runs would

@@ -1,9 +1,9 @@
-import ELK from 'elkjs/lib/elk.bundled.js';
+import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
 import { describe, expect, it } from 'vitest';
 import { buildElkGraph, collectPositions } from './autoLayout.js';
-import { composeEdges } from './compose.js';
+import { composeEdges, composeNodes, sizesOf } from './compose.js';
 import { graph, node } from './fixture.js';
-import { buildTree, resolveVisibility } from './tree.js';
+import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
 
 /**
  * The one test that runs the real engine. Everything else about auto-layout is
@@ -33,6 +33,15 @@ const input = buildElkGraph({
 
 async function layout() {
   return new ELK().layout(structuredClone(input));
+}
+
+function findNode(root: { children?: unknown[] }, id: string): ElkNode | null {
+  for (const child of (root.children ?? []) as ElkNode[]) {
+    if (child.id === id) return child;
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
 }
 
 describe('elk', () => {
@@ -67,6 +76,30 @@ describe('elk', () => {
   it('places every node in the tree', async () => {
     const positions = collectPositions(await layout());
     expect(Object.keys(positions).sort()).toEqual(['a', 'a1', 'a2', 'a3', 'b']);
+  });
+
+  it('sizes a container to the same box the canvas draws for it', async () => {
+    // If ELK works to a smaller box than we render, it spaces siblings to the
+    // wrong outline and an auto-arrange leaves containers overlapping.
+    const result = await layout();
+    const positions = collectPositions(result);
+    const nodes = composeNodes({
+      tree,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(tree),
+      positions: new Map(Object.entries(positions)),
+      selectedId: null,
+      dimmed: new Set(),
+    });
+    const drawn = sizesOf(nodes);
+    for (const id of ['a', 'a2']) {
+      const elkBox = findNode(result, id)!;
+      expect(drawn.get(id), `container ${id}`).toEqual({
+        width: elkBox.width,
+        height: elkBox.height,
+      });
+    }
   });
 
   it('separates siblings rather than stacking them', async () => {
