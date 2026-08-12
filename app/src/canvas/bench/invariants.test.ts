@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { ROOT } from '../../data/graph.js';
 import { graph, node } from '../fixture.js';
-import { buildTree } from '../tree.js';
+import { composeEdges } from '../compose.js';
+import { quotientDependencies } from '../quotient.js';
+import { buildTree, resolveVisibility } from '../tree.js';
 import { churn, layoutOnce } from './harness.js';
 import { BENCH_SPEC, flipStatus, syntheticGraph } from './synthetic.js';
 
@@ -19,6 +21,32 @@ describe('layout at size', () => {
     expect(run.breaks).toEqual([]);
     expect(run.nodeCount).toBe(SPEC.nodes);
     expect(run.depth).toBe(SPEC.maxDepth + 1);
+  });
+
+  /**
+   * The check containment cannot make. `breaks` compares the drawn boxes
+   * against each other, and the drawn box is derived from what it holds, so it
+   * grows to fit whatever ELK hands it and is always self-consistent. This
+   * compares the drawn box against ELK's own: when those disagree, ELK spaced
+   * the siblings to an outline nobody renders, and the containers overlap by
+   * exactly the difference. It is how hierarchical layout was caught sizing 194
+   * containers wrong while reporting no breaches at all.
+   *
+   * Run on the configuration we ship, on a graph where the roll-up is doing
+   * something — on one where every area cycles it emits nothing, and a green
+   * assertion would only be saying the feature was switched off.
+   */
+  it('sizes every container to the box the canvas draws for it', async () => {
+    const flowing = syntheticGraph({ ...SPEC, areaFlow: true });
+    const tree = buildTree(flowing);
+    const { visible, representative } = resolveVisibility(tree, new Set());
+    expect(
+      quotientDependencies(tree, composeEdges(flowing, representative), visible).length,
+    ).toBeGreaterThan(0);
+
+    const run = await layoutOnce(flowing, { repeats: 1 });
+    expect(run.boxMismatch).toEqual({ count: 0, worst: 0 });
+    expect(run.breaks).toEqual([]);
   });
 
   it('gives the same positions twice', async () => {
