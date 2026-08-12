@@ -1,7 +1,16 @@
 import { useEffect, useRef } from 'react';
 import { Annotation, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
-import { draftText, flushDraft, hasDraft, holdDraft, noteEdit, resumeDraft, useDraftStatus } from './drafts.js';
+import {
+  draftSeed,
+  flushDraft,
+  holdDraft,
+  materializeDraft,
+  noteEdit,
+  observeBody,
+  resumeDraft,
+  useDraftStatus,
+} from './drafts.js';
 
 /** Marks programmatic doc replacements so the listener never treats them as edits. */
 const External = Annotation.define<boolean>();
@@ -34,9 +43,6 @@ export interface BodyEditorProps {
   body: string;
   readOnly: boolean;
 }
-
-/** The store serializes bodies with one trailing newline; the doc has none. */
-const docText = (body: string): string => body.replace(/\n$/, '');
 
 /**
  * The body is freely editable; saves are debounced and flushed on unmount or
@@ -71,10 +77,12 @@ export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
 
   useEffect(() => {
     const state = EditorState.create({
-      // Seed from the draft when one exists. The prop body is by definition
-      // older than unsaved text, so preferring it here is how a freeze-driven
-      // recreate used to silently revert the user's paragraph.
-      doc: draftText(nodeId) ?? docText(latestRef.current.body),
+      // Never the raw prop: an unsaved draft, or a save the graph has not
+      // broadcast back yet, is newer than the body this component was handed.
+      // Seeding from the prop is how a freeze-driven recreate used to revert
+      // the user's paragraph, and how a remount seconds after a save used to
+      // resurrect the pre-save text and then write it back.
+      doc: draftSeed(nodeId, latestRef.current.body),
       extensions: [
         minimalSetup,
         markdown({ codeLanguages: languages }),
@@ -85,13 +93,19 @@ export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
           if (update.transactions.every((tr) => tr.annotation(External))) return;
-          noteEdit(nodeId, update.state.doc.toString());
+          // The state is an immutable value, so handing over a getter costs
+          // nothing per keystroke; the document is serialized once, when the
+          // save actually fires.
+          noteEdit(nodeId, () => update.state.doc.toString());
         }),
       ],
     });
     const view = new EditorView({ state, parent: hostRef.current! });
     viewRef.current = view;
     return () => {
+      // Take the text before letting the document go, so a closed panel
+      // leaves a string behind rather than a retained CodeMirror doc.
+      materializeDraft(nodeId);
       view.destroy();
       viewRef.current = null;
       // Save now rather than waiting out the debounce — a node switch or a
@@ -106,14 +120,16 @@ export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodeId, readOnly, revision]);
 
-  // External updates (broadcasts): apply only when there is no unsaved draft,
-  // so a save's own echo never clobbers text typed since. Deliberately keyed
-  // to `body` alone — running this when a draft clears would race a broadcast
-  // that has not arrived yet and revert the doc to the pre-save body.
+  // External updates (broadcasts). The store decides whether this body is
+  // authoritative: it declines while a draft is unsaved, and while the graph
+  // is still serving a snapshot older than a save we just made. Deliberately
+  // keyed to `body` alone — running it when a draft merely clears would race
+  // the broadcast and revert the doc to the pre-save text.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || hasDraft(nodeId)) return;
-    const incoming = docText(body);
+    if (!view) return;
+    const incoming = observeBody(nodeId, body);
+    if (incoming === null) return;
     const current = view.state.doc.toString();
     if (incoming !== current) {
       view.dispatch({

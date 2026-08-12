@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
+import type { NodeSnapshot } from '@ork/core';
 import { useOrk } from '../data/connection.js';
 
 /**
@@ -29,6 +30,9 @@ const RETRY_MAX_MS = 30_000;
  */
 const PERMANENT = new Set(['ORK_FROZEN', 'ORK_NOT_FOUND', 'ORK_VALIDATION', 'ORK_AUTH', 'ORK_BAD_REQUEST']);
 
+/** The store serializes bodies with one trailing newline; the doc has none. */
+export const docText = (body: string): string => body.replace(/\n$/, '');
+
 export type SaveState = 'clean' | 'dirty' | 'saving' | 'saved' | 'error' | 'held';
 
 export interface DraftStatus {
@@ -41,18 +45,41 @@ export interface DraftStatus {
 }
 
 interface Entry {
-  /** The unsaved text; the only copy of it once the EditorView is gone. */
+  /**
+   * The unsaved text, once materialized. Typing swaps `read` — a getter over
+   * the immutable EditorState of that keystroke — rather than serializing the
+   * whole document per keystroke; the string is produced only where it is
+   * actually needed (flush, unload, seeding). The state is a value, so the
+   * getter outlives its view; materializing on unmount is about not pinning a
+   * document tree in memory for every node the user has ever touched.
+   */
   pending: string | null;
+  read: (() => string) | null;
   /** Text handed to an in-flight save, so a late resolve can tell if it is stale. */
   inflight: string | null;
+  /** The in-flight save, so a flush can await one already under way. */
+  settling: Promise<void> | null;
   timer: ReturnType<typeof setTimeout> | null;
   attempts: number;
-  /** Text already pushed by an unload flush, so pagehide doesn't repeat beforeunload. */
+  /** Text already accepted by an unload send, so pagehide doesn't repeat it. */
   unloadSent: string | null;
+  /**
+   * What the daemon stored for our last successful save, and the body it
+   * replaced, held until the broadcast catches up. The graph arrives on the
+   * websocket ~100ms after the RPC resolves, and in that window the `body`
+   * prop is still the pre-save text — seeding a remounted editor from it
+   * would silently revert the save and then overwrite it on the next
+   * keystroke. See observeBody for how these are retired.
+   */
+  saved: string | null;
+  savedFrom: string | null;
+  /** The last body this node was seen to have in the graph. */
+  observed: string | null;
   status: DraftStatus;
 }
 
-export type DraftSaver = (nodeId: string, body: string) => Promise<void>;
+/** Saves the body and answers with the text the daemon actually stored. */
+export type DraftSaver = (nodeId: string, body: string) => Promise<string>;
 
 const CLEAN: DraftStatus = { state: 'clean', pending: false, error: null, revision: 0 };
 
@@ -65,20 +92,42 @@ export interface StrandedDraft {
   nodeId: string;
   state: SaveState;
   error: string | null;
+  /** Carried so the text stays reachable even when the node is not. */
+  text: string;
 }
 let stranded: StrandedDraft[] = [];
+
+const hasText = (entry: Entry): boolean => entry.pending !== null || entry.read !== null;
+
+/** Read through the function: `status` is replaced under every await here. */
+const isHeld = (entry: Entry): boolean => entry.status.state === 'held';
+
+/** Pull the text out of the live document. Safe to call at any time. */
+function materialize(entry: Entry): string | null {
+  if (entry.read) {
+    entry.pending = entry.read();
+    entry.read = null;
+  }
+  return entry.pending;
+}
 
 function recomputeStranded(): void {
   const next: StrandedDraft[] = [];
   for (const [nodeId, entry] of entries) {
     const { state, error } = entry.status;
-    if (state === 'error' || state === 'held') next.push({ nodeId, state, error });
+    if (state !== 'error' && state !== 'held') continue;
+    next.push({ nodeId, state, error, text: materialize(entry) ?? '' });
   }
   const same =
     next.length === stranded.length &&
     next.every((d, i) => {
       const previous = stranded[i]!;
-      return d.nodeId === previous.nodeId && d.state === previous.state && d.error === previous.error;
+      return (
+        d.nodeId === previous.nodeId &&
+        d.state === previous.state &&
+        d.error === previous.error &&
+        d.text === previous.text
+      );
     });
   if (!same) stranded = next;
 }
@@ -91,7 +140,19 @@ function notify(): void {
 function entryFor(nodeId: string): Entry {
   let entry = entries.get(nodeId);
   if (!entry) {
-    entry = { pending: null, inflight: null, timer: null, attempts: 0, unloadSent: null, status: CLEAN };
+    entry = {
+      pending: null,
+      read: null,
+      inflight: null,
+      settling: null,
+      timer: null,
+      attempts: 0,
+      unloadSent: null,
+      saved: null,
+      savedFrom: null,
+      observed: null,
+      status: CLEAN,
+    };
     entries.set(nodeId, entry);
   }
   return entry;
@@ -101,7 +162,7 @@ function publish(entry: Entry, state: SaveState, error: string | null = null, re
   const previous = entry.status;
   const next: DraftStatus = {
     state,
-    pending: entry.pending !== null,
+    pending: hasText(entry),
     error,
     revision: previous.revision + (reseed ? 1 : 0),
   };
@@ -127,9 +188,6 @@ function arm(nodeId: string, entry: Entry, ms: number): void {
   }, ms);
 }
 
-/** Read through the function: `status` is replaced under every await here. */
-const isHeld = (entry: Entry): boolean => entry.status.state === 'held';
-
 function disarm(entry: Entry): void {
   if (entry.timer) {
     clearTimeout(entry.timer);
@@ -137,10 +195,14 @@ function disarm(entry: Entry): void {
   }
 }
 
-/** The user typed. Coalesced: the save fires once the keystrokes stop. */
-export function noteEdit(nodeId: string, text: string): void {
+/**
+ * The user typed. Coalesced: the save fires once the keystrokes stop, and the
+ * document is only serialized when that happens rather than per keystroke.
+ */
+export function noteEdit(nodeId: string, read: () => string): void {
   const entry = entryFor(nodeId);
-  entry.pending = text;
+  entry.read = read;
+  entry.pending = null;
   entry.attempts = 0;
   if (isHeld(entry)) {
     publish(entry, 'held', entry.status.error);
@@ -151,26 +213,28 @@ export function noteEdit(nodeId: string, text: string): void {
 }
 
 /**
- * Save now instead of waiting out the debounce — node switch, panel close, or
- * an explicit retry. Never throws and never drops `pending`: a rejection
- * leaves the text here, to be retried or shown to the user.
+ * Take the text out of the document as the view holding it goes away, so a
+ * closed panel leaves a plain string behind rather than a retained CodeMirror
+ * document.
  */
-export async function flushDraft(nodeId: string): Promise<void> {
+export function materializeDraft(nodeId: string): void {
   const entry = entries.get(nodeId);
-  if (!entry) return;
-  disarm(entry);
-  const text = entry.pending;
-  if (text === null || isHeld(entry)) return;
-  if (entry.inflight !== null) return; // in flight; its resolve re-arms if needed
+  if (entry) materialize(entry);
+}
+
+async function runSave(nodeId: string, entry: Entry, text: string): Promise<void> {
   entry.inflight = text;
   publish(entry, 'saving');
   try {
     if (!saver) throw new Error('no connection to the daemon');
-    await saver(nodeId, text);
+    const stored = docText(await saver(nodeId, text));
     if (entry.inflight !== text) return; // discarded or superseded mid-flight
     entry.inflight = null;
     entry.attempts = 0;
-    if (entry.pending !== text) {
+    // Remember what landed until the graph reflects it; observeBody retires it.
+    entry.saved = stored;
+    entry.savedFrom = entry.observed;
+    if (hasText(entry) && materialize(entry) !== text) {
       // Typed again while the save was in flight: the newer text is unsaved.
       if (isHeld(entry)) return;
       publish(entry, 'dirty');
@@ -179,6 +243,7 @@ export async function flushDraft(nodeId: string): Promise<void> {
     }
     // Landed. A hold (see holdDraft) is moot once the text is durable.
     entry.pending = null;
+    entry.read = null;
     entry.unloadSent = null;
     publish(entry, 'saved');
   } catch (err) {
@@ -196,13 +261,50 @@ export async function flushDraft(nodeId: string): Promise<void> {
 }
 
 /**
+ * Save now instead of waiting out the debounce — node switch, panel close, or
+ * an explicit retry. Never rejects and never drops the text: a failed save
+ * leaves it here, to be retried or shown to the user. Resolves when the node
+ * is settled, including when the wait is on a save already in flight, so
+ * callers that must not race the process going away can await it.
+ */
+export function flushDraft(nodeId: string): Promise<void> {
+  const entry = entries.get(nodeId);
+  if (!entry) return Promise.resolve();
+  disarm(entry);
+  if (entry.settling) return entry.settling;
+  const text = materialize(entry);
+  if (text === null || isHeld(entry)) return Promise.resolve();
+  const settling = runSave(nodeId, entry, text).finally(() => {
+    entry.settling = null;
+  });
+  entry.settling = settling;
+  return settling;
+}
+
+/**
+ * Save everything outstanding and resolve once it has settled — the desktop
+ * shell awaits this before it lets the window go. Two passes: the first
+ * drains any save already in flight, the second catches text typed while that
+ * one was running. Bounded on purpose; a wedged daemon must not hold quit.
+ */
+export async function flushAllDrafts(): Promise<void> {
+  for (let pass = 0; pass < 2; pass += 1) {
+    const ids = [...entries]
+      .filter(([, entry]) => hasText(entry) && !isHeld(entry))
+      .map(([nodeId]) => nodeId);
+    if (ids.length === 0) return;
+    await Promise.all(ids.map((nodeId) => flushDraft(nodeId)));
+  }
+}
+
+/**
  * Suspend saving for a node while keeping its text. Used when a node turns
  * read-only mid-edit: pushing the draft would only earn an ORK_FROZEN, so the
  * draft waits, visible, until the user discards it or the node reopens.
  */
 export function holdDraft(nodeId: string, reason: string): void {
   const entry = entries.get(nodeId);
-  if (!entry || entry.pending === null) return;
+  if (!entry || !hasText(entry)) return;
   disarm(entry);
   publish(entry, 'held', reason);
 }
@@ -210,7 +312,7 @@ export function holdDraft(nodeId: string, reason: string): void {
 /** The node is writable again — resume the draft that was held for it. */
 export function resumeDraft(nodeId: string): void {
   const entry = entries.get(nodeId);
-  if (!entry || !isHeld(entry) || entry.pending === null) return;
+  if (!entry || !isHeld(entry) || !hasText(entry)) return;
   publish(entry, 'dirty');
   arm(nodeId, entry, SAVE_DEBOUNCE_MS);
 }
@@ -224,18 +326,61 @@ export function discardDraft(nodeId: string): void {
   if (!entry) return;
   disarm(entry);
   entry.pending = null;
+  entry.read = null;
   entry.inflight = null;
   entry.unloadSent = null;
+  entry.saved = null;
+  entry.savedFrom = null;
   publish(entry, 'clean', null, true);
 }
 
-/** Unsaved text for a node, if any — what the editor seeds itself from. */
+/** Unsaved text for a node, if any. */
 export function draftText(nodeId: string): string | null {
-  return entries.get(nodeId)?.pending ?? null;
+  const entry = entries.get(nodeId);
+  return entry ? materialize(entry) : null;
 }
 
 export function hasDraft(nodeId: string): boolean {
-  return draftText(nodeId) !== null;
+  const entry = entries.get(nodeId);
+  return !!entry && hasText(entry);
+}
+
+/**
+ * The text a (re)mounting editor should start from: the unsaved draft, else
+ * the text of a save the graph has not caught up with yet, else the body the
+ * app was given.
+ */
+export function draftSeed(nodeId: string, body: string): string {
+  const entry = entries.get(nodeId);
+  if (!entry) return docText(body);
+  return materialize(entry) ?? entry.saved ?? docText(body);
+}
+
+/**
+ * Record what the graph says this node's body is, and answer with the text
+ * the editor should show — or null to keep what it has.
+ *
+ * Three cases once we are holding a save the graph may not have caught up
+ * with: the body matches it (the broadcast landed, stop holding), the body is
+ * still exactly what we replaced (a pre-save snapshot — ours is newer, keep
+ * it), or the body is neither, which means someone else wrote the node and
+ * their text is authoritative.
+ */
+export function observeBody(nodeId: string, body: string): string | null {
+  const text = docText(body);
+  // Deliberately creates the entry: the body a node had *before* an edit is
+  // what tells a stale broadcast apart from someone else's write, and the
+  // first observation always lands before the first keystroke. An entry with
+  // no text is inert — nothing iterating this map looks at it.
+  const entry = entryFor(nodeId);
+  entry.observed = text;
+  if (hasText(entry)) return null; // mid-edit: never clobber
+  if (entry.saved !== null) {
+    if (text !== entry.saved && text === entry.savedFrom) return null;
+    entry.saved = null;
+    entry.savedFrom = null;
+  }
+  return text;
 }
 
 export function draftStatus(nodeId: string): DraftStatus {
@@ -247,16 +392,18 @@ export function setDraftSaver(next: DraftSaver | null): void {
 }
 
 /**
- * Best-effort push of everything still unsaved as the document goes away.
- * The send is fire-and-forget by necessity — unload handlers cannot await —
- * so this is a net under the debounce, not a save path anything relies on.
+ * Best-effort push of everything still unsaved as the document goes away, for
+ * the browser where there is no chance to await anything. `send` reports
+ * whether the request was definitely queued; anything less is left unmarked
+ * so the next unload event tries again. Re-sending is harmless — setBody with
+ * identical text is a no-op commit.
  */
-export function flushDraftsOnUnload(send: (nodeId: string, body: string) => void): void {
+export function flushDraftsOnUnload(send: (nodeId: string, body: string) => boolean): void {
   for (const [nodeId, entry] of entries) {
-    if (entry.pending === null || isHeld(entry)) continue;
-    if (entry.unloadSent === entry.pending) continue;
-    entry.unloadSent = entry.pending;
-    send(nodeId, entry.pending);
+    const text = materialize(entry);
+    if (text === null || isHeld(entry)) continue;
+    if (entry.unloadSent === text) continue;
+    if (send(nodeId, text)) entry.unloadSent = text;
   }
 }
 
@@ -271,8 +418,13 @@ export function useDraftStatus(nodeId: string): DraftStatus {
   return useSyncExternalStore(subscribe, () => draftStatus(nodeId));
 }
 
+/** Drafts the user has to deal with: failed or unsaveable, text included. */
+export function strandedDrafts(): StrandedDraft[] {
+  return stranded;
+}
+
 export function useStrandedDrafts(): StrandedDraft[] {
-  return useSyncExternalStore(subscribe, () => stranded);
+  return useSyncExternalStore(subscribe, strandedDrafts);
 }
 
 /**
@@ -287,14 +439,18 @@ export function useDraftTransport(): void {
   const { rpc, rpcOnUnload } = useOrk();
 
   useEffect(() => {
-    setDraftSaver((nodeId, body) => rpc('setBody', [nodeId, body]).then(() => {}));
+    setDraftSaver(async (nodeId, body) => {
+      const snapshot = await rpc<NodeSnapshot>('setBody', [nodeId, body]);
+      return snapshot.body;
+    });
   }, [rpc]);
 
   useEffect(() => {
     const onUnload = () =>
       flushDraftsOnUnload((nodeId, body) => rpcOnUnload('setBody', [nodeId, body]));
-    // Both events: beforeunload covers reload/quit, pagehide is the one
-    // WKWebView reliably fires. Repeats are deduped by text.
+    // Browser only, and best effort: the desktop shell holds the window open
+    // for a real flush instead (see useDraftFlushOnClose). WKWebView dispatches
+    // neither of these when the window is closed or the app quits.
     window.addEventListener('beforeunload', onUnload);
     window.addEventListener('pagehide', onUnload);
     return () => {
@@ -302,4 +458,41 @@ export function useDraftTransport(): void {
       window.removeEventListener('pagehide', onUnload);
     };
   }, [rpcOnUnload]);
+
+  useDraftFlushOnClose();
+}
+
+/**
+ * The desktop path. macOS deallocates the WKWebView on window close and on
+ * Cmd-Q without dispatching beforeunload or pagehide, so the chassis holds
+ * the close instead: it asks here, we save with ordinary RPC — the window is
+ * still alive, so there is no beacon quota and we can wait for the daemon to
+ * answer — and then tell it to proceed. The chassis caps the wait, so a slow
+ * or dead daemon delays quit rather than preventing it.
+ */
+function useDraftFlushOnClose(): void {
+  useEffect(() => {
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    void (async () => {
+      const [{ listen }, { invoke }] = await Promise.all([
+        import('@tauri-apps/api/event'),
+        import('@tauri-apps/api/core'),
+      ]);
+      const stop = await listen('ork:flush-drafts', () => {
+        void flushAllDrafts().finally(() => {
+          void invoke('drafts_flushed').catch(() => {});
+        });
+      });
+      if (disposed) stop();
+      else unlisten = stop;
+    })();
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 }
