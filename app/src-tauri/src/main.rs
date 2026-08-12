@@ -11,8 +11,21 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent, State};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+
+/// How long the webview gets to finish saving before the window goes anyway.
+/// The saves are local RPC to a daemon on this machine; anything slower than
+/// this is a daemon in trouble, and a daemon in trouble must not block quit.
+const FLUSH_GRACE: Duration = Duration::from_millis(2000);
+
+/// How long the daemon gets to exit on its own after SIGTERM.
+const DAEMON_GRACE: Duration = Duration::from_millis(2000);
+
+/// Asked when the window is going away.
+const FLUSH_EVENT: &str = "ork:flush-drafts";
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct UiEndpoint {
@@ -29,6 +42,9 @@ struct DaemonHello {
 struct AppState {
     child: Mutex<Option<Child>>,
     endpoint: Mutex<Option<UiEndpoint>>,
+    /// Set once the webview has been asked to save. Both close paths check it,
+    /// so the ask happens once and a second attempt is let straight through.
+    closing: AtomicBool,
 }
 
 /// GUI apps on macOS don't inherit the shell PATH; probe the usual homes.
@@ -89,11 +105,78 @@ fn daemon_endpoint(state: State<AppState>) -> Option<UiEndpoint> {
     state.endpoint.lock().unwrap().clone()
 }
 
+/// The webview reports it has finished saving; nothing is holding quit now.
+#[tauri::command]
+fn drafts_flushed(app: AppHandle) {
+    // Off this thread: exit() is dispatched through the event loop and must
+    // not be issued from a command running on it.
+    std::thread::spawn(move || app.exit(0));
+}
+
+/// Ask the webview to save what it is holding, and answer whether the caller
+/// should hold the window open for it.
+///
+/// macOS deallocates the WKWebView on window close and on Cmd-Q without ever
+/// dispatching `beforeunload` or `pagehide`, so the page gets no teardown hook
+/// of its own — unsaved body text would simply go. This is the hook: the ask
+/// goes out, the page saves over ordinary RPC (the window is still alive, so
+/// there is no beacon quota and it can wait for the daemon), and it calls
+/// `drafts_flushed` when it is done. The grace timer means a page that never
+/// answers costs two seconds, not a wedged quit.
+fn request_flush(app: &AppHandle) -> bool {
+    let state: State<AppState> = app.state();
+    if state.closing.swap(true, Ordering::SeqCst) {
+        return false; // already asked — this attempt goes through
+    }
+    if app.emit(FLUSH_EVENT, ()).is_err() {
+        return false;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FLUSH_GRACE);
+        app.exit(0);
+    });
+    true
+}
+
+/// SIGTERM, wait, then SIGKILL.
+///
+/// The daemon may be finishing the save the webview just sent: setBody is a
+/// load, an atomic write and a git commit. Killing it outright is how that
+/// work gets dropped. The webview's flush completing first is what actually
+/// closes the race — this is the second line: a signal the daemon can be
+/// taught to act on, and a bounded wait so an exit that is already under way
+/// gets to finish.
+fn terminate(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    // SAFETY: kill(2) with a pid we own and a valid signal number.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_macos_fps::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![daemon_endpoint])
+        .invoke_handler(tauri::generate_handler![daemon_endpoint, drafts_flushed])
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if request_flush(window.app_handle()) {
+                    api.prevent_close();
+                }
+            }
+        })
         .setup(|app| {
             let state: State<AppState> = app.state();
             if let Err(err) = spawn_daemon(&state) {
@@ -104,14 +187,21 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building ork")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // Cmd-Q does not go through the window's close request, so the
+            // same ask hangs off the app's exit as well.
+            RunEvent::ExitRequested { api, .. } => {
+                if request_flush(app) {
+                    api.prevent_exit();
+                }
+            }
+            RunEvent::Exit => {
                 let state: State<AppState> = app.state();
                 let taken = state.child.lock().unwrap().take();
                 if let Some(mut child) = taken {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate(&mut child, DAEMON_GRACE);
                 }
             }
+            _ => {}
         });
 }
