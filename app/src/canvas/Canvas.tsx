@@ -77,6 +77,12 @@ export interface CanvasProps {
   onDrillIn: (id: string) => void;
 }
 
+function onFlowError(code: string, message: string): void {
+  const root = document.querySelector('.react-flow') as HTMLElement | null;
+  const box = root ? `${root.offsetWidth}x${root.offsetHeight}` : 'no container';
+  console.warn(`ork: reactflow ${code} — ${message} (container ${box})`);
+}
+
 export function Canvas(props: CanvasProps) {
   // The provider outlives every focus change: focus is a camera move on one
   // persistent canvas now, so nothing here remounts and the viewport survives.
@@ -421,6 +427,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         onNodeClick={(_, node) => onSelect(node.id)}
         onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
         onPaneClick={() => onSelect(null)}
+        onError={onFlowError}
         fitView
         minZoom={0.05}
         maxZoom={2}
