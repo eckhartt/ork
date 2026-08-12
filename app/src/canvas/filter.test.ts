@@ -4,12 +4,14 @@ import { ROOT } from '../data/graph.js';
 import { graph, node } from './fixture.js';
 import {
   NO_FILTER,
+  facetSummary,
   hasPredicates,
   hiddenDescendantCounts,
   hiddenRelationCounts,
   isNarrowed,
   matchNodes,
   projectTree,
+  toggleFacet,
   type FilterState,
 } from './filter.js';
 import { buildTree, descendantStatusCounts } from './tree.js';
@@ -69,6 +71,63 @@ describe('matchNodes', () => {
     expect(ids(matchNodes(tree, filter({ types: new Set(['feature']) }), new Set(['c'])))).toEqual([
       'c',
     ]);
+  });
+});
+
+describe('the facet dropdowns', () => {
+  const STATUSES = ['idea', 'active', 'done', 'archived'];
+
+  describe('toggleFacet', () => {
+    it('puts a value in and takes it out again', () => {
+      const once = toggleFacet(new Set<string>(), 'active');
+      expect([...once]).toEqual(['active']);
+      expect([...toggleFacet(once, 'active')]).toEqual([]);
+    });
+
+    it('holds several at once — a facet is a union', () => {
+      const both = toggleFacet(toggleFacet(new Set<string>(), 'active'), 'done');
+      expect(ids(both)).toEqual(['active', 'done']);
+    });
+
+    it('never mutates the set it was given', () => {
+      const before = new Set(['active']);
+      toggleFacet(before, 'done');
+      expect(ids(before)).toEqual(['active']);
+    });
+  });
+
+  describe('facetSummary', () => {
+    it('says “any” for an empty facet, because empty narrows nothing', () => {
+      // "none" would say the opposite of what the filter does.
+      expect(facetSummary(STATUSES, new Set())).toBe('any');
+    });
+
+    it('names the selection while it fits', () => {
+      expect(facetSummary(STATUSES, new Set(['active']))).toBe('active');
+      expect(facetSummary(STATUSES, new Set(['idea', 'done']))).toBe('idea, done');
+    });
+
+    it('counts the rest once the names stop fitting', () => {
+      expect(facetSummary(STATUSES, new Set(['idea', 'active', 'done', 'archived']))).toBe(
+        'idea +3',
+      );
+    });
+
+    it('reads the same however the selection was clicked', () => {
+      // Taxonomy order, not click order: the same filter always looks the same.
+      const forwards = facetSummary(STATUSES, new Set(['idea', 'done']));
+      const backwards = facetSummary(STATUSES, new Set(['done', 'idea']));
+      expect(forwards).toBe(backwards);
+    });
+
+    it('ignores a selection the taxonomy no longer offers', () => {
+      // Config can drop a type while a filter still names it.
+      expect(facetSummary(['feature', 'doc'], new Set(['gone']))).toBe('any');
+    });
+
+    it('takes the budget as an argument so the caller can be narrower', () => {
+      expect(facetSummary(STATUSES, new Set(['idea', 'done']), 4)).toBe('idea +1');
+    });
   });
 });
 

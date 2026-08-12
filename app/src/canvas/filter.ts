@@ -44,6 +44,41 @@ export function isNarrowed(state: FilterState): boolean {
   return hasPredicates(state) || state.root !== ROOT;
 }
 
+/**
+ * A value goes in or comes out of a facet. On or off and nothing else — no
+ * tri-state, no exclude — because the filter is an intersection of unions, and
+ * a third state in one facet would stop that sentence being true.
+ */
+export function toggleFacet<T>(selected: ReadonlySet<T>, value: T): Set<T> {
+  const next = new Set(selected);
+  if (!next.delete(value)) next.add(value);
+  return next;
+}
+
+/** How wide a facet trigger's label may get before it starts counting. */
+const SUMMARY_BUDGET = 18;
+
+/**
+ * What a facet's trigger says when it is shut, which is the only thing on
+ * screen once the options are behind a dropdown — so it has to carry the whole
+ * selection or honestly admit it is not.
+ *
+ * Empty is "any" rather than "none": an empty facet narrows nothing, and a
+ * trigger reading "none" would say the opposite of what the filter does. Names
+ * are listed while they fit and counted when they do not, in the taxonomy's own
+ * order rather than click order, so the same selection always reads the same.
+ */
+export function facetSummary(
+  options: readonly string[],
+  selected: ReadonlySet<string>,
+  budget: number = SUMMARY_BUDGET,
+): string {
+  const chosen = options.filter((option) => selected.has(option));
+  if (chosen.length === 0) return 'any';
+  const listed = chosen.join(', ');
+  return listed.length <= budget ? listed : `${chosen[0]} +${chosen.length - 1}`;
+}
+
 function matches(snap: NodeSnapshot, state: FilterState, needle: string): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;

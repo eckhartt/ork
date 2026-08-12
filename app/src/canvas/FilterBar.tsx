@@ -1,6 +1,12 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { NodeStatus } from '@ork/core';
-import { NO_FILTER, isNarrowed, type FilterState } from './filter.js';
+import {
+  NO_FILTER,
+  facetSummary,
+  isNarrowed,
+  toggleFacet,
+  type FilterState,
+} from './filter.js';
 
 /**
  * The canvas toolbar: what is collapsed, what is filtered, and what is focused.
@@ -23,12 +29,6 @@ export interface FilterBarProps {
   showing: { shown: number; total: number };
   onCollapseAll: () => void;
   onExpandAll: () => void;
-}
-
-function toggled<T>(set: ReadonlySet<T>, value: T): Set<T> {
-  const next = new Set(set);
-  if (!next.delete(value)) next.add(value);
-  return next;
 }
 
 export function ToolbarButton({
@@ -59,43 +59,114 @@ export function ToolbarButton({
 }
 
 /**
- * One facet value. A chip is on or off and nothing else — no tri-state, no
- * exclude — because the whole filter is an intersection of unions and a third
- * state in one facet would make that sentence untrue.
+ * One facet, behind a dropdown: a trigger saying what is currently chosen, and
+ * a popover of options to change it.
  *
- * Colour comes from the value itself where it has one, so the status row reads
- * as the same vocabulary the cards use.
+ * Not a native `<select multiple>`. That control cannot be styled to match
+ * anything around it, renders as a scrolling list box rather than a menu, and
+ * on this platform needs a modifier key held to pick a second value — which is
+ * exactly the gesture nobody discovers. These are checkboxes in a popover, and
+ * picking one leaves it open, because the whole point of a facet is choosing
+ * more than one thing.
  */
-function Chip({
-  label,
-  on,
-  color,
-  onClick,
+function FacetSelect({
+  name,
+  options,
+  selected,
+  colors,
+  onToggle,
 }: {
-  label: string;
-  on: boolean;
-  color?: string;
-  onClick: () => void;
+  name: string;
+  options: readonly string[];
+  selected: ReadonlySet<string>;
+  /** Swatch per option, where the value has a colour the cards already use. */
+  colors?: Record<string, string>;
+  onToggle: (value: string) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrap.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    // Capture, for the same reason PromptShell does it: a pointerdown on the
+    // pane belongs to xyflow, which would pan the canvas out from under an
+    // open menu before this ever heard about it.
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [open]);
+
+  const summary = facetSummary(options, selected);
+  const narrowed = selected.size > 0;
+
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
-      style={{
-        borderColor: on ? (color ?? 'var(--color-ink-600)') : 'var(--color-ink-800)',
-        background: on ? 'var(--color-ink-800)' : 'transparent',
-        color: on ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
-      }}
-    >
-      {color && (
-        <span
-          className="inline-block h-1.5 w-1.5 rounded-full"
-          style={{ background: color, opacity: on ? 1 : 0.5 }}
-        />
+    <div ref={wrap} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((was) => !was)}
+        title={`filter by ${name}`}
+        className="flex items-center gap-1 rounded border border-ink-800 px-2 py-1"
+        style={{
+          background: narrowed ? 'var(--color-ink-800)' : 'var(--color-ink-900)',
+          color: narrowed ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+        }}
+      >
+        <span className="text-ink-400">{name}:</span>
+        <span className="max-w-32 truncate">{summary}</span>
+        <span className="text-ink-600">▾</span>
+      </button>
+      {open && (
+        // Anchored under its own trigger rather than at the pointer: this menu
+        // belongs to the button, and the bar sits at the top of the canvas, so
+        // downwards is always room enough.
+        <div className="absolute left-0 top-full z-20 mt-1 min-w-40 rounded-md border border-ink-700 bg-ink-900 p-1 shadow-lg">
+          {options.length === 0 ? (
+            <div className="px-1.5 py-1 text-[11px] text-ink-400">
+              Waiting for the daemon’s node types.
+            </div>
+          ) : (
+            options.map((option) => {
+              const on = selected.has(option);
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  onClick={() => onToggle(option)}
+                  className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-ink-200 hover:bg-ink-800 hover:text-ink-50"
+                >
+                  <span
+                    className="flex h-3 w-3 shrink-0 items-center justify-center rounded-[3px] border text-[9px] leading-none"
+                    style={{
+                      borderColor: on ? 'var(--color-ink-500)' : 'var(--color-ink-700)',
+                      background: on ? 'var(--color-ink-700)' : 'transparent',
+                      color: 'var(--color-ink-50)',
+                    }}
+                  >
+                    {on ? '✓' : ''}
+                  </span>
+                  {colors?.[option] && (
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: colors[option] }}
+                    />
+                  )}
+                  <span className="truncate">{option}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
       )}
-      {label}
-    </button>
+    </div>
   );
 }
 
@@ -159,12 +230,14 @@ export function FilterBar({
   const narrowed = isNarrowed(state);
   const missing = narrowed && showing.shown === 0;
 
+  // One row now: the two facets went behind dropdowns, which is the point of
+  // the change — the bar sits over the canvas, and ten chips permanently
+  // covering the top-left corner cost more than they said.
   return (
-    <div className="flex max-w-[70vw] flex-col gap-1 text-[11px]">
-      <div className="flex flex-wrap items-center gap-1">
-        <ToolbarButton onClick={onCollapseAll}>collapse all</ToolbarButton>
-        <ToolbarButton onClick={onExpandAll}>expand all</ToolbarButton>
-        <input
+    <div className="flex max-w-[70vw] flex-wrap items-center gap-1 text-[11px]">
+      <ToolbarButton onClick={onCollapseAll}>collapse all</ToolbarButton>
+      <ToolbarButton onClick={onExpandAll}>expand all</ToolbarButton>
+      <input
           ref={search}
           value={state.text}
           placeholder="search  /"
@@ -179,60 +252,52 @@ export function FilterBar({
               event.currentTarget.blur();
             }
           }}
-          className="w-44 rounded border border-ink-800 bg-ink-900 px-1.5 py-1 text-ink-50 placeholder:text-ink-600"
-        />
-        {focusTitle !== null && (
-          <span
-            className="flex items-center gap-1 rounded border border-ink-700 bg-ink-800 px-1.5 py-1 text-ink-50"
-            title="only this node and its descendants are on the canvas"
+        className="w-44 rounded border border-ink-800 bg-ink-900 px-1.5 py-1 text-ink-50 placeholder:text-ink-600"
+      />
+      {/* Statuses are a closed set in the core types; types are whatever this
+          repo's config declares. Same control, two different sources. */}
+      <FacetSelect
+        name="status"
+        options={STATUSES}
+        selected={state.statuses}
+        colors={STATUS_COLOR}
+        onToggle={(status) =>
+          onChange({ ...state, statuses: toggleFacet(state.statuses, status as NodeStatus) })
+        }
+      />
+      <FacetSelect
+        name="type"
+        options={types}
+        selected={state.types}
+        onToggle={(type) => onChange({ ...state, types: toggleFacet(state.types, type) })}
+      />
+      {focusTitle !== null && (
+        <span
+          className="flex items-center gap-1 rounded border border-ink-700 bg-ink-800 px-1.5 py-1 text-ink-50"
+          title="only this node and its descendants are on the canvas"
+        >
+          <span className="text-ink-400">focused</span>
+          <span className="max-w-40 truncate">{focusTitle}</span>
+          <button
+            type="button"
+            onClick={onUnfocus}
+            className="text-ink-400 hover:text-ink-50"
+            title="show the whole graph again"
           >
-            <span className="text-ink-400">focused</span>
-            <span className="max-w-40 truncate">{focusTitle}</span>
-            <button
-              type="button"
-              onClick={onUnfocus}
-              className="text-ink-400 hover:text-ink-50"
-              title="show the whole graph again"
-            >
-              ✕
-            </button>
-          </span>
-        )}
-        {narrowed && (
-          <ToolbarButton onClick={() => onChange(NO_FILTER)} title="clear every filter and focus">
-            clear
-          </ToolbarButton>
-        )}
-        {narrowed && (
-          <span className={missing ? 'text-danger' : 'text-ink-400'}>
-            {missing ? 'nothing matches' : `${showing.shown} of ${showing.total}`}
-          </span>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-1">
-        {/* Statuses are a closed set in the core types, not in config — unlike
-            the types below, which are whatever this repo declares. */}
-        {STATUSES.map((status) => (
-          <Chip
-            key={status}
-            label={status}
-            color={STATUS_COLOR[status]}
-            on={state.statuses.has(status)}
-            onClick={() => onChange({ ...state, statuses: toggled(state.statuses, status) })}
-          />
-        ))}
-        <span className="mx-0.5 text-ink-700">│</span>
-        {/* Types are the live taxonomy, whatever this repo's config declares. */}
-        {types.map((type) => (
-          <Chip
-            key={type}
-            label={type}
-            on={state.types.has(type)}
-            onClick={() => onChange({ ...state, types: toggled(state.types, type) })}
-          />
-        ))}
-      </div>
+            ✕
+          </button>
+        </span>
+      )}
+      {narrowed && (
+        <ToolbarButton onClick={() => onChange(NO_FILTER)} title="clear every filter and focus">
+          clear
+        </ToolbarButton>
+      )}
+      {narrowed && (
+        <span className={missing ? 'text-danger' : 'text-ink-400'}>
+          {missing ? 'nothing matches' : `${showing.shown} of ${showing.total}`}
+        </span>
+      )}
     </div>
   );
 }
