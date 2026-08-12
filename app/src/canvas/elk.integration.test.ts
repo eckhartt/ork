@@ -10,6 +10,10 @@ import { buildTree, resolveVisibility } from './tree.js';
  * pure and tested as such; this exists to catch the two failures unit tests
  * cannot see — ELK rejecting the graph we build, and a layout that differs
  * between runs, which would turn every canvas load into a commit.
+ *
+ * The bundled entry is used because it is the one that runs under node: the app
+ * drives the same engine through `elk-api` and ELK's own web worker, which has
+ * no node equivalent. Same algorithm, same options, same graph.
  */
 const snapshot = graph(
   node('a'),

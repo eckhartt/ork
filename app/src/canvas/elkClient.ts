@@ -1,43 +1,29 @@
-import type { ElkNode } from 'elkjs/lib/elk.bundled.js';
-import type { ElkRequest, ElkResult } from './elk.worker.js';
+import ELK, { type ELK as ElkApi, type ElkNode } from 'elkjs/lib/elk-api.js';
+import ElkWorker from 'elkjs/lib/elk-worker.min.js?worker';
+import { collectPositions } from './autoLayout.js';
 import type { XY } from './geometry.js';
 
 /**
- * One worker for the app, created on first use. Requests carry a sequence
- * number because a graph broadcast can land mid-layout and start another.
+ * Layout runs in ELK's own worker — the one elkjs ships — driven from here by
+ * `elk-api`, which does nothing but pass messages. The spike was unambiguous
+ * that the main thread has no frames to spare in WKWebView, and this keeps the
+ * 1.5 MB engine out of the app bundle as well.
+ *
+ * The obvious-looking alternative, importing `elk.bundled.js` inside a worker
+ * of our own, cannot work: `elk-worker.min.js` decides at load time that a
+ * context with no `document` *is* the ELK worker, claims `self.onmessage` for
+ * itself, and skips exporting the in-process worker class that `new ELK()`
+ * then needs. Constructing it inside a worker throws, and the layout promise
+ * never settles.
  */
-let worker: Worker | null = null;
-let seq = 0;
-const pending = new Map<number, (result: ElkResult) => void>();
+let elk: ElkApi | null = null;
 
-function ensureWorker(): Worker {
-  if (worker) return worker;
-  const created = new Worker(new URL('./elk.worker.ts', import.meta.url), { type: 'module' });
-  created.onmessage = (event: MessageEvent<ElkResult>) => {
-    const settle = pending.get(event.data.seq);
-    if (!settle) return;
-    pending.delete(event.data.seq);
-    settle(event.data);
-  };
-  worker = created;
-  return created;
+function ensureElk(): ElkApi {
+  elk ??= new ELK({ workerFactory: () => new ElkWorker() });
+  return elk;
 }
 
-export function computeLayout(graph: ElkNode): Promise<Map<string, XY>> {
-  return new Promise((resolve, reject) => {
-    let instance: Worker;
-    try {
-      instance = ensureWorker();
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error(String(err)));
-      return;
-    }
-    seq += 1;
-    const request: ElkRequest = { seq, graph };
-    pending.set(seq, (result) => {
-      if (result.error) reject(new Error(result.error));
-      else resolve(new Map(Object.entries(result.positions ?? {})));
-    });
-    instance.postMessage(request);
-  });
+export async function computeLayout(graph: ElkNode): Promise<Map<string, XY>> {
+  const laid = await ensureElk().layout(graph);
+  return new Map(Object.entries(collectPositions(laid as ElkNode)));
 }

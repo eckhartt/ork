@@ -1,4 +1,4 @@
-import type { ElkNode } from 'elkjs/lib/elk.bundled.js';
+import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
 import { CONTAINER_PADDING, boundsOf, cardSize, type Rect, type Size, type XY } from './geometry.js';
 import type { ComposedEdge } from './compose.js';

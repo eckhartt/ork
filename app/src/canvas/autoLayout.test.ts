@@ -1,4 +1,4 @@
-import type { ElkNode } from 'elkjs/lib/elk.bundled.js';
+import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { describe, expect, it } from 'vitest';
 import { buildElkGraph, gapFill } from './autoLayout.js';
 import { composeEdges } from './compose.js';
