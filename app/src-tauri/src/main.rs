@@ -10,7 +10,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -42,6 +42,10 @@ struct DaemonHello {
 #[derive(Default)]
 struct AppState {
     child: Mutex<Option<Child>>,
+    /// The daemon's stdin, held open and never written to. Its closing is what
+    /// tells a `--supervised` daemon we are gone, so this handle must outlive
+    /// everything else here: drop it early and the daemon exits under us.
+    daemon_stdin: Mutex<Option<ChildStdin>>,
     endpoint: Mutex<Option<UiEndpoint>>,
     /// Set once the webview has been asked to save. Both close paths check it,
     /// so the ask happens once and a second attempt is let straight through.
@@ -78,16 +82,36 @@ fn repo_root() -> String {
     })
 }
 
+/// Start the daemon with its lifetime tied to ours.
+///
+/// `terminate()` below is the polite exit, but it only runs if the event loop
+/// reaches `RunEvent::Exit`, and Ctrl-C under `tauri dev` kills this process
+/// tree outright so the loop never gets there.
+///
+/// Teaching the daemon a better signal handler cannot fix that, which is the
+/// whole reason this is a pipe: the daemon already exits cleanly on SIGINT and
+/// SIGTERM, it simply never receives one. `tauri dev` runs this app outside the
+/// terminal's foreground process group, so a Ctrl-C reaches npm and cargo and
+/// stops there. A closed pipe is the one notice that survives every way a
+/// parent can die, SIGKILL of the whole tree included.
+///
+/// So the daemon is spawned `--supervised` with a piped stdin we hold for the
+/// life of the app: however we die, that pipe closes, and the daemon takes the
+/// EOF as notice to go. Without it the daemon survives as an orphan still
+/// holding the socket, and the next launch cannot start.
 fn spawn_daemon(state: &AppState) -> Result<(), String> {
     let mut child = Command::new(node_binary())
         .arg(daemon_script())
         .arg("--repo")
         .arg(repo_root())
+        .arg("--supervised")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|err| format!("spawning daemon: {err}"))?;
 
+    let stdin = child.stdin.take().ok_or("daemon stdin unavailable")?;
     let stdout = child.stdout.take().ok_or("daemon stdout unavailable")?;
     let mut hello_line = String::new();
     BufReader::new(stdout)
@@ -97,6 +121,7 @@ fn spawn_daemon(state: &AppState) -> Result<(), String> {
         .map_err(|err| format!("parsing daemon hello: {err} (got: {hello_line})"))?;
 
     *state.endpoint.lock().unwrap() = hello.ui;
+    *state.daemon_stdin.lock().unwrap() = Some(stdin);
     *state.child.lock().unwrap() = Some(child);
     Ok(())
 }
