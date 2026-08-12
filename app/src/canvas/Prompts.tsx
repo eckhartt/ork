@@ -67,7 +67,12 @@ export function PromptShell({ at, heading, error, onDismiss, children }: PromptS
         visibility: offset ? 'visible' : 'hidden',
       }}
     >
-      <div className="mb-1.5 text-[10px] uppercase tracking-wide text-ink-400">{heading}</div>
+      <div className="mb-1.5 flex items-start gap-1 text-[10px] uppercase tracking-wide text-ink-400">
+        <span className="min-w-0 flex-1 truncate">{heading}</span>
+        <button type="button" onClick={onDismiss} className="shrink-0 hover:text-ink-50" title="close">
+          ✕
+        </button>
+      </div>
       {children}
       {error && (
         <div className="mt-1.5 border-t border-ink-800 pt-1.5 text-[11px]" style={{ color: 'var(--color-danger)' }}>
@@ -150,9 +155,10 @@ export function ConfirmBody({
         >
           cancel
         </button>
+        {/* Deliberately not autofocused: this is the destructive one, and the
+            graph has no undo — a stray Return should not reach it. */}
         <button
           type="button"
-          autoFocus
           onClick={onConfirm}
           className="rounded border border-ink-700 px-1.5 py-0.5 text-[11px] hover:bg-ink-800"
           style={{ color: 'var(--color-danger)' }}

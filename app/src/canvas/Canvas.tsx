@@ -146,9 +146,14 @@ export function Canvas(props: CanvasProps) {
 
 /**
  * The canvas is a pure function of the graph and the local collapse set: the
- * layout engine places everything, every time, and nothing is stored. There is
- * no drag, so there is no second source of geometry to keep in step — the whole
- * class of stale-position bugs went with it.
+ * layout engine places everything, every time, and nothing is stored. Cards can
+ * be dragged, but only to say what they belong inside — a drag ends by putting
+ * the card back where the engine had it — so there is still no second source of
+ * geometry to keep in step, and the whole class of stale-position bugs with it.
+ *
+ * It is also the writer. Every gesture that changes the graph goes out as one
+ * op and comes back as a broadcast; nothing is applied locally, so a refused
+ * write leaves the canvas exactly as it was, with the reason on screen.
  */
 function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
@@ -186,9 +191,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   // The worker reply lands outside React's data flow, so what it needs is
   // mirrored here — after commit, never during render.
-  const view = useRef({ tree, visible, collapsed, edges, positions });
+  const view = useRef({ tree, visible, collapsed, edges });
   useEffect(() => {
-    view.current = { tree, visible, collapsed, edges, positions };
+    view.current = { tree, visible, collapsed, edges };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -455,8 +460,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const onDragStop = (event: MouseEvent | TouchEvent, dragged: OrkFlowNode) => {
     dragging.current = false;
-    const { tree: current, positions: laid } = view.current;
-    const home = laid.get(dragged.id);
+    const home = positions.get(dragged.id);
     setNodes((all) =>
       withContainerSizes(
         home ? all.map((n) => (n.id === dragged.id ? { ...n, position: home } : n)) : all,
@@ -470,8 +474,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     const point = screenToFlowPosition(clientPointOf(event));
     // The card is under the cursor at the moment of the drop, and nothing can
     // be dropped inside its own subtree.
-    const target = nodeAt(point, boxesOf(nodes), subtreeIds(current, dragged.id));
-    void commit(reparentMutation(dragged.id, target, current));
+    const target = nodeAt(point, boxesOf(nodes), subtreeIds(tree, dragged.id));
+    void commit(reparentMutation(dragged.id, target, tree));
   };
 
   return (
@@ -562,7 +566,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               at={prompt.at}
               heading={
                 prompt.parent
-                  ? `new node in “${short(titleOf(view.current.tree, prompt.parent))}”`
+                  ? `new node in “${short(titleOf(tree, prompt.parent))}”`
                   : 'new node'
               }
               error={writeError}
@@ -586,7 +590,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           {prompt?.kind === 'connect' && (
             <PromptShell
               at={prompt.at}
-              heading={`${short(titleOf(view.current.tree, prompt.source))} → ${short(titleOf(view.current.tree, prompt.target))}`}
+              heading={`${short(titleOf(tree, prompt.source))} → ${short(titleOf(tree, prompt.target))}`}
               error={writeError}
               onDismiss={closePrompt}
             >
@@ -611,7 +615,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                 <NoteBody text={edgeBlock} />
               ) : (
                 <ConfirmBody
-                  question={`Remove the ${prompt.edge.kind} relation from “${short(titleOf(view.current.tree, prompt.edge.source))}” to “${short(titleOf(view.current.tree, prompt.edge.target))}”?`}
+                  question={`Remove the ${prompt.edge.kind} relation from “${short(titleOf(tree, prompt.edge.source))}” to “${short(titleOf(tree, prompt.edge.target))}”?`}
                   note="There is no undo."
                   confirmLabel="remove"
                   onCancel={closePrompt}
