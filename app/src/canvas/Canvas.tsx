@@ -516,9 +516,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       const at = { x: event.clientX, y: event.clientY };
       const tree = view.current.tree;
       const inside = target ? tree.byId.get(target) : null;
+      // Actions only, no target in the label. The menu opens on what was
+      // right-clicked, so naming it again says nothing the gesture has not
+      // already said — and a node title is a sentence, which turns a menu of
+      // verbs into a menu of paragraphs to read past. The create popover still
+      // names it, where it is confirmation rather than a choice.
       const items: MenuItem[] = [
         {
-          label: inside ? `new node inside “${short(inside.fm.title)}”` : 'new node here',
+          label: inside ? 'new node inside' : 'new node here',
           onSelect: () => openCreate(at, inside?.fm.id ?? null),
         },
       ];
@@ -528,7 +533,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       // already does, so it moves the same `focusId` — one idea of "here".
       if (inside) {
         items.push({
-          label: `focus on “${short(inside.fm.title)}”`,
+          label: 'focus',
           onSelect: () => {
             setPrompt(null);
             setSubtree(true);
