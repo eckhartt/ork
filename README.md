@@ -18,6 +18,9 @@ once `ork init` has run. Read it with the tools:
 ork ls --tree            # the whole plan at a glance
 ork show <ref>           # one node (ULID, unique prefix, or slug fragment)
 ork show <ref> --json    # machine-readable, with derived state
+ork search <query>       # substring match over titles and bodies
+ork backlinks <ref>      # what points at this node, and with which edge type
+ork export               # the whole graph as one JSON document
 ork log <ref>            # a node's git history — the audit log is git itself
 ```
 

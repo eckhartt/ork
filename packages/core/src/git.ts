@@ -43,3 +43,27 @@ export async function gitOk(cwd: string, ...args: string[]): Promise<boolean> {
     return false;
   }
 }
+
+/** `git log` format for node history. parseNodeHistory below is its inverse. */
+export const HISTORY_FORMAT = '%h %ad %s';
+
+export interface HistoryEntry {
+  sha: string;
+  date: string;
+  subject: string;
+}
+
+/**
+ * Structured form of `nodeHistory()` output. Lives next to the format string
+ * it parses so the two can never drift apart across a package boundary.
+ * Abbreviated sha and `--date=short` are both space-free, so the subject is
+ * everything after the second space — including subjects containing spaces.
+ */
+export function parseNodeHistory(text: string): HistoryEntry[] {
+  const entries: HistoryEntry[] = [];
+  for (const line of text.split('\n')) {
+    const match = /^(\S+) (\S+) ?(.*)$/.exec(line);
+    if (match) entries.push({ sha: match[1]!, date: match[2]!, subject: match[3]! });
+  }
+  return entries;
+}
