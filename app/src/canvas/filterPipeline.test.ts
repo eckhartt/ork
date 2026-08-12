@@ -1,0 +1,257 @@
+import ELK from 'elkjs/lib/elk.bundled.js';
+import { describe, expect, it } from 'vitest';
+import type { GraphSnapshot } from '@ork/core';
+import { ROOT } from '../data/graph.js';
+import { buildElkGraph, collectPositions } from './autoLayout.js';
+import { composeEdges, composeNodes } from './compose.js';
+import {
+  NO_FILTER,
+  hiddenDescendantCounts,
+  hiddenRelationCounts,
+  projectTree,
+  type FilterState,
+} from './filter.js';
+import { containmentBreaks, graph, node } from './fixture.js';
+import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
+
+/**
+ * The filter through the whole pipeline, engine included.
+ *
+ * `filter.test.ts` pins the projection as a value; this pins what the canvas
+ * does with it. The two failures worth the cost of a real layout are the ones
+ * no unit test can see: ELK refusing a graph that has been re-rooted under it,
+ * and a composition that emits a card whose parent is not in the array — which
+ * xyflow answers by reading a parent-relative position as an absolute one and
+ * dropping the card somewhere off in the void.
+ */
+
+/**
+ *   a ─ a1 ─ a1x            a1x blocks c1
+ *     └ a2                  a2 relates to b1
+ *   b ─ b1
+ *   c ─ c1
+ */
+const snapshot: GraphSnapshot = graph(
+  node('a', { type: 'group', status: 'idea', title: 'alpha' }),
+  node('a1', { parent: 'a', type: 'group', status: 'idea', title: 'alpha one' }),
+  node('a1x', {
+    parent: 'a1',
+    type: 'feature',
+    status: 'active',
+    title: 'the deep one',
+    edges: [{ to: 'c1', type: 'blocks' }],
+  }),
+  node('a2', {
+    parent: 'a',
+    type: 'doc',
+    status: 'done',
+    title: 'alpha two',
+    edges: [{ to: 'b1', type: 'relates' }],
+  }),
+  node('b', { type: 'group', status: 'idea', title: 'beta' }),
+  node('b1', { parent: 'b', type: 'feature', status: 'active', title: 'beta one' }),
+  node('c', { type: 'group', status: 'idea', title: 'gamma' }),
+  node('c1', { parent: 'c', type: 'feature', status: 'idea', title: 'gamma one' }),
+);
+
+const tree = buildTree(snapshot);
+const fullCounts = descendantStatusCounts(tree);
+
+const filter = (over: Partial<FilterState> = {}): FilterState => ({ ...NO_FILTER, ...over });
+
+/** Everything the canvas does between a snapshot and a rendered array. */
+async function render(state: FilterState, collapsed: ReadonlySet<string> = new Set()) {
+  const projection = projectTree(tree, state);
+  const viewTree = projection.tree;
+  const { visible, representative } = resolveVisibility(viewTree, collapsed);
+  const edges = composeEdges(snapshot, representative);
+  const counts = descendantStatusCounts(viewTree);
+  const laid = await new ELK().layout(
+    structuredClone(buildElkGraph({ tree: viewTree, visible, collapsed, edges })),
+  );
+  const nodes = composeNodes({
+    tree: viewTree,
+    visible,
+    collapsed,
+    counts,
+    positions: new Map(Object.entries(collectPositions(laid))),
+    selectedId: null,
+    contextOnly: projection.contextOnly,
+    hiddenDescendants: hiddenDescendantCounts(fullCounts, counts),
+    hiddenRelations: hiddenRelationCounts(snapshot, tree, new Set(viewTree.byId.keys())),
+  });
+  return { nodes, edges, projection };
+}
+
+const idsOf = (nodes: readonly { id: string }[]) => nodes.map((n) => n.id).sort();
+const find = (nodes: Awaited<ReturnType<typeof render>>['nodes'], id: string) =>
+  nodes.find((n) => n.id === id);
+
+describe('focus re-roots the rendered canvas', () => {
+  it('renders the focused node as an xyflow root and its subtree below it', async () => {
+    const { nodes } = await render(filter({ root: 'a1' }));
+    expect(idsOf(nodes)).toEqual(['a1', 'a1x']);
+    expect(find(nodes, 'a1')?.parentId).toBeUndefined();
+    expect(find(nodes, 'a1x')?.parentId).toBe('a1');
+  });
+
+  it('leaves ancestors and siblings out of the array entirely', async () => {
+    const { nodes } = await render(filter({ root: 'a1' }));
+    // Absence, not dimming: there is nothing here to have faded.
+    for (const gone of ['a', 'a2', 'b', 'b1', 'c', 'c1']) {
+      expect(find(nodes, gone)).toBeUndefined();
+    }
+  });
+
+  it('holds the containment invariant after re-rooting', async () => {
+    const { nodes } = await render(filter({ root: 'a' }));
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('lays the subtree out as its own graph rather than where it used to sit', async () => {
+    // Re-rooted means re-laid: the old canvas had `a1` nested two deep and
+    // offset by its ancestors' padding; alone, it starts at the origin.
+    const { nodes } = await render(filter({ root: 'a1' }));
+    const root = find(nodes, 'a1')!;
+    expect(root.position.x).toBeLessThan(40);
+    expect(root.position.y).toBeLessThan(40);
+  });
+
+  it('drops a relation that leaves the focused subtree, and counts it instead', async () => {
+    const { nodes, edges } = await render(filter({ root: 'a' }));
+    // a1x blocks c1, and c1 is outside the focus.
+    expect(edges.find((e) => e.target === 'c1')).toBeUndefined();
+    expect(find(nodes, 'a1x')?.data.hiddenRelations).toBe(1);
+    // a2 relates to b1, also outside.
+    expect(find(nodes, 'a2')?.data.hiddenRelations).toBe(1);
+  });
+});
+
+describe('a match brings its ancestors, and they are drawn as context', () => {
+  it('renders the chain that holds the match up', async () => {
+    const { nodes } = await render(filter({ text: 'the deep one' }));
+    expect(idsOf(nodes)).toEqual(['a', 'a1', 'a1x']);
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('marks the chain as context and the match as a result', async () => {
+    const { nodes } = await render(filter({ text: 'the deep one' }));
+    expect(find(nodes, 'a')?.data.context).toBe(true);
+    expect(find(nodes, 'a1')?.data.context).toBe(true);
+    expect(find(nodes, 'a1x')?.data.context).toBe(false);
+  });
+
+  it('keeps the ancestors as containers, so the match has something to sit in', async () => {
+    const { nodes } = await render(filter({ text: 'the deep one' }));
+    expect(find(nodes, 'a')?.type).toBe('orkGroup');
+    expect(find(nodes, 'a1')?.type).toBe('orkGroup');
+    expect(find(nodes, 'a1x')?.type).toBe('ork');
+  });
+
+  it('never emits a card whose parent it did not emit, whatever is filtered', async () => {
+    // The invariant with real consequences: xyflow reads an unresolvable
+    // parentId's position as absolute and puts the card nowhere near its group.
+    const cases: FilterState[] = [
+      filter({ text: 'one' }),
+      filter({ text: 'alpha' }),
+      filter({ statuses: new Set(['active']) }),
+      filter({ statuses: new Set(['idea', 'done']) }),
+      filter({ types: new Set(['feature']) }),
+      filter({ types: new Set(['group']) }),
+      filter({ root: 'a', types: new Set(['feature']) }),
+      filter({ root: 'b' }),
+      filter({ root: 'a1', statuses: new Set(['active']) }),
+    ];
+    for (const state of cases) {
+      for (const collapsed of [new Set<string>(), new Set(['a']), new Set(['a', 'a1'])]) {
+        const { nodes } = await render(state, collapsed);
+        const emitted = new Set(nodes.map((n) => n.id));
+        for (const flow of nodes) {
+          if (flow.parentId) expect(emitted.has(flow.parentId)).toBe(true);
+        }
+        expect(containmentBreaks(nodes), JSON.stringify({ ...state, statuses: [...state.statuses], types: [...state.types] })).toEqual([]);
+      }
+    }
+  });
+});
+
+describe('counts stay honest under a filter', () => {
+  it('badges what expanding will actually reveal, and says what it is holding back', async () => {
+    const { nodes } = await render(filter({ statuses: new Set(['active']) }), new Set(['a']));
+    const a = find(nodes, 'a')!;
+    // `a` really holds a1, a1x and a2; this view of it holds a1 and a1x.
+    expect(a.data.counts.total).toBe(2);
+    expect(a.data.hiddenDescendants).toBe(1);
+    expect(a.data.counts.total + a.data.hiddenDescendants).toBe(fullCounts.get('a')!.total);
+  });
+
+  it('counts nothing hidden when nothing is filtered', async () => {
+    const { nodes } = await render(NO_FILTER, new Set(['a']));
+    const a = find(nodes, 'a')!;
+    expect(a.data.counts.total).toBe(3);
+    expect(a.data.hiddenDescendants).toBe(0);
+    expect(a.data.hiddenRelations).toBe(0);
+  });
+
+  it('says so when the filter emptied a container that now looks like a leaf', async () => {
+    const { nodes } = await render(filter({ types: new Set(['group']) }));
+    const a1 = find(nodes, 'a1')!;
+    // Nothing under it survives, so it composes as a card — but it is not a leaf.
+    expect(a1.type).toBe('ork');
+    expect(a1.data.collapsed).toBe(false);
+    expect(a1.data.hiddenDescendants).toBe(1);
+  });
+
+  it('still lifts a relation onto a collapsed group, and still counts it', async () => {
+    // Collapse and filter are different boundaries: collapse hides something
+    // that is genuinely inside the card standing in for it, so the line lifts.
+    const { edges } = await render(NO_FILTER, new Set(['c']));
+    const lifted = edges.find((e) => e.source === 'a1x');
+    expect(lifted?.target).toBe('c');
+    expect(lifted?.lifted).toBe(true);
+    expect(lifted?.count).toBe(1);
+  });
+
+  it('does not let a filtered-out node lift onto anything', async () => {
+    // `c1` is filtered out and `c` survives as nothing at all, so there is no
+    // card that honestly stands for the far end — the line goes, the count stays.
+    const { nodes, edges } = await render(filter({ statuses: new Set(['active']) }));
+    expect(edges.find((e) => e.source === 'a1x')).toBeUndefined();
+    expect(find(nodes, 'c')).toBeUndefined();
+    expect(find(nodes, 'a1x')?.data.hiddenRelations).toBe(1);
+  });
+
+  it('counts a hidden relation on the far end when the near end is filtered out', async () => {
+    const { nodes } = await render(filter({ types: new Set(['feature']) }));
+    // a2 (a doc) is gone; b1 survives and is still related to something.
+    expect(find(nodes, 'a2')).toBeUndefined();
+    expect(find(nodes, 'b1')?.data.hiddenRelations).toBe(1);
+  });
+
+  it('leaves both ends drawn and uncounted when both survive', async () => {
+    const { nodes, edges } = await render(filter({ root: ROOT }));
+    expect(edges.map((e) => e.id).sort()).toEqual(['a1x|blocks|c1', 'a2|relates|b1']);
+    for (const flow of nodes) expect(flow.data.hiddenRelations).toBe(0);
+  });
+});
+
+describe('the filters compose', () => {
+  it('intersects text, status and focus', async () => {
+    const { nodes } = await render(
+      filter({ root: 'a', statuses: new Set(['active']), text: 'deep' }),
+    );
+    expect(idsOf(nodes)).toEqual(['a', 'a1', 'a1x']);
+  });
+
+  it('answers an unmatchable filter with an empty canvas rather than a wrong one', async () => {
+    const { nodes } = await render(filter({ text: 'no node says this' }));
+    expect(nodes).toEqual([]);
+  });
+
+  it('composes with collapse, which still hides what is under it', async () => {
+    const { nodes } = await render(filter({ statuses: new Set(['active']) }), new Set(['a1']));
+    expect(idsOf(nodes)).toEqual(['a', 'a1', 'b', 'b1']);
+    expect(find(nodes, 'a1')?.data.collapsed).toBe(true);
+    expect(find(nodes, 'a1')?.data.counts.total).toBe(1);
+  });
+});
