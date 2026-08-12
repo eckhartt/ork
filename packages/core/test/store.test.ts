@@ -215,6 +215,30 @@ describe('node lifecycle', () => {
   });
 });
 
+describe('hook environment', () => {
+  it('commits to the data branch with GIT_DIR and friends exported', async () => {
+    // What a git hook exports. Inherited, they aim the child git at another
+    // repository entirely — commitAll would fail on the hook's index.
+    Object.assign(process.env, {
+      GIT_DIR: join(repo, 'not-a-repo.git'),
+      GIT_WORK_TREE: join(repo, 'not-a-worktree'),
+      GIT_INDEX_FILE: join(repo, 'not-an-index'),
+    });
+    try {
+      const node = await store.createNode({ type: 'doc', title: 'hooked' });
+      expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+      expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toContain(
+        `node: create ${node.fm.id}`,
+      );
+      expect((await store.load(true)).get(node.fm.id)?.fm.title).toBe('hooked');
+    } finally {
+      for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) {
+        delete process.env[name];
+      }
+    }
+  });
+});
+
 describe('layout', () => {
   it('writes coalesced layout commits and skips no-ops', async () => {
     const wrote = await store.writeLayout('root', { nodes: { a: { x: 1, y: 2 } } });

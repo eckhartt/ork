@@ -15,13 +15,27 @@ export class GitError extends Error {
   }
 }
 
+/**
+ * Vars git exports to hooks, which would point a child git at the hook's
+ * repository instead of the cwd we asked for. Dropping them is what husky
+ * and lint-staged do: an ork mutation run from inside a commit hook would
+ * otherwise reach for that hook's index rather than the data worktree's.
+ */
+const HOOK_ENV_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'] as const;
+
 /** Shell out to system git. The library never links a git implementation. */
 export async function git(cwd: string, ...args: string[]): Promise<string> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+  };
+  for (const name of HOOK_ENV_VARS) delete env[name];
   try {
     const { stdout } = await execFileP('git', args, {
       cwd,
       maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+      env,
     });
     return stdout.replace(/\n$/, '');
   } catch (err) {
