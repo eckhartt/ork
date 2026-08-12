@@ -27,6 +27,13 @@ describe('parseNodeFile', () => {
     expect(() => parseNodeFile('---\nid: x\nno close')).toThrow(/unterminated/);
   });
 
+  it('parses a file a Windows editor prefixed with a BOM', () => {
+    const text = serializeNodeFile(FM, 'Body.');
+    const { fm, body } = parseNodeFile('\uFEFF' + text.replace(/\n/g, '\r\n'));
+    expect(fm).toEqual(FM);
+    expect(body).toBe('Body.\n');
+  });
+
   it('rejects non-mapping frontmatter', () => {
     expect(() => parseNodeFile('---\n- a\n- b\n---\nbody')).toThrow(/mapping/);
   });
