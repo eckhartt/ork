@@ -4,6 +4,7 @@ import { CONTAINER_PADDING } from './geometry.js';
 import {
   LAYOUT_VERSION,
   absolutePositions,
+  layoutGeneration,
   mergePositions,
   migrateLegacyLayouts,
   positionsFromLayout,
@@ -39,6 +40,26 @@ describe('sanitizeLayout', () => {
 
   it('tolerates a file with no nodes at all', () => {
     expect(sanitizeLayout({})?.nodes).toEqual({});
+  });
+});
+
+describe('layoutGeneration', () => {
+  it('treats a missing file as unmigrated', () => {
+    expect(layoutGeneration(null)).toBe('unmigrated');
+  });
+
+  it('does not guess at a file with no usable version — the legacy fold still owes it', () => {
+    expect(layoutGeneration({ nodes: { a: { x: 1, y: 1 } } })).toBe('unmigrated');
+    expect(layoutGeneration({ version: 'two' } as unknown as TreeLayout)).toBe('unmigrated');
+    expect(layoutGeneration({ version: LAYOUT_VERSION - 1 })).toBe('unmigrated');
+  });
+
+  it('recognises its own version', () => {
+    expect(layoutGeneration({ version: LAYOUT_VERSION, nodes: {} })).toBe('current');
+  });
+
+  it('trusts a newer file instead of folding legacy files over the top of it', () => {
+    expect(layoutGeneration({ version: LAYOUT_VERSION + 1, nodes: {} })).toBe('newer');
   });
 });
 

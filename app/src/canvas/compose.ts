@@ -102,24 +102,45 @@ export function fallbackLayout(
 }
 
 /**
- * Every visible node gets a position: the one it was placed at — by a human or
- * by auto-layout filling a gap — or, until layout reaches it, the fallback.
+ * Where each visible node is drawn, in order of authority: where it was placed
+ * — meaning a human dragged it there, or an explicit auto-arrange put it there,
+ * the only two things that count as intent — then where auto-layout currently
+ * flows it, then the fallback pack.
+ *
+ * Only the first of those is ever written to the layout file. The other two are
+ * recomputed every load, so they re-flow as the graph grows instead of
+ * accreting into the data branch as though someone had meant them.
  */
 export function effectivePositions(
   tree: GraphTree,
   visible: ReadonlySet<string>,
   collapsed: ReadonlySet<string>,
   placed: ReadonlyMap<string, XY>,
+  auto: ReadonlyMap<string, XY> = new Map(),
 ): Map<string, XY> {
-  const unplaced = [...visible].some((id) => !placed.has(id));
-  const fallback = unplaced ? fallbackLayout(tree, visible, collapsed) : null;
+  const missing = [...visible].some((id) => !placed.has(id) && !auto.has(id));
+  const fallback = missing ? fallbackLayout(tree, visible, collapsed) : null;
   const out = new Map<string, XY>();
   for (const node of tree.ordered) {
     const id = node.fm.id;
     if (!visible.has(id)) continue;
-    out.set(id, placed.get(id) ?? fallback?.get(id) ?? { x: 0, y: 0 });
+    out.set(id, placed.get(id) ?? auto.get(id) ?? fallback?.get(id) ?? { x: 0, y: 0 });
   }
   return out;
+}
+
+/**
+ * Whether two position maps say the same thing. An auto-layout result that has
+ * not changed keeps its identity, so the effect that produced it does not see a
+ * new object and run again.
+ */
+export function samePositions(a: ReadonlyMap<string, XY>, b: ReadonlyMap<string, XY>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, p] of a) {
+    const q = b.get(id);
+    if (!q || q.x !== p.x || q.y !== p.y) return false;
+  }
+  return true;
 }
 
 export interface ComposeInput {

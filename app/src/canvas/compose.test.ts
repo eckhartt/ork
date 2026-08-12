@@ -3,6 +3,7 @@ import {
   composeEdges,
   composeNodes,
   effectivePositions,
+  samePositions,
   sizesOf,
   withContainerSizes,
   type OrkFlowNode,
@@ -50,6 +51,45 @@ describe('effectivePositions', () => {
     const { visible } = resolveVisibility(tree, new Set(['a']));
     const positions = effectivePositions(tree, visible, new Set(), new Map());
     expect(positions.has('a1')).toBe(false);
+  });
+
+  it('prefers a placed position over an auto-layout one', () => {
+    const { visible } = resolveVisibility(tree, new Set());
+    const positions = effectivePositions(
+      tree,
+      visible,
+      new Set(),
+      new Map([['a1', { x: 7, y: 9 }]]),
+      new Map([['a1', { x: 500, y: 500 }]]),
+    );
+    expect(positions.get('a1')).toEqual({ x: 7, y: 9 });
+  });
+
+  it('uses the auto-layout position for a node nobody placed', () => {
+    const { visible } = resolveVisibility(tree, new Set());
+    const positions = effectivePositions(
+      tree,
+      visible,
+      new Set(),
+      new Map(),
+      new Map([['a1', { x: 500, y: 500 }]]),
+    );
+    expect(positions.get('a1')).toEqual({ x: 500, y: 500 });
+  });
+});
+
+describe('samePositions', () => {
+  it('sees equal maps as equal whatever order they were built in', () => {
+    const one = new Map([['a', { x: 1, y: 2 }], ['b', { x: 3, y: 4 }]]);
+    const two = new Map([['b', { x: 3, y: 4 }], ['a', { x: 1, y: 2 }]]);
+    expect(samePositions(one, two)).toBe(true);
+  });
+
+  it('notices a moved node, an extra one, and a missing one', () => {
+    const base = new Map([['a', { x: 1, y: 2 }]]);
+    expect(samePositions(base, new Map([['a', { x: 1, y: 3 }]]))).toBe(false);
+    expect(samePositions(base, new Map([['b', { x: 1, y: 2 }]]))).toBe(false);
+    expect(samePositions(base, new Map())).toBe(false);
   });
 });
 

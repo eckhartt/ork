@@ -60,6 +60,22 @@ export function positionsFromLayout(layout: TreeLayout | null): Map<string, XY> 
 }
 
 /**
+ * What this build should do with a file it just read. A missing or unrecognised
+ * version is not guessed at: it means the file predates the single-tree model,
+ * so the legacy fold still has to run.
+ *
+ * A version from a later build is trusted rather than clobbered. x/y is the
+ * stable core of the format and writes merge, so whatever that build added
+ * survives the round trip untouched.
+ */
+export function layoutGeneration(layout: TreeLayout | null): 'current' | 'newer' | 'unmigrated' {
+  const version = layout?.version;
+  if (typeof version !== 'number') return 'unmigrated';
+  if (version === LAYOUT_VERSION) return 'current';
+  return version > LAYOUT_VERSION ? 'newer' : 'unmigrated';
+}
+
+/**
  * Merge, never replace. A wholesale write would delete the position of every
  * node not currently in the flow array — which, once subtrees can be collapsed,
  * is most of the graph — along with hand-authored sizes and unknown fields.

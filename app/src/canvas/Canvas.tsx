@@ -20,6 +20,7 @@ import {
   composeEdges,
   composeNodes,
   effectivePositions,
+  samePositions,
   sizesOf,
   withContainerSizes,
   type ComposedEdge,
@@ -30,6 +31,7 @@ import { expandTo, type XY } from './geometry.js';
 import {
   TREE_CANVAS_ID,
   absolutePositions,
+  layoutGeneration,
   migrateLegacyLayouts,
   mergePositions,
   positionsFromLayout,
@@ -112,8 +114,18 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [isolate, setIsolate] = useState(false);
-  /** Every position we consider placed: loaded from the file, dragged, or filled. */
+  /**
+   * Placed means someone meant it: read from the layout file, dragged there, or
+   * put there by an explicit auto-arrange. This is the only thing ever written.
+   */
   const [placed, setPlaced] = useState<ReadonlyMap<string, XY>>(() => new Map());
+  /**
+   * Where auto-layout currently flows the nodes nobody has placed. Recomputed
+   * per load, never committed: auto-placement is not user intent, and storing
+   * what the graph can compute is churn that carries no information. It also
+   * means these regions re-flow as the graph grows, until someone pins them.
+   */
+  const [auto, setAuto] = useState<ReadonlyMap<string, XY>>(() => new Map());
   const [layoutReady, setLayoutReady] = useState(false);
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
 
@@ -154,6 +166,11 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     view.current = { tree, visible, collapsed, edges, placed };
     nodesRef.current = nodes;
   });
+
+  const elkGraph = useCallback(() => {
+    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
+    return buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e });
+  }, []);
 
   // ── layout persistence ──────────────────────────────────────────────
   // Spatial arrangement is user intent and must survive reinstalls, but its
@@ -217,7 +234,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         .then((raw) => sanitizeLayout(raw))
         .catch(() => null);
 
-      if (!layout) {
+      if (layoutGeneration(layout) === 'unmigrated') {
         // First run on the single-tree model. The old files are already
         // parent-local, so folding them in preserves each arrangement exactly;
         // they are left on disk, so this stays reversible.
@@ -237,30 +254,27 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   // ── auto-layout: fill gaps, never move a placed node ─────────────────
 
   const runningRef = useRef(false);
-  const attemptedRef = useRef(new Set<string>());
   const settledRef = useRef(false);
   /** The focus the camera is currently framing; cleared to ask for a re-frame. */
   const cameraRef = useRef<string | null>(null);
   useEffect(() => {
     if (!layoutReady || runningRef.current) return;
-    const missing = [...visible].filter(
-      (id) => !placed.has(id) && !attemptedRef.current.has(id),
-    );
-    if (missing.length === 0) return;
-    for (const id of missing) attemptedRef.current.add(id);
+    if (![...visible].some((id) => !placed.has(id) && !auto.has(id))) return;
     runningRef.current = true;
-    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
-    void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
-      .then((auto) => {
-        commit(
-          gapFill({
-            tree: t,
-            visible: v,
-            stored: view.current.placed,
-            auto,
-            sizes: sizesOf(nodesRef.current),
-          }),
-        );
+    const { tree: t, visible: v } = view.current;
+    void computeLayout(elkGraph())
+      .then((laid) => {
+        const filled = gapFill({
+          tree: t,
+          visible: v,
+          stored: view.current.placed,
+          auto: laid,
+          sizes: sizesOf(nodesRef.current),
+        });
+        // Keeping the old map when nothing moved matters: a fresh map with the
+        // same contents would re-trigger this effect, and a run that could not
+        // place everything would then loop.
+        setAuto((previous) => (samePositions(previous, filled) ? previous : filled));
         // The opening shot was framed around a graph that had not been laid
         // out yet. Re-frame once, when it settles — and only once, so a node
         // created later never yanks the camera out from under anyone.
@@ -269,34 +283,41 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           cameraRef.current = null;
         }
       })
-      // Nothing goes unplaced if this fails — the grid fallback still positions
+      // Nothing goes unplaced if this fails — the fallback pack still positions
       // every node — but a silent failure here is a long afternoon later.
       .catch((err: unknown) => console.warn('ork: auto-layout failed', err))
       .finally(() => {
         runningRef.current = false;
       });
-  }, [layoutReady, visible, placed, commit]);
+  }, [layoutReady, visible, placed, auto, elkGraph]);
 
+  /**
+   * The one sanctioned bulk write: an explicit request to rewrite the
+   * arrangement, so its result becomes placed — including for nodes a human
+   * had dragged, which nothing else is allowed to move.
+   */
   const autoArrange = useCallback(() => {
-    const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
-    void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
-      .then((auto) => commit(auto))
+    void computeLayout(elkGraph())
+      .then((laid) => {
+        setAuto(new Map());
+        commit(laid);
+      })
       .catch((err: unknown) => console.warn('ork: auto-arrange failed', err));
-  }, [commit]);
+  }, [commit, elkGraph]);
 
   // ── the flow arrays ──────────────────────────────────────────────────
 
   const draggingRef = useRef(new Set<string>());
   useEffect(() => {
     setNodes((previous) => {
-      const positions = effectivePositions(tree, visible, collapsed, placed);
+      const positions = effectivePositions(tree, visible, collapsed, placed, auto);
       // A graph broadcast mid-drag must not yank the node from under the cursor.
       for (const node of previous) {
         if (draggingRef.current.has(node.id)) positions.set(node.id, node.position);
       }
       return composeNodes({ tree, visible, collapsed, counts, positions, selectedId, dimmed });
     });
-  }, [tree, visible, collapsed, counts, placed, selectedId, dimmed]);
+  }, [tree, visible, collapsed, counts, placed, auto, selectedId, dimmed]);
 
   const flowEdges = useMemo<Edge[]>(
     () =>
