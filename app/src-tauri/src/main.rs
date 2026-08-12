@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 /// How long the webview gets to finish saving before the window goes anyway.
@@ -178,12 +179,48 @@ fn main() {
             }
         })
         .setup(|app| {
+            // Custom menu because of one item: the default menu's Quit is the
+            // predefined item, which terminates the NSApplication directly —
+            // the event loop never sees ExitRequested and the flush ask below
+            // never fires. Our Quit routes Cmd-Q through the same latch as
+            // the window close. Everything else is rebuilt predefined items,
+            // because set_menu replaces the whole bar and losing the Edit
+            // menu kills copy/paste in the webview.
+            let quit = MenuItemBuilder::with_id("ork-quit", "Quit ork")
+                .accelerator("CmdOrCtrl+Q")
+                .build(app)?;
+            let app_menu = SubmenuBuilder::new(app, "ork")
+                .hide()
+                .hide_others()
+                .separator()
+                .item(&quit)
+                .build()?;
+            let edit = SubmenuBuilder::new(app, "Edit")
+                .undo()
+                .redo()
+                .separator()
+                .cut()
+                .copy()
+                .paste()
+                .select_all()
+                .build()?;
+            let window = SubmenuBuilder::new(app, "Window")
+                .minimize()
+                .close_window()
+                .build()?;
+            app.set_menu(MenuBuilder::new(app).items(&[&app_menu, &edit, &window]).build()?)?;
+
             let state: State<AppState> = app.state();
             if let Err(err) = spawn_daemon(&state) {
                 eprintln!("ork: daemon failed to start: {err}");
                 eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");
             }
             Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == "ork-quit" && !request_flush(app) {
+                app.exit(0); // already mid-flush or emit failed: just go
+            }
         })
         .build(tauri::generate_context!())
         .expect("error while building ork")
