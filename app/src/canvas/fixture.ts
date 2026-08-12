@@ -1,4 +1,4 @@
-import type { EdgeSpec, GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core';
+import type { EdgeSpec, GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
 import { absolutePositionsOf, sizesOf, type OrkFlowNode } from './compose.js';
 
 /** Fixtures and shared checks for the canvas tests. Nothing imports this at runtime. */

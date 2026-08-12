@@ -1,4 +1,4 @@
-import type { GraphSnapshot } from '@ork/core';
+import type { GraphSnapshot } from '@ork/core/types';
 import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
 import { buildElkGraph, collectPositions, type LayoutTuning } from '../autoLayout.js';
 import { absolutePositionsOf, composeEdges, composeNodes, sizesOf } from '../compose.js';

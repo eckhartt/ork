@@ -1,4 +1,4 @@
-import type { OrkConfig } from '@ork/core';
+import type { OrkConfig } from '@ork/core/types';
 import { describe, expect, it } from 'vitest';
 import { containmentBreaks, graph, node } from './fixture.js';
 import { composeNodes, type ComposedEdge } from './compose.js';

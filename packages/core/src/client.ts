@@ -1,6 +1,6 @@
 import { OrkStore, type CreateNodeInput, type SyncResult } from './store.js';
 import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
-import type { OrkConfig } from './config.js';
+import type { OrkInfo } from './protocol.js';
 import type { EdgeSpec, NodeStatus } from './types.js';
 
 /**
@@ -8,14 +8,11 @@ import type { EdgeSpec, NodeStatus } from './types.js';
  * single writer (DirectClient). Step 3 wraps the same interface in the
  * daemon's RPC surface and adds a socket transport, so every consumer —
  * CLI, daemon, canvas UI — speaks one vocabulary.
+ *
+ * That vocabulary — `OrkInfo` and the `CLIENT_OPS` list — lives in
+ * `protocol.ts` instead of here, where a browser client can reach it without
+ * dragging the store in behind it.
  */
-export interface OrkInfo {
-  repoRoot: string;
-  dataDir: string;
-  branch: string;
-  config: OrkConfig;
-}
-
 export interface OrkClient {
   info(): Promise<OrkInfo>;
   snapshot(): Promise<GraphSnapshot>;
@@ -38,30 +35,6 @@ export interface OrkClient {
   nodeHistory(id: string): Promise<string>;
   close(): Promise<void>;
 }
-
-/** Every RPC-able operation. The daemon dispatches exactly these names. */
-export const CLIENT_OPS = [
-  'info',
-  'snapshot',
-  'resolve',
-  'create',
-  'setStatus',
-  'setTitle',
-  'setParent',
-  'retype',
-  'addEdge',
-  'removeEdge',
-  'setBindings',
-  'setMeta',
-  'setBody',
-  'archive',
-  'readLayout',
-  'writeLayout',
-  'readPrompt',
-  'sync',
-  'nodeHistory',
-] as const;
-export type ClientOp = (typeof CLIENT_OPS)[number];
 
 export class DirectClient implements OrkClient {
   constructor(readonly store: OrkStore) {}

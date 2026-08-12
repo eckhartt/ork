@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { NodeSnapshot, NodeStatus } from '@ork/core';
+import type { NodeSnapshot, NodeStatus } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { graph, node } from './fixture.js';
 import {

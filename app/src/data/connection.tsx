@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { ClientOp, GraphSnapshot, OrkInfo, RpcResponse, ServerEvent } from '@ork/core';
+import type { ClientOp, GraphSnapshot, OrkInfo, RpcResponse, ServerEvent } from '@ork/core/types';
 
 /**
  * The daemon API is the sole data plane (design decision 15); the webview

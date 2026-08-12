@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { NodeSnapshot, NodeStatus } from '@ork/core';
+import type { NodeSnapshot, NodeStatus } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { discardDraft, flushDraft, useDraftStatus, type SaveState } from '../editor/drafts.js';

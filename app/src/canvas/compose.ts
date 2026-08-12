@@ -1,4 +1,4 @@
-import type { GraphSnapshot, NodeSnapshot } from '@ork/core';
+import type { GraphSnapshot, NodeSnapshot } from '@ork/core/types';
 import type { Node } from '@xyflow/react';
 import { ROOT } from '../data/graph.js';
 import {

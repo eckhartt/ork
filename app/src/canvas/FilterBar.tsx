@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { NodeStatus } from '@ork/core';
+import { NODE_STATUSES, type NodeStatus } from '@ork/core/types';
 import {
   NO_FILTER,
   facetSummary,
@@ -171,19 +171,14 @@ function FacetSelect({
 }
 
 /**
- * Every status, in core's own declaration order, with the colour the cards draw
- * it in.
+ * The colour the cards draw each status in — the one part of a status this
+ * side of the wire actually knows.
  *
- * Typed as a *total* map over `NodeStatus` rather than listed loosely: a status
- * added to or removed from the core type breaks this build instead of quietly
- * dropping a chip out of the filter, so the row cannot drift from the taxonomy
- * without someone being told.
- *
- * It is written out here rather than read from `NODE_STATUSES` because that is
- * a runtime import, and `@ork/core`'s only entry point re-exports the store and
- * its `node:fs`/`node:child_process` dependencies — pulling one constant out of
- * it puts the whole daemon-side store in the browser bundle and fails the Tauri
- * build. Only `import type` is safe from that package here.
+ * Still a *total* map over `NodeStatus` rather than a loose lookup: a status
+ * added to the taxonomy breaks this build instead of quietly drawing a
+ * colourless chip. The set and its order now come from `NODE_STATUSES`, so
+ * the row cannot disagree with core about what statuses exist or which comes
+ * first either.
  */
 const STATUS_COLOR: Record<NodeStatus, string> = {
   idea: 'var(--color-status-idea)',
@@ -191,8 +186,6 @@ const STATUS_COLOR: Record<NodeStatus, string> = {
   done: 'var(--color-status-done)',
   archived: 'var(--color-status-archived)',
 };
-
-const STATUSES = Object.keys(STATUS_COLOR) as NodeStatus[];
 
 export function FilterBar({
   state,
@@ -258,7 +251,7 @@ export function FilterBar({
           repo's config declares. Same control, two different sources. */}
       <FacetSelect
         name="status"
-        options={STATUSES}
+        options={NODE_STATUSES}
         selected={state.statuses}
         colors={STATUS_COLOR}
         onToggle={(status) =>

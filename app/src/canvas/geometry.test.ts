@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { NodeSnapshot } from '@ork/core';
+import type { NodeSnapshot } from '@ork/core/types';
 import { NODE_WIDTH, cardSize, type CardChrome } from './geometry.js';
 import { node } from './fixture.js';
 
