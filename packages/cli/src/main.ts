@@ -129,17 +129,46 @@ function validated<T>(json: boolean, run: () => T): T {
   }
 }
 
+/**
+ * Meta keys the CLI refuses. `__proto__` is the one that bit: assigning it on
+ * an object literal reaches Object.prototype's setter instead of creating an
+ * entry, so the pair vanished and the command reported success. `constructor`
+ * and `prototype` do land, but a graph carrying them is a trap for anything
+ * downstream that reads meta back into an object, and no real key is called
+ * that.
+ */
+const UNSAFE_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * A meta value's type, when the text says so unambiguously.
+ *
+ * The rule is round-tripping: a value becomes a number only if printing that
+ * number gives back exactly what was typed. `Number()` alone silently rewrote
+ * the input — `issue=911992547409934871` stored 911992547409934800, past
+ * MAX_SAFE_INTEGER, and `ticket=007` stored 7. Both now stay strings, which is
+ * what they were: an id that cannot survive a float is not a number, and a
+ * zero-padded ticket is a label.
+ */
+function metaValue(value: string): unknown {
+  if (value === '') return null;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  const asNumber = Number(value);
+  // Integers only, as before — 1.5 and 1e3 have always stayed strings.
+  if (/^-?\d+$/.test(value) && Number.isSafeInteger(asNumber) && String(asNumber) === value) {
+    return asNumber;
+  }
+  return value;
+}
+
 function parseMeta(pairs: string[]): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const pair of pairs) {
     const eq = pair.indexOf('=');
     if (eq === -1) throw new Error(`--meta expects key=value, got '${pair}'`);
     const key = pair.slice(0, eq);
-    const value = pair.slice(eq + 1);
-    if (value === '') out[key] = null;
-    else if (/^-?\d+$/.test(value)) out[key] = Number(value);
-    else if (value === 'true' || value === 'false') out[key] = value === 'true';
-    else out[key] = value;
+    if (UNSAFE_META_KEYS.has(key)) throw new Error(`meta key '${key}' is not allowed`);
+    out[key] = metaValue(pair.slice(eq + 1));
   }
   return out;
 }

@@ -165,6 +165,59 @@ describe('ork CLI', () => {
   });
 });
 
+describe('ork meta', () => {
+  it('keeps a value a number only when the number prints back the same', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta typing']);
+    const set = await orkJson([
+      'meta',
+      node.id,
+      'issue=911992547409934871',
+      'ticket=007',
+      'count=12',
+      'negative=-3',
+      'minuszero=-0',
+      'exponent=1e3',
+      'done=true',
+      'label=hello',
+    ]);
+    // The digits are an id, not an arithmetic quantity: as a float it would
+    // have been stored as 911992547409934800.
+    expect(set.meta.issue).toBe('911992547409934871');
+    expect(set.meta.ticket).toBe('007');
+    expect(set.meta.count).toBe(12);
+    expect(set.meta.negative).toBe(-3);
+    expect(set.meta.minuszero).toBe('-0');
+    expect(set.meta.exponent).toBe('1e3');
+    expect(set.meta.done).toBe(true);
+    expect(set.meta.label).toBe('hello');
+
+    // And the file on disk agrees with what the command reported.
+    const onDisk = await orkJson(['show', node.id]);
+    expect(onDisk.meta).toEqual(set.meta);
+  });
+
+  it('refuses prototype keys instead of dropping them silently', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta proto']);
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const result = await ork(['meta', node.id, `${key}=5`]);
+      expect(result.code, key).toBe(1);
+      expect(result.stderr, key).toMatch(/is not allowed/);
+    }
+    expect((await orkJson(['show', node.id])).meta).toEqual({});
+
+    const created = await ork(['create', 'doc', 'Meta proto create', '--meta', '__proto__=5']);
+    expect(created.code).toBe(1);
+    expect(created.stderr).toMatch(/is not allowed/);
+  });
+
+  it('still deletes a key on an empty value', async () => {
+    const node = await orkJson(['create', 'doc', 'Meta delete']);
+    await orkJson(['meta', node.id, 'temp=1']);
+    const cleared = await orkJson(['meta', node.id, 'temp=']);
+    expect(cleared.meta.temp).toBeUndefined();
+  });
+});
+
 describe('ork ls --tree', () => {
   it('gives --json the same subtree it prints, three levels down', async () => {
     const root = await orkJson(['create', 'group', 'Tree root']);
