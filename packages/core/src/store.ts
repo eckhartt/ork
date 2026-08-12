@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -62,10 +62,22 @@ function slugOf(file: string): string {
   return (SLUG_RE.exec(file)?.[1] ?? '').toLowerCase();
 }
 
+/**
+ * Residue of a writeFileAtomic that died between the write and the rename.
+ * Nothing else in the tree is named this way, so a match is always ork's own
+ * half-written file — and `git add -A` would otherwise commit it.
+ */
+const TMP_RESIDUE_RE = /\.tmp-\d+-[0-9a-f]{8}$/;
+
 async function writeFileAtomic(path: string, content: string): Promise<void> {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   await writeFile(tmp, content, 'utf8');
-  await rename(tmp, path);
+  try {
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 /**
@@ -222,11 +234,79 @@ export class OrkStore {
   // ── commits ─────────────────────────────────────────────────────────
 
   private async commitAll(message: string): Promise<boolean> {
-    const status = await git(this.dataDir, 'status', '--porcelain');
+    let status = await git(this.dataDir, 'status', '--porcelain');
+    if (await this.sweepTmpResidue(status)) {
+      status = await git(this.dataDir, 'status', '--porcelain');
+    }
     if (status === '') return false;
     await git(this.dataDir, 'add', '-A');
     await git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
     return true;
+  }
+
+  /** Delete atomic-write leftovers so `add -A` cannot commit them. */
+  private async sweepTmpResidue(status: string): Promise<boolean> {
+    const stray = status
+      .split('\n')
+      .filter((line) => line.startsWith('?? '))
+      .map((line) => line.slice(3))
+      .filter((file) => TMP_RESIDUE_RE.test(file));
+    if (stray.length === 0) return false;
+    await Promise.all(stray.map((file) => rm(join(this.dataDir, file), { force: true })));
+    return true;
+  }
+
+  /**
+   * Write one file and commit it as a unit. A commit can fail for reasons
+   * that have nothing to do with the caller — a locked signing key, an
+   * index.lock left by another git, a full disk — and the write must not
+   * outlive the rejection: the file would stay on disk contradicting the
+   * graph the caller was told it still had, and the next mutation's
+   * `git add -A` would launder it into an unrelated commit's message.
+   * So a failed commit puts the file back exactly as it was found, and the
+   * original error is what the caller sees.
+   */
+  private async writeAndCommit(file: string, content: string, message: string): Promise<boolean> {
+    const path = join(this.dataDir, file);
+    const before = await readFile(path, 'utf8').catch(() => null);
+    await writeFileAtomic(path, content);
+    try {
+      return await this.commitAll(message);
+    } catch (err) {
+      await this.rollback(file, before);
+      throw err;
+    }
+  }
+
+  /** Undo one writeAndCommit. Best effort: the caller's failure is the news. */
+  private async rollback(file: string, before: string | null): Promise<void> {
+    try {
+      const path = join(this.dataDir, file);
+      if (before === null) await rm(path, { force: true });
+      else await writeFileAtomic(path, before);
+      // commitAll staged the write before failing, so restoring the worktree
+      // alone would leave the edit in the index for the next commit to carry.
+      // gitOk, not git: an unborn branch has no HEAD to reset the entry to.
+      await gitOk(this.dataDir, 'reset', '--quiet', '--', file);
+    } catch {
+      // Nothing left to try; the mutation's own error is already on its way up.
+    }
+  }
+
+  /**
+   * Every node mutation runs here: serialized against the others, and the
+   * cached graph never outlives it. Dropping the cache on the failure paths
+   * too is what keeps reads from diverging from disk — a rollback is itself
+   * best effort, so after a failed mutation only disk is authoritative.
+   */
+  private async mutate<T>(op: () => Promise<T>): Promise<T> {
+    return this.queue.run(async () => {
+      try {
+        return await op();
+      } finally {
+        this.cached = null;
+      }
+    });
   }
 
   // ── reading ─────────────────────────────────────────────────────────
@@ -298,7 +378,7 @@ export class OrkStore {
   }
 
   async createNode(input: CreateNodeInput): Promise<OrkNode> {
-    return this.queue.run(async () => {
+    return this.mutate(async () => {
       const graph = await this.load(true);
       const raw: Record<string, unknown> = {
         id: newUlid(),
@@ -321,9 +401,11 @@ export class OrkStore {
       }
       const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
       const node: OrkNode = { fm, body: (input.body ?? '').replace(/\s+$/, ''), file };
-      await writeFileAtomic(join(this.dataDir, file), serializeNodeFile(node.fm, node.body));
-      await this.commitAll(`node: create ${fm.id} ${slugify(fm.title)}`);
-      this.cached = null;
+      await this.writeAndCommit(
+        file,
+        serializeNodeFile(node.fm, node.body),
+        `node: create ${fm.id} ${slugify(fm.title)}`,
+      );
       return node;
     });
   }
@@ -334,7 +416,7 @@ export class OrkStore {
     apply: (node: OrkNode, graph: Graph) => void,
     opts: { allowFrozen?: boolean } = {},
   ): Promise<OrkNode> {
-    return this.queue.run(async () => {
+    return this.mutate(async () => {
       const graph = await this.load(true);
       const existing = graph.get(id);
       if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
@@ -360,9 +442,7 @@ export class OrkStore {
       }
 
       const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
-      await writeFileAtomic(join(this.dataDir, node.file), serializeNodeFile(node.fm, node.body));
-      await this.commitAll(message);
-      this.cached = null;
+      await this.writeAndCommit(node.file, serializeNodeFile(node.fm, node.body), message);
       return node;
     });
   }
@@ -474,12 +554,13 @@ export class OrkStore {
     if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
     return this.queue.run(async () => {
       await mkdir(join(this.dataDir, 'layout'), { recursive: true });
-      const path = join(this.dataDir, 'layout', `${canvasId}.json`);
+      const file = `layout/${canvasId}.json`;
       const next = JSON.stringify(data, null, 2) + '\n';
-      const current = await readFile(path, 'utf8').catch(() => null);
+      const current = await readFile(join(this.dataDir, file), 'utf8').catch(() => null);
       if (current === next) return false;
-      await writeFileAtomic(path, next);
-      return this.commitAll(`layout: ${canvasId}`);
+      // Not a node write, so the graph cache stays: invalidating it here would
+      // re-read every node file on each canvas save.
+      return this.writeAndCommit(file, next, `layout: ${canvasId}`);
     });
   }
 

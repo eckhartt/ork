@@ -1,20 +1,42 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { git, parseNodeHistory } from '../src/git.js';
+import { git, gitOk, parseNodeHistory } from '../src/git.js';
 import { newUlid } from '../src/ids.js';
 import { OrkStore } from '../src/store.js';
 import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
 
 let repo: string;
 let store: OrkStore;
+/** Every directory a test made, removed together afterwards. */
+let scratch: string[] = [];
+
+async function tempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  scratch.push(dir);
+  return dir;
+}
 
 async function makeHostRepo(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'ork-test-'));
+  const dir = await tempDir('ork-test-');
   await git(dir, 'init', '-b', 'main');
   await git(dir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init');
   return dir;
+}
+
+async function makeBareOrigin(): Promise<string> {
+  const dir = await tempDir('ork-origin-');
+  await git(dir, 'init', '--bare');
+  return dir;
+}
+
+/** A second checkout of the same origin: the other machine in a sync test. */
+async function makePeer(origin: string): Promise<OrkStore> {
+  const dir = await tempDir('ork-peer-');
+  await git(dir, 'clone', '--quiet', origin, dir);
+  return OrkStore.open(dir);
 }
 
 beforeEach(async () => {
@@ -23,7 +45,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await rm(repo, { recursive: true, force: true });
+  for (const dir of scratch) await rm(dir, { recursive: true, force: true });
+  scratch = [];
 });
 
 describe('OrkStore.init', () => {
@@ -51,6 +74,7 @@ describe('OrkStore.init', () => {
     await expect(OrkStore.open(bare)).rejects.toThrow(OrkNotInitializedError);
     await rm(bare, { recursive: true, force: true });
   });
+
 });
 
 describe('node lifecycle', () => {
@@ -215,6 +239,66 @@ describe('node lifecycle', () => {
   });
 });
 
+describe('a mutation whose commit fails', () => {
+  /**
+   * Signing with a gpg that does not exist: `git add` succeeds, `git commit`
+   * dies, and the edit is left staged — the same shape as a locked signing
+   * key, an index.lock another git is holding, or a full disk.
+   */
+  const breakCommits = async () => {
+    await git(store.dataDir, 'config', 'commit.gpgSign', 'true');
+    await git(store.dataDir, 'config', 'gpg.program', join(repo, 'no-such-gpg'));
+  };
+  const repairCommits = async () => {
+    await git(store.dataDir, 'config', 'commit.gpgSign', 'false');
+  };
+
+  it('rolls an edit back instead of leaving it for the next commit to launder', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'original' });
+    await breakCommits();
+
+    await expect(store.setTitle(node.fm.id, 'renamed')).rejects.toThrow();
+    // Disk is as the mutation found it — nothing modified, nothing staged.
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+    expect(await readFile(join(store.dataDir, node.file), 'utf8')).toContain('title: original');
+    // …and the graph the caller can still read agrees with disk, not with the
+    // write that was rejected.
+    expect((await store.load()).get(node.fm.id)?.fm.title).toBe('original');
+
+    await repairCommits();
+    const next = await store.createNode({ type: 'doc', title: 'unrelated' });
+    const files = await git(store.dataDir, 'show', '--name-only', '--format=', 'HEAD');
+    expect(files.trim()).toBe(next.file);
+  });
+
+  it('leaves no half-created node behind', async () => {
+    await breakCommits();
+    await expect(store.createNode({ type: 'doc', title: 'never born' })).rejects.toThrow();
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+    expect(await readdir(join(store.dataDir, 'nodes'))).toEqual(['.gitkeep']);
+    expect((await store.load()).nodes.size).toBe(0);
+  });
+
+  it('surfaces the git failure rather than a rollback error', async () => {
+    await breakCommits();
+    await expect(store.createNode({ type: 'doc', title: 'x' })).rejects.toThrow(/gpg|sign/i);
+  });
+});
+
+describe('atomic-write residue', () => {
+  it('is swept instead of committed', async () => {
+    // What a process killed between writeFile and rename leaves behind.
+    const litter = `nodes/${newUlid()}-crashed.md.tmp-424242-deadbeef`;
+    await writeFile(join(store.dataDir, litter), 'half a node');
+
+    const node = await store.createNode({ type: 'doc', title: 'after the crash' });
+    const files = await git(store.dataDir, 'show', '--name-only', '--format=', 'HEAD');
+    expect(files.trim()).toBe(node.file);
+    expect(existsSync(join(store.dataDir, litter))).toBe(false);
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+  });
+});
+
 describe('hook environment', () => {
   it('commits to the data branch with GIT_DIR and friends exported', async () => {
     // What a git hook exports. Inherited, they aim the child git at another
@@ -282,4 +366,5 @@ describe('sync', () => {
     const result = await store.sync();
     expect(result.note).toBe('no origin remote');
   });
+
 });
