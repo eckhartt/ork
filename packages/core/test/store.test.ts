@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { git } from '../src/git.js';
+import { git, parseNodeHistory } from '../src/git.js';
 import { OrkStore } from '../src/store.js';
 import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
 
@@ -156,6 +156,21 @@ describe('layout', () => {
     expect(again).toBe(false);
     expect(await store.readLayout('root')).toEqual({ nodes: { a: { x: 1, y: 2 } } });
     await expect(store.readLayout('../evil')).rejects.toThrow(/bad canvas id/);
+  });
+});
+
+describe('history', () => {
+  it('parses real git output, newest commit first', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'Historied' });
+    await store.setStatus(node.fm.id, 'active');
+    const entries = parseNodeHistory(await store.nodeHistory(node.fm.id));
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.subject).toBe(`node: status ${node.fm.id} → active`);
+    expect(entries[1]?.subject).toContain('node: create');
+    for (const entry of entries) {
+      expect(entry.sha).toMatch(/^[0-9a-f]{7,}$/);
+      expect(entry.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
   });
 });
 

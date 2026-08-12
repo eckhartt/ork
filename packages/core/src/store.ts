@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-import { git, gitOk } from './git.js';
+import { git, gitOk, HISTORY_FORMAT } from './git.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
@@ -523,7 +523,7 @@ export class OrkStore {
   /** Append-only history for a node file (the audit log is git itself). */
   async nodeHistory(id: string): Promise<string> {
     const node = await this.getNode(id);
-    return git(this.dataDir, 'log', '--format=%h %ad %s', '--date=short', '--', node.file);
+    return git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
   }
 
   async idle(): Promise<void> {
