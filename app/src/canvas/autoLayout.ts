@@ -2,6 +2,7 @@ import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
 import { CONTAINER_PADDING, cardSize, type XY } from './geometry.js';
 import type { ComposedEdge } from './compose.js';
+import { quotientDependencies } from './quotient.js';
 import type { GraphTree } from './tree.js';
 
 /**
@@ -38,12 +39,20 @@ export interface LayoutTuning {
    * hierarchy apart from a cost of the two combined.
    */
   modelOrder: boolean;
+  /**
+   * Whether relations buried inside containers get to order the containers.
+   * They are aggregated onto the top-level areas they join and handed to ELK
+   * as edges between those areas — see `quotient.ts`. Interiors are laid out
+   * exactly as before.
+   */
+  rollUp: boolean;
 }
 
 export const DEFAULT_TUNING: LayoutTuning = {
   separateComponents: true,
   hierarchical: false,
   modelOrder: true,
+  rollUp: true,
 };
 
 /**
@@ -220,6 +229,21 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       if (!isDrawn(edge.source, root, emitted) || !isDrawn(edge.target, root, emitted)) continue;
       holder.edges = holder.edges ?? [];
       holder.edges.push({ id: edge.id, sources: [edge.source], targets: [edge.target] });
+    }
+  }
+
+  // The roll-up, last, so it can see the real edges it must not duplicate. A
+  // relation buried two levels inside one area and two levels inside another is
+  // invisible to every layout run there is; aggregated onto the pair of areas
+  // it joins, it becomes an edge in the run that places them. Fed to the
+  // engine, never drawn — the canvas draws the relations that exist.
+  if (tuning.rollUp) {
+    const already = new Set(root.edges!.map((e) => `${e.sources[0]} ${e.targets[0]}`));
+    for (const { from, to } of quotientDependencies(tree, edges, visible)) {
+      // Two top-level nodes that relate directly already pull on each other.
+      // Saying it twice would pull twice as hard for no reason.
+      if (already.has(`${from} ${to}`)) continue;
+      root.edges!.push({ id: `area:${from}>${to}`, sources: [from], targets: [to] });
     }
   }
   return root;

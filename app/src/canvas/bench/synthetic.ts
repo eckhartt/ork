@@ -65,6 +65,14 @@ export interface SyntheticSpec {
    * stage 1 an empty graph and flatter anything compared against it.
    */
   siblingFraction: number;
+  /**
+   * Whether cross-area relations respect an underlying order — area 3 may
+   * depend on area 7, never the other way round. A project with a real flow
+   * through it looks like this; one where everything blocks everything looks
+   * like the default. The difference decides whether there is any order for a
+   * layout to find, so both get measured.
+   */
+  areaFlow?: boolean;
 }
 
 /**
@@ -181,7 +189,10 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
       const home = area.get(id)!;
       let pool: string[];
       if (roll < spec.crossFraction) {
-        const others = areas.filter((a) => a !== home);
+        const others = spec.areaFlow
+          ? areas.filter((a) => a > home)
+          : areas.filter((a) => a !== home);
+        if (others.length === 0) continue;
         pool = byArea.get(others[Math.floor(next() * others.length)]!)!;
       } else if (roll < spec.crossFraction + spec.siblingFraction) {
         pool = byParent.get(parentOf.get(id) ?? '')!;

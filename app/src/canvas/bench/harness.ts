@@ -4,6 +4,7 @@ import { buildElkGraph, collectPositions, type LayoutTuning } from '../autoLayou
 import { absolutePositionsOf, composeEdges, composeNodes, sizesOf } from '../compose.js';
 import { containmentBreaks } from '../fixture.js';
 import { boundsOf, type Size, type XY } from '../geometry.js';
+import { ROOT } from '../../data/graph.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from '../tree.js';
 
 /**
@@ -212,6 +213,52 @@ export function churn(before: Map<string, XY>, after: Map<string, XY>): Churn {
     p95Relative: sortedRelative[Math.floor(sortedRelative.length * 0.95)] ?? 0,
     maxRelative: sortedRelative[sortedRelative.length - 1] ?? 0,
   };
+}
+
+/**
+ * Whether the drawing actually says what the relations say. For every pair of
+ * top-level areas joined by a relation somewhere inside them, the upstream area
+ * should sit above the downstream one — `elk.direction` is DOWN, so that is
+ * what "ordered by dependency" means on screen.
+ *
+ * This is the only number here that measures the feature rather than its cost.
+ * Around half is what an unordered layout scores by chance.
+ */
+export function areaOrderAgreement(
+  snapshot: GraphSnapshot,
+  absolute: ReadonlyMap<string, XY>,
+): { pairs: number; agreed: number } {
+  const tree = buildTree(snapshot);
+  const areaOf = (id: string): string | null => {
+    let current = id;
+    let parent = tree.parentOf.get(current);
+    if (!parent) return null;
+    while (parent !== ROOT) {
+      current = parent;
+      parent = tree.parentOf.get(current);
+      if (!parent) return null;
+    }
+    return current;
+  };
+  const pairs = new Set<string>();
+  for (const node of snapshot.nodes) {
+    for (const edge of node.fm.edges ?? []) {
+      const from = areaOf(node.fm.id);
+      const to = areaOf(edge.to);
+      if (from && to && from !== to) pairs.add(`${from} ${to}`);
+    }
+  }
+  let agreed = 0;
+  let counted = 0;
+  for (const pair of pairs) {
+    const [from, to] = pair.split(' ') as [string, string];
+    const a = absolute.get(from);
+    const b = absolute.get(to);
+    if (!a || !b) continue;
+    counted += 1;
+    if (a.y < b.y) agreed += 1;
+  }
+  return { pairs: counted, agreed };
 }
 
 /** One line per measurement, so a benchmark run reads as a table in the log. */

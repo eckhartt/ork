@@ -45,10 +45,43 @@ describe('buildElkGraph', () => {
     expect(child(root, 'a')?.edges?.map((e) => e.sources)).toEqual([['a1']]);
   });
 
-  it('leaves out an edge that crosses levels, which is a separate concern', () => {
-    // b → a1 spans the top level and a's interior. Relation-aware layout is
-    // its own node; here such an edge simply does not pull on the result.
-    expect(elkGraph().edges).toEqual([]);
+  it('hands over an edge that crosses levels as a dependency between areas', () => {
+    // b → a1 spans the top level and a's interior, so it is not an edge any one
+    // container's layout could hold. Rolled up onto the areas its ends live in,
+    // it becomes one that the root's layout can act on — which is the whole of
+    // relation-aware layout. It is fed to the engine, not drawn.
+    expect(elkGraph().edges).toEqual([{ id: 'area:b>a', sources: ['b'], targets: ['a'] }]);
+  });
+
+  it('leaves the same edge out when the roll-up is off', () => {
+    const off = buildElkGraph({
+      tree,
+      visible: resolveVisibility(tree, new Set()).visible,
+      collapsed: new Set(),
+      edges: composeEdges(snapshot, resolveVisibility(tree, new Set()).representative),
+      tuning: { rollUp: false },
+    });
+    expect(off.edges).toEqual([]);
+  });
+
+  it('does not roll up a relation ELK can already see', () => {
+    // Two top-level nodes that relate directly are already an edge at the root.
+    // The roll-up would aggregate the same relation onto the same pair, and a
+    // duplicate would pull twice as hard for no reason.
+    const direct = graph(
+      node('x', { edges: [{ to: 'y', type: 'blocks' }] }),
+      node('y'),
+      node('x1', { parent: 'x', edges: [{ to: 'y', type: 'relates' }] }),
+    );
+    const directTree = buildTree(direct);
+    const { visible, representative } = resolveVisibility(directTree, new Set());
+    const root = buildElkGraph({
+      tree: directTree,
+      visible,
+      collapsed: new Set(),
+      edges: composeEdges(direct, representative),
+    });
+    expect(root.edges?.map((e) => e.id)).toEqual(['x|blocks|y']);
   });
 
   it('treats a collapsed node as a sized leaf', () => {
@@ -179,7 +212,7 @@ describe('hierarchical edge promotion', () => {
       visible,
       collapsed: new Set(),
       edges: composeEdges(deep, representative),
-      tuning: { hierarchical: true },
+      tuning: { hierarchical: true, rollUp: false },
     });
   }
 
@@ -202,7 +235,7 @@ describe('hierarchical edge promotion', () => {
       visible,
       collapsed: new Set(),
       edges: composeEdges(local, representative),
-      tuning: { hierarchical: true },
+      tuning: { hierarchical: true, rollUp: false },
     });
     expect(edgeIds(root)).toEqual([]);
     expect(edgeIds(child(root, 'c'))).toEqual(['c1|relates|c2']);
@@ -226,6 +259,7 @@ describe('hierarchical edge promotion', () => {
       visible,
       collapsed: new Set(),
       edges: composeEdges(deep, representative),
+      tuning: { rollUp: false },
     });
     const total = (n: ElkNode): number =>
       (n.edges?.length ?? 0) + (n.children ?? []).reduce((sum, c) => sum + total(c), 0);
