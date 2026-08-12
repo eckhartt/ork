@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -271,6 +271,58 @@ describe('ork backlinks', () => {
     const missing = await ork(['backlinks', 'zzz-nope', '--json']);
     expect(missing.code).toBe(1);
     expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
+describe('ork write-skill', () => {
+  it('renders the taxonomy from live config, not a hardcoded copy', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-skill-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+
+    const before = await ork(['write-skill', '--print'], { cwd: fresh });
+    expect(before.stdout).toContain('- `feature` — bindings: pr, branch; gets a git worktree');
+    expect(before.stdout).toContain('- `session` — app-generated; never create by hand');
+    expect(before.stdout).not.toContain('`spike`');
+
+    // Change the taxonomy on the data branch; the skill must follow it.
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original.replace('  - blocks', '  - blocks\n  - discovers') + '\n  spike:\n    worktree: true\n',
+    );
+    const after = await ork(['write-skill', '--print'], { cwd: fresh });
+    expect(after.stdout).toContain('`discovers`');
+    expect(after.stdout).toContain('- `spike` — gets a git worktree');
+    expect(after.stdout).toContain('# types: feature|doc|research|group|decision|spike');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  it('writes SKILL.md into the target directories', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'ork-skilldir-'));
+    const result = await orkJson(['write-skill', '--dir', dir]);
+    expect(result.source).toBe('graph');
+    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
+    expect(written).toContain('name: ork');
+    expect(written).toContain('Edge types: `relates`');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('falls back to the seed taxonomy outside an ork repo, note on stderr', async () => {
+    const bare = await mkdtemp(join(tmpdir(), 'ork-noskill-'));
+    const result = await ork(['write-skill', '--print'], { cwd: bare });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toMatch(/built-in defaults/);
+    expect(result.stdout.startsWith('---\nname: ork\n')).toBe(true);
+    expect(result.stdout).toContain('- `feature`');
+    await rm(bare, { recursive: true, force: true });
   });
 });
 

@@ -2,16 +2,19 @@
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import {
+  DEFAULT_CONFIG_YML,
   OrkStore,
+  parseConfig,
   parseNodeHistory,
   type NodeSnapshot,
   type NodeStatus,
   type OrkClient,
+  type OrkConfig,
 } from '@ork/core';
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
 import { backlinksOf, searchNodes } from './query.js';
-import { defaultSkillDirs, writeSkill, SKILL_MD } from './skill.js';
+import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
 
 const program = new Command();
 program
@@ -516,22 +519,44 @@ session
 
 // ── skill ─────────────────────────────────────────────────────────────
 
+/**
+ * The taxonomy the skill documents. Live config when this is an ork repo;
+ * the seed defaults otherwise, so `write-skill` still works before `ork init`
+ * — with the substitution announced on stderr, never on stdout.
+ */
+async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 'defaults' }> {
+  let client: OrkClient | null = null;
+  try {
+    client = await openClient(process.cwd());
+    return { config: (await client.info()).config, source: 'graph' };
+  } catch {
+    return { config: parseConfig(DEFAULT_CONFIG_YML), source: 'defaults' };
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 program
   .command('write-skill')
-  .description('install the ork skill file into per-agent skill directories')
+  .description('install the ork skill file (taxonomy generated from live config)')
   .option('--dir <path...>', 'explicit target skill directories')
   .option('--print', 'print the skill file instead of writing')
   .option('--json', 'machine-readable output')
   .action(async (opts: { dir?: string[]; print?: boolean; json?: boolean }) => {
     try {
+      const { config, source } = await taxonomyConfig();
+      if (source === 'defaults') {
+        process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
+      }
+      const skill = renderSkill(config);
       if (opts.print) {
-        process.stdout.write(SKILL_MD);
+        process.stdout.write(skill);
         return;
       }
       const repoRoot = await OrkStore.repoRootOf(process.cwd()).catch(() => process.cwd());
       const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
-      const result = await writeSkill(dirs);
-      if (opts.json) printJson(result);
+      const result = await writeSkill(dirs, skill);
+      if (opts.json) printJson({ ...result, source });
       else for (const file of result.written) process.stdout.write(`wrote ${file}\n`);
     } catch (err) {
       fail((err as Error).message, !!opts.json);
