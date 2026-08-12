@@ -1,0 +1,236 @@
+import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core';
+import { ROOT } from '../data/graph.js';
+import { subtreeIds, type GraphTree, type StatusCounts } from './tree.js';
+
+/**
+ * What the canvas is currently showing less than everything for. Workspace
+ * state exactly like the collapse set: never committed, never in the graph,
+ * gone on reload.
+ *
+ * The four narrowings compose as an intersection — a node is on screen only if
+ * it is inside the focused subtree AND its status is wanted AND its type is
+ * wanted AND its text matches. An empty set means "every one of these", not
+ * "none of them", so the resting state narrows nothing.
+ */
+export interface FilterState {
+  /** Statuses to keep. Empty keeps every status. */
+  statuses: ReadonlySet<NodeStatus>;
+  /** Node types to keep. Empty keeps every type. */
+  types: ReadonlySet<string>;
+  /** Case-insensitive substring over title and body. Blank searches nothing. */
+  text: string;
+  /**
+   * The node the graph is re-rooted at: it and its descendants are the whole
+   * canvas, and everything else — ancestors included — is absent rather than
+   * dimmed. ROOT is the unfocused whole graph.
+   */
+  root: string;
+}
+
+export const NO_FILTER: FilterState = {
+  statuses: new Set(),
+  types: new Set(),
+  text: '',
+  root: ROOT,
+};
+
+/** True when the predicates drop anything. Focus is not a predicate — see below. */
+export function hasPredicates(state: FilterState): boolean {
+  return state.statuses.size > 0 || state.types.size > 0 || state.text.trim().length > 0;
+}
+
+/** True when anything at all is narrowed, focus included. */
+export function isNarrowed(state: FilterState): boolean {
+  return hasPredicates(state) || state.root !== ROOT;
+}
+
+function matches(snap: NodeSnapshot, state: FilterState, needle: string): boolean {
+  if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
+  if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
+  if (needle.length === 0) return true;
+  // Body as well as title: the snapshot already holds every body in memory, so
+  // this is a scan over what we have rather than a fetch or an index, and a
+  // search that could not find "the thing that mentions elkjs" would be a
+  // search people stop using.
+  return (
+    snap.fm.title.toLowerCase().includes(needle) || snap.body.toLowerCase().includes(needle)
+  );
+}
+
+/**
+ * The nodes that pass the predicates, within `scope`. Focus is deliberately not
+ * one of the predicates: it re-roots the graph rather than selecting inside it,
+ * which is why it arrives here as the scope instead.
+ */
+export function matchNodes(
+  tree: GraphTree,
+  state: FilterState,
+  scope: ReadonlySet<string> = new Set(tree.byId.keys()),
+): Set<string> {
+  const needle = state.text.trim().toLowerCase();
+  const out = new Set<string>();
+  for (const id of scope) {
+    const snap = tree.byId.get(id);
+    if (snap && matches(snap, state, needle)) out.add(id);
+  }
+  return out;
+}
+
+/**
+ * Every match, plus the ancestors holding it up.
+ *
+ * xyflow cannot render a child without its parent — a `parentId` it cannot
+ * resolve makes it read a parent-relative position as absolute and put the card
+ * nowhere near where it belongs — so a match buried three groups deep drags
+ * those three groups on screen with it. They are kept as containers, not as
+ * results; `contextOnly` is how the difference stays visible.
+ *
+ * The walk stops at the scope boundary, which is what keeps focus honest: under
+ * a focused subtree there are no ancestors above the root to drag in.
+ */
+function keepSet(tree: GraphTree, scope: ReadonlySet<string>, matched: ReadonlySet<string>): Set<string> {
+  const kept = new Set<string>();
+  for (const id of matched) {
+    let current: string | undefined = id;
+    // Stopping on an already-kept node is not just a short cut: two matches
+    // under one group share the chain above it, and the walk would otherwise
+    // redo it once per match.
+    while (current && current !== ROOT && scope.has(current) && !kept.has(current)) {
+      kept.add(current);
+      current = tree.parentOf.get(current);
+    }
+  }
+  return kept;
+}
+
+export interface FilterProjection {
+  /**
+   * The tree the canvas composes and lays out. Same shape as the real one —
+   * `buildElkGraph` and `composeNodes` cannot tell the difference — but holding
+   * only the kept nodes, with the focused node re-parented to ROOT so it
+   * renders as an xyflow root.
+   */
+  tree: GraphTree;
+  /** Nodes that passed the predicates. Everything, when there are none. */
+  matched: ReadonlySet<string>;
+  /** Kept only to hold a match: on screen for containment, not as a result. */
+  contextOnly: ReadonlySet<string>;
+  /** The root in force: the focused node, or ROOT for the whole graph. */
+  root: string;
+  /** True when the projection drops anything at all. */
+  narrowed: boolean;
+}
+
+/**
+ * The filtered graph, as a graph.
+ *
+ * Narrowing the visible set on its own cannot express any of this: `composeNodes`
+ * withholds a child whose parent was not emitted, and `buildElkGraph` walks the
+ * tree down from ROOT, so a node whose ancestor was filtered out would simply
+ * render nowhere. Handing both of them a projected tree instead means filtering
+ * changes what is laid out without touching how — the layout engine is given a
+ * smaller graph and reflows to it, and knows nothing about filters at all.
+ */
+export function projectTree(tree: GraphTree, state: FilterState): FilterProjection {
+  // A focus on a node that has since been deleted is not an empty canvas: the
+  // id outlives the node (it is in the URL), and answering with nothing at all
+  // would look like a broken app rather than a stale link.
+  const root = state.root !== ROOT && tree.byId.has(state.root) ? state.root : ROOT;
+  const scope: ReadonlySet<string> =
+    root === ROOT ? new Set(tree.byId.keys()) : subtreeIds(tree, root);
+  const predicates = hasPredicates(state);
+  const matched = predicates ? matchNodes(tree, state, scope) : scope;
+  const kept = predicates ? keepSet(tree, scope, matched) : scope;
+
+  // `tree.ordered` is parents-first, and a subsequence of it still is — which
+  // is the one ordering rule the whole pipeline downstream depends on.
+  const ordered = tree.ordered.filter((n) => kept.has(n.fm.id));
+  const byId = new Map(ordered.map((n) => [n.fm.id, n]));
+  const parentOf = new Map<string, string>();
+  const childrenOf = new Map<string, NodeSnapshot[]>();
+  for (const snap of ordered) {
+    const id = snap.fm.id;
+    const declared = id === root ? ROOT : (tree.parentOf.get(id) ?? ROOT);
+    // Every kept node's ancestors are kept, so this only ever fires for the
+    // focus root itself — but it is the invariant the whole composition rests
+    // on, so it is enforced here rather than assumed.
+    const parent = declared !== ROOT && kept.has(declared) ? declared : ROOT;
+    parentOf.set(id, parent);
+    const siblings = childrenOf.get(parent);
+    if (siblings) siblings.push(snap);
+    else childrenOf.set(parent, [snap]);
+  }
+
+  const contextOnly = new Set<string>();
+  if (predicates) for (const id of kept) if (!matched.has(id)) contextOnly.add(id);
+
+  return {
+    tree: { byId, parentOf, childrenOf, ordered },
+    matched,
+    contextOnly,
+    root,
+    narrowed: predicates || root !== ROOT,
+  };
+}
+
+/**
+ * How many descendants the filter took from each node still on screen.
+ *
+ * The collapse badge counts what expanding would reveal, which under a filter
+ * is the filtered subtree — so it is read off the projected tree. That leaves
+ * the badge honest but quieter than the truth, and this is the rest of it: the
+ * difference between the two trees, shown beside the badge so a group that says
+ * 3 can also say it is holding 12.
+ *
+ * A subtraction rather than a second walk, and sound because the projection
+ * re-parents nothing but its root: a kept node's descendants there are exactly
+ * its real descendants that survived.
+ */
+export function hiddenDescendantCounts(
+  full: ReadonlyMap<string, StatusCounts>,
+  view: ReadonlyMap<string, StatusCounts>,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [id, counts] of view) {
+    out.set(id, Math.max(0, (full.get(id)?.total ?? counts.total) - counts.total));
+  }
+  return out;
+}
+
+/**
+ * Relations with one end outside the filtered view, per surviving node.
+ *
+ * These edges are not drawn. A relation into a *collapsed* group lifts onto the
+ * group, honestly, because the group really does contain the far end. A
+ * relation into a *filtered-out* node has no such stand-in: the nearest
+ * surviving ancestor may itself only be on screen as a container (see
+ * `contextOnly`), and drawing the line onto it would credit it with a relation
+ * it does not have — and inflate the merge counts `edgeRemovalBlock` reads to
+ * decide whether a line names one relation or several.
+ *
+ * So the line goes and the count stays, on the end that is still there. Both
+ * directions are counted: "blocks something out of view" and "blocked by
+ * something out of view" are the same kind of thing to hide by accident.
+ */
+export function hiddenRelationCounts(
+  snapshot: GraphSnapshot,
+  tree: GraphTree,
+  kept: ReadonlySet<string>,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  const bump = (id: string) => out.set(id, (out.get(id) ?? 0) + 1);
+  for (const node of snapshot.nodes) {
+    const from = node.fm.id;
+    for (const edge of node.fm.edges ?? []) {
+      // An edge pointing at nothing is a broken edge, not a hidden one, and it
+      // is already dropped from the drawing. Counting it would put a "1 outside
+      // this view" on a card with no filter running at all.
+      if (!tree.byId.has(edge.to) || edge.to === from) continue;
+      const sourceKept = kept.has(from);
+      const targetKept = kept.has(edge.to);
+      if (sourceKept && !targetKept) bump(from);
+      else if (targetKept && !sourceKept) bump(edge.to);
+    }
+  }
+  return out;
+}
