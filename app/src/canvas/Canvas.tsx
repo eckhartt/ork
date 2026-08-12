@@ -26,7 +26,7 @@ import {
   type OrkFlowNode,
 } from './compose.js';
 import { computeLayout } from './elkClient.js';
-import { boundsOf, expandTo, type XY } from './geometry.js';
+import { expandTo, type XY } from './geometry.js';
 import {
   TREE_CANVAS_ID,
   absolutePositions,
@@ -352,18 +352,21 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   useEffect(() => {
     if (nodes.length === 0 || cameraRef.current === focusId) return;
     if (focusId !== ROOT && !visible.has(focusId)) return;
-    cameraRef.current = focusId;
     if (focusId === ROOT) {
+      cameraRef.current = focusId;
       void fitView({ padding: 0.12, duration: 0 });
       return;
     }
-    const absolute = absolutePositions(tree, new Map(nodes.map((n) => [n.id, n.position])));
-    const sizes = sizesOf(nodes);
-    const at = absolute.get(focusId);
-    const size = sizes.get(focusId);
+    // xyflow keeps the nesting internally; framing needs it in screen space.
+    const at = absolutePositions(tree, new Map(nodes.map((n) => [n.id, n.position]))).get(focusId);
+    const size = sizesOf(nodes).get(focusId);
+    // Only mark the camera done once it has actually moved, so a frame where
+    // the node is not measurable yet is retried rather than skipped.
     if (!at || !size) return;
-    const bounds = boundsOf([{ ...at, ...size }]);
-    if (bounds) fitBounds(expandTo(bounds, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), { duration: 0 });
+    cameraRef.current = focusId;
+    fitBounds(expandTo({ ...at, ...size }, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), {
+      duration: 0,
+    });
   }, [focusId, nodes, visible, tree, fitBounds, fitView]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
