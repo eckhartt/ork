@@ -54,6 +54,12 @@ describe('validateFrontmatter', () => {
     expect(problemsOf({ ...base(), bindings: { branch: '' } })[0]).toMatch(/branch/);
   });
 
+  it('rejects a node parented to itself', () => {
+    const node = base();
+    expect(problemsOf({ ...node, parent: node.id })[0]).toMatch(/parent is the node itself/);
+    expect(problemsOf({ ...node, parent: newUlid() })).toEqual([]);
+  });
+
   it('validates edges: type vocabulary, ULID target, self-edge, duplicates', () => {
     const other = newUlid();
     const node = base();

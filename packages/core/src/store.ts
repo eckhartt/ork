@@ -50,6 +50,18 @@ export interface SyncResult {
 
 const CANVAS_ID_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
 
+/** `nodes/<ULID>-<slug>.md` → `<slug>`; the ULID is optional for hand-named files. */
+const SLUG_RE = /^nodes\/(?:[0-9A-Z]{26}-)?(.+)\.md$/;
+
+/**
+ * The searchable part of a node's path. Matching the whole path would let the
+ * constant parts answer for the node: 'node', 'md' and 's' are in every path,
+ * and ordinary words collide with ULID characters.
+ */
+function slugOf(file: string): string {
+  return (SLUG_RE.exec(file)?.[1] ?? '').toLowerCase();
+}
+
 async function writeFileAtomic(path: string, content: string): Promise<void> {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   await writeFile(tmp, content, 'utf8');
@@ -266,7 +278,7 @@ export class OrkStore {
     let matches = graph.all().filter((n) => n.fm.id.startsWith(needle));
     if (matches.length === 0) {
       const frag = ref.toLowerCase();
-      matches = graph.all().filter((n) => n.file.toLowerCase().includes(frag));
+      matches = graph.all().filter((n) => slugOf(n.file).includes(frag));
     }
     if (matches.length === 1) return matches[0]!;
     if (matches.length === 0) throw new OrkError(`no node matches '${ref}'`, 'ORK_NOT_FOUND');

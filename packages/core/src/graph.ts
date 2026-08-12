@@ -20,9 +20,88 @@ export class Graph {
   static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = []): Graph {
     const g = new Graph();
     g.problems.push(...problems);
-    for (const node of nodes) g.nodes.set(node.fm.id, node);
+    g.absorb(nodes);
+    g.evictParentCycles();
     g.reindex();
     return g;
+  }
+
+  /**
+   * Insert nodes, at most one per id. Two files claiming the same id used to
+   * be a silent last-writer-wins decided by directory read order: the
+   * shadowed file stayed committed and invisible, ready to resurrect stale
+   * content the day the winner was renamed. The lowest path now wins — an
+   * arbitrary rule, but one that does not depend on read order — and every
+   * shadowed file is reported, so a load with no problems guarantees that
+   * ids are unique across the branch.
+   */
+  private absorb(nodes: OrkNode[]): void {
+    const claims = new Map<string, OrkNode[]>();
+    for (const node of nodes) {
+      const claimants = claims.get(node.fm.id);
+      if (claimants) claimants.push(node);
+      else claims.set(node.fm.id, [node]);
+    }
+    for (const [id, claimants] of claims) {
+      claimants.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+      const [winner, ...shadowed] = claimants as [OrkNode, ...OrkNode[]];
+      this.nodes.set(id, winner);
+      for (const loser of shadowed) {
+        this.problems.push({
+          file: loser.file,
+          message:
+            `duplicate node id ${id}: ${winner.file} also declares it and wins (lowest path) — ` +
+            `this file is shadowed and must be given a new id or removed`,
+        });
+      }
+    }
+  }
+
+  /**
+   * Drop nodes whose parent chain loops, reporting each as a parse problem.
+   * A node in a parent cycle is unreachable from any root — childrenOf(null)
+   * omits it — and once loaded it wedges: every later mutation, archive
+   * included, trips patchNode's cycle guard. Keeping it in the map would
+   * leave a node that exists on disk and in no listing, so it leaves the
+   * graph the way any other unparsable file does, loudly.
+   */
+  private evictParentCycles(): void {
+    const walked = new Set<string>();
+    const cycles: string[][] = [];
+
+    for (const start of this.nodes.keys()) {
+      if (walked.has(start)) continue;
+      const path: string[] = [];
+      const onPath = new Set<string>();
+      let current: string | undefined = start;
+      while (current !== undefined && !walked.has(current)) {
+        path.push(current);
+        onPath.add(current);
+        walked.add(current);
+        const parent: string | undefined = this.nodes.get(current)!.fm.parent;
+        current = parent !== undefined && this.nodes.has(parent) ? parent : undefined;
+        if (current !== undefined && onPath.has(current)) {
+          // Rotate to the smallest id so the reported loop is stable
+          // whatever order the files were read in.
+          const loop = path.slice(path.indexOf(current));
+          const pivot = loop.indexOf(loop.reduce((a, b) => (a < b ? a : b)));
+          cycles.push([...loop.slice(pivot), ...loop.slice(0, pivot)]);
+          break;
+        }
+      }
+    }
+
+    cycles.sort((a, b) => a[0]!.localeCompare(b[0]!));
+    for (const cycle of cycles) {
+      const loop = [...cycle, cycle[0]!].join(' → ');
+      for (const id of cycle) {
+        this.problems.push({
+          file: this.nodes.get(id)!.file,
+          message: `node ${id} is in a parent cycle (${loop}) — no rooted listing can reach it`,
+        });
+        this.nodes.delete(id);
+      }
+    }
   }
 
   private reindex(): void {

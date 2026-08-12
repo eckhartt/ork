@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { git, parseNodeHistory } from '../src/git.js';
+import { newUlid } from '../src/ids.js';
 import { OrkStore } from '../src/store.js';
 import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
 
@@ -138,6 +139,72 @@ describe('node lifecycle', () => {
     await expect(store.resolve('zzzznope')).rejects.toThrow(/no node/);
   });
 
+  it('reports a second file claiming a live node id instead of shadowing it', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'original' });
+    const copy = `nodes/${node.fm.id}-zz-stale-copy.md`;
+    await writeFile(
+      join(store.dataDir, copy),
+      `---\nid: ${node.fm.id}\ntype: doc\ntitle: stale copy\nstatus: idea\n---\n`,
+    );
+
+    const graph = await store.load(true);
+    expect(graph.nodes.size).toBe(1);
+    expect(graph.get(node.fm.id)?.fm.title).toBe('original');
+    expect(graph.problems).toHaveLength(1);
+    expect(graph.problems[0]?.file).toBe(copy);
+    expect(graph.problems[0]?.message).toContain(node.file);
+  });
+
+  it('reports hand-written parent cycles rather than losing the nodes silently', async () => {
+    const write = async (id: string, parent: string, slug: string) => {
+      await writeFile(
+        join(store.dataDir, 'nodes', `${id}-${slug}.md`),
+        `---\nid: ${id}\ntype: doc\ntitle: ${slug}\nstatus: idea\nparent: ${parent}\n---\n`,
+      );
+    };
+    const good = await store.createNode({ type: 'doc', title: 'good' });
+    const [x, y, self] = [newUlid(), newUlid(), newUlid()];
+    await write(x, y, 'x');
+    await write(y, x, 'y');
+    await write(self, self, 'self');
+
+    const graph = await store.load(true);
+    expect([...graph.nodes.keys()]).toEqual([good.fm.id]);
+    // Every file that failed to become a node says so: nothing is on disk
+    // and absent from the listing without a problem naming it.
+    expect(graph.problems.map((p) => p.file).sort()).toEqual(
+      [`nodes/${x}-x.md`, `nodes/${y}-y.md`, `nodes/${self}-self.md`].sort(),
+    );
+    expect(graph.problems.find((p) => p.file.includes(self))?.message).toMatch(
+      /parent is the node itself/,
+    );
+    expect(graph.problems.find((p) => p.file.includes(x))?.message).toMatch(/parent cycle/);
+  });
+
+  it('resolve() matches the slug only, not the constant parts of the path', async () => {
+    // Every file is `nodes/<ULID>-<slug>.md`, so matching the whole path let
+    // 'node', 'md' and 's' name the entire graph.
+    const target = await store.createNode({ type: 'doc', title: 'Node sizing' });
+    for (const title of ['Payment retry', 'Cache warming', 'Queue drain', 'Session log']) {
+      await store.createNode({ type: 'doc', title });
+    }
+    expect((await store.resolve('node')).fm.id).toBe(target.fm.id);
+    for (const noise of ['md', 'nodes', '.md']) {
+      await expect(store.resolve(noise)).rejects.toThrow(/no node matches/);
+    }
+    // 's' used to name all five through `nodes/`; now only the two slugs holding one.
+    await expect(store.resolve('s')).rejects.toThrow(/ambiguous: \S+, \S+$/);
+
+    // A file someone named by hand keeps its whole basename as the slug.
+    const byHand = newUlid();
+    await writeFile(
+      join(store.dataDir, 'nodes', 'hand-named-plan.md'),
+      `---\nid: ${byHand}\ntype: doc\ntitle: by hand\nstatus: idea\n---\n`,
+    );
+    await store.load(true);
+    expect((await store.resolve('hand-named')).fm.id).toBe(byHand);
+  });
+
   it('collects parse problems without dropping the whole graph', async () => {
     await store.createNode({ type: 'doc', title: 'good' });
     await writeFile(join(store.dataDir, 'nodes', 'broken.md'), 'no frontmatter here');
@@ -145,6 +212,30 @@ describe('node lifecycle', () => {
     expect(graph.nodes.size).toBe(1);
     expect(graph.problems).toHaveLength(1);
     expect(graph.problems[0]?.file).toBe('nodes/broken.md');
+  });
+});
+
+describe('hook environment', () => {
+  it('commits to the data branch with GIT_DIR and friends exported', async () => {
+    // What a git hook exports. Inherited, they aim the child git at another
+    // repository entirely — commitAll would fail on the hook's index.
+    Object.assign(process.env, {
+      GIT_DIR: join(repo, 'not-a-repo.git'),
+      GIT_WORK_TREE: join(repo, 'not-a-worktree'),
+      GIT_INDEX_FILE: join(repo, 'not-an-index'),
+    });
+    try {
+      const node = await store.createNode({ type: 'doc', title: 'hooked' });
+      expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+      expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toContain(
+        `node: create ${node.fm.id}`,
+      );
+      expect((await store.load(true)).get(node.fm.id)?.fm.title).toBe('hooked');
+    } finally {
+      for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) {
+        delete process.env[name];
+      }
+    }
   });
 });
 

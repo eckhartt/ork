@@ -44,6 +44,96 @@ export interface OrkConfig {
   types: Record<string, TypeRule>;
 }
 
+const BOOLEAN_FIELDS = ['worktree', 'freezeAtDone', 'humanAuthored', 'mandatoryContext'] as const;
+const STRING_LIST_FIELDS = ['skills', 'allowedTools', 'disallowedTools'] as const;
+const PERMISSION_MODES = ['default', 'acceptEdits', 'readOnly'] as const;
+
+/**
+ * YAML 1.2 parses these as strings, not booleans. A rule written
+ * `freezeAtDone: no` would otherwise be the truthy string 'no' and silently
+ * turn the setting ON, so they get a message that names the trap.
+ */
+const YAML_11_BOOLEANS = new Set(['yes', 'no', 'on', 'off']);
+
+function badField(path: string, value: unknown, expected: string): never {
+  const hint =
+    typeof value === 'string' && YAML_11_BOOLEANS.has(value.toLowerCase())
+      ? ` — YAML 1.2 reads ${JSON.stringify(value)} as a string, write literal true or false`
+      : '';
+  throw new OrkError(
+    `config.yml: ${path} must be ${expected}, got ${JSON.stringify(value)}${hint}`,
+    'ORK_CONFIG',
+  );
+}
+
+function isStringList(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string' && item.length > 0);
+}
+
+function checkSession(path: string, value: unknown): void {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    badField(path, value, 'a mapping');
+  }
+  const session = value as Record<string, unknown>;
+  if (typeof session.prompt !== 'string' || session.prompt.length === 0) {
+    badField(`${path}.prompt`, session.prompt, 'a prompt filename under prompts/');
+  }
+  if (
+    session.closeTemplate !== undefined &&
+    session.closeTemplate !== null &&
+    (typeof session.closeTemplate !== 'string' || session.closeTemplate.length === 0)
+  ) {
+    badField(`${path}.closeTemplate`, session.closeTemplate, 'a template filename under prompts/');
+  }
+  for (const field of STRING_LIST_FIELDS) {
+    const list = session[field];
+    if (list === undefined || list === null) continue;
+    if (!isStringList(list)) badField(`${path}.${field}`, list, 'a list of strings');
+  }
+  const mode = session.permissionMode;
+  if (mode !== undefined && mode !== null && !PERMISSION_MODES.includes(mode as never)) {
+    badField(`${path}.permissionMode`, mode, `one of ${PERMISSION_MODES.join(' | ')}`);
+  }
+}
+
+/**
+ * Field-level validation of one type rule. Everything downstream reads these
+ * as their declared types, so a blind cast here turns a typo into behavior:
+ * `bindings: pr` (a scalar, not a list) becomes the string 'pr', which the
+ * frontmatter validator then iterates character by character.
+ */
+function checkTypeRule(name: string, rule: Record<string, unknown>): void {
+  const at = (field: string) => `types.${name}.${field}`;
+
+  for (const field of BOOLEAN_FIELDS) {
+    const value = rule[field];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'boolean') badField(at(field), value, 'a boolean');
+  }
+
+  const bindings = rule.bindings;
+  if (bindings !== undefined && bindings !== null && !isStringList(bindings)) {
+    badField(at('bindings'), bindings, 'a list of binding key strings, e.g. [pr, branch]');
+  }
+
+  const contextWeight = rule.contextWeight;
+  if (contextWeight !== undefined && contextWeight !== null && !Number.isFinite(contextWeight)) {
+    badField(at('contextWeight'), contextWeight, 'a number');
+  }
+
+  const traversal = rule.traversal;
+  if (traversal !== undefined && traversal !== null) {
+    if (typeof traversal !== 'object' || Array.isArray(traversal)) {
+      badField(at('traversal'), traversal, 'a mapping of edge type to weight');
+    }
+    for (const [edge, weight] of Object.entries(traversal as Record<string, unknown>)) {
+      if (!Number.isFinite(weight)) badField(at(`traversal.${edge}`), weight, 'a number');
+    }
+  }
+
+  if (rule.session !== undefined && rule.session !== null) checkSession(at('session'), rule.session);
+}
+
 export function parseConfig(yamlText: string): OrkConfig {
   let raw: unknown;
   try {
@@ -78,6 +168,7 @@ export function parseConfig(yamlText: string): OrkConfig {
   // Normalize nulls (YAML `foo:` with no value) to empty rules.
   const normalized: Record<string, TypeRule> = {};
   for (const [name, rule] of Object.entries(types as Record<string, unknown>)) {
+    if (rule !== null) checkTypeRule(name, rule as Record<string, unknown>);
     normalized[name] = (rule ?? {}) as TypeRule;
   }
   return { edgeTypes: edgeTypes as string[], types: normalized };

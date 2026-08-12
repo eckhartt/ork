@@ -9,9 +9,12 @@ export interface ParsedFile {
 /**
  * Split a node file into raw frontmatter and body. Strict: the file must
  * open with `---` on the first line and close the block with a bare `---`.
+ * A leading BOM is dropped first — the branch is meant to be hand-editable,
+ * and Windows editors prepend one — otherwise the file would be rejected
+ * for not starting with `---` when it plainly does.
  */
 export function parseNodeFile(content: string): ParsedFile {
-  const normalized = content.replace(/\r\n/g, '\n');
+  const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   if (!normalized.startsWith('---\n')) {
     throw new OrkError('node file must start with a `---` frontmatter block', 'ORK_PARSE');
   }

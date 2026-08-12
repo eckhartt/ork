@@ -51,8 +51,14 @@ export function validateFrontmatter(raw: Record<string, unknown>, config: OrkCon
     );
   }
 
-  if (raw.parent !== undefined && raw.parent !== null && !isUlid(raw.parent)) {
-    problems.push(`parent must be a ULID, got ${JSON.stringify(raw.parent)}`);
+  if (raw.parent !== undefined && raw.parent !== null) {
+    if (!isUlid(raw.parent)) {
+      problems.push(`parent must be a ULID, got ${JSON.stringify(raw.parent)}`);
+    } else if (raw.parent === raw.id) {
+      // A self-parented node is absent from every rooted walk and wedges:
+      // afterwards even archiving it trips patchNode's cycle guard.
+      problems.push('parent is the node itself');
+    }
   }
 
   const edges: EdgeSpec[] = [];
