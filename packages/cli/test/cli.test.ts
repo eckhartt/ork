@@ -161,3 +161,135 @@ describe('ork CLI', () => {
     expect(result.stdout).toMatch(/session close/);
   });
 });
+
+describe('ork export', () => {
+  it('emits the whole graph as one JSON document', async () => {
+    const node = await orkJson(['create', 'doc', 'Exported doc', '--body', 'export me']);
+    const dump = await orkJson(['export']);
+    expect(dump.format).toBe(1);
+    expect(dump.branch).toBe('orchestrator');
+    expect(dump.config.edgeTypes).toContain('supersedes');
+    expect(dump.problems).toEqual([]);
+    const exported = dump.nodes.find((n: any) => n.id === node.id);
+    // Bodies come back exactly as the file stores them, trailing newline and all.
+    expect(exported.body).toBe('export me\n');
+    expect(exported.blocked).toBe(false);
+  });
+
+  it('is JSON with or without --json, and keeps archived nodes', async () => {
+    const doomed = await orkJson(['create', 'doc', 'Archived export target']);
+    await orkJson(['archive', doomed.id]);
+    const bare = await ork(['export']);
+    expect(bare.code).toBe(0);
+    const dump = JSON.parse(bare.stdout);
+    expect(bare.stdout).toBe((await ork(['export', '--json'])).stdout);
+    const archived = dump.nodes.find((n: any) => n.id === doomed.id);
+    expect(archived.status).toBe('archived');
+  });
+
+  it('reports failure as JSON on stdout, exit 1', async () => {
+    const elsewhere = await mkdtemp(join(tmpdir(), 'ork-noexport-'));
+    await execFileP('git', ['init'], { cwd: elsewhere });
+    const result = await ork(['export'], { cwd: elsewhere });
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).error.code).toBe('ORK_NOT_INITIALIZED');
+    await rm(elsewhere, { recursive: true, force: true });
+  });
+});
+
+describe('ork search', () => {
+  it('matches titles and bodies case-insensitively, with an excerpt', async () => {
+    const titled = await orkJson(['create', 'doc', 'Zorblat protocol']);
+    const bodied = await orkJson([
+      'create',
+      'research',
+      'Unrelated title',
+      '--body',
+      'The zorblat handshake is the interesting part of this note.',
+    ]);
+    const found = await orkJson(['search', 'ZORBLAT']);
+    expect(found.query).toBe('ZORBLAT');
+    expect(found.count).toBe(2);
+    const byId = Object.fromEntries(found.results.map((r: any) => [r.id, r]));
+    expect(byId[titled.id].matched).toEqual(['title']);
+    expect(byId[titled.id].excerpt).toBeNull();
+    expect(byId[bodied.id].matched).toEqual(['body']);
+    expect(byId[bodied.id].excerpt).toContain('zorblat handshake');
+  });
+
+  it('hides archived unless --all, and filters by type', async () => {
+    const gone = await orkJson(['create', 'doc', 'Quixlefarb retired']);
+    await orkJson(['create', 'feature', 'Quixlefarb live']);
+    await orkJson(['archive', gone.id]);
+    expect((await orkJson(['search', 'quixlefarb'])).count).toBe(1);
+    expect((await orkJson(['search', 'quixlefarb', '--all'])).count).toBe(2);
+    const typed = await orkJson(['search', 'quixlefarb', '--all', '--type', 'doc']);
+    expect(typed.results.map((r: any) => r.id)).toEqual([gone.id]);
+  });
+
+  it('says so when nothing matches, and refuses an empty query', async () => {
+    const human = await ork(['search', 'nothingmatchesthis']);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe('(no matches)\n');
+    expect((await orkJson(['search', 'nothingmatchesthis'])).count).toBe(0);
+
+    const empty = await ork(['search', '   ']);
+    expect(empty.code).toBe(1);
+    expect(empty.stderr).toMatch(/non-empty query/);
+  });
+});
+
+describe('ork backlinks', () => {
+  it('lists every edge pointing at a node, archived sources included', async () => {
+    const target = await orkJson(['create', 'feature', 'Backlink target']);
+    const source = await orkJson(['create', 'decision', 'Backlink source']);
+    const retired = await orkJson(['create', 'doc', 'Retired referrer']);
+    await orkJson(['edge', 'add', source.id, 'implements', target.id]);
+    await orkJson(['edge', 'add', source.id, 'relates', target.id]);
+    await orkJson(['edge', 'add', retired.id, 'relates', target.id]);
+    await orkJson(['archive', retired.id]);
+
+    const result = await orkJson(['backlinks', target.id]);
+    expect(result.id).toBe(target.id);
+    expect(result.count).toBe(3);
+    expect(result.backlinks.map((b: any) => [b.id, b.edgeType])).toEqual([
+      [source.id, 'implements'],
+      [source.id, 'relates'],
+      [retired.id, 'relates'],
+    ]);
+    expect(result.backlinks[2].status).toBe('archived');
+
+    const human = await ork(['backlinks', target.id]);
+    expect(human.stdout).toMatch(/←implements {2}\w+ {2}idea/);
+  });
+
+  it('is empty for an unreferenced node and errors on an unknown ref', async () => {
+    const lonely = await orkJson(['create', 'doc', 'Nobody points here']);
+    expect((await orkJson(['backlinks', lonely.id])).count).toBe(0);
+    expect((await ork(['backlinks', lonely.id])).stdout).toBe('(none)\n');
+
+    const missing = await ork(['backlinks', 'zzz-nope', '--json']);
+    expect(missing.code).toBe(1);
+    expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
+describe('ork log', () => {
+  it('reports commits as structured JSON, newest first', async () => {
+    const node = await orkJson(['create', 'doc', 'Logged doc']);
+    await orkJson(['status', node.id, 'active']);
+    const log = await orkJson(['log', node.id]);
+    expect(log.id).toBe(node.id);
+    expect(log.commits).toHaveLength(2);
+    expect(log.commits[0].subject).toBe(`node: status ${node.id} → active`);
+    expect(log.commits[1].subject).toContain('node: create');
+    for (const commit of log.commits) {
+      expect(commit.sha).toMatch(/^[0-9a-f]{7,}$/);
+      expect(commit.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
+
+    const human = await ork(['log', node.id]);
+    expect(human.code).toBe(0);
+    expect(human.stdout.trimEnd().split('\n')).toHaveLength(2);
+  });
+});

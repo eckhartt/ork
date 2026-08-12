@@ -1,9 +1,16 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
-import { OrkStore, type NodeStatus, type OrkClient } from '@ork/core';
+import {
+  OrkStore,
+  parseNodeHistory,
+  type NodeSnapshot,
+  type NodeStatus,
+  type OrkClient,
+} from '@ork/core';
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
+import { backlinksOf, searchNodes } from './query.js';
 import { defaultSkillDirs, writeSkill, SKILL_MD } from './skill.js';
 
 const program = new Command();
@@ -11,6 +18,9 @@ program
   .name('ork')
   .description('context graph CLI — the plan lives on the orchestrator branch')
   .version('0.1.0');
+
+/** Shape version of the `ork export` document; bump when keys change meaning. */
+const EXPORT_FORMAT = 1;
 
 interface Ctx {
   client: OrkClient;
@@ -43,6 +53,22 @@ async function bodyFromFlags(opts: {
   if (opts.stdin) return readStdin();
   if (opts.file) return readFile(opts.file, 'utf8');
   return opts.body;
+}
+
+interface Filters {
+  all?: boolean;
+  type?: string;
+  status?: string;
+}
+
+/** Shared listing filters: archived is hidden unless asked for. */
+function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
+  return nodes.filter(
+    (node) =>
+      (opts.all || node.fm.status !== 'archived') &&
+      (!opts.type || node.fm.type === opts.type) &&
+      (!opts.status || node.fm.status === opts.status),
+  );
 }
 
 function parseMeta(pairs: string[]): Record<string, unknown> {
@@ -114,11 +140,7 @@ program
   .action(async (ref: string | undefined, opts: Record<string, unknown>) =>
     withClient(!!opts.json, async ({ client, json }) => {
       const snapshot = await client.snapshot();
-      if (!opts.all) {
-        snapshot.nodes = snapshot.nodes.filter((n) => n.fm.status !== 'archived');
-      }
-      if (opts.type) snapshot.nodes = snapshot.nodes.filter((n) => n.fm.type === opts.type);
-      if (opts.status) snapshot.nodes = snapshot.nodes.filter((n) => n.fm.status === opts.status);
+      snapshot.nodes = visible(snapshot.nodes, opts as Filters);
       let rootId: string | null = null;
       if (ref) rootId = (await client.resolve(ref)).fm.id;
       if (json) {
@@ -171,10 +193,99 @@ program
 program
   .command('log <ref>')
   .description('git history of a node (the audit log is git itself)')
-  .action(async (ref: string) =>
-    withClient(false, async ({ client }) => {
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
-      process.stdout.write((await client.nodeHistory(node.fm.id)) + '\n');
+      const history = await client.nodeHistory(node.fm.id);
+      if (json) {
+        printJson({ id: node.fm.id, commits: parseNodeHistory(history) });
+        return;
+      }
+      if (history) process.stdout.write(history + '\n');
+    }),
+  );
+
+program
+  .command('search <query>')
+  .description('substring search over titles and bodies')
+  .option('--all', 'include archived nodes')
+  .option('--type <type>', 'filter by node type')
+  .option('--status <status>', 'filter by status')
+  .option('--json', 'machine-readable output')
+  .action(async (query: string, opts: Filters & { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      if (query.trim() === '') throw new Error('search needs a non-empty query');
+      const snapshot = await client.snapshot();
+      snapshot.nodes = visible(snapshot.nodes, opts);
+      const hits = searchNodes(snapshot, query);
+      if (json) {
+        printJson({
+          query,
+          count: hits.length,
+          results: hits.map((hit) => ({
+            ...nodeJson(hit.node),
+            matched: hit.matched,
+            excerpt: hit.excerpt,
+          })),
+        });
+        return;
+      }
+      if (hits.length === 0) {
+        process.stdout.write('(no matches)\n');
+        return;
+      }
+      for (const hit of hits) {
+        process.stdout.write(`${nodeLine(hit.node)}\n`);
+        if (hit.excerpt) process.stdout.write(`    ${hit.excerpt}\n`);
+      }
+    }),
+  );
+
+program
+  .command('backlinks <ref>')
+  .description('nodes whose edges point at this one — the inverse frontmatter cannot express')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      const snapshot = await client.snapshot();
+      const links = backlinksOf(snapshot, node.fm.id);
+      if (json) {
+        printJson({
+          id: node.fm.id,
+          count: links.length,
+          backlinks: links.map((link) => ({ edgeType: link.edgeType, ...nodeJson(link.node) })),
+        });
+        return;
+      }
+      if (links.length === 0) {
+        process.stdout.write('(none)\n');
+        return;
+      }
+      for (const link of links) {
+        process.stdout.write(`←${link.edgeType.padEnd(11)} ${nodeLine(link.node)}\n`);
+      }
+    }),
+  );
+
+program
+  .command('export')
+  .description('the whole graph as one JSON document — an agent\'s context in one shot')
+  .option('--json', 'machine-readable output (export is JSON either way)')
+  .action(async () =>
+    // Export IS the JSON contract, so failures report as JSON regardless.
+    withClient(true, async ({ client }) => {
+      const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
+      printJson({
+        format: EXPORT_FORMAT,
+        branch: info.branch,
+        repoRoot: info.repoRoot,
+        dataDir: info.dataDir,
+        config: info.config,
+        nodes: snapshot.nodes.map((node) => nodeJson(node, true)),
+        problems: snapshot.problems,
+      });
     }),
   );
 
