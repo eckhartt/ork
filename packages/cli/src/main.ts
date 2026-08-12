@@ -274,7 +274,7 @@ program
 
 program
   .command('export')
-  .description('the whole graph as one JSON document — an agent\'s context in one shot')
+  .description('the whole graph as one JSON document — agent context in one shot')
   .option('--json', 'machine-readable output (export is JSON either way)')
   .action(async () =>
     // Export IS the JSON contract, so failures report as JSON regardless.
