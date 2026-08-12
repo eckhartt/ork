@@ -67,6 +67,41 @@ describe('Graph', () => {
     expect(pending.isSuperseded(C)).toBe(false);
   });
 
+  it('evicts a self-parented node instead of hiding it from every listing', () => {
+    const g = Graph.fromNodes([mk({ id: A, parent: A }), mk({ id: B })]);
+    expect(g.has(A)).toBe(false);
+    expect(g.childrenOf(null).map((n) => n.fm.id)).toEqual([B]);
+    expect(g.problems).toHaveLength(1);
+    expect(g.problems[0]?.file).toBe(`nodes/${A}-n.md`);
+    expect(g.problems[0]?.message).toContain(`${A} → ${A}`);
+  });
+
+  it('evicts parent cycles of any length and reports each member', () => {
+    const g = Graph.fromNodes([
+      mk({ id: A, parent: C }),
+      mk({ id: B, parent: A }),
+      mk({ id: C, parent: B }),
+      mk({ id: D, parent: C }), // hangs off the cycle, survives as a root
+    ]);
+    expect([...g.nodes.keys()]).toEqual([D]);
+    expect(g.childrenOf(null).map((n) => n.fm.id)).toEqual([D]);
+    expect(g.problems.map((p) => p.file).sort()).toEqual(
+      [A, B, C].map((id) => `nodes/${id}-n.md`).sort(),
+    );
+    for (const problem of g.problems) {
+      // Reported the way the pointers run: parent of A is C, of C is B, of B is A.
+      expect(problem.message).toContain(`${A} → ${C} → ${B} → ${A}`);
+    }
+  });
+
+  it('reports the same loop whatever order the files were read in', () => {
+    const loop = () => [mk({ id: B, parent: A }), mk({ id: A, parent: B })];
+    const forward = Graph.fromNodes(loop());
+    const reversed = Graph.fromNodes(loop().reverse());
+    expect(forward.problems).toEqual(reversed.problems);
+    expect(forward.problems[0]?.message).toContain(`${A} → ${B} → ${A}`);
+  });
+
   it('walks ancestors and detects would-be cycles', () => {
     const g = Graph.fromNodes([mk({ id: A }), mk({ id: B, parent: A }), mk({ id: C, parent: B })]);
     expect(g.ancestors(C).map((n) => n.fm.id)).toEqual([B, A]);

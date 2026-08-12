@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { git, parseNodeHistory } from '../src/git.js';
+import { newUlid } from '../src/ids.js';
 import { OrkStore } from '../src/store.js';
 import { OrkFrozenError, OrkNotInitializedError } from '../src/types.js';
 
@@ -136,6 +137,32 @@ describe('node lifecycle', () => {
     expect((await store.resolve(n.fm.id.slice(0, 10))).fm.id).toBe(n.fm.id);
     expect((await store.resolve('unique-slug')).fm.id).toBe(n.fm.id);
     await expect(store.resolve('zzzznope')).rejects.toThrow(/no node/);
+  });
+
+  it('reports hand-written parent cycles rather than losing the nodes silently', async () => {
+    const write = async (id: string, parent: string, slug: string) => {
+      await writeFile(
+        join(store.dataDir, 'nodes', `${id}-${slug}.md`),
+        `---\nid: ${id}\ntype: doc\ntitle: ${slug}\nstatus: idea\nparent: ${parent}\n---\n`,
+      );
+    };
+    const good = await store.createNode({ type: 'doc', title: 'good' });
+    const [x, y, self] = [newUlid(), newUlid(), newUlid()];
+    await write(x, y, 'x');
+    await write(y, x, 'y');
+    await write(self, self, 'self');
+
+    const graph = await store.load(true);
+    expect([...graph.nodes.keys()]).toEqual([good.fm.id]);
+    // Every file that failed to become a node says so: nothing is on disk
+    // and absent from the listing without a problem naming it.
+    expect(graph.problems.map((p) => p.file).sort()).toEqual(
+      [`nodes/${x}-x.md`, `nodes/${y}-y.md`, `nodes/${self}-self.md`].sort(),
+    );
+    expect(graph.problems.find((p) => p.file.includes(self))?.message).toMatch(
+      /parent is the node itself/,
+    );
+    expect(graph.problems.find((p) => p.file.includes(x))?.message).toMatch(/parent cycle/);
   });
 
   it('collects parse problems without dropping the whole graph', async () => {
