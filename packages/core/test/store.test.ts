@@ -181,6 +181,30 @@ describe('node lifecycle', () => {
     expect(graph.problems.find((p) => p.file.includes(x))?.message).toMatch(/parent cycle/);
   });
 
+  it('resolve() matches the slug only, not the constant parts of the path', async () => {
+    // Every file is `nodes/<ULID>-<slug>.md`, so matching the whole path let
+    // 'node', 'md' and 's' name the entire graph.
+    const target = await store.createNode({ type: 'doc', title: 'Node sizing' });
+    for (const title of ['Payment retry', 'Cache warming', 'Queue drain', 'Session log']) {
+      await store.createNode({ type: 'doc', title });
+    }
+    expect((await store.resolve('node')).fm.id).toBe(target.fm.id);
+    for (const noise of ['md', 'nodes', '.md']) {
+      await expect(store.resolve(noise)).rejects.toThrow(/no node matches/);
+    }
+    // 's' used to name all five through `nodes/`; now only the two slugs holding one.
+    await expect(store.resolve('s')).rejects.toThrow(/ambiguous: \S+, \S+$/);
+
+    // A file someone named by hand keeps its whole basename as the slug.
+    const byHand = newUlid();
+    await writeFile(
+      join(store.dataDir, 'nodes', 'hand-named-plan.md'),
+      `---\nid: ${byHand}\ntype: doc\ntitle: by hand\nstatus: idea\n---\n`,
+    );
+    await store.load(true);
+    expect((await store.resolve('hand-named')).fm.id).toBe(byHand);
+  });
+
   it('collects parse problems without dropping the whole graph', async () => {
     await store.createNode({ type: 'doc', title: 'good' });
     await writeFile(join(store.dataDir, 'nodes', 'broken.md'), 'no frontmatter here');
