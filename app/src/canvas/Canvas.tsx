@@ -238,6 +238,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   const runningRef = useRef(false);
   const attemptedRef = useRef(new Set<string>());
+  const settledRef = useRef(false);
+  /** The focus the camera is currently framing; cleared to ask for a re-frame. */
+  const cameraRef = useRef<string | null>(null);
   useEffect(() => {
     if (!layoutReady || runningRef.current) return;
     const missing = [...visible].filter(
@@ -258,6 +261,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             sizes: sizesOf(nodesRef.current),
           }),
         );
+        // The opening shot was framed around a graph that had not been laid
+        // out yet. Re-frame once, when it settles — and only once, so a node
+        // created later never yanks the camera out from under anyone.
+        if (!settledRef.current) {
+          settledRef.current = true;
+          cameraRef.current = null;
+        }
       })
       // Nothing goes unplaced if this fails — the grid fallback still positions
       // every node — but a silent failure here is a long afternoon later.
@@ -327,7 +337,6 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   // ── focus is a camera move ───────────────────────────────────────────
 
-  const cameraRef = useRef<string | null>(null);
   useEffect(() => {
     // Focusing something inside a collapsed group opens the way to it.
     if (focusId === ROOT || visible.has(focusId) || !tree.byId.has(focusId)) return;
