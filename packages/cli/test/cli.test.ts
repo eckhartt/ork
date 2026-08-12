@@ -165,6 +165,41 @@ describe('ork CLI', () => {
   });
 });
 
+describe('ork ls --tree', () => {
+  it('gives --json the same subtree it prints, three levels down', async () => {
+    const root = await orkJson(['create', 'group', 'Tree root']);
+    const child = await orkJson(['create', 'feature', 'Tree child', '--parent', root.id]);
+    const grandchild = await orkJson(['create', 'doc', 'Tree grandchild', '--parent', child.id]);
+
+    const shallow = await orkJson(['ls', root.id]);
+    expect(shallow.nodes.map((n: any) => n.id)).toEqual([child.id]);
+
+    const deep = await orkJson(['ls', root.id, '--tree']);
+    expect(deep.nodes.map((n: any) => n.id)).toEqual([child.id, grandchild.id]);
+
+    // The human listing is the reference: same flags, same nodes, same order.
+    const printed = await ork(['ls', root.id, '--tree']);
+    const ids = printed.stdout
+      .trimEnd()
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/)[0]);
+    expect(ids).toEqual(deep.nodes.map((n: any) => n.id.slice(0, 10).toLowerCase()));
+  });
+
+  it('applies filters to the whole subtree, in both modes', async () => {
+    const root = await orkJson(['create', 'group', 'Filtered root']);
+    const child = await orkJson(['create', 'feature', 'Filtered child', '--parent', root.id]);
+    const gone = await orkJson(['create', 'doc', 'Filtered grandchild', '--parent', child.id]);
+    await orkJson(['archive', gone.id]);
+
+    const hidden = await orkJson(['ls', root.id, '--tree']);
+    expect(hidden.nodes.map((n: any) => n.id)).toEqual([child.id]);
+    const shown = await orkJson(['ls', root.id, '--tree', '--all']);
+    expect(shown.nodes.map((n: any) => n.id)).toEqual([child.id, gone.id]);
+    expect((await ork(['ls', root.id, '--tree'])).stdout).not.toContain('Filtered grandchild');
+  });
+});
+
 describe('ork bind --pr', () => {
   it('refuses anything that is not a PR number, leaving the binding alone', async () => {
     const node = await orkJson(['create', 'feature', 'PR bound', '--pr', '12']);

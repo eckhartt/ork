@@ -12,7 +12,7 @@ import {
   type OrkConfig,
 } from '@ork/core';
 import { openClient } from './open.js';
-import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from './ui.js';
+import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, searchNodes } from './query.js';
 import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
 
@@ -201,17 +201,18 @@ program
       snapshot.nodes = visible(snapshot.nodes, opts as Filters);
       let rootId: string | null = null;
       if (ref) rootId = (await client.resolve(ref)).fm.id;
+      // Both output modes enumerate the same walk, so --tree means the same
+      // thing to a script as it does on a terminal.
+      const maxDepth = opts.tree ? Infinity : 0;
       if (json) {
-        const ids = new Set(snapshot.nodes.map((n) => n.fm.id));
-        const listed = snapshot.nodes.filter((n) =>
-          rootId === null
-            ? !n.fm.parent || !ids.has(n.fm.parent)
-            : n.fm.parent === rootId,
-        );
-        printJson({ nodes: listed.map((n) => nodeJson(n)), problems: snapshot.problems });
+        const listed = walkTree(snapshot, rootId, maxDepth);
+        printJson({
+          nodes: listed.map((entry) => nodeJson(entry.node)),
+          problems: snapshot.problems,
+        });
         return;
       }
-      const lines = renderTree(snapshot, rootId, 0, opts.tree ? Infinity : 0);
+      const lines = renderTree(snapshot, rootId, 0, maxDepth);
       process.stdout.write(lines.length ? lines.join('\n') + '\n' : '(empty)\n');
       for (const problem of snapshot.problems) {
         process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
