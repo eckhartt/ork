@@ -42,6 +42,7 @@ import {
   ancestorsOf,
   buildTree,
   descendantStatusCounts,
+  isContainer,
   resolveVisibility,
   subtreeIds,
   type GraphTree,
@@ -371,13 +372,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   const collapseAll = useCallback(() => {
-    setCollapsed(
-      new Set(
-        view.current.tree.ordered
-          .map((n) => n.fm.id)
-          .filter((id) => (view.current.tree.childrenOf.get(id)?.length ?? 0) > 0),
-      ),
-    );
+    const { tree: t } = view.current;
+    setCollapsed(new Set(t.ordered.map((n) => n.fm.id).filter((id) => isContainer(t, id))));
   }, []);
 
   return (
