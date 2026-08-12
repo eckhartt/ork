@@ -1,0 +1,79 @@
+import ELK from 'elkjs/lib/elk.bundled.js';
+import { describe, expect, it } from 'vitest';
+import { buildElkGraph, collectPositions } from './autoLayout.js';
+import { composeEdges } from './compose.js';
+import { graph, node } from './fixture.js';
+import { buildTree, resolveVisibility } from './tree.js';
+
+/**
+ * The one test that runs the real engine. Everything else about auto-layout is
+ * pure and tested as such; this exists to catch the two failures unit tests
+ * cannot see — ELK rejecting the graph we build, and a layout that differs
+ * between runs, which would turn every canvas load into a commit.
+ */
+const snapshot = graph(
+  node('a'),
+  node('a1', { parent: 'a', edges: [{ to: 'a2', type: 'relates' }] }),
+  node('a2', { parent: 'a' }),
+  node('a3', { parent: 'a2' }),
+  node('b', { edges: [{ to: 'a1', type: 'blocks' }] }),
+);
+const tree = buildTree(snapshot);
+const { visible, representative } = resolveVisibility(tree, new Set());
+const input = buildElkGraph({
+  tree,
+  visible,
+  collapsed: new Set(),
+  edges: composeEdges(snapshot, representative),
+});
+
+async function layout() {
+  return new ELK().layout(structuredClone(input));
+}
+
+describe('elk', () => {
+  it('lays out the graph we hand it, nesting and all', async () => {
+    const result = await layout();
+    const a = result.children?.find((c) => c.id === 'a');
+    expect(a?.children?.map((c) => c.id).sort()).toEqual(['a1', 'a2']);
+    // A container ELK sized is a container that held something.
+    expect(a?.width).toBeGreaterThan(0);
+    expect(a?.height).toBeGreaterThan(0);
+  });
+
+  it('positions every node, children relative to their own parent', async () => {
+    const result = await layout();
+    const a = result.children?.find((c) => c.id === 'a')!;
+    for (const child of a.children ?? []) {
+      expect(Number.isFinite(child.x)).toBe(true);
+      expect(Number.isFinite(child.y)).toBe(true);
+      // Relative, not absolute: inside the parent box, not offset by it.
+      expect(child.x!).toBeLessThan(a.width!);
+    }
+  });
+
+  it('gives the same positions twice, so re-running does not churn the file', async () => {
+    // Compared through `collectPositions` because that is exactly what gets
+    // persisted. ELK also stamps its own object ids on the graph it returns,
+    // and those do differ per run — they just never leave the worker.
+    const [first, second] = await Promise.all([layout(), layout()]);
+    expect(collectPositions(first)).toEqual(collectPositions(second));
+  });
+
+  it('places every node in the tree', async () => {
+    const positions = collectPositions(await layout());
+    expect(Object.keys(positions).sort()).toEqual(['a', 'a1', 'a2', 'a3', 'b']);
+  });
+
+  it('separates siblings rather than stacking them', async () => {
+    const result = await layout();
+    const a = result.children?.find((c) => c.id === 'a')!;
+    const [a1, a2] = ['a1', 'a2'].map((id) => a.children?.find((c) => c.id === id)!);
+    const apart =
+      a1!.x! + a1!.width! <= a2!.x! ||
+      a2!.x! + a2!.width! <= a1!.x! ||
+      a1!.y! + a1!.height! <= a2!.y! ||
+      a2!.y! + a2!.height! <= a1!.y!;
+    expect(apart).toBe(true);
+  });
+});

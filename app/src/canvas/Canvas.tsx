@@ -145,10 +145,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   // Callbacks below run outside React's data flow (timers, unload, worker
   // replies), so what they need is mirrored here rather than closed over.
+  // Mirrored after commit, not during render, so a render React throws away
+  // cannot leave these pointing at state that never existed.
   const view = useRef({ tree, visible, collapsed, edges, placed });
-  view.current = { tree, visible, collapsed, edges, placed };
   const nodesRef = useRef<OrkFlowNode[]>(nodes);
-  nodesRef.current = nodes;
+  useEffect(() => {
+    view.current = { tree, visible, collapsed, edges, placed };
+    nodesRef.current = nodes;
+  });
 
   // ── layout persistence ──────────────────────────────────────────────
   // Spatial arrangement is user intent and must survive reinstalls, but its
@@ -202,8 +206,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const bootedRef = useRef(false);
   useEffect(() => {
     if (bootedRef.current || !snapshot) return;
+    // Deliberately not cancelled on cleanup: StrictMode tears this effect down
+    // and re-runs it on the same instance, and the re-run bails on the guard —
+    // cancelling the first attempt would mean the layout never loads at all.
     bootedRef.current = true;
-    let cancelled = false;
     void (async () => {
       const read = (canvasId: string) => rpcRef.current<unknown>('readLayout', [canvasId]);
       let layout = await read(TREE_CANVAS_ID)
@@ -221,14 +227,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           void rpcRef.current('writeLayout', [TREE_CANVAS_ID, migrated]).catch(() => {});
         }
       }
-      if (cancelled) return;
       layoutRef.current = layout;
       setPlaced(positionsFromLayout(layout));
       setLayoutReady(true);
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [snapshot]);
 
   // ── auto-layout: fill gaps, never move a placed node ─────────────────
@@ -256,7 +258,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
           }),
         );
       })
-      .catch(() => {})
+      // Nothing goes unplaced if this fails — the grid fallback still positions
+      // every node — but a silent failure here is a long afternoon later.
+      .catch((err: unknown) => console.warn('ork: auto-layout failed', err))
       .finally(() => {
         runningRef.current = false;
       });
@@ -266,7 +270,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     const { tree: t, visible: v, collapsed: c, edges: e } = view.current;
     void computeLayout(buildElkGraph({ tree: t, visible: v, collapsed: c, edges: e }))
       .then((auto) => commit(auto))
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('ork: auto-arrange failed', err));
   }, [commit]);
 
   // ── the flow arrays ──────────────────────────────────────────────────

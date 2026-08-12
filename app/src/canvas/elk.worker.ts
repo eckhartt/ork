@@ -1,4 +1,6 @@
 import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
+import { collectPositions } from './autoLayout.js';
+import type { XY } from './geometry.js';
 
 /**
  * Layout runs here and nowhere else: ELK on a graph this size is tens of
@@ -14,16 +16,8 @@ export interface ElkRequest {
 
 export interface ElkResult {
   seq: number;
-  positions?: Record<string, { x: number; y: number }>;
+  positions?: Record<string, XY>;
   error?: string;
-}
-
-/** Positions come back relative to the parent — already the storage model. */
-function collect(node: ElkNode, into: Record<string, { x: number; y: number }>): void {
-  for (const child of node.children ?? []) {
-    into[child.id] = { x: Math.round(child.x ?? 0), y: Math.round(child.y ?? 0) };
-    collect(child, into);
-  }
 }
 
 const ctx = self as unknown as {
@@ -35,11 +29,7 @@ ctx.onmessage = (event) => {
   const { seq, graph } = event.data;
   elk
     .layout(graph)
-    .then((laid) => {
-      const positions: Record<string, { x: number; y: number }> = {};
-      collect(laid, positions);
-      ctx.postMessage({ seq, positions });
-    })
+    .then((laid) => ctx.postMessage({ seq, positions: collectPositions(laid) }))
     .catch((err: unknown) => {
       ctx.postMessage({ seq, error: err instanceof Error ? err.message : String(err) });
     });

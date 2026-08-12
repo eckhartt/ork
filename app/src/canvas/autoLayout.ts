@@ -80,6 +80,24 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
   };
 }
 
+/**
+ * The part of an ELK result we keep. Positions come back relative to the
+ * parent — already the storage model — and everything else ELK stamps on the
+ * graph (edge routes, its own object bookkeeping) is discarded, which is what
+ * makes the persisted output stable run to run.
+ */
+export function collectPositions(laid: ElkNode): Record<string, XY> {
+  const out: Record<string, XY> = {};
+  const walk = (node: ElkNode) => {
+    for (const child of node.children ?? []) {
+      out[child.id] = { x: Math.round(child.x ?? 0), y: Math.round(child.y ?? 0) };
+      walk(child);
+    }
+  };
+  walk(laid);
+  return out;
+}
+
 export interface GapFillInput {
   tree: GraphTree;
   visible: ReadonlySet<string>;

@@ -9,6 +9,7 @@ import {
   positionsFromLayout,
   sanitizeLayout,
   toRelative,
+  type LegacyLayoutFile,
   type TreeLayout,
 } from './layout.js';
 import { buildTree } from './tree.js';
@@ -146,7 +147,7 @@ describe('migrateLegacyLayouts', () => {
   });
 
   it('does not depend on the order the files were read in', () => {
-    const files = [
+    const files: LegacyLayoutFile[] = [
       { canvasId: 'a', layout: { nodes: { a1: { x: 0, y: 0 } } } },
       { canvasId: 'root', layout: { nodes: { a: { x: 40, y: 40 } } } },
     ];
