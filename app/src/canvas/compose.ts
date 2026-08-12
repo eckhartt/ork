@@ -59,15 +59,27 @@ export interface ComposeInput {
  *
  * Every position comes from the layout engine, so a node the engine has not
  * reached yet is left out rather than dropped at the origin: it appears when
- * the next layout lands, a frame or so later.
+ * the next layout lands, a frame or so later. A child of such a node goes with
+ * it — see below.
  */
 export function composeNodes(input: ComposeInput): OrkFlowNode[] {
   const { tree, visible, collapsed, counts, positions, selectedId, dimmed } = input;
   const out: OrkFlowNode[] = [];
+  /** Emitted so far. `tree.ordered` is parents-first, so a parent is decided
+   *  before any of its children are considered. */
+  const emitted = new Set<string>();
   for (const snap of tree.ordered) {
     const id = snap.fm.id;
     if (!visible.has(id) || !positions.has(id)) continue;
     const parent = tree.parentOf.get(id)!;
+    // A position is relative to the parent, so a child whose parent is absent
+    // has nothing to be relative to: xyflow reads its position as absolute and
+    // renders it outside every container, at coordinates that mean nothing.
+    // This is reachable whenever the graph changes faster than the layout —
+    // reparent a node onto one created since the last run and the child has a
+    // position while its new parent does not. Hold the child back too; both
+    // arrive together on the next layout.
+    if (parent !== ROOT && !emitted.has(parent)) continue;
     const hasVisibleChildren =
       !collapsed.has(id) && (tree.childrenOf.get(id) ?? []).some((c) => visible.has(c.fm.id));
     const data: OrkNodeData = {
@@ -85,6 +97,7 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
       selected: id === selectedId,
       ...(parent === ROOT ? {} : { parentId: parent }),
     };
+    emitted.add(id);
     out.push(node as OrkFlowNode);
   }
   return withContainerSizes(out);

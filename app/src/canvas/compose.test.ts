@@ -7,7 +7,7 @@ import {
   withContainerSizes,
   type OrkFlowNode,
 } from './compose.js';
-import { graph, node } from './fixture.js';
+import { containmentBreaks, graph, node } from './fixture.js';
 import { CONTAINER_PADDING, cardSize } from './geometry.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
 
@@ -83,6 +83,69 @@ describe('composeNodes', () => {
 
   it('renders nothing at all before the first layout arrives', () => {
     expect(compose(new Set(), new Map())).toEqual([]);
+  });
+
+  it('holds a child back when the layout has not placed its new parent yet', () => {
+    // The graph can change faster than the layout: reparent a node onto one
+    // created since the last run and the child still has a position while its
+    // parent has none. Emitting the child alone hands xyflow a `parentId` it
+    // cannot resolve, and it falls back to reading the child's parent-relative
+    // position as absolute — which is a node drawn outside every container.
+    const moved = buildTree(
+      graph(node('a'), node('a1', { parent: 'c' }), node('a2', { parent: 'a' }), node('b'), node('c')),
+    );
+    const { visible } = resolveVisibility(moved, new Set());
+    const nodes = composeNodes({
+      tree: moved,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(moved),
+      positions: laidOut, // laid out before 'c' existed
+      selectedId: null,
+      dimmed: new Set(),
+    });
+    expect(nodes.map((n) => n.id)).toEqual(['a', 'a2', 'b']);
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('never draws a node outside its parent, at any depth or collapse state', () => {
+    // Both halves of the geometry at once: containers sized to hold what they
+    // hold, and every child parented to something that is actually rendered.
+    const deep = buildTree(
+      graph(
+        node('g'),
+        node('g1', { parent: 'g' }),
+        node('g1a', { parent: 'g1' }),
+        node('g1b', { parent: 'g1', title: 'a much longer title that wraps onto several lines' }),
+        node('g2', { parent: 'g' }),
+        node('g2a', { parent: 'g2' }),
+        node('h'),
+      ),
+    );
+    const placed = new Map([
+      ['g', { x: 0, y: 0 }],
+      ['g1', { x: 20, y: 36 }],
+      ['g1a', { x: 20, y: 36 }],
+      ['g1b', { x: 20, y: 190 }],
+      ['g2', { x: 20, y: 500 }],
+      ['g2a', { x: 20, y: 36 }],
+      ['h', { x: 900, y: 0 }],
+    ]);
+    for (const collapsed of [new Set<string>(), new Set(['g1']), new Set(['g'])]) {
+      const { visible } = resolveVisibility(deep, collapsed);
+      const nodes = composeNodes({
+        tree: deep,
+        visible,
+        collapsed,
+        counts: descendantStatusCounts(deep),
+        positions: placed,
+        selectedId: null,
+        dimmed: new Set(),
+      });
+      expect(containmentBreaks(nodes), `collapsed: ${[...collapsed].join(',') || 'none'}`).toEqual(
+        [],
+      );
+    }
   });
 
   it('carries selection and isolate dimming onto the node data', () => {

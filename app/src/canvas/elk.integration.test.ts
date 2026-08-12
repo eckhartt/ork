@@ -2,7 +2,7 @@ import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
 import { describe, expect, it } from 'vitest';
 import { buildElkGraph, collectPositions } from './autoLayout.js';
 import { composeEdges, composeNodes, sizesOf } from './compose.js';
-import { graph, node } from './fixture.js';
+import { containmentBreaks, graph, node } from './fixture.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
 
 /**
@@ -112,5 +112,52 @@ describe('elk', () => {
       a1!.y! + a1!.height! <= a2!.y! ||
       a2!.y! + a2!.height! <= a1!.y!;
     expect(apart).toBe(true);
+  });
+
+  /**
+   * The shape that was reported as "a node rendered outside every container":
+   * a group whose siblings form an edge-linked chain, plus one sibling with no
+   * sibling edges at all. Nothing pulls that one into the chain, so ELK is free
+   * to start a second column with it, far from the rest — which reads as
+   * detached but must still be inside the box its parent draws.
+   */
+  it('keeps an edgeless sibling inside its parent, chain or no chain', async () => {
+    const chained = graph(
+      node('root-group'),
+      node('chain'),
+      node('c1', { parent: 'chain', edges: [{ to: 'c2', type: 'relates' }] }),
+      node('c2', { parent: 'chain', edges: [{ to: 'c3', type: 'relates' }] }),
+      node('c3', { parent: 'chain', edges: [{ to: 'c4', type: 'relates' }] }),
+      node('c4', { parent: 'chain' }),
+      // No edges in either direction, exactly like the reported node.
+      node('loner', { parent: 'chain', title: 'the one nothing points at' }),
+    );
+    // `chain` sits inside `root-group`, so a breach shows up as a node escaping
+    // two boxes, which is what was described.
+    chained.nodes[1]!.fm.parent = 'root-group';
+    const chainedTree = buildTree(chained);
+    const { visible: chainedVisible, representative: chainedRep } = resolveVisibility(
+      chainedTree,
+      new Set(),
+    );
+    const laid = await new ELK().layout(
+      buildElkGraph({
+        tree: chainedTree,
+        visible: chainedVisible,
+        collapsed: new Set(),
+        edges: composeEdges(chained, chainedRep),
+      }),
+    );
+    const nodes = composeNodes({
+      tree: chainedTree,
+      visible: chainedVisible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(chainedTree),
+      positions: new Map(Object.entries(collectPositions(laid))),
+      selectedId: null,
+      dimmed: new Set(),
+    });
+    expect(nodes.map((n) => n.id)).toContain('loner');
+    expect(containmentBreaks(nodes)).toEqual([]);
   });
 });
