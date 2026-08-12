@@ -1,0 +1,178 @@
+import type { ClientOp, OrkConfig } from '@ork/core';
+import { ROOT } from '../data/graph.js';
+import type { ComposedEdge } from './compose.js';
+import type { Rect, XY } from './geometry.js';
+import { ancestorsOf, type GraphTree } from './tree.js';
+
+/**
+ * Every canvas gesture that writes ends here, as the op name and argument list
+ * `rpc` already takes. Keeping the mapping pure — no React, no xyflow — is what
+ * makes the interesting half of "the canvas is a writer" testable: the guards
+ * below are the difference between a gesture that reparents and one that asks
+ * the daemon to build a cycle.
+ */
+export interface Mutation {
+  op: ClientOp;
+  args: unknown[];
+}
+
+// ── the taxonomy, always from the live config ────────────────────────────
+
+/**
+ * Node types a person may create. Session records are app-generated
+ * (`humanAuthored: false`), so offering them would be offering a write the
+ * store refuses. Declaration order is the taxonomy's own order and is kept.
+ */
+export function creatableTypes(config: OrkConfig): string[] {
+  return Object.entries(config.types)
+    .filter(([, rule]) => rule?.humanAuthored !== false)
+    .map(([name]) => name);
+}
+
+/** Relation kinds, straight from config — the canvas never names its own. */
+export function edgeKinds(config: OrkConfig): string[] {
+  return [...config.edgeTypes];
+}
+
+// ── create ───────────────────────────────────────────────────────────────
+
+export interface CreateDraft {
+  type: string;
+  title: string;
+  /** The container the gesture happened in; null or ROOT means top level. */
+  parent: string | null;
+}
+
+/**
+ * A create is only worth sending once it has a type and a title. Status is left
+ * off deliberately: the store defaults it to `idea`, and repeating the default
+ * here would be a second place to change when it moves.
+ */
+export function createMutation(draft: CreateDraft): Mutation | null {
+  const title = draft.title.trim();
+  if (!title || !draft.type) return null;
+  const parent = draft.parent && draft.parent !== ROOT ? draft.parent : null;
+  return {
+    op: 'create',
+    args: [{ type: draft.type, title, ...(parent ? { parent } : {}) }],
+  };
+}
+
+// ── connect ──────────────────────────────────────────────────────────────
+
+/**
+ * An edge is stored on its source node, so this is a patch of `source`, not a
+ * new object. A node relating to itself is the one shape refused here rather
+ * than server-side: the drag that produces it is always a slip.
+ *
+ * A duplicate is *not* refused here — the store owns that rule (ORK_DUPLICATE)
+ * and the error belongs on screen, not in a client-side pre-filter.
+ */
+export function connectMutation(source: string, target: string, kind: string): Mutation | null {
+  if (!source || !target || source === target || !kind) return null;
+  return { op: 'addEdge', args: [source, { to: target, type: kind }] };
+}
+
+// ── disconnect ───────────────────────────────────────────────────────────
+
+/**
+ * Why the drawn line cannot be removed as-is, or null when it can be.
+ *
+ * `composeEdges` draws in representative space: several relations that end
+ * inside the same collapsed group merge into one line, and a line touching a
+ * collapsed group names the group rather than the node inside it. Neither shape
+ * names one relation, and with no undo, guessing which one the click meant is
+ * the wrong kind of confident.
+ */
+export function edgeRemovalBlock(edge: ComposedEdge): string | null {
+  if (edge.count > 1) {
+    return `This line stands for ${edge.count} ${edge.kind} relations. Expand the groups to remove one.`;
+  }
+  if (edge.lifted) {
+    return 'This line ends inside a collapsed group. Expand it to remove the relation.';
+  }
+  return null;
+}
+
+/**
+ * Removal targets the concrete relation the line is drawn from. Safe only
+ * because `edgeRemovalBlock` has ruled out the composed shapes: for an
+ * unlifted, uncounted edge, `source` and `target` are the real node ids.
+ */
+export function removeEdgeMutation(edge: ComposedEdge): Mutation | null {
+  if (edgeRemovalBlock(edge)) return null;
+  return { op: 'removeEdge', args: [edge.source, { to: edge.target, type: edge.kind }] };
+}
+
+// ── reparent ─────────────────────────────────────────────────────────────
+
+/**
+ * Dropping a card on a container reparents it; dropping it on open canvas
+ * detaches it to the top level. `null` back means the gesture writes nothing —
+ * it landed where it started, or somewhere that cannot hold it.
+ *
+ * The cycle guard is not the store's ORK_CYCLE made redundant: a drop onto a
+ * node's own descendant is a normal mis-aim, and refusing it silently is
+ * kinder than a round trip that comes back an error.
+ */
+export function reparentMutation(
+  id: string,
+  target: string | null,
+  tree: GraphTree,
+): Mutation | null {
+  const parent = target && target !== ROOT ? target : null;
+  if (parent === id) return null;
+  // ROOT is how the tree spells "top level"; null is how the store spells it.
+  const current = tree.parentOf.get(id);
+  if ((current === undefined || current === ROOT ? null : current) === parent) return null;
+  if (parent && ancestorsOf(tree, parent).includes(id)) return null;
+  return { op: 'setParent', args: [id, parent] };
+}
+
+/**
+ * A drag shorter than this is a click that wobbled. Reparenting on it would
+ * mean a card that jumps out of its group because a hand moved two pixels
+ * during a select — and there is no undo.
+ */
+export const DRAG_SLOP = 12;
+
+export function isDeliberateDrag(from: XY, to: XY): boolean {
+  return Math.hypot(to.x - from.x, to.y - from.y) >= DRAG_SLOP;
+}
+
+export interface NodeBox {
+  id: string;
+  /** Absolute canvas coordinates — see `absolutePositionsOf`. */
+  rect: Rect;
+}
+
+/**
+ * Which node a point lands in: the innermost one, or null for open canvas.
+ *
+ * Innermost is read off area rather than tree depth, which the containment
+ * invariant makes equivalent — every child box is drawn inside its parent's —
+ * and which needs no second structure to stay in step with the rendered array.
+ *
+ * `excluded` carries the dragged card and its whole subtree. The card is under
+ * the cursor at the moment of the drop, and a subtree cannot become its own
+ * container.
+ */
+export function nodeAt(
+  point: XY,
+  boxes: readonly NodeBox[],
+  excluded: ReadonlySet<string> = new Set(),
+): string | null {
+  let best: NodeBox | null = null;
+  let bestArea = Infinity;
+  for (const box of boxes) {
+    if (excluded.has(box.id)) continue;
+    const { x, y, width, height } = box.rect;
+    if (point.x < x || point.y < y || point.x > x + width || point.y > y + height) continue;
+    const area = width * height;
+    if (area < bestArea) {
+      best = box;
+      bestArea = area;
+    }
+  }
+  return best?.id ?? null;
+}
