@@ -1,9 +1,19 @@
 import { useEffect, useState } from 'react';
 import type { NodeSnapshot, NodeStatus } from '@ork/core';
 import { useOrk } from '../data/connection.js';
-import { BodyEditor, type SaveState } from '../editor/BodyEditor.js';
+import { BodyEditor } from '../editor/BodyEditor.js';
+import { discardDraft, flushDraft, useDraftStatus, type SaveState } from '../editor/drafts.js';
 
 const STATUSES: NodeStatus[] = ['idea', 'active', 'done', 'archived'];
+
+const SAVE_BADGE: Record<SaveState, string | null> = {
+  clean: null,
+  dirty: '· unsaved',
+  saving: '· saving…',
+  saved: '· saved',
+  error: '· save failed',
+  held: '· unsaved · not saveable',
+};
 
 /**
  * Detail pane. The body is a real editor; frontmatter renders as chrome and
@@ -19,7 +29,10 @@ export function NodePanel({
   onOpen: (id: string) => void;
 }) {
   const { rpc, info } = useOrk();
-  const [saveState, setSaveState] = useState<SaveState>('clean');
+  // Keyed by node id, so the badge always describes the node in the header —
+  // a save reported by an editor this panel has already switched away from
+  // updates that node's status, not this one's.
+  const draft = useDraftStatus(node.fm.id);
   const [actionError, setActionError] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(node.fm.title);
@@ -59,9 +72,17 @@ export function NodePanel({
             </select>
             {node.derived.blocked && <span style={{ color: 'var(--color-danger)' }}>⛔ blocked</span>}
             {node.derived.superseded && <span>↯ superseded</span>}
-            {saveState !== 'clean' && (
-              <span className="ml-auto normal-case text-ink-400">
-                {saveState === 'dirty' ? '· unsaved' : saveState === 'saving' ? '· saving…' : saveState === 'saved' ? '· saved' : '· save failed'}
+            {SAVE_BADGE[draft.state] && (
+              <span
+                className="ml-auto normal-case"
+                style={{
+                  color:
+                    draft.state === 'error' || draft.state === 'held'
+                      ? 'var(--color-danger)'
+                      : 'var(--color-ink-400)',
+                }}
+              >
+                {SAVE_BADGE[draft.state]}
               </span>
             )}
           </div>
@@ -103,6 +124,34 @@ export function NodePanel({
       {machineAuthored && (
         <div className="border-b border-ink-800 bg-ink-850 px-3 py-1.5 text-[11px] text-ink-400">
           Session records are app-generated and read-only.
+        </div>
+      )}
+      {(draft.state === 'error' || draft.state === 'held') && (
+        <div className="border-b border-ink-800 px-3 py-1.5 text-[11px]">
+          <div style={{ color: 'var(--color-danger)' }}>
+            {draft.state === 'held'
+              ? 'These edits can no longer be saved to this node.'
+              : 'The last save of this body was rejected.'}
+          </div>
+          <div className="mt-0.5 text-ink-400">{draft.error}</div>
+          <div className="mt-1 flex items-center gap-3 text-ink-400">
+            <span>The text below is the unsaved version — copy what you need.</span>
+            {draft.state === 'error' && (
+              <button
+                onClick={() => void flushDraft(node.fm.id)}
+                className="ml-auto underline decoration-ink-700 hover:text-ink-50"
+              >
+                retry
+              </button>
+            )}
+            <button
+              onClick={() => discardDraft(node.fm.id)}
+              className={`${draft.state === 'error' ? '' : 'ml-auto '}underline decoration-ink-700 hover:text-ink-50`}
+              title="Drop the unsaved text and show the node body again."
+            >
+              discard
+            </button>
+          </div>
         </div>
       )}
       {actionError && (
@@ -149,16 +198,14 @@ export function NodePanel({
 
       <div className="min-h-0 flex-1">
         <BodyEditor
-          // The key is load-bearing: it remounts the editor per node, so the
-          // unmount flush saves the old node's text to the old node. Without
-          // it, React reuses the instance and the flush pairs the old text
-          // with the new node's onSave, overwriting the new node's body.
+          // Load-bearing: remounting per node keeps each node's doc and undo
+          // history to itself. Unsaved text is keyed by node id in the draft
+          // store now, so a save can no longer pair node A's text with node
+          // B's id — but that is defence in depth, not a reason to drop this.
           key={node.fm.id}
           nodeId={node.fm.id}
           body={node.body}
           readOnly={readOnly}
-          onSave={(body) => rpc('setBody', [node.fm.id, body]).then(() => {})}
-          onState={setSaveState}
         />
       </div>
 

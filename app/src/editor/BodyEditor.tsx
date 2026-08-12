@@ -1,6 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Annotation, EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import {
+  draftSeed,
+  flushDraft,
+  holdDraft,
+  materializeDraft,
+  noteEdit,
+  observeBody,
+  resumeDraft,
+  useDraftStatus,
+} from './drafts.js';
 
 /** Marks programmatic doc replacements so the listener never treats them as edits. */
 const External = Annotation.define<boolean>();
@@ -27,91 +37,99 @@ const theme = EditorView.theme(
   { dark: true },
 );
 
-export type SaveState = 'clean' | 'dirty' | 'saving' | 'saved' | 'error';
-
 export interface BodyEditorProps {
   /** Identity of the doc; changing it swaps the document and resets history. */
   nodeId: string;
   body: string;
   readOnly: boolean;
-  onSave: (body: string) => Promise<void>;
-  onState?: (state: SaveState) => void;
 }
 
 /**
- * The body is freely editable; saves are debounced and flushed on unmount
- * or node switch. Frontmatter never appears here — it renders as chrome and
- * is mutated only through the API (hand-edited YAML is the likeliest
- * corruption vector in the whole system).
+ * The body is freely editable; saves are debounced and flushed on unmount or
+ * node switch. Frontmatter never appears here — it renders as chrome and is
+ * mutated only through the API (hand-edited YAML is the likeliest corruption
+ * vector in the whole system).
+ *
+ * This component owns the view, not the text: typed text goes straight to the
+ * draft store (./drafts), which does the debouncing, saving and retrying. The
+ * view can be destroyed at any moment — node switch, panel close, freeze — and
+ * nothing typed is lost, because the buffer was never only in the view.
  */
-export function BodyEditor({ nodeId, body, readOnly, onSave, onState }: BodyEditorProps) {
+export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const dirtyRef = useRef(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latestRef = useRef({ nodeId, body, readOnly, onSave, onState });
-  latestRef.current = { nodeId, body, readOnly, onSave, onState };
-  const [, setTick] = useState(0);
+  const latestRef = useRef({ nodeId, body, readOnly });
+  latestRef.current = { nodeId, body, readOnly };
+  // Discarding a draft re-seeds the doc from the node body; nothing else here
+  // reads the status, the panel renders it.
+  const { revision } = useDraftStatus(nodeId);
 
-  const flush = async (): Promise<void> => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
+  // A node that turns read-only mid-edit (a freezeAtDone type reaching done)
+  // must not have its pending text pushed into the freeze: hold the draft
+  // instead, and resume it if the node becomes writable again.
+  useEffect(() => {
+    if (readOnly) {
+      holdDraft(nodeId, 'the node became read-only before this edit could be saved');
+    } else {
+      resumeDraft(nodeId);
     }
-    const view = viewRef.current;
-    if (!view || !dirtyRef.current) return;
-    const { onSave: save, onState: report } = latestRef.current;
-    const text = view.state.doc.toString();
-    dirtyRef.current = false;
-    report?.('saving');
-    try {
-      await save(text);
-      report?.(dirtyRef.current ? 'dirty' : 'saved');
-    } catch {
-      dirtyRef.current = true;
-      report?.('error');
-    }
-  };
+  }, [nodeId, readOnly]);
 
   useEffect(() => {
     const state = EditorState.create({
-      doc: latestRef.current.body,
+      // Never the raw prop: an unsaved draft, or a save the graph has not
+      // broadcast back yet, is newer than the body this component was handed.
+      // Seeding from the prop is how a freeze-driven recreate used to revert
+      // the user's paragraph, and how a remount seconds after a save used to
+      // resurrect the pre-save text and then write it back.
+      doc: draftSeed(nodeId, latestRef.current.body),
       extensions: [
         minimalSetup,
         markdown({ codeLanguages: languages }),
         EditorView.lineWrapping,
-        EditorView.editable.of(!latestRef.current.readOnly),
-        EditorState.readOnly.of(latestRef.current.readOnly),
+        EditorView.editable.of(!readOnly),
+        EditorState.readOnly.of(readOnly),
         theme,
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
           if (update.transactions.every((tr) => tr.annotation(External))) return;
-          dirtyRef.current = true;
-          latestRef.current.onState?.('dirty');
-          if (timerRef.current) clearTimeout(timerRef.current);
-          timerRef.current = setTimeout(() => void flush(), 900);
+          // The state is an immutable value, so handing over a getter costs
+          // nothing per keystroke; the document is serialized once, when the
+          // save actually fires.
+          noteEdit(nodeId, () => update.state.doc.toString());
         }),
       ],
     });
     const view = new EditorView({ state, parent: hostRef.current! });
     viewRef.current = view;
-    setTick((t) => t + 1);
     return () => {
-      void flush();
+      // Take the text before letting the document go, so a closed panel
+      // leaves a string behind rather than a retained CodeMirror doc.
+      materializeDraft(nodeId);
       view.destroy();
       viewRef.current = null;
+      // Save now rather than waiting out the debounce — a node switch or a
+      // closed panel should not leave text sitting in a timer. Skipped when
+      // the node has just gone read-only: latestRef already holds the new
+      // props, and that save would land in the freeze. The draft survives
+      // either way; this only makes the write prompt.
+      if (!latestRef.current.readOnly) void flushDraft(nodeId);
     };
-    // Recreate wholesale on node switch or freeze change: new doc, new history.
+    // Recreate wholesale on node switch, freeze change, or discard: new doc,
+    // new history.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nodeId, readOnly]);
+  }, [nodeId, readOnly, revision]);
 
-  // External updates (broadcasts): apply only when not mid-edit. The store
-  // serializes bodies with one trailing newline; compare and insert without
-  // it so a save's own echo never re-dirties the doc.
+  // External updates (broadcasts). The store decides whether this body is
+  // authoritative: it declines while a draft is unsaved, and while the graph
+  // is still serving a snapshot older than a save we just made. Deliberately
+  // keyed to `body` alone — running it when a draft merely clears would race
+  // the broadcast and revert the doc to the pre-save text.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || dirtyRef.current) return;
-    const incoming = body.replace(/\n$/, '');
+    if (!view) return;
+    const incoming = observeBody(nodeId, body);
+    if (incoming === null) return;
     const current = view.state.doc.toString();
     if (incoming !== current) {
       view.dispatch({
@@ -119,6 +137,7 @@ export function BodyEditor({ nodeId, body, readOnly, onSave, onState }: BodyEdit
         annotations: External.of(true),
       });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [body]);
 
   return <div ref={hostRef} className="h-full overflow-auto" />;

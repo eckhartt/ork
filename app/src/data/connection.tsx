@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -47,6 +48,19 @@ export interface OrkConnection {
   info: OrkInfo | null;
   snapshot: GraphSnapshot | null;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
+  /**
+   * Fire-and-forget RPC for page teardown in the browser. `beforeunload` and
+   * `pagehide` cannot await, so the request goes out with `keepalive` (it
+   * outlives the document) and carries the token in the query string: the
+   * daemon accepts it there, which keeps the request CORS-simple — an
+   * `authorization` header would force a preflight, and a teardown rarely
+   * survives two round trips.
+   *
+   * Returns whether the request was definitely accepted for delivery. False
+   * means unknown, never "certainly not": the result cannot be observed, so
+   * callers must treat this as a net under a real save, never as one.
+   */
+  rpcOnUnload: (op: ClientOp, args?: unknown[]) => boolean;
   /** Structured session/pty events fan out to subscribers (steps 5–6). */
   subscribe: (listener: (event: ServerEvent) => void) => () => void;
 }
@@ -110,6 +124,31 @@ export function OrkProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // Stable identity on purpose: unload handlers are registered once and must
+  // not be torn down and re-added on every broadcast.
+  const rpcOnUnload = useCallback((op: ClientOp, args: unknown[] = []): boolean => {
+    const endpoint = endpointRef.current;
+    if (!endpoint) return false;
+    const url = `http://127.0.0.1:${endpoint.port}/rpc?token=${encodeURIComponent(endpoint.token)}`;
+    const payload = JSON.stringify({ op, args });
+    try {
+      // sendBeacon is the transport browsers promise to drain after the
+      // document dies, and it reports whether the request was accepted.
+      if (navigator.sendBeacon(url, payload)) return true;
+      // It refused. Both transports draw on the same per-origin keepalive
+      // quota (64 KiB), so a body that was too large for one is too large for
+      // the other — this only recovers refusals that were not about size, and
+      // a body over the quota does not go out on this path at all. Nothing
+      // here can be awaited or observed, so the send stays unconfirmed and
+      // the next unload event is free to try it again.
+      void fetch(url, { method: 'POST', body: payload, keepalive: true }).catch(() => {});
+      return false;
+    } catch {
+      // Nothing left to try, and nothing to report to: the page is going.
+      return false;
+    }
+  }, []);
+
   const value = useMemo<OrkConnection>(
     () => ({
       status,
@@ -131,12 +170,13 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
         return body.result as T;
       },
+      rpcOnUnload,
       subscribe: (listener) => {
         listenersRef.current.add(listener);
         return () => listenersRef.current.delete(listener);
       },
     }),
-    [status, error, info, snapshot],
+    [status, error, info, snapshot, rpcOnUnload],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
