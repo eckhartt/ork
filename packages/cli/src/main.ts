@@ -16,6 +16,23 @@ import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId } from 
 import { backlinksOf, searchNodes } from './query.js';
 import { defaultSkillDirs, renderSkill, writeSkill } from './skill.js';
 
+/**
+ * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
+ * The next write raises EPIPE, and an unhandled error event turns an ordinary
+ * pipeline into a stack trace. Exiting quietly is the Unix convention.
+ *
+ * stdout losing its reader means the output is no longer wanted, so exit 0.
+ * stderr carries only diagnostics: swallow the hangup there without touching
+ * the exit code a failing command already chose.
+ */
+process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code !== 'EPIPE') throw err;
+  process.exit(0);
+});
+process.stderr.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code !== 'EPIPE') throw err;
+});
+
 const program = new Command();
 program
   .name('ork')

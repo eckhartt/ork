@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -271,6 +271,32 @@ describe('ork backlinks', () => {
     const missing = await ork(['backlinks', 'zzz-nope', '--json']);
     expect(missing.code).toBe(1);
     expect(JSON.parse(missing.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+});
+
+/** Run the CLI with the reader hanging up before the first write, as `| head` does. */
+async function orkClosedStdout(args: string[]): Promise<{ code: number; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      cwd: repo,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk));
+    child.stdout.destroy();
+    child.on('close', (code) => resolvePromise({ code: code ?? 0, stderr }));
+  });
+}
+
+describe('pipe hangups', () => {
+  it('exits quietly when the reader closes stdout', async () => {
+    for (const args of [['export'], ['ls'], ['search', 'zorblat'], ['show', 'zorblat-protocol']]) {
+      const label = args.join(' ');
+      const result = await orkClosedStdout(args);
+      expect(result.stderr, label).not.toMatch(/EPIPE/);
+      expect(result.stderr, label).not.toMatch(/at .*\(node:/);
+      expect(result.code, label).toBe(0);
+    }
   });
 });
 
