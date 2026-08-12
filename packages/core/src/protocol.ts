@@ -1,10 +1,48 @@
 import type { GraphSnapshot } from './snapshot.js';
-import type { OrkInfo, ClientOp } from './client.js';
+import type { OrkConfig } from './config.js';
 
 /**
  * Wire protocol for the daemon's data plane — the sole data plane for every
  * client (design decision 15). RPC rides POST /rpc; events ride WebSocket.
  */
+
+/** What a client learns about the repo it just connected to. The `hello` payload. */
+export interface OrkInfo {
+  repoRoot: string;
+  dataDir: string;
+  branch: string;
+  config: OrkConfig;
+}
+
+/**
+ * Every RPC-able operation. The daemon dispatches exactly these names, and
+ * `OrkClient` implements exactly these methods.
+ *
+ * It lives here rather than next to `OrkClient` so that a browser client can
+ * name the ops it sends without importing the store — see `browser.ts`.
+ */
+export const CLIENT_OPS = [
+  'info',
+  'snapshot',
+  'resolve',
+  'create',
+  'setStatus',
+  'setTitle',
+  'setParent',
+  'retype',
+  'addEdge',
+  'removeEdge',
+  'setBindings',
+  'setMeta',
+  'setBody',
+  'archive',
+  'readLayout',
+  'writeLayout',
+  'readPrompt',
+  'sync',
+  'nodeHistory',
+] as const;
+export type ClientOp = (typeof CLIENT_OPS)[number];
 
 export interface RpcRequest {
   op: ClientOp;
