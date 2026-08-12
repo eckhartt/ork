@@ -66,10 +66,15 @@ export function NodeCard({ data, selected }: NodeProps<OrkCardNode>) {
   return (
     <div
       className="w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
+      // Longhands throughout. Mixing `borderColor` with `borderLeftColor` leaves
+      // the accent stripe's colour depending on which React applies last, and
+      // React warns about that conflict on every rerender.
       style={{
-        borderColor: selected ? typeColor : 'var(--color-ink-700)',
-        borderLeftWidth: 3,
+        borderTopColor: selected ? typeColor : 'var(--color-ink-700)',
+        borderRightColor: selected ? typeColor : 'var(--color-ink-700)',
+        borderBottomColor: selected ? typeColor : 'var(--color-ink-700)',
         borderLeftColor: typeColor,
+        borderLeftWidth: 3,
         opacity: dimmed ? DIMMED_OPACITY : archived ? 0.55 : 1,
       }}
     >
