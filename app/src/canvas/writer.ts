@@ -1,6 +1,6 @@
 import type { ClientOp, OrkConfig } from '@ork/core';
 import { ROOT } from '../data/graph.js';
-import type { ComposedEdge } from './compose.js';
+import { absolutePositionsOf, sizesOf, type ComposedEdge, type OrkFlowNode } from './compose.js';
 import type { Rect, XY } from './geometry.js';
 import { ancestorsOf, type GraphTree } from './tree.js';
 
@@ -144,6 +144,22 @@ export interface NodeBox {
   id: string;
   /** Absolute canvas coordinates — see `absolutePositionsOf`. */
   rect: Rect;
+}
+
+/**
+ * The boxes a drop is tested against, taken from the rendered array rather than
+ * from the layout engine's own output. What the pointer landed in has to be
+ * what the eye landed in, and the rendered array is the only thing both agree
+ * on — containers in it are sized to what they hold, not to what ELK returned.
+ */
+export function boxesOf(nodes: readonly OrkFlowNode[]): NodeBox[] {
+  const absolute = absolutePositionsOf(nodes);
+  const sizes = sizesOf(nodes);
+  return nodes.flatMap((node) => {
+    const at = absolute.get(node.id);
+    const size = sizes.get(node.id);
+    return at && size ? [{ id: node.id, rect: { ...at, ...size } }] : [];
+  });
 }
 
 /**

@@ -1,9 +1,11 @@
 import type { OrkConfig } from '@ork/core';
 import { describe, expect, it } from 'vitest';
-import { graph, node } from './fixture.js';
-import type { ComposedEdge } from './compose.js';
-import { buildTree } from './tree.js';
+import { containmentBreaks, graph, node } from './fixture.js';
+import { composeNodes, type ComposedEdge } from './compose.js';
+import { CONTAINER_PADDING } from './geometry.js';
+import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
 import {
+  boxesOf,
   connectMutation,
   createMutation,
   creatableTypes,
@@ -218,6 +220,83 @@ describe('the drop target under the cursor', () => {
     // nothing can be dropped inside itself.
     expect(nodeAt({ x: 100, y: 80 }, boxes, new Set(['leaf']))).toBe('inner');
     expect(nodeAt({ x: 100, y: 80 }, boxes, new Set(['leaf', 'inner']))).toBe('outer');
+  });
+});
+
+describe('drop targets on real composed geometry', () => {
+  // A group holding two cards, plus one card of its own outside it, laid out
+  // the way the engine hands them over: children relative to their container.
+  const snapshot = graph(
+    node('outer'),
+    node('inner', { parent: 'outer' }),
+    node('leaf', { parent: 'inner' }),
+    node('away'),
+  );
+  const tree = buildTree(snapshot);
+  const positions = new Map([
+    ['outer', { x: 0, y: 0 }],
+    ['inner', { x: 20, y: 36 }],
+    ['leaf', { x: 20, y: 36 }],
+    ['away', { x: 800, y: 0 }],
+  ]);
+  const collapsed = new Set<string>();
+  const nodes = composeNodes({
+    tree,
+    visible: resolveVisibility(tree, collapsed).visible,
+    collapsed,
+    counts: descendantStatusCounts(tree),
+    positions,
+    selectedId: null,
+    dimmed: new Set(),
+  });
+  const boxes = boxesOf(nodes);
+
+  it('describes exactly what is drawn', () => {
+    expect(containmentBreaks(nodes)).toEqual([]);
+    expect(boxes.map((b) => b.id)).toEqual(['away', 'outer', 'inner', 'leaf']);
+  });
+
+  it('finds the card the cursor is over, not the groups around it', () => {
+    // leaf sits at 20,36 inside inner, which sits at 20,36 inside outer.
+    expect(nodeAt({ x: 60, y: 90 }, boxes)).toBe('leaf');
+  });
+
+  it('finds the innermost group when the cursor is on its padding', () => {
+    expect(nodeAt({ x: 25, y: 40 }, boxes)).toBe('inner');
+    expect(nodeAt({ x: 5, y: 5 }, boxes)).toBe('outer');
+  });
+
+  it('finds nothing between the containers', () => {
+    expect(nodeAt({ x: 600, y: 300 }, boxes)).toBeNull();
+  });
+
+  it('turns a drop on open canvas into a detach', () => {
+    expect(reparentMutation('leaf', nodeAt({ x: 600, y: 300 }, boxes), tree)).toEqual({
+      op: 'setParent',
+      args: ['leaf', null],
+    });
+  });
+
+  it('turns a drop on a distant card into a move under it', () => {
+    const onAway = { x: positions.get('away')!.x + 10, y: positions.get('away')!.y + 10 };
+    expect(reparentMutation('leaf', nodeAt(onAway, boxes), tree)).toEqual({
+      op: 'setParent',
+      args: ['leaf', 'away'],
+    });
+  });
+
+  it('ignores a drop back inside the group the card came from', () => {
+    const onInnerPadding = { x: 25, y: 40 };
+    expect(nodeAt(onInnerPadding, boxes, new Set(['leaf']))).toBe('inner');
+    expect(reparentMutation('leaf', nodeAt(onInnerPadding, boxes, new Set(['leaf'])), tree)).toBeNull();
+  });
+
+  it('grows a container box far enough that its padding is a drop target', () => {
+    const inner = boxes.find((b) => b.id === 'inner')!;
+    const leaf = boxes.find((b) => b.id === 'leaf')!;
+    expect(inner.rect.width).toBeGreaterThanOrEqual(
+      leaf.rect.x - inner.rect.x + leaf.rect.width + CONTAINER_PADDING.right,
+    );
   });
 });
 

@@ -51,12 +51,16 @@ import {
   type GraphTree,
 } from './tree.js';
 import {
+  boxesOf,
   connectMutation,
   createMutation,
   creatableTypes,
   edgeKinds,
   edgeRemovalBlock,
+  isDeliberateDrag,
+  nodeAt,
   removeEdgeMutation,
+  reparentMutation,
   type Mutation,
 } from './writer.js';
 
@@ -147,7 +151,7 @@ export function Canvas(props: CanvasProps) {
  */
 function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
-  const { fitBounds, fitView } = useReactFlow();
+  const { fitBounds, fitView, screenToFlowPosition } = useReactFlow();
 
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [isolate, setIsolate] = useState(false);
@@ -181,9 +185,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   // The worker reply lands outside React's data flow, so what it needs is
   // mirrored here — after commit, never during render.
-  const view = useRef({ tree, visible, collapsed, edges });
+  const view = useRef({ tree, visible, collapsed, edges, positions });
   useEffect(() => {
-    view.current = { tree, visible, collapsed, edges };
+    view.current = { tree, visible, collapsed, edges, positions };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -266,10 +270,19 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     [edges, dimmed, pickedEdge],
   );
 
-  // Nodes are not draggable, so the only changes are selection and xyflow's own
-  // measurements — but they still have to be applied for it to track the DOM.
+  /**
+   * Selection, xyflow's own measurements, and — for as long as a reparent drag
+   * lasts — the dragged card's position. Container sizes are held still for the
+   * duration of that drag: they are derived from where the children are, and a
+   * card on its way out of its group would otherwise stretch the box across the
+   * canvas behind it, one frame at a time.
+   */
+  const dragging = useRef(false);
   const onNodesChange = useCallback((changes: NodeChange<OrkFlowNode>[]) => {
-    setNodes((current) => withContainerSizes(applyNodeChanges(changes, current)));
+    setNodes((current) => {
+      const next = applyNodeChanges(changes, current);
+      return dragging.current ? next : withContainerSizes(next);
+    });
   }, []);
 
   // ── focus is a camera move ───────────────────────────────────────────
@@ -376,19 +389,29 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       event.preventDefault();
       setWriteError(null);
       const at = { x: event.clientX, y: event.clientY };
-      const inside = target ? view.current.tree.byId.get(target) : null;
-      setPrompt({
-        kind: 'menu',
-        at,
-        items: [
-          {
-            label: inside ? `new node inside “${short(inside.fm.title)}”` : 'new node here',
-            onSelect: () => openCreate(at, inside?.fm.id ?? null),
+      const tree = view.current.tree;
+      const inside = target ? tree.byId.get(target) : null;
+      const items: MenuItem[] = [
+        {
+          label: inside ? `new node inside “${short(inside.fm.title)}”` : 'new node here',
+          onSelect: () => openCreate(at, inside?.fm.id ?? null),
+        },
+      ];
+      // The keyboard-free half of the drag: getting a node out of a group means
+      // dragging it onto open canvas, which is awkward when the group fills the
+      // screen.
+      if (inside && (tree.parentOf.get(inside.fm.id) ?? ROOT) !== ROOT) {
+        items.push({
+          label: 'move out to the top level',
+          onSelect: () => {
+            setPrompt(null);
+            void commit(reparentMutation(inside.fm.id, null, tree));
           },
-        ],
-      });
+        });
+      }
+      setPrompt({ kind: 'menu', at, items });
     },
-    [openCreate],
+    [commit, openCreate],
   );
 
   /**
@@ -412,6 +435,39 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   /** Why the picked relation cannot be removed as drawn, if it cannot. */
   const edgeBlock = prompt?.kind === 'edge' ? edgeRemovalBlock(prompt.edge) : null;
+
+  // ── the reparent drag ────────────────────────────────────────────────
+
+  /** Where the dragged card started, to tell a drag from a wobbled click. */
+  const grabbed = useRef<XY | null>(null);
+
+  /**
+   * A drag ends by putting the card back exactly where the layout engine had
+   * it — every time, whether or not it committed anything. Dragging is a way to
+   * say "this belongs in there", not a way to place anything: the position it
+   * was released at is discarded on the spot, and if the drop meant something,
+   * the reparent comes back through the graph and the layout is redone.
+   */
+  const onDragStop = (event: MouseEvent | TouchEvent, dragged: OrkFlowNode) => {
+    dragging.current = false;
+    const { tree: current, positions: laid } = view.current;
+    const home = laid.get(dragged.id);
+    setNodes((all) =>
+      withContainerSizes(
+        home ? all.map((n) => (n.id === dragged.id ? { ...n, position: home } : n)) : all,
+      ),
+    );
+
+    const from = grabbed.current;
+    grabbed.current = null;
+    if (!from || !isDeliberateDrag(from, dragged.position)) return;
+
+    const point = screenToFlowPosition(clientPointOf(event));
+    // The card is under the cursor at the moment of the drop, and nothing can
+    // be dropped inside its own subtree.
+    const target = nodeAt(point, boxesOf(nodes), subtreeIds(current, dragged.id));
+    void commit(reparentMutation(dragged.id, target, current));
+  };
 
   return (
     <CanvasActionsContext.Provider value={actions}>
@@ -449,8 +505,17 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             setWriteError(null);
             setPrompt({ kind: 'connect', at: clientPointOf(event), ...pair });
           }}
+          onNodeDragStart={(_, node) => {
+            dragging.current = true;
+            grabbed.current = node.position;
+          }}
+          onNodeDragStop={onDragStop}
           onError={onFlowError}
-          nodesDraggable={false}
+          // Drag exists only to say what a card belongs inside. Positions are
+          // still never stored and never read back — `onNodeDragStop` puts the
+          // card back where the layout engine had it before anything else
+          // happens, so there is no second source of geometry.
+          nodesDraggable
           nodesConnectable
           // Double-click drills in. It has to be off: d3-zoom's own dblclick
           // handler sits on the pane, above every node and below React's root
