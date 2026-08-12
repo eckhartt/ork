@@ -121,7 +121,6 @@ export async function layoutOnce(
     counts: descendantStatusCounts(tree),
     positions,
     selectedId: null,
-    dimmed: new Set(),
   });
 
   const absolute = absolutePositionsOf(nodes);
