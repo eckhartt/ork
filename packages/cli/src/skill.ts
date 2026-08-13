@@ -1,5 +1,4 @@
 import { mkdir, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { NODE_STATUSES, type NodeStatus, type OrkConfig, type TypeRule } from '@ork/core';
 
@@ -1530,6 +1529,12 @@ export async function writeSkill(
   return { written };
 }
 
+/**
+ * Repo-local only. Skills are rendered from this repo's live taxonomy, so a
+ * global install would leak one repo's taxonomy into every other project's
+ * sessions — last repo to run `write-skill` wins, silently. Ork never writes
+ * outside the repo it runs in; `--dir` is the explicit escape hatch.
+ */
 export function defaultSkillDirs(repoRoot: string): string[] {
-  return [join(homedir(), '.claude', 'skills'), join(repoRoot, '.claude', 'skills')];
+  return [join(repoRoot, '.claude', 'skills')];
 }

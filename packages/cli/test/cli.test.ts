@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -745,6 +745,31 @@ describe('ork write-skill', () => {
       'name: ork-tickets',
     );
     await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * Skills are rendered from this repo's live taxonomy; a default that reached
+   * the user's home config would leak that taxonomy into every other project,
+   * last repo to run `write-skill` winning silently. Without `--dir`, every
+   * write must land inside the repo.
+   */
+  it('defaults to the repo skill directory only — never the home config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-skillhome-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    await ork(['init'], { cwd: fresh });
+    const result = await ork(['write-skill', '--json'], { cwd: fresh });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const written = JSON.parse(result.stdout).written as string[];
+    expect(written.length).toBeGreaterThan(0);
+    // macOS tmpdir is a symlink; the CLI resolves the repo root to its realpath.
+    const repoSkills = join(await realpath(fresh), '.claude', 'skills');
+    for (const file of written) expect(file.startsWith(repoSkills)).toBe(true);
+    await rm(fresh, { recursive: true, force: true });
   });
 
   /**
