@@ -73,18 +73,17 @@ function renderedHeight(snap: NodeSnapshot, chrome: CardChrome = {}): number {
  * than the way `chipCount` counts them — the same second-opinion trick, one
  * level down. They have to agree, or the estimate reserves rows for a strip
  * that is not the one being drawn.
+ *
+ * There is one of these because there is one strip: the leaf card and the
+ * container header draw the same chips.
  */
-function renderedChipCount(
-  snap: NodeSnapshot,
-  chrome: CardChrome = {},
-  host: 'card' | 'container' = 'card',
-): number {
+function renderedChipCount(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   return (
     [
       facetsOf(snap).needsMe,
       snap.derived.blocked,
-      host === 'card' && snap.derived.superseded,
-      host === 'card' && Boolean(snap.fm.bindings?.pr),
+      snap.derived.superseded,
+      Boolean(snap.fm.bindings?.pr),
       (chrome.hiddenRelations ?? 0) > 0,
     ].filter(Boolean).length + (chrome.metaChips ?? 0)
   );
@@ -412,12 +411,7 @@ describe('chipCount', () => {
                 };
                 const chrome = { metaChips, hiddenRelations };
                 const where = `hitl=${hitl} blocked=${blocked} superseded=${superseded} pr=${pr} meta=${metaChips} hidden=${hiddenRelations}`;
-                expect(chipCount(snap, chrome), `card ${where}`).toBe(
-                  renderedChipCount(snap, chrome),
-                );
-                expect(chipCount(snap, chrome, 'container'), `container ${where}`).toBe(
-                  renderedChipCount(snap, chrome, 'container'),
-                );
+                expect(chipCount(snap, chrome), where).toBe(renderedChipCount(snap, chrome));
               }
             }
           }
@@ -426,10 +420,12 @@ describe('chipCount', () => {
     }
   });
 
-  it('leaves a container header the two chips it does not draw', () => {
-    // A container draws the node's state and its configured keys, not its PR
-    // binding or its supersession — so the count for one is not the count for
-    // the other, and the host has to be said rather than assumed.
+  it('counts a superseded, PR-bound node the same whatever it is drawn as', () => {
+    // The container header used to leave both of these out, which meant a
+    // decision that had been superseded stopped saying so the moment a session
+    // was filed under it. A node does not stop being superseded by acquiring a
+    // child. There is no host argument to get wrong now — one count, one strip,
+    // and this is the case that would have needed two.
     const base = node('a', { title: 'title' });
     const snap: NodeSnapshot = {
       ...base,
@@ -437,7 +433,35 @@ describe('chipCount', () => {
       derived: { ...base.derived, superseded: true },
     };
     expect(chipCount(snap)).toBe(2);
-    expect(chipCount(snap, {}, 'container')).toBe(0);
+  });
+
+  it('keeps supersession out of reach of the overflow chip', () => {
+    // Order is priority, and supersession sits in the state run at index 2 at
+    // worst: the needs-you chip wants an unblocked ticket and the blocked chip
+    // wants a blocked one, so they cannot both precede it. The strip always
+    // draws its first three positions, so the chip is always one of them —
+    // however many keys the repo configured on top.
+    const needy = node('a', { title: 'title', type: 'decision', meta: { hitl: 'yes' } });
+    const blocked = node('a', { title: 'title', type: 'decision', blocked: true });
+    expect(facetsOf(needy).needsMe && needy.derived.blocked).toBe(false);
+    expect(facetsOf(blocked).needsMe).toBe(false);
+
+    const snap: NodeSnapshot = {
+      ...blocked,
+      fm: { ...blocked.fm, bindings: { pr: 7 } },
+      derived: { ...blocked.derived, superseded: true },
+    };
+    const chrome = { metaChips: 6, hiddenRelations: 2 };
+    // blocked, superseded, pr, six configured keys, one "outside".
+    expect(chipCount(snap, chrome)).toBe(10);
+    expect(chipLayout(10).shown).toBeGreaterThanOrEqual(3);
+  });
+
+  it('always draws its first three positions, at every count', () => {
+    // What the claim above rests on, said once rather than per case.
+    for (let count = 3; count <= 50; count += 1) {
+      expect(chipLayout(count).shown, `${count} chips`).toBeGreaterThanOrEqual(3);
+    }
   });
 });
 

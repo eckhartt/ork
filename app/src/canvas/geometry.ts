@@ -221,29 +221,31 @@ export function chipLayout(count: number): ChipLayout {
   return { shown, overflow: count - shown, rows: CHIP_ROWS_MAX };
 }
 
-/** Which strip is being counted: a leaf card's, or a container header's. */
-export type ChipHost = 'card' | 'container';
-
 /**
  * How many chips a strip carries.
  *
- * Split out of `cardSize` because the container header now has a strip of its
- * own, and because ELK has to know the count before anything is drawn. The
- * `host` argument is not decoration: a container header draws the node's state
- * and its configured chips but not its PR binding or its supersession, and a
- * count that forgot that would reserve rows the header never draws — or worse,
- * the other way. `renderedChipCount` in the tests is the second opinion.
+ * Split out of `cardSize` because the container header has a strip of its own
+ * now, and because ELK has to know the count before anything is drawn.
+ *
+ * There is one count because there is one strip. A container header used to
+ * draw the node's state and its configured keys but not its supersession or its
+ * PR binding — a leftover from when the header was a single cramped row with
+ * nothing to spare. A node that is superseded is superseded whether or not
+ * something is filed under it, and dropping the fact for exactly the nodes that
+ * gained children is the same dishonesty as a chip clipped in half. The
+ * overflow budget pays for the room, and drawing order keeps state chips ahead
+ * of configured ones, so supersession never falls into the `+n`.
+ *
+ * Not a parameter, deliberately. A flag both callers had to keep passing the
+ * same value to is a flag they would eventually disagree about; with no flag
+ * the two strips cannot drift apart at all.
  */
-export function chipCount(
-  snap: NodeSnapshot,
-  chrome: CardChrome = {},
-  host: ChipHost = 'card',
-): number {
+export function chipCount(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   return (
     (facetsOf(snap).needsMe ? 1 : 0) +
     (snap.derived.blocked ? 1 : 0) +
-    (host === 'card' && snap.derived.superseded ? 1 : 0) +
-    (host === 'card' && snap.fm.bindings?.pr ? 1 : 0) +
+    (snap.derived.superseded ? 1 : 0) +
+    (snap.fm.bindings?.pr ? 1 : 0) +
     (chrome.metaChips ?? 0) +
     ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0)
   );

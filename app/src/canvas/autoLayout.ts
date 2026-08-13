@@ -247,11 +247,10 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
     // underneath the header.
     const snap = tree.byId.get(id);
     if (snap) {
-      const strip = chipCount(
-        snap,
-        { hiddenRelations: hiddenRelations?.get(id), metaChips: chips?.get(id)?.length },
-        'container',
-      );
+      const strip = chipCount(snap, {
+        hiddenRelations: hiddenRelations?.get(id),
+        metaChips: chips?.get(id)?.length,
+      });
       node.layoutOptions = {
         ...options,
         'elk.padding': paddingSpec(containerPaddingFor(snap.fm.title, strip)),

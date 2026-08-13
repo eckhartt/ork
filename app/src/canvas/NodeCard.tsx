@@ -3,12 +3,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
-import {
-  CHIP_MAX_WIDTH,
-  chipLayout,
-  containerHeaderHeight,
-  type ChipHost,
-} from './geometry.js';
+import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
 import type { StatusCounts } from './tree.js';
 import { facetsOf, type MetaChip } from './wayfinder.js';
 
@@ -211,37 +206,37 @@ function MoreChip({ count }: { count: number }) {
  * The chips a strip carries, in the order they are drawn — which is also the
  * order they survive in. The node's own state first, then the keys the repo
  * configured, then the filter's own chrome, so the first thing to fall off the
- * end is the thing least about the node.
+ * end is the thing least about the node. `superseded` sits inside the state
+ * run, which is why it is never the chip that falls.
+ *
+ * One list, drawn by the leaf card and by the container header alike. The
+ * header used to leave out supersession and the PR binding, and a node does not
+ * stop being superseded by acquiring a child — the honest-counts rule that put
+ * a `+n` on the end of this strip is the same rule that says a container may
+ * not quietly drop its own state.
  *
  * `chipCount` in `geometry.ts` counts this same list without building it, which
  * is how the estimate knows how many rows to reserve before anything renders.
- * The two agreeing is not obvious, so a test crosses the whole corpus and
- * checks it.
+ * The two agreeing is not obvious, so a test crosses the whole corpus.
  */
-function stripChipsOf(
-  data: {
-    snap: OrkNodeData['snap'];
-    facets: ReturnType<typeof facetsOf>;
-    chips: readonly MetaChip[];
-    hiddenRelations: number;
-  },
-  host: ChipHost,
-): ReactNode[] {
+function stripChipsOf(data: {
+  snap: OrkNodeData['snap'];
+  facets: ReturnType<typeof facetsOf>;
+  chips: readonly MetaChip[];
+  hiddenRelations: number;
+}): ReactNode[] {
   const { snap, facets, chips, hiddenRelations } = data;
   const out: ReactNode[] = [];
   if (facets.needsMe) out.push(<NeedsMeChip key="needs-me" />);
   if (snap.derived.blocked) out.push(<BlockedChip key="blocked" count={facets.blockedBy} />);
-  // A container header carries the node's state and its configured keys, but
-  // not these two — it is a box around other work as much as it is a node, and
-  // the strip is competing with its children for the top of the box.
-  if (host === 'card' && snap.derived.superseded) {
+  if (snap.derived.superseded) {
     out.push(
       <span key="superseded" className="rounded bg-ink-800 px-1.5 py-0.5 text-type-decision">
         ↯ superseded
       </span>,
     );
   }
-  if (host === 'card' && snap.fm.bindings?.pr) {
+  if (snap.fm.bindings?.pr) {
     out.push(
       <span key="pr" className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-200">
         PR #{snap.fm.bindings.pr}
@@ -436,7 +431,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       </div>
       <ChipStrip
         className="mt-1 flex flex-wrap gap-1 text-[10px]"
-        items={stripChipsOf({ snap, facets, chips, hiddenRelations }, 'card')}
+        items={stripChipsOf({ snap, facets, chips, hiddenRelations })}
       />
       <Handle
         type="source"
@@ -475,7 +470,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const facets = facetsOf(snap);
   // Built before the header, because how tall the header is depends on how many
   // rows this needs — the same number ELK was handed for this container.
-  const strip = stripChipsOf({ snap, facets, chips, hiddenRelations }, 'container');
+  const strip = stripChipsOf({ snap, facets, chips, hiddenRelations });
   const accent = context
     ? null
     : facets.needsMe
