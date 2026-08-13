@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildElkGraph } from './autoLayout.js';
 import { composeEdges } from './compose.js';
 import { graph, node } from './fixture.js';
-import { cardSize } from './geometry.js';
+import { CONTAINER_PADDING, cardSize, containerPaddingFor } from './geometry.js';
 import { buildTree, resolveVisibility } from './tree.js';
 
 const snapshot = graph(
@@ -110,6 +110,79 @@ describe('buildElkGraph', () => {
 
   it('is the same graph for the same input', () => {
     expect(JSON.stringify(elkGraph())).toEqual(JSON.stringify(elkGraph()));
+  });
+
+  describe('the padding a container is told to keep clear', () => {
+    /** The same graph, with whatever title the case is about on the container. */
+    const titled = (title: string): ElkNode => {
+      const snap = graph(node('a', { title }), node('a1', { parent: 'a' }));
+      const tree = buildTree(snap);
+      const { visible, representative } = resolveVisibility(tree, new Set());
+      return buildElkGraph({
+        tree,
+        visible,
+        collapsed: new Set(),
+        edges: composeEdges(snap, representative),
+      });
+    };
+    const paddingOf = (n: ElkNode) => n.layoutOptions?.['elk.padding'];
+
+    it('matches the header that container actually draws', () => {
+      // Box agreement, at the seam where it has gone wrong before: the header
+      // is drawn inside the box, so a container told to keep less clear than
+      // its header covers is a container whose first row of children is laid
+      // out underneath the title. Told per container, because how tall the
+      // header is depends on the title it has to hold.
+      const long = 'Who calls gs-router, and how does its own auth work end to end?';
+      expect(paddingOf(child(titled(long), 'a')!)).toContain(
+        `top=${containerPaddingFor(long).top}`,
+      );
+    });
+
+    it('is deeper for a container whose title takes two lines', () => {
+      const short = paddingOf(child(titled('short'), 'a')!);
+      const long = paddingOf(child(titled('x'.repeat(63)), 'a')!);
+      expect(short).toContain(`top=${CONTAINER_PADDING.top}`);
+      expect(long).not.toEqual(short);
+    });
+
+    it('deepens for the chips the container header wraps', () => {
+      // The header carries a wrapping strip now, and a strip that took a second
+      // row without ELK hearing about it is a row of children drawn underneath
+      // it. Chips are config-driven, so this is the one input that reaches the
+      // padding from outside the snapshot.
+      const snap = graph(node('a', { title: 'short' }), node('a1', { parent: 'a' }));
+      const tree = buildTree(snap);
+      const { visible, representative } = resolveVisibility(tree, new Set());
+      const withChips = (metaChips: number): ElkNode =>
+        buildElkGraph({
+          tree,
+          visible,
+          collapsed: new Set(),
+          edges: composeEdges(snap, representative),
+          chips: new Map([
+            ['a', Array.from({ length: metaChips }, (_, i) => ({ key: `k${i}`, value: 'v' }))],
+          ]),
+        });
+
+      expect(paddingOf(child(withChips(0), 'a')!)).toContain(`top=${CONTAINER_PADDING.top}`);
+      expect(paddingOf(child(withChips(1), 'a')!)).toContain(
+        `top=${containerPaddingFor('short', 1).top}`,
+      );
+      expect(paddingOf(child(withChips(3), 'a')!)).toContain(
+        `top=${containerPaddingFor('short', 3).top}`,
+      );
+      // Over budget the strip stops growing, so the padding stops with it.
+      expect(paddingOf(child(withChips(9), 'a')!)).toEqual(paddingOf(child(withChips(4), 'a')!));
+    });
+
+    it('leaves a leaf on the shared padding', () => {
+      // A leaf draws no header, and it is sized rather than padded — the point
+      // is that the per-container override reaches containers only.
+      expect(paddingOf(child(titled('short'), 'a')!.children![0]!)).toContain(
+        `top=${CONTAINER_PADDING.top}`,
+      );
+    });
   });
 });
 

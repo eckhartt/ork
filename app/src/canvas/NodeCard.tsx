@@ -1,7 +1,9 @@
+import type { ReactNode } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
-import type { OrkCardNode, OrkGroupNode } from './compose.js';
+import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
+import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
 import type { StatusCounts } from './tree.js';
 import { facetsOf, type MetaChip } from './wayfinder.js';
 
@@ -153,20 +155,112 @@ function OutsideViewChip({ count }: { count: number }) {
  * The width cap is not cosmetic. Every other chip in this strip has text this
  * file wrote, so the size estimate could be tuned to it; a meta value is
  * whatever the repo put in the file, and one long enough to push a two-chip row
- * onto three is a card drawn taller than the box measured for it. `max-w-24` is
- * the number `CHIPS_PER_ROW` is derived from — two capped chips are 196px in a
- * ~211px interior — so the two move together or not at all. The full value is
+ * onto three is a card drawn taller than the box measured for it. The cap is
+ * the number `CHIPS_PER_ROW` is derived from, so it comes from `geometry.ts`
+ * rather than from a class that happens to agree with it. The full value is
  * still on the tooltip.
+ *
+ * `overflow-hidden` is what makes that cap true of the ink rather than only of
+ * the box. The key cannot shrink to nothing — it is the label, and half a chip
+ * reading "…-owner" says less than none — so a long enough key used to paint
+ * straight through the capped box: measured at 181px of text in a 96px chip,
+ * which crosses the card's own border once the key passes about forty
+ * characters. Capped and clipped, a chip is 96px of paint as well as 96px of
+ * layout, which is the premise `CHIPS_PER_ROW` rests on.
  */
 function MetaChipView({ chip }: { chip: MetaChip }) {
   return (
     <span
-      className="flex max-w-24 items-center gap-1 rounded bg-ink-800 px-1.5 py-0.5"
+      className="flex items-center gap-1 overflow-hidden rounded bg-ink-800 px-1.5 py-0.5"
+      style={{ maxWidth: CHIP_MAX_WIDTH }}
       title={`${chip.key}: ${chip.value}`}
     >
-      <span className="shrink-0 text-ink-400">{chip.key}</span>
+      <span className="max-w-[65%] shrink-0 truncate text-ink-400">{chip.key}</span>
       <span className="truncate text-ink-200">{chip.value}</span>
     </span>
+  );
+}
+
+/**
+ * The chips the strip had no room for.
+ *
+ * What it replaces was the strip running off the edge of its box, and — once
+ * that was clipped — a chip cut in half at the border, which hid the value and
+ * the fact that anything followed it. This says the second part out loud. Same
+ * language as "3/12" on a status badge and "n filtered" on a card the filter
+ * emptied: the canvas draws what it has room for and never implies that is all
+ * there is. The full set is on the node's panel.
+ */
+function MoreChip({ count }: { count: number }) {
+  return (
+    <span
+      className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-400"
+      title={`${count} more chip${count === 1 ? '' : 's'}; the panel has all of them`}
+    >
+      +{count}
+    </span>
+  );
+}
+
+/**
+ * The chips a strip carries, in the order they are drawn — which is also the
+ * order they survive in. The node's own state first, then the keys the repo
+ * configured, then the filter's own chrome, so the first thing to fall off the
+ * end is the thing least about the node. `superseded` sits inside the state
+ * run, which is why it is never the chip that falls.
+ *
+ * One list, drawn by the leaf card and by the container header alike. The
+ * header used to leave out supersession and the PR binding, and a node does not
+ * stop being superseded by acquiring a child — the honest-counts rule that put
+ * a `+n` on the end of this strip is the same rule that says a container may
+ * not quietly drop its own state.
+ *
+ * `chipCount` in `geometry.ts` counts this same list without building it, which
+ * is how the estimate knows how many rows to reserve before anything renders.
+ * The two agreeing is not obvious, so a test crosses the whole corpus.
+ */
+function stripChipsOf(data: {
+  snap: OrkNodeData['snap'];
+  facets: ReturnType<typeof facetsOf>;
+  chips: readonly MetaChip[];
+  hiddenRelations: number;
+}): ReactNode[] {
+  const { snap, facets, chips, hiddenRelations } = data;
+  const out: ReactNode[] = [];
+  if (facets.needsMe) out.push(<NeedsMeChip key="needs-me" />);
+  if (snap.derived.blocked) out.push(<BlockedChip key="blocked" count={facets.blockedBy} />);
+  if (snap.derived.superseded) {
+    out.push(
+      <span key="superseded" className="rounded bg-ink-800 px-1.5 py-0.5 text-type-decision">
+        ↯ superseded
+      </span>,
+    );
+  }
+  if (snap.fm.bindings?.pr) {
+    out.push(
+      <span key="pr" className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-200">
+        PR #{snap.fm.bindings.pr}
+      </span>,
+    );
+  }
+  for (const chip of chips) out.push(<MetaChipView key={`meta:${chip.key}`} chip={chip} />);
+  if (hiddenRelations > 0) out.push(<OutsideViewChip key="outside" count={hiddenRelations} />);
+  return out;
+}
+
+/**
+ * A wrapping strip of chips, bounded by the same budget the size estimate
+ * reserved, with a `+n` in the last place when the budget could not hold
+ * everything. Nothing here clips: every chip is drawn whole or not at all.
+ */
+function ChipStrip({ items, className }: { items: ReactNode[]; className: string }) {
+  if (items.length === 0) return null;
+  const { shown, overflow } = chipLayout(items.length);
+  return (
+    <div className={className}>
+      {items.slice(0, shown)}
+      {overflow > 0 && <MoreChip count={overflow} />}
+    </div>
   );
 }
 
@@ -335,31 +429,10 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       <div className="mt-1 text-sm leading-snug" style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}>
         {snap.fm.title}
       </div>
-      {(facets.needsMe ||
-        snap.derived.blocked ||
-        snap.derived.superseded ||
-        snap.fm.bindings?.pr ||
-        chips.length > 0 ||
-        hiddenRelations > 0) && (
-        <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
-          {facets.needsMe && <NeedsMeChip />}
-          {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
-          {snap.derived.superseded && (
-            <span className="rounded bg-ink-800 px-1.5 py-0.5 text-type-decision">↯ superseded</span>
-          )}
-          {snap.fm.bindings?.pr && (
-            <span className="rounded bg-ink-800 px-1.5 py-0.5 text-ink-200">PR #{snap.fm.bindings.pr}</span>
-          )}
-          {/* Config order, so a repo decides which of its own keys reads first.
-              After the node's own state and before the filter's chrome: these
-              are facts about the node, and "n outside" is a fact about the
-              view. */}
-          {chips.map((chip) => (
-            <MetaChipView key={chip.key} chip={chip} />
-          ))}
-          {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
-        </div>
-      )}
+      <ChipStrip
+        className="mt-1 flex flex-wrap gap-1 text-[10px]"
+        items={stripChipsOf({ snap, facets, chips, hiddenRelations })}
+      />
       <Handle
         type="source"
         position={Position.Right}
@@ -371,9 +444,21 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
 }
 
 /**
- * An expanded group: a container its children are laid out inside. The title
- * chip hangs above the box rather than inside it, so the whole interior stays
- * usable and a child dragged to the top-left corner cannot bury the label.
+ * An expanded group: a container its children are laid out inside.
+ *
+ * The header is drawn inside the box's own top edge, in the band
+ * `CONTAINER_PADDING.top` holds clear of the children. It used to hang above
+ * the box as one flex row, which cost the title twice over: the row was free of
+ * the box's width, so it ran past the right border whenever the chips stacked
+ * up, and the title was the only item in it with `min-width: 0` to give, so the
+ * chips took the title's width before their own. A container with a couple of
+ * meta chips drew its title at nothing at all.
+ *
+ * So the title gets a line of its own, at the size a leaf card draws its title:
+ * on a map where every resolved decision is a container, the question is the
+ * one thing on the node worth reading. The row above it holds everything that
+ * used to crowd it out and is clipped to the box, never wrapped — a header that
+ * grew a row would be a header taller than the padding reserved for it.
  */
 export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const { snap, counts, context, hiddenDescendants, hiddenRelations, chips } = data;
@@ -383,6 +468,9 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   // A ticket with something filed under it is still a ticket, so it reads the
   // same facets — the container is just where it happens to be drawn today.
   const facets = facetsOf(snap);
+  // Built before the header, because how tall the header is depends on how many
+  // rows this needs — the same number ELK was handed for this container.
+  const strip = stripChipsOf({ snap, facets, chips, hiddenRelations });
   const accent = context
     ? null
     : facets.needsMe
@@ -392,7 +480,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
         : null;
   return (
     <div
-      className="group h-full w-full rounded-xl border"
+      className="group relative h-full w-full rounded-xl border"
       style={{
         borderColor: receiving
           ? DROP_TARGET_COLOR
@@ -407,40 +495,58 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
-      <div className="absolute -top-[22px] left-0 flex max-w-full items-center gap-1.5 rounded-t-md border border-b-0 border-ink-800 bg-ink-900 px-2 py-0.5 text-[10px]">
-        <button
-          type="button"
-          className="text-ink-400 hover:text-ink-50"
-          onClick={(event) => {
-            swallow(event);
-            toggleCollapse(snap.fm.id);
-          }}
-          title="collapse group"
-        >
-          ▾
-        </button>
-        <span className="uppercase tracking-wide" style={{ color: typeColor }}>
-          {snap.fm.type}
-        </span>
-        <span
-          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-          style={{ background: STATUS_COLOR[snap.fm.status] }}
-        />
-        <span
-          className="truncate"
+      <div
+        className="absolute inset-x-0 top-0 flex flex-col gap-0.5 overflow-hidden rounded-t-[11px] px-2.5 pt-1.5 pb-1"
+        style={{
+          height: containerHeaderHeight(snap.fm.title, strip.length),
+          // A step up from the box's own translucent fill rather than a border:
+          // it separates the header from the interior without spending a pixel
+          // the height arithmetic would have to account for.
+          background: 'color-mix(in oklch, var(--color-ink-900) 92%, transparent)',
+        }}
+      >
+        {/* Identity only, on one row that never wraps: the collapse control,
+            what this is, and how much is inside. If anything has to give it is
+            the type name, which ellipsises — everything else here is a shape
+            rather than a word, and half a status badge would be a lie. */}
+        <div className="flex h-5 items-center gap-1.5 text-[10px] leading-4 [&>*]:shrink-0">
+          <button
+            type="button"
+            className="text-ink-400 hover:text-ink-50"
+            onClick={(event) => {
+              swallow(event);
+              toggleCollapse(snap.fm.id);
+            }}
+            title="collapse group"
+          >
+            ▾
+          </button>
+          <span
+            className="!shrink truncate uppercase tracking-wide"
+            style={{ color: typeColor }}
+          >
+            {snap.fm.type}
+          </span>
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: STATUS_COLOR[snap.fm.status] }}
+          />
+          <StatusBadge counts={counts} hidden={hiddenDescendants} />
+        </div>
+        {/* `line-clamp-2` and `containerTitleLines` are the same cap said to
+            the browser and to the estimate; a third line would be drawn over
+            the first row of children. */}
+        <div
+          className="line-clamp-2 text-sm leading-snug"
           style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}
+          title={snap.fm.title}
         >
           {snap.fm.title}
-        </span>
-        <StatusBadge counts={counts} hidden={hiddenDescendants} />
-        {/* The strip hangs above the box on `absolute`, so everything on it is
-            free of the container's own size. */}
-        {facets.needsMe && <NeedsMeChip />}
-        {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
-        {chips.map((chip) => (
-          <MetaChipView key={chip.key} chip={chip} />
-        ))}
-        {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
+        </div>
+        {/* The same wrapping strip a leaf card draws, on the same budget. It
+            used to be crammed into the identity row and clipped at the border,
+            which is how a chip came to read "claimed cl…". */}
+        <ChipStrip className="flex flex-wrap gap-1 text-[10px] leading-4" items={strip} />
       </div>
       <Handle
         type="source"

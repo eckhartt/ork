@@ -12,6 +12,7 @@ import {
   type FilterState,
 } from './filter.js';
 import { containmentBreaks, graph, node } from './fixture.js';
+import { CONTAINER_PADDING } from './geometry.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
 
 /**
@@ -122,11 +123,14 @@ describe('focus re-roots the rendered canvas', () => {
 
   it('lays the subtree out as its own graph rather than where it used to sit', async () => {
     // Re-rooted means re-laid: the old canvas had `a1` nested two deep and
-    // offset by its ancestors' padding; alone, it starts at the origin.
+    // offset by its ancestors' padding; alone, it sits at the root's own
+    // padding and no deeper. Said against the padding rather than as a number,
+    // because what the top padding reserves is the container header, and that
+    // has changed height once already.
     const { nodes } = await render(filter({ root: 'a1' }));
     const root = find(nodes, 'a1')!;
-    expect(root.position.x).toBeLessThan(40);
-    expect(root.position.y).toBeLessThan(40);
+    expect(root.position.x).toBeLessThanOrEqual(CONTAINER_PADDING.left);
+    expect(root.position.y).toBeLessThanOrEqual(CONTAINER_PADDING.top);
   });
 
   it('drops a relation that leaves the focused subtree, and counts it instead', async () => {
