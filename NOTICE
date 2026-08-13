@@ -1,6 +1,12 @@
 Third-party notices
 ===================
 
+The project logo (assets/logo.svg) is "orc warrior" by tzunghaor, from
+Openclipart (https://openclipart.org/detail/170888/orc-warrior), dedicated
+to the public domain under CC0 1.0. No attribution is required; this note
+is a courtesy.
+
+
 The generated agent skill content in packages/cli/src/skill.ts — the
 ork-wayfinder, ork-interview, ork-spec, and ork-tickets workflows — is
 adapted from Matt Pocock's "skills" repository

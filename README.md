@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="220" alt="ork logo — a green orc warrior with a cleaver">
+</p>
+
 # ork
 
 **A desktop control plane for AI-assisted development.** Your project's plan
