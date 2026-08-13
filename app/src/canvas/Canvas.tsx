@@ -64,6 +64,10 @@ import {
   subtreeIds,
   type GraphTree,
 } from './tree.js';
+import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
+import { useCanvasView } from './useCanvasView.js';
+import { ViewBar } from './ViewBar.js';
+import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
 import {
   boxesOf,
   connectMutation,
@@ -104,6 +108,32 @@ const EDGE_STYLE: Record<string, { stroke: string; strokeWidth: number; dash?: s
  * stopping 20px short in mid-air. More on than off keeps the ending legible.
  */
 const LIFTED_DASH = '4 3';
+
+/**
+ * The tree skeleton: containment, drawn as a line.
+ *
+ * Ink rather than one of the kind colours above, because it is not a relation
+ * and must not be read as one. It is also the one thing on a tree canvas that
+ * never changes strength — the relations move around it.
+ */
+const TREE_EDGE_STYLE = { stroke: 'oklch(0.5 0.015 260)', strokeWidth: 1.5 } as const;
+
+/**
+ * How much of a relation is left when nothing is asking about it.
+ *
+ * Tree mode draws every relation all the time, which is the honest thing to do
+ * and would be unreadable at full strength: on a real map the relations
+ * outnumber the tree edges and cross it everywhere. Muted, they read as texture
+ * — you can see that this part of the map is tangled and that part is not —
+ * and the node under the pointer brings its own back to full.
+ *
+ * Low enough to sit under the skeleton, high enough to survive being zoomed
+ * out. An opacity swap and nothing else: no transition, no animation.
+ */
+const RELATION_MUTED = 0.22;
+
+/** Nested mode has no structure edges. One shared empty array, so the memo holds. */
+const NO_TREE_EDGES: readonly TreeEdge[] = [];
 
 /**
  * A burst of CLI writes arrives as a burst of graph broadcasts. Laying out on
@@ -188,8 +218,35 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * absence is what the ruling asks for and it reflows as well.
    */
   const [subtree, setSubtree] = useState(false);
-  /** Straight from the layout engine, relative to each node's parent. */
-  const [positions, setPositions] = useState<ReadonlyMap<string, XY>>(() => new Map());
+  /**
+   * How this canvas is drawn. The one piece of canvas state that is not
+   * workspace state: it lives in `layout/` on the data branch, because how you
+   * like to look at a map is a fact about the map.
+   */
+  const [canvasView, setCanvasView] = useCanvasView();
+  /**
+   * The last layout, and the view it was computed for.
+   *
+   * They travel together because a position means different things in the two
+   * modes — relative to the parent box under nesting, absolute when flat — so
+   * the canvas draws the mode its coordinates belong to rather than the mode
+   * that was last asked for. Switching therefore holds the old picture for the
+   * frame or two the new layout takes, instead of drawing the new mode against
+   * the old numbers.
+   */
+  const [laid, setLaid] = useState<{ view: CanvasView; positions: ReadonlyMap<string, XY> }>(() => ({
+    view: DEFAULT_VIEW,
+    positions: new Map(),
+  }));
+  const positions = laid.positions;
+  const drawnMode = laid.view.mode;
+  /**
+   * The card the pointer is over, in tree mode: the relations it touches come
+   * up to full strength. Held here rather than read per edge, for the reason
+   * `ConnectingContext` gives — one subscription, and it changes on a hover
+   * rather than on every store update.
+   */
+  const [hovered, setHovered] = useState<string | null>(null);
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   /** The last write the daemon refused. Shown on the prompt that caused it, or
@@ -261,9 +318,18 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   // The worker reply lands outside React's data flow, so what it needs is
   // mirrored here — after commit, never during render. Both trees: the layout
   // reasons about the projection, and every write reasons about the real graph.
-  const view = useRef({ tree, viewTree, visible, collapsed, edges, hiddenRelations, chips });
+  const view = useRef({
+    tree,
+    viewTree,
+    visible,
+    collapsed,
+    edges,
+    hiddenRelations,
+    chips,
+    canvasView,
+  });
   useEffect(() => {
-    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations, chips };
+    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations, chips, canvasView };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -290,24 +356,36 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       edges: e,
       hiddenRelations: h,
       chips: m,
+      canvasView: w,
     } = view.current;
     if (v.size === 0) return;
     runningRef.current = true;
     // `hiddenRelations` and the meta chips go with it: those cards draw an extra
     // chip each, and a card the engine sizes short is a card that overlaps the
-    // row under it.
+    // row under it. Both modes need them, and for the same reason.
+    //
+    // What tree mode does not hand over is `edges`. Relations are drawn over
+    // the result and never given a say in it — the whole point of the mode.
     void computeLayout(
-      buildElkGraph({
-        tree: t,
-        visible: v,
-        collapsed: c,
-        edges: e,
-        hiddenRelations: h,
-        chips: m,
-      }),
+      w.mode === 'tree'
+        ? buildTreeElkGraph({
+            tree: t,
+            visible: v,
+            direction: w.direction,
+            hiddenRelations: h,
+            chips: m,
+          })
+        : buildElkGraph({
+            tree: t,
+            visible: v,
+            collapsed: c,
+            edges: e,
+            hiddenRelations: h,
+            chips: m,
+          }),
     )
-      .then((laid) => {
-        setPositions(laid);
+      .then((placed) => {
+        setLaid({ view: w, positions: placed });
         if (!settledRef.current) {
           // The opening shot was framed before anything had been laid out.
           settledRef.current = true;
@@ -330,8 +408,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     // Collapsing reflows, filtering reflows, and so does any change to the
     // graph itself. `chips` is in here for the case the others miss: a config
     // that arrives after the graph changes what every card is sized to without
-    // changing a single node.
-  }, [viewTree, visible, collapsed, edges, chips, relayout]);
+    // changing a single node. `canvasView` is the whole of the mode switch:
+    // asking for a different drawing is asking for a different layout.
+  }, [viewTree, visible, collapsed, edges, chips, canvasView, relayout]);
 
   // ── the flow arrays ──────────────────────────────────────────────────
 
@@ -348,6 +427,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         hiddenDescendants,
         hiddenRelations,
         chips,
+        flat: drawnMode === 'tree',
       }),
     );
   }, [
@@ -356,6 +436,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     collapsed,
     counts,
     positions,
+    drawnMode,
     selectedId,
     projection,
     hiddenDescendants,
@@ -371,26 +452,58 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const pickedEdge = prompt?.kind === 'edge' ? prompt.edge.id : null;
 
-  const flowEdges = useMemo<Edge[]>(
-    () =>
-      edges.map((edge) => {
-        const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
-        const picked = edge.id === pickedEdge;
-        return {
-          id: edge.id,
-          source: edge.source,
-          target: edge.target,
-          type: 'floating' as const,
-          data: { label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind },
-          style: {
-            stroke: style.stroke,
-            strokeWidth: picked ? style.strokeWidth + 2 : style.strokeWidth,
-            strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
-          },
-        };
-      }),
-    [edges, pickedEdge],
+  /**
+   * Containment, as lines. Empty in nested mode, where the boxes say it — which
+   * is what keeps the two modes from ever drawing it twice.
+   */
+  const structure = useMemo<readonly TreeEdge[]>(
+    () => (drawnMode === 'tree' ? treeEdgesOf(viewTree, visible) : NO_TREE_EDGES),
+    [drawnMode, viewTree, visible],
   );
+
+  /**
+   * The card whose relations are currently being asked about — the pointer's,
+   * or the selection's when the pointer is elsewhere. Null in nested mode,
+   * where relations are the only edges there are and muting them would be
+   * hiding the drawing.
+   */
+  const emphasised = drawnMode === 'tree' ? (hovered ?? selectedId) : null;
+
+  const flowEdges = useMemo<Edge[]>(() => {
+    // Structure first, so the relations drawn after it land on top of it.
+    const out: Edge[] = structure.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      type: 'floating' as const,
+      style: TREE_EDGE_STYLE,
+    }));
+    for (const edge of edges) {
+      const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
+      const picked = edge.id === pickedEdge;
+      // Full strength when nothing is being asked about — which is nested mode,
+      // always — and when this relation is one of the asked-about node's.
+      const strong =
+        emphasised === null || edge.source === emphasised || edge.target === emphasised;
+      out.push({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        type: 'floating' as const,
+        // The label goes with the strength. A kind name over every relation on
+        // a muted overlay is a second drawing competing with the first, and the
+        // colour already says which kind it is.
+        data: strong ? { label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind } : {},
+        style: {
+          stroke: style.stroke,
+          strokeWidth: picked ? style.strokeWidth + 2 : style.strokeWidth,
+          strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
+          ...(strong ? {} : { opacity: RELATION_MUTED }),
+        },
+      });
+    }
+    return out;
+  }, [edges, structure, pickedEdge, emphasised]);
 
   /**
    * Selection, xyflow's own measurements, and — for as long as a reparent drag
@@ -438,6 +551,19 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   useEffect(() => {
     cameraRef.current = null;
   }, [filter]);
+
+  /**
+   * A mode switch redraws the whole canvas at a different scale and shape, and
+   * the camera was framing the old one — a tree of the same graph is several
+   * times wider than the nested drawing of it, so the old viewport can easily
+   * be looking at empty space. Latched on the view the *positions* were
+   * computed for, not the one that was asked for, so the re-frame happens once
+   * the new picture is actually there.
+   */
+  useEffect(() => {
+    cameraRef.current = null;
+    setHovered(null);
+  }, [laid.view]);
 
   useEffect(() => {
     if (nodes.length === 0 || cameraRef.current === focusId) return;
@@ -723,6 +849,15 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               onNodesChange={onNodesChange}
               onNodeClick={(_, node) => onSelect(node.id)}
               onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
+              // Only in tree mode, where it drives the relation overlay.
+              // Nested mode has nothing to do with the answer, and a state
+              // update per card the pointer crosses is not free.
+              onNodeMouseEnter={(_, node) => {
+                if (drawnMode === 'tree') setHovered(node.id);
+              }}
+              onNodeMouseLeave={() => {
+                if (drawnMode === 'tree') setHovered(null);
+              }}
               onPaneClick={() => onSelect(null)}
               onNodeContextMenu={(event, node) => openMenu(event, node.id)}
               onPaneContextMenu={(event) => openMenu(event, null)}
@@ -779,6 +914,12 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                   onCollapseAll={collapseAll}
                   onExpandAll={() => setCollapsed(new Set())}
                 />
+              </Panel>
+              {/* Opposite corner from the filters, because it is a different
+                  kind of control: these two are remembered on the data branch,
+                  everything in the filter bar dies with the reload. */}
+              <Panel position="top-right">
+                <ViewBar view={canvasView} onChange={setCanvasView} />
               </Panel>
               <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
               <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
