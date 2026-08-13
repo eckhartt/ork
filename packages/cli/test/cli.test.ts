@@ -838,6 +838,13 @@ describe('ork write-skill', () => {
     expect(skill).toContain('Take no action on the decision before that ACK');
     expect(skill).toMatch(/silence is not agreement/i);
 
+    // The summary is prose in the conversation; the structured question tool is
+    // for round questions only. A picker holding a wall of decisions is the
+    // gs-router regression this pins against.
+    expect(skill).toMatch(/as\s+prose in the conversation/);
+    expect(skill).toMatch(/never put a summary, a resolution, or an ACK inside it/);
+    expect(skill).toMatch(/Do not wrap the summary in a structured\s+question tool/);
+
     // The freeze ordering: a decision frozen at done cannot be given its answer
     // afterwards, so the write must come first.
     const writeAt = skill.indexOf('ork body <ticket> --stdin');

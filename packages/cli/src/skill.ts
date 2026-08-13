@@ -613,8 +613,10 @@ Q2 — <short title>
 ...
 \`\`\`
 
-If your harness has a structured question tool, use it and put the recommended
-option first in the list; the block above is the fallback shape.
+If your harness has a structured question tool, use it for these — choosing
+among live options is what it is for — and put the recommended option first in
+the list; the block above is the fallback shape. It is for round questions
+only: never put a summary, a resolution, or an ACK inside it.
 
 Each round's answers reshape the tree: settled decisions push the frontier
 outward and unblock what depended on them. Recompute the frontier and ask the
@@ -662,12 +664,16 @@ The interview is over when all three hold:
 2. Nothing is silently assumed. Anything you filled in yourself is stated as
    yours, out loud, and confirmed.
 3. **The human has explicitly ACKed a resolution summary.** Write the summary —
-   what was decided, what it rules out, what graduated, what is still open — and
-   put it to them.
+   what was decided, what it rules out, what graduated, what is still open — **as
+   prose in the conversation**, then ask for confirmation in plain text:
+   "confirm, or tell me what to change." Do not wrap the summary in a structured
+   question tool — it is text to read, not a choice among options, and a picker
+   holding a wall of decisions is unreadable exactly when reading matters most.
 
 **Take no action on the decision before that ACK.** Not a commit, not a file, not
-a status change. Silence is not agreement, and "sounds good" to some other
-question is not an ACK of the summary.
+a status change. Silence is not agreement, "sounds good" to some other question
+is not an ACK of the summary, and anything short of clear agreement is not an
+ACK either.
 
 ## Recording it — the ticket case
 
