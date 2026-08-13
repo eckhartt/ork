@@ -1,6 +1,12 @@
 import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
-import { CONTAINER_PADDING, cardSize, containerPaddingFor, type XY } from './geometry.js';
+import {
+  CONTAINER_PADDING,
+  cardSize,
+  chipCount,
+  containerPaddingFor,
+  type XY,
+} from './geometry.js';
 import type { ComposedEdge } from './compose.js';
 import { quotientDependencies } from './quotient.js';
 import type { GraphTree } from './tree.js';
@@ -234,15 +240,21 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       return node;
     }
     // A container draws a header inside its own top edge, and how tall that
-    // header is depends on the title it has to hold. Told per container rather
-    // than through the shared options, because a padding that is right for the
-    // average title is a padding that is wrong for the long ones — and wrong
-    // here means ELK placing the first row of children under the header.
+    // header is depends on the title and on how many rows of chips sit under
+    // it. Told per container rather than through the shared options, because a
+    // padding that is right for the average header is wrong for the loaded
+    // ones — and wrong here means ELK placing the first row of children
+    // underneath the header.
     const snap = tree.byId.get(id);
     if (snap) {
+      const strip = chipCount(
+        snap,
+        { hiddenRelations: hiddenRelations?.get(id), metaChips: chips?.get(id)?.length },
+        'container',
+      );
       node.layoutOptions = {
         ...options,
-        'elk.padding': paddingSpec(containerPaddingFor(snap.fm.title)),
+        'elk.padding': paddingSpec(containerPaddingFor(snap.fm.title, strip)),
       };
     }
     node.children = children.map(build);

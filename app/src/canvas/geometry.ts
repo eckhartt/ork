@@ -59,8 +59,16 @@ const CONTAINER_TITLE_CHARS = 30;
  */
 const CONTAINER_TITLE_MAX_LINES = 2;
 
-/** Everything in the header that is not the title: padding, meta row, gap. */
+/**
+ * Everything in the header that is neither the title nor the chip strip: the
+ * header's own padding, the identity row of type and status, and the gap under
+ * it.
+ */
 const CONTAINER_HEADER_CHROME = 32;
+
+/** One row of the container's wrapping chip strip, and the gap above the strip. */
+const CONTAINER_CHIP_ROW = 20;
+const CONTAINER_CHIP_GAP = 2;
 
 /** Between the bottom of the header and the top of the first child. */
 const CONTAINER_HEADER_GAP = 8;
@@ -78,9 +86,17 @@ export function containerTitleLines(title: string): number {
  * card sets its header to exactly this, and `containerPaddingFor` reserves
  * exactly this. Two constants that had to agree would be two constants that
  * eventually did not.
+ *
+ * It varies with the chips as well as with the title now. The strip used to be
+ * one clipped row, which is what put "claimed cl…" at the box edge; it wraps
+ * within the same two-row budget a card's strip has, and a header that wraps to
+ * a second row is a header ELK has to be told about — hence the count, all the
+ * way through `containerPaddingFor` and into the per-container padding.
  */
-export function containerHeaderHeight(title: string): number {
-  return CONTAINER_HEADER_CHROME + containerTitleLines(title) * CONTAINER_TITLE_LINE;
+export function containerHeaderHeight(title: string, chips = 0): number {
+  const rows = chipLayout(chips).rows;
+  const strip = rows === 0 ? 0 : CONTAINER_CHIP_GAP + rows * CONTAINER_CHIP_ROW;
+  return CONTAINER_HEADER_CHROME + containerTitleLines(title) * CONTAINER_TITLE_LINE + strip;
 }
 
 /**
@@ -96,14 +112,12 @@ export const CONTAINER_PADDING = {
   left: 20,
 } as const;
 
-/** The padding ELK must be told for one container, given the title it draws. */
-export function containerPaddingFor(title: string): {
-  top: number;
-  right: number;
-  bottom: number;
-  left: number;
-} {
-  return { ...CONTAINER_PADDING, top: containerHeaderHeight(title) + CONTAINER_HEADER_GAP };
+/** The padding ELK must be told for one container, given the header it draws. */
+export function containerPaddingFor(
+  title: string,
+  chips = 0,
+): { top: number; right: number; bottom: number; left: number } {
+  return { ...CONTAINER_PADDING, top: containerHeaderHeight(title, chips) + CONTAINER_HEADER_GAP };
 }
 
 export const CONTAINER_MIN_SIZE: Size = { width: NODE_WIDTH + 40, height: 96 };
@@ -152,9 +166,87 @@ const CHIPS_PER_ROW = 2;
  * Whether `CHIPS_PER_ROW` chips, each as wide as the cap allows, still fit on
  * one row of a card. The premise the strip estimate rests on: if this is ever
  * false, a two-chip card draws two rows where the estimate left one.
+ *
+ * A container's header interior is wider than a card's (258px at the narrowest
+ * container there is), so a number that holds here holds there — which is why
+ * both strips share the one `CHIPS_PER_ROW`.
  */
 export function chipsFitOneRow(count: number): boolean {
   return count * CHIP_MAX_WIDTH + (count - 1) * CHIP_GAP <= CARD_INTERIOR;
+}
+
+/**
+ * The most rows of chips any strip draws. Past this the strip would be taller
+ * than the card it labels, and on a container it would push the children down
+ * by more than the header is worth.
+ */
+export const CHIP_ROWS_MAX = 2;
+
+/** What a strip does with the chips it was given. */
+export interface ChipLayout {
+  /** How many are drawn, in order — the first `shown` of them. */
+  shown: number;
+  /** How many are not. Zero draws no overflow chip; more than zero draws `+n`. */
+  overflow: number;
+  /** Rows the strip occupies, which is what the estimate reserves. */
+  rows: number;
+}
+
+/**
+ * How a strip of `count` chips lays out inside its two-row budget.
+ *
+ * The rule this encodes is honesty about what is not shown. Clipping the strip
+ * at the box edge was the state the field test rejected — a chip cut to
+ * "claimed cl…" hides the value *and* the fact that there is more behind it.
+ * So the strip never runs past its budget, and when the budget cannot hold
+ * everything the last position goes to a `+n` chip that says how much is
+ * missing. It is the same language as "3/12" on a status badge and "⇢ n
+ * outside" on a filtered relation: the canvas is allowed to draw less than
+ * there is, and is not allowed to imply that less is all there is.
+ *
+ * One function for both sides, as always here: the card slices its chips by
+ * `shown` and the estimate reserves `rows`, so what is drawn is what was
+ * counted. Which chips fall off is decided by the order they are drawn in —
+ * the node's own state first, then the repo's configured chips, then the
+ * filter's chrome — so the first thing to go is the least about the node.
+ */
+export function chipLayout(count: number): ChipLayout {
+  if (count <= 0) return { shown: 0, overflow: 0, rows: 0 };
+  const budget = CHIPS_PER_ROW * CHIP_ROWS_MAX;
+  if (count <= budget) {
+    return { shown: count, overflow: 0, rows: Math.ceil(count / CHIPS_PER_ROW) };
+  }
+  // The overflow chip occupies a position itself, so it displaces one more.
+  const shown = budget - 1;
+  return { shown, overflow: count - shown, rows: CHIP_ROWS_MAX };
+}
+
+/** Which strip is being counted: a leaf card's, or a container header's. */
+export type ChipHost = 'card' | 'container';
+
+/**
+ * How many chips a strip carries.
+ *
+ * Split out of `cardSize` because the container header now has a strip of its
+ * own, and because ELK has to know the count before anything is drawn. The
+ * `host` argument is not decoration: a container header draws the node's state
+ * and its configured chips but not its PR binding or its supersession, and a
+ * count that forgot that would reserve rows the header never draws — or worse,
+ * the other way. `renderedChipCount` in the tests is the second opinion.
+ */
+export function chipCount(
+  snap: NodeSnapshot,
+  chrome: CardChrome = {},
+  host: ChipHost = 'card',
+): number {
+  return (
+    (facetsOf(snap).needsMe ? 1 : 0) +
+    (snap.derived.blocked ? 1 : 0) +
+    (host === 'card' && snap.derived.superseded ? 1 : 0) +
+    (host === 'card' && snap.fm.bindings?.pr ? 1 : 0) +
+    (chrome.metaChips ?? 0) +
+    ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0)
+  );
 }
 
 /**
@@ -191,21 +283,17 @@ export interface CardChrome {
  *
  * The card's hidden-descendant chip is deliberately not here. It renders inside
  * the header row rather than under it, so it costs no height.
+ *
+ * The strip is bounded now, where it used to grow a row per pair of chips: past
+ * two rows the card degrades to a `+n` chip rather than getting taller, so a
+ * node the repo gave six chips to is the same height as one it gave four.
  */
 export function cardSize(snap: NodeSnapshot, chrome: CardChrome = {}): Size {
   const titleLines = Math.max(1, Math.ceil(snap.fm.title.length / TITLE_CHARS_PER_LINE));
-  // Derived from the node rather than handed in, unlike everything in `chrome`:
-  // "needs a person and could start today" is a fact about the graph, so every
-  // caller that has the snapshot already has this — and none of them can forget
-  // to pass it.
-  const chips =
-    (snap.derived.blocked ? 1 : 0) +
-    (snap.derived.superseded ? 1 : 0) +
-    (snap.fm.bindings?.pr ? 1 : 0) +
-    (facetsOf(snap).needsMe ? 1 : 0) +
-    (chrome.metaChips ?? 0) +
-    ((chrome.hiddenRelations ?? 0) > 0 ? 1 : 0);
-  const strip = Math.ceil(chips / CHIPS_PER_ROW) * CHIP_ROW;
+  // The count comes off the node as well as out of `chrome`: "needs a person
+  // and could start today" is a fact about the graph, so every caller that has
+  // the snapshot already has it — and none of them can forget to pass it.
+  const strip = chipLayout(chipCount(snap, chrome)).rows * CHIP_ROW;
   return { width: NODE_WIDTH, height: CARD_HEADER + titleLines * TITLE_LINE + strip };
 }
 

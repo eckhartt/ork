@@ -146,6 +146,36 @@ describe('buildElkGraph', () => {
       expect(long).not.toEqual(short);
     });
 
+    it('deepens for the chips the container header wraps', () => {
+      // The header carries a wrapping strip now, and a strip that took a second
+      // row without ELK hearing about it is a row of children drawn underneath
+      // it. Chips are config-driven, so this is the one input that reaches the
+      // padding from outside the snapshot.
+      const snap = graph(node('a', { title: 'short' }), node('a1', { parent: 'a' }));
+      const tree = buildTree(snap);
+      const { visible, representative } = resolveVisibility(tree, new Set());
+      const withChips = (metaChips: number): ElkNode =>
+        buildElkGraph({
+          tree,
+          visible,
+          collapsed: new Set(),
+          edges: composeEdges(snap, representative),
+          chips: new Map([
+            ['a', Array.from({ length: metaChips }, (_, i) => ({ key: `k${i}`, value: 'v' }))],
+          ]),
+        });
+
+      expect(paddingOf(child(withChips(0), 'a')!)).toContain(`top=${CONTAINER_PADDING.top}`);
+      expect(paddingOf(child(withChips(1), 'a')!)).toContain(
+        `top=${containerPaddingFor('short', 1).top}`,
+      );
+      expect(paddingOf(child(withChips(3), 'a')!)).toContain(
+        `top=${containerPaddingFor('short', 3).top}`,
+      );
+      // Over budget the strip stops growing, so the padding stops with it.
+      expect(paddingOf(child(withChips(9), 'a')!)).toEqual(paddingOf(child(withChips(4), 'a')!));
+    });
+
     it('leaves a leaf on the shared padding', () => {
       // A leaf draws no header, and it is sized rather than padded — the point
       // is that the per-container override reaches containers only.

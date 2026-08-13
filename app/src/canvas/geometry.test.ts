@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { NodeSnapshot } from '@ork/core/types';
 import {
   CHIP_MAX_WIDTH,
+  CHIP_ROWS_MAX,
   CONTAINER_PADDING,
   NODE_WIDTH,
   cardSize,
+  chipCount,
+  chipLayout,
   chipsFitOneRow,
   containerHeaderHeight,
   containerPaddingFor,
@@ -58,16 +61,33 @@ function renderedHeight(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   const titleGap = 4;
   const titleLines = Math.ceil(snap.fm.title.length / 30);
   const title = Math.max(1, titleLines) * 20;
-  const chips =
+  // The strip draws at most two rows: past four chips the card gives the last
+  // place to a `+n` rather than growing, so this stops growing there too.
+  const rows = Math.min(2, Math.ceil(renderedChipCount(snap, chrome) / 2));
+  const strip = rows === 0 ? 0 : 4 + rows * 20;
+  return padding + header + titleGap + title + strip;
+}
+
+/**
+ * How many chips a strip carries, listed the way the card lists them rather
+ * than the way `chipCount` counts them — the same second-opinion trick, one
+ * level down. They have to agree, or the estimate reserves rows for a strip
+ * that is not the one being drawn.
+ */
+function renderedChipCount(
+  snap: NodeSnapshot,
+  chrome: CardChrome = {},
+  host: 'card' | 'container' = 'card',
+): number {
+  return (
     [
       facetsOf(snap).needsMe,
       snap.derived.blocked,
-      snap.derived.superseded,
-      Boolean(snap.fm.bindings?.pr),
+      host === 'card' && snap.derived.superseded,
+      host === 'card' && Boolean(snap.fm.bindings?.pr),
       (chrome.hiddenRelations ?? 0) > 0,
-    ].filter(Boolean).length + (chrome.metaChips ?? 0);
-  const strip = chips === 0 ? 0 : 4 + Math.ceil(chips / 2) * 20;
-  return padding + header + titleGap + title + strip;
+    ].filter(Boolean).length + (chrome.metaChips ?? 0)
+  );
 }
 
 describe('cardSize', () => {
@@ -228,6 +248,26 @@ describe('cardSize', () => {
     }
   });
 
+  describe('and the strip that will not grow past two rows', () => {
+    it('stops getting taller once the budget is full', () => {
+      // Four chips fill two rows. A fifth does not buy a third row; it buys a
+      // `+n`, and the card is the height it already was.
+      const plain = cardSize(titled('title')).height;
+      expect(cardSize(titled('title'), { metaChips: 4 }).height).toBe(plain + 48);
+      expect(cardSize(titled('title'), { metaChips: 9 }).height).toBe(plain + 48);
+      expect(cardSize(titled('title'), { metaChips: 40 }).height).toBe(plain + 48);
+    });
+
+    it('counts the rows it will actually draw, at every count', () => {
+      for (let chips = 0; chips <= 12; chips += 1) {
+        const rows = chipLayout(chips).rows;
+        expect(cardSize(titled('title'), { metaChips: chips }).height, `${chips} chips`).toBe(
+          cardSize(titled('title')).height + rows * 24,
+        );
+      }
+    });
+  });
+
   describe('the chip cap the strip estimate rests on', () => {
     it('fits a full row of chips at their widest', () => {
       // The premise under `CHIPS_PER_ROW`, and the one that must be true rather
@@ -290,15 +330,116 @@ describe('cardSize', () => {
  *
  * The second opinion, from GroupCard's DOM rather than from the function:
  *
- *   `pt-1.5` and `pb-1`, the meta row at `h-5`, a `gap-0.5`, then the title at
- *   `leading-snug` on however many lines `line-clamp-2` lets it have.
+ *   `pt-1.5` and `pb-1`, the identity row at `h-5`, a `gap-0.5`, the title at
+ *   `leading-snug` on however many lines `line-clamp-2` lets it have, then the
+ *   chip strip under it when there is one.
  */
-function renderedHeaderHeight(title: string, lines: number): number {
+function renderedHeaderHeight(lines: number, chipRows: number): number {
   const padding = 6 + 4;
-  const metaRow = 20;
+  const identityRow = 20;
   const gap = 2;
-  return padding + metaRow + gap + Math.min(2, Math.max(1, lines)) * 20;
+  const title = Math.min(2, Math.max(1, lines)) * 20;
+  const strip = chipRows === 0 ? 0 : gap + chipRows * 20;
+  return padding + identityRow + gap + title + strip;
 }
+
+/**
+ * What the strip does when it cannot draw everything it was given. The ruling
+ * this encodes came out of the field: clipping the strip at the box edge left a
+ * chip reading "claimed cl…", which hides the value and hides that there is
+ * more behind it. Drawing fewer chips is allowed; implying there are fewer is
+ * not.
+ */
+describe('chipLayout', () => {
+  it('draws everything that fits, and says nothing about overflow', () => {
+    for (const count of [1, 2, 3, 4]) {
+      expect(chipLayout(count), `${count} chips`).toEqual({
+        shown: count,
+        overflow: 0,
+        rows: Math.ceil(count / 2),
+      });
+    }
+  });
+
+  it('has no strip at all for a card with no chips', () => {
+    expect(chipLayout(0)).toEqual({ shown: 0, overflow: 0, rows: 0 });
+  });
+
+  it('gives the last place to the overflow chip exactly when a third row would be needed', () => {
+    // Four is the last count that fits. Five is the first that does not, and
+    // the count it reports is of chips *not drawn* — the overflow chip takes a
+    // place itself, so five chips draw three and say "+2", not "+1".
+    expect(chipLayout(4).overflow).toBe(0);
+    expect(chipLayout(5)).toEqual({ shown: 3, overflow: 2, rows: 2 });
+  });
+
+  it('keeps the sum honest however many chips it is handed', () => {
+    for (let count = 1; count <= 50; count += 1) {
+      const { shown, overflow } = chipLayout(count);
+      expect(shown + overflow, `${count} chips`).toBe(count);
+    }
+  });
+
+  it('never reserves more than the two rows the card draws', () => {
+    for (let count = 0; count <= 50; count += 1) {
+      expect(chipLayout(count).rows).toBeLessThanOrEqual(CHIP_ROWS_MAX);
+    }
+  });
+});
+
+describe('chipCount', () => {
+  it('agrees with the chips the card actually lists', () => {
+    // The estimate reserves rows for this number and the card draws that many
+    // chips, so a disagreement is a strip drawn on rows nobody reserved. Every
+    // state crossed with every kind of chrome, for both strips.
+    const flags = [false, true];
+    for (const hitl of flags) {
+      for (const blocked of flags) {
+        for (const superseded of flags) {
+          for (const pr of flags) {
+            for (const metaChips of [0, 1, 5]) {
+              for (const hiddenRelations of [0, 4]) {
+                const base = node('a', {
+                  title: 'title',
+                  type: 'decision',
+                  blocked,
+                  ...(hitl ? { meta: { hitl: 'yes' } } : {}),
+                });
+                const snap: NodeSnapshot = {
+                  ...base,
+                  fm: { ...base.fm, ...(pr ? { bindings: { pr: 7 } } : {}) },
+                  derived: { ...base.derived, superseded },
+                };
+                const chrome = { metaChips, hiddenRelations };
+                const where = `hitl=${hitl} blocked=${blocked} superseded=${superseded} pr=${pr} meta=${metaChips} hidden=${hiddenRelations}`;
+                expect(chipCount(snap, chrome), `card ${where}`).toBe(
+                  renderedChipCount(snap, chrome),
+                );
+                expect(chipCount(snap, chrome, 'container'), `container ${where}`).toBe(
+                  renderedChipCount(snap, chrome, 'container'),
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it('leaves a container header the two chips it does not draw', () => {
+    // A container draws the node's state and its configured keys, not its PR
+    // binding or its supersession — so the count for one is not the count for
+    // the other, and the host has to be said rather than assumed.
+    const base = node('a', { title: 'title' });
+    const snap: NodeSnapshot = {
+      ...base,
+      fm: { ...base.fm, bindings: { pr: 7 } },
+      derived: { ...base.derived, superseded: true },
+    };
+    expect(chipCount(snap)).toBe(2);
+    expect(chipCount(snap, {}, 'container')).toBe(0);
+  });
+});
 
 describe('containerHeaderHeight', () => {
   const short = 'a short title';
@@ -322,14 +463,40 @@ describe('containerHeaderHeight', () => {
     expect(containerHeaderHeight('x'.repeat(31))).toBe(containerHeaderHeight('x'.repeat(30)) + 20);
   });
 
+  it('grows by exactly one row when the strip needs a second', () => {
+    expect(containerHeaderHeight(short, 3)).toBe(containerHeaderHeight(short, 2) + 20);
+  });
+
+  it('stops growing once the strip is at its budget', () => {
+    // Past four the header does not get taller; the strip gives its last place
+    // to a `+n`. A container three levels down should not pay for a repo that
+    // configured nine chips.
+    const full = containerHeaderHeight(short, 4);
+    for (const chips of [5, 9, 40]) {
+      expect(containerHeaderHeight(short, chips), `${chips} chips`).toBe(full);
+    }
+  });
+
+  it('costs nothing at all when there are no chips', () => {
+    // The resting case has to stay exactly where it was: most containers on a
+    // map carry no chips, and every one of them would pay for the gap.
+    expect(containerHeaderHeight(short, 0)).toBe(containerHeaderHeight(short));
+  });
+
   it('never comes in under the header that actually draws', () => {
-    // The corpus: titles either side of every line boundary, against a height
-    // derived from the card's DOM rather than from the function under test.
+    // The corpus: titles either side of every line boundary, crossed with every
+    // strip size from empty to over-budget, against a height derived from
+    // GroupCard's DOM rather than from the function under test.
     for (const length of [0, 1, 12, 29, 30, 31, 59, 60, 61, 63, 95, 240, 4000]) {
-      const title = 'x'.repeat(length);
-      expect(containerHeaderHeight(title), `title ${length}`).toBeGreaterThanOrEqual(
-        renderedHeaderHeight(title, containerTitleLines(title)),
-      );
+      for (const chips of [0, 1, 2, 3, 4, 5, 9, 40]) {
+        const title = 'x'.repeat(length);
+        expect(
+          containerHeaderHeight(title, chips),
+          `title ${length}, ${chips} chips`,
+        ).toBeGreaterThanOrEqual(
+          renderedHeaderHeight(containerTitleLines(title), chipLayout(chips).rows),
+        );
+      }
     }
   });
 
@@ -338,10 +505,13 @@ describe('containerHeaderHeight', () => {
     // padding reserves it and then some. Two constants that had to agree would
     // be two constants that eventually did not, so there is only the one.
     for (const length of [1, 30, 31, 63, 240]) {
-      const title = 'x'.repeat(length);
-      expect(containerPaddingFor(title).top, `title ${length}`).toBeGreaterThan(
-        containerHeaderHeight(title),
-      );
+      for (const chips of [0, 1, 4, 9]) {
+        const title = 'x'.repeat(length);
+        expect(
+          containerPaddingFor(title, chips).top,
+          `title ${length}, ${chips} chips`,
+        ).toBeGreaterThan(containerHeaderHeight(title, chips));
+      }
     }
   });
 
