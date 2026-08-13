@@ -91,6 +91,12 @@ ork edge add <ref> <type> <target>   # ${config.edgeTypes.join('|')}
 ork bind <ref> --pr 142 --branch feat/x
 \`\`\`
 
+**Bodies are read in the app, not the terminal.** Every body you write — a
+ticket, findings, a close-out — renders as markdown in a panel somebody reads
+later. Write a document: headings, lists, blank lines between thoughts. A
+terminal-compressed paragraph of run-on clauses is unreadable there, and the
+record is the product.
+
 Notes:
 ${rules.join('\n')}
 ${
@@ -108,7 +114,12 @@ that conversation in rounds and records what was decided.
 }
 ## Closing a session (required)
 
-Before you finish, write a close-out summary. Blank summaries are refused:
+Before you finish, write a close-out summary. Blank summaries are refused.
+
+The summary is a markdown document written for the **next** session: decisions
+with their why, what moved with pointers, open questions phrased sharply enough
+to act on cold — not a recap of your activity. \`ork prompt close.md\` prints
+the shape; fill every section:
 
 \`\`\`sh
 ork session close --node <ref> --stdin <<'EOF'
@@ -460,7 +471,11 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    patches from "Not yet specified". If the answer put a ticket past the
    destination, archive it out of scope rather than resolving it. Do not append
    anything to a "Decisions so far" list — there is none, by design.
-7. **Close the session** with \`ork session close --node <ticket> --stdin\`.
+7. **Close the session.** \`ork prompt close.md\` prints the close-out shape;
+   fill it as a markdown document — decisions with their why, what moved with
+   pointers, open questions sharp enough to act on cold — and pipe it to
+   \`ork session close --node <ticket> --stdin\`. The record is for the next
+   session, not a recap of this one.
 
 **Never resolve more than one ticket per session** — research tickets excepted.
 Each resolution changes what the next question should be, and a session that
@@ -480,6 +495,8 @@ ${revision}
   claim is released.
 - **There is no delete.** \`ork archive\` is the only removal, and archived nodes
   stay readable with \`--all\`.
+- Bodies render as markdown in the app's panel. Write documents — headings,
+  lists, blank lines — never terminal-compressed one-liners.
 - Concurrent sessions may be working the same map. The claim is what keeps you
   off each other's tickets, so claim first and release what you do not finish.
 `;
@@ -713,8 +730,11 @@ no way to add one — the interview is spent and the record is empty. Write,
 verify, then close.
 
 The body is the minutes: someone who was not in the room should be able to read
-it and know not just what was decided but what was rejected. Then close the
-session record with \`ork session close --node <ticket> --stdin\`.
+it and know not just what was decided but what was rejected. Write it as a
+markdown document — headings, lists, blank lines — it renders in the app's
+panel, not a terminal. Then close the session record the same way:
+\`ork prompt close.md\` prints the shape; fill it and pipe it to
+\`ork session close --node <ticket> --stdin\`.
 
 ${revision}
 
@@ -808,6 +828,8 @@ ruling lives where the work is.
 - \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
   claim is released.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- Bodies render as markdown in the app's panel. Write documents — headings,
+  lists, blank lines — never terminal-compressed one-liners.
 - There is no delete. \`ork archive <ref>\` is the only removal.
 `;
 }
