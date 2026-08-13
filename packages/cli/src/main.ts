@@ -19,6 +19,7 @@ import {
   defaultSkillDirs,
   renderInterviewSkill,
   renderSkill,
+  renderSpecSkill,
   renderWayfinderSkill,
   writeSkill,
 } from './skill.js';
@@ -709,15 +710,18 @@ program
         process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
       }
       // A taxonomy that cannot express wayfinding — no `blocks` edge, or no
-      // type frozen at done — generates no wayfinder skill at all, and no
-      // interview skill either, since the interview is how a ticket resolves.
+      // type frozen at done — generates no wayfinder skill at all, and none of
+      // the workflows downstream of a map either: the interview is how a ticket
+      // resolves, and the spec is what a map full of resolved tickets becomes.
       // Shipping half a workflow would be worse than shipping none.
       const wayfinder = renderWayfinderSkill(config);
       const interview = renderInterviewSkill(config);
+      const spec = renderSpecSkill(config);
       const skills: Record<string, string> = {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
         ...(interview ? { 'ork-interview': interview } : {}),
+        ...(spec ? { 'ork-spec': spec } : {}),
       };
       if (opts.print !== undefined) {
         const name = opts.print === true ? 'ork' : String(opts.print);

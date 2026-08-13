@@ -713,13 +713,15 @@ describe('ork write-skill', () => {
     const dir = await mkdtemp(join(tmpdir(), 'ork-skilldir-'));
     const result = await orkJson(['write-skill', '--dir', dir]);
     expect(result.source).toBe('graph');
-    // Three skills: the CLI reference, the wayfinder workflow that uses it, and
-    // the interview loop that resolves the tickets a map is made of.
-    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview']);
+    // The CLI reference, the wayfinder workflow that uses it, the interview
+    // loop that resolves the tickets a map is made of, and the synthesis that
+    // turns a finished map into one document somebody can build from.
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
     expect(result.written).toEqual([
       join(dir, 'ork', 'SKILL.md'),
       join(dir, 'ork-wayfinder', 'SKILL.md'),
       join(dir, 'ork-interview', 'SKILL.md'),
+      join(dir, 'ork-spec', 'SKILL.md'),
     ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
@@ -730,6 +732,62 @@ describe('ork write-skill', () => {
     expect(await readFile(join(dir, 'ork-interview', 'SKILL.md'), 'utf8')).toContain(
       'name: ork-interview',
     );
+    expect(await readFile(join(dir, 'ork-spec', 'SKILL.md'), 'utf8')).toContain('name: ork-spec');
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * Every `ork …` line the skills teach, checked against the CLI that has to
+   * run it. A generated skill is the only documentation an agent session gets,
+   * so a phantom flag in one does not read as a typo — it reads as an
+   * instruction, and the session follows it into an exit-1 it cannot diagnose.
+   * This walks the fenced shell blocks and asks the real `--help` for each.
+   */
+  it('teaches only commands and flags the CLI actually has', async () => {
+    const helpCache = new Map<string, string>();
+    const help = async (path: string[]): Promise<string> => {
+      const key = path.join(' ');
+      const cached = helpCache.get(key);
+      if (cached !== undefined) return cached;
+      const result = await ork([...path, '--help']);
+      const text = result.stdout + result.stderr;
+      helpCache.set(key, text);
+      return text;
+    };
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-skillsurface-'));
+    const written = await orkJson(['write-skill', '--dir', dir]);
+
+    let checked = 0;
+    for (const name of written.skills as string[]) {
+      const skill = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
+      for (const [, block] of skill.matchAll(/```sh\n([\s\S]*?)```/g)) {
+        // Join `\`-continued lines, then drop trailing comments and heredocs.
+        for (const raw of block.replace(/\\\n\s*/g, ' ').split('\n')) {
+          const line = raw
+            .replace(/<<'EOF'.*$/, '')
+            .replace(/#.*$/, '')
+            .trim();
+          if (!line.startsWith('ork ')) continue;
+          const tokens = line.split(/\s+/).slice(1);
+          const top = tokens[0];
+          expect(await help([]), `${name}: unknown command '${top}'`).toContain(`  ${top}`);
+          // `edge add`, `session close`: a group's own help lists subcommands.
+          const path = /Commands:/.test(await help([top])) ? [top, tokens[1]] : [top];
+          const usage = await help(path);
+          for (const token of tokens) {
+            if (!token.startsWith('--')) continue;
+            const flag = token.split('=')[0];
+            expect(usage, `${name}: '${line}' — no ${flag} on 'ork ${path.join(' ')}'`).toContain(
+              flag,
+            );
+            checked += 1;
+          }
+        }
+      }
+    }
+    // A silent zero would pass this test while checking nothing.
+    expect(checked).toBeGreaterThan(30);
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -939,11 +997,152 @@ describe('ork write-skill', () => {
   });
 
   /**
+   * The seam the gs-router field test exposed: a map full of frozen decisions
+   * and nobody's job to turn it into one document. The wayfinder ritual now
+   * ends by naming what comes next, from inside the section that declares the
+   * map finished — not in some unrelated paragraph a session skims past.
+   */
+  it('points the finished map at the spec skill', async () => {
+    const wayfinder = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
+    const finishedAt = wayfinder.indexOf('## When the map is finished');
+    expect(finishedAt).toBeGreaterThan(-1);
+    expect(wayfinder.slice(finishedAt)).toContain('ork-spec');
+    // And the CLI skill mentions it too, for a session holding only that one.
+    expect((await ork(['write-skill', '--print'])).stdout).toContain('ork-spec');
+  });
+
+  it('spells the spec workflow out in full, for an agent holding nothing else', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-spec'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-spec\n/);
+
+    // Pure synthesis: the decisions are already made and frozen on the map, so
+    // the one question this skill asks the user is the ACK.
+    expect(skill).toContain('Synthesis, not an interview');
+    expect(skill).toMatch(/Do not re-open them/);
+    expect(skill).toMatch(/gap in the map/);
+    expect(skill).toContain('ork-wayfinder');
+    // It refuses to paper a guess over a ticket nobody resolved.
+    expect(skill).toContain('ork frontier <map>');
+    expect(skill).toContain('ork ls <map> --status done');
+    expect(skill).toMatch(/Do not synthesize around an open decision/);
+
+    // The upstream template, all seven sections.
+    for (const section of [
+      'Problem Statement',
+      'Solution',
+      'User Stories',
+      'Implementation Decisions',
+      'Testing Decisions',
+      'Out of Scope',
+      'Further Notes',
+    ]) {
+      expect(skill, section).toContain(`## ${section}`);
+    }
+    expect(skill).toMatch(/As an <actor>, I want <feature>, so that/);
+    expect(skill).toMatch(/No file paths, no code snippets/);
+
+    // Seams are found during synthesis and recorded — there is no
+    // seam-confirmation round, which is where upstream stops to ask.
+    expect(skill).toContain('## Testing seams');
+    expect(skill).toMatch(/Identify the seams \*\*as you synthesize\*\*/);
+    expect(skill).toMatch(/Do not stop to confirm the seams with the user/);
+
+    // Decisions are linked in prose by title and short id; a doc with an edge
+    // per decision is unreadable and says nothing the sentence did not.
+    expect(skill).toContain('## Refer by name');
+    expect(skill).toMatch(/Do\s+not wire an edge from the spec to every decision/);
+
+    // The mandatory review, and why it cannot be the author who runs it.
+    expect(skill).toContain('## The adversarial review (mandatory)');
+    expect(skill).toMatch(/fresh subagent that has none of your context/);
+    expect(skill).toMatch(/An untestable claim is a blocker/);
+    expect(skill).toMatch(/You cannot review your own draft/);
+    expect(skill).toMatch(/Every blocker is resolved before the ACK/);
+
+    // The ACK is the owner's, in prose, and nothing happens before it.
+    expect(skill).toContain('## The ACK');
+    expect(skill).toMatch(/as\s+prose in the conversation/);
+    expect(skill).toContain('confirm, or tell me what to change');
+    expect(skill).toMatch(/Do not wrap it in a structured question tool/);
+    expect(skill).toMatch(/Take no action before that ACK/);
+    expect(skill).toContain('ork-tickets');
+
+    // Draft is `active`; `done` is the ACK, and it comes after the review.
+    const draftAt = skill.indexOf('ork create doc "<what it specifies> — spec"');
+    const doneAt = skill.indexOf('ork status <spec> done');
+    expect(draftAt).toBeGreaterThan(-1);
+    expect(doneAt).toBeGreaterThan(skill.indexOf('## The adversarial review'));
+    expect(doneAt).toBeGreaterThan(draftAt);
+    expect(skill).toContain('--status active');
+
+    // Revisions are new documents. The store will not stop you editing a done
+    // `doc` in place — saying so is the point, since the rule is discipline.
+    expect(skill).toMatch(/Never edit it in place/);
+    expect(skill).toMatch(/not frozen by the store/);
+    expect(skill).toContain('--edge supersedes:<old spec>');
+    expect(skill).toContain('ork archive <old spec>');
+    expect(skill).toMatch(/What did the builders\s+read\?/);
+
+    // Carried over from the skills either side of it.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork prompt close.md');
+    expect(skill).toContain('ork session close --node <spec> --stdin');
+    expect(skill).toMatch(/Bodies render as markdown in the app/);
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /**
+   * Same derivation discipline as the two skills before it: the spec's own
+   * type, the map's, and the ticket type it synthesizes are read off live
+   * config. A repo that renames all three gets a skill naming its own.
+   */
+  it('takes the spec type names from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-specdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+
+    const before = (await ork(['write-skill', '--print', 'ork-spec'], { cwd: fresh })).stdout;
+    expect(before).toContain('a `doc` node, child of the map');
+    expect(before).toContain("the map's resolved `decision` children");
+
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original
+        .replace(/^  doc:$/m, '  handbook:')
+        .replace(/^  group:$/m, '  epic:')
+        .replace(/^  decision:$/m, '  verdict:'),
+    );
+    const after = (await ork(['write-skill', '--print', 'ork-spec'], { cwd: fresh })).stdout;
+    expect(after).toContain('a `handbook` node, child of the map');
+    expect(after).toContain("the map's resolved `verdict` children");
+    expect(after).toContain('ork create handbook "<what it specifies> — spec"');
+    expect(after).not.toContain('`doc` node');
+    expect(after).not.toContain('--type doc');
+
+    // Drop `supersedes` and the revision stops teaching an edge that is gone.
+    await writeFile(configPath, original.replace(/^  - supersedes$/m, ''));
+    const noSupersedes = (await ork(['write-skill', '--print', 'ork-spec'], { cwd: fresh })).stdout;
+    expect(noSupersedes).not.toContain('supersedes');
+    expect(noSupersedes).toMatch(/Never edit it in place/);
+    expect(noSupersedes).toContain('ork archive <old spec>');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
    * Blocking is the frontier's spine. A taxonomy without it cannot express
    * wayfinding at all, and half a workflow is worse than none — so the skill is
    * not generated rather than generated wrong. The interview skill is gated on
    * exactly the same condition: it is how a ticket gets resolved, so no ticket
    * type and no `blocks` edge leaves it nothing to resolve or to graduate into.
+   * The spec skill too: with no frozen resolutions there is nothing to
+   * synthesize, and no map was ever ordered into one.
    */
   it('generates neither workflow skill when the taxonomy cannot express one', async () => {
     const fresh = await mkdtemp(join(tmpdir(), 'ork-wfnone-'));
@@ -966,6 +1165,10 @@ describe('ork write-skill', () => {
     expect(noInterview.code).toBe(1);
     expect(noInterview.stderr).toMatch(/no skill 'ork-interview'/);
 
+    const noSpec = await ork(['write-skill', '--print', 'ork-spec'], { cwd: fresh });
+    expect(noSpec.code).toBe(1);
+    expect(noSpec.stderr).toMatch(/no skill 'ork-spec'/);
+
     const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
@@ -976,6 +1179,7 @@ describe('ork write-skill', () => {
     const cli = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(cli).not.toContain('ork-wayfinder');
     expect(cli).not.toContain('ork-interview');
+    expect(cli).not.toContain('ork-spec');
     await rm(dir, { recursive: true, force: true });
     await rm(fresh, { recursive: true, force: true });
   });
