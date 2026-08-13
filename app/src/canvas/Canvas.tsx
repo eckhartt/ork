@@ -42,7 +42,7 @@ import {
   type FilterState,
 } from './filter.js';
 import { FilterBar } from './FilterBar.js';
-import { expandTo, type XY } from './geometry.js';
+import { boundsOf, expandTo, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
 import {
@@ -203,7 +203,7 @@ export function Canvas(props: CanvasProps) {
  */
 function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
-  const { fitBounds, fitView, screenToFlowPosition } = useReactFlow();
+  const { fitBounds, screenToFlowPosition } = useReactFlow();
 
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   /** Status, type and text. The focus root is not stored here — see below. */
@@ -248,6 +248,17 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const [hovered, setHovered] = useState<string | null>(null);
   const [nodes, setNodes] = useState<OrkFlowNode[]>([]);
+  /**
+   * The layout `nodes` was composed from.
+   *
+   * `nodes` is built in an effect, so for one commit after a layout lands the
+   * array on screen is still the previous drawing. Only the camera cares —
+   * everything else catches up a frame later and nobody notices — but the
+   * camera latches after it moves, so framing that one stale commit is the
+   * difference between a viewport that follows the drawing and one that parks
+   * over wherever the last drawing happened to be.
+   */
+  const [nodesFrom, setNodesFrom] = useState<ReadonlyMap<string, XY> | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   /** The last write the daemon refused. Shown on the prompt that caused it, or
    *  on the canvas when the gesture had no prompt. */
@@ -430,6 +441,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         flat: drawnMode === 'tree',
       }),
     );
+    setNodesFrom(positions);
   }, [
     viewTree,
     visible,
@@ -462,12 +474,21 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   /**
-   * The card whose relations are currently being asked about — the pointer's,
-   * or the selection's when the pointer is elsewhere. Null in nested mode,
-   * where relations are the only edges there are and muting them would be
-   * hiding the drawing.
+   * Whether relations are an overlay over a skeleton, or the drawing itself.
+   *
+   * Only tree mode mutes them. In nested mode they are the only edges there
+   * are, and dimming the lot would be hiding the drawing rather than layering
+   * it.
    */
-  const emphasised = drawnMode === 'tree' ? (hovered ?? selectedId) : null;
+  const overlay = drawnMode === 'tree';
+
+  /**
+   * The card whose relations are being asked about — the pointer's, or the
+   * selection's when the pointer is elsewhere. Null is the resting state, and
+   * in tree mode the resting state is everything muted: the overlay is there
+   * to say the coupling exists, and it says that at a fifth strength.
+   */
+  const emphasised = overlay ? (hovered ?? selectedId) : null;
 
   const flowEdges = useMemo<Edge[]>(() => {
     // Structure first, so the relations drawn after it land on top of it.
@@ -481,10 +502,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     for (const edge of edges) {
       const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
       const picked = edge.id === pickedEdge;
-      // Full strength when nothing is being asked about — which is nested mode,
-      // always — and when this relation is one of the asked-about node's.
-      const strong =
-        emphasised === null || edge.source === emphasised || edge.target === emphasised;
+      // Always full strength in nested mode. In tree mode, only for the
+      // relations of whatever is being pointed at or is selected — with
+      // nothing chosen, the whole overlay rests muted.
+      const strong = !overlay || edge.source === emphasised || edge.target === emphasised;
       out.push({
         id: edge.id,
         source: edge.source,
@@ -503,7 +524,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       });
     }
     return out;
-  }, [edges, structure, pickedEdge, emphasised]);
+  }, [edges, structure, pickedEdge, overlay, emphasised]);
 
   /**
    * Selection, xyflow's own measurements, and — for as long as a reparent drag
@@ -568,13 +589,42 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   useEffect(() => {
     if (nodes.length === 0 || cameraRef.current === focusId) return;
     if (focusId !== ROOT && !visible.has(focusId)) return;
+    // Two ways the drawing can be behind the graph, and the camera must not
+    // frame either of them: it latches once it has moved, so a frame taken of
+    // a stale picture is the last frame there is.
+    //
+    // The layout runs a beat behind a filter — what is visible changes on the
+    // spot, the positions for it arrive after the debounce and a round trip to
+    // the worker — and `nodes` runs a commit behind the layout, because it is
+    // composed in an effect. Together they are why clearing a filter used to
+    // leave the viewport parked over the corner the filtered view occupied.
+    if (nodesFrom !== positions) return;
+    for (const id of visible) if (!positions.has(id)) return;
+    const absolute = absolutePositionsOf(nodes);
+    const sizes = sizesOf(nodes);
     if (focusId === ROOT) {
+      // Framed from the canvas's own geometry rather than with `fitView`.
+      //
+      // `fitView` frames what xyflow has *measured*, and that is a subset of
+      // the drawing for two compounding reasons: `onlyRenderVisibleElements`
+      // means an off-screen card is never in the DOM to be measured, and these
+      // node objects are rebuilt from scratch on every layout, so on the commit
+      // that installs them nothing carries a measurement at all. It showed up
+      // as switching to tree mode zooming to the limit on one corner of the new
+      // drawing — nested mode hid it, because a container node carries its size
+      // in `style` and needs no measuring.
+      //
+      // The estimate below is the same one ELK laid these cards out to and is
+      // never smaller than what is drawn, so this frames the whole picture
+      // without waiting for a paint.
+      const whole = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
+      if (!whole) return;
       cameraRef.current = focusId;
-      void fitView({ padding: 0.12, duration: 0 });
+      fitBounds(whole, { padding: 0.12, duration: 0 });
       return;
     }
-    const at = absolutePositionsOf(nodes).get(focusId);
-    const size = sizesOf(nodes).get(focusId);
+    const at = absolute.get(focusId);
+    const size = sizes.get(focusId);
     // Only mark the camera done once it has actually moved, so a frame where
     // the node is not measurable yet is retried rather than skipped.
     if (!at || !size) return;
@@ -582,7 +632,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     fitBounds(expandTo({ ...at, ...size }, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), {
       duration: 0,
     });
-  }, [focusId, nodes, visible, fitBounds, fitView]);
+  }, [focusId, nodes, nodesFrom, visible, positions, fitBounds]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
 
