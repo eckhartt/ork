@@ -2,7 +2,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
-import { containerHeaderHeight } from './geometry.js';
+import { CHIP_MAX_WIDTH, containerHeaderHeight } from './geometry.js';
 import type { StatusCounts } from './tree.js';
 import { facetsOf, type MetaChip } from './wayfinder.js';
 
@@ -154,18 +154,27 @@ function OutsideViewChip({ count }: { count: number }) {
  * The width cap is not cosmetic. Every other chip in this strip has text this
  * file wrote, so the size estimate could be tuned to it; a meta value is
  * whatever the repo put in the file, and one long enough to push a two-chip row
- * onto three is a card drawn taller than the box measured for it. `max-w-24` is
- * the number `CHIPS_PER_ROW` is derived from — two capped chips are 196px in a
- * ~211px interior — so the two move together or not at all. The full value is
+ * onto three is a card drawn taller than the box measured for it. The cap is
+ * the number `CHIPS_PER_ROW` is derived from, so it comes from `geometry.ts`
+ * rather than from a class that happens to agree with it. The full value is
  * still on the tooltip.
+ *
+ * `overflow-hidden` is what makes that cap true of the ink rather than only of
+ * the box. The key cannot shrink to nothing — it is the label, and half a chip
+ * reading "…-owner" says less than none — so a long enough key used to paint
+ * straight through the capped box: measured at 181px of text in a 96px chip,
+ * which crosses the card's own border once the key passes about forty
+ * characters. Capped and clipped, a chip is 96px of paint as well as 96px of
+ * layout, which is the premise `CHIPS_PER_ROW` rests on.
  */
 function MetaChipView({ chip }: { chip: MetaChip }) {
   return (
     <span
-      className="flex max-w-24 items-center gap-1 rounded bg-ink-800 px-1.5 py-0.5"
+      className="flex items-center gap-1 overflow-hidden rounded bg-ink-800 px-1.5 py-0.5"
+      style={{ maxWidth: CHIP_MAX_WIDTH }}
       title={`${chip.key}: ${chip.value}`}
     >
-      <span className="shrink-0 text-ink-400">{chip.key}</span>
+      <span className="max-w-[65%] shrink-0 truncate text-ink-400">{chip.key}</span>
       <span className="truncate text-ink-200">{chip.value}</span>
     </span>
   );

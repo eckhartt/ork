@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { NodeSnapshot } from '@ork/core/types';
 import {
+  CHIP_MAX_WIDTH,
   CONTAINER_PADDING,
   NODE_WIDTH,
   cardSize,
+  chipsFitOneRow,
   containerHeaderHeight,
   containerPaddingFor,
   containerTitleLines,
@@ -224,6 +226,28 @@ describe('cardSize', () => {
         }
       }
     }
+  });
+
+  describe('the chip cap the strip estimate rests on', () => {
+    it('fits a full row of chips at their widest', () => {
+      // The premise under `CHIPS_PER_ROW`, and the one that must be true rather
+      // than merely usual: two chips each as wide as the cap allows still fit
+      // on one row of the narrowest card. False here means a two-chip card
+      // draws two rows where the estimate reserved one, and the row underneath
+      // is drawn over.
+      expect(chipsFitOneRow(2)).toBe(true);
+    });
+
+    it('does not fit one more than the estimate assumes', () => {
+      // Not a safety property — three narrow chips fitting costs whitespace,
+      // nothing worse — but it is what makes two the right round-up rather
+      // than a number nobody revisited.
+      expect(chipsFitOneRow(3)).toBe(false);
+    });
+
+    it('caps a chip well inside the card it sits in', () => {
+      expect(CHIP_MAX_WIDTH).toBeLessThan(NODE_WIDTH);
+    });
   });
 
   it('never comes in under a ticket card either', () => {

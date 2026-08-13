@@ -116,18 +116,46 @@ const TITLE_CHARS_PER_LINE = 30;
 /** One row of the wrapping badge strip under the title. */
 const CHIP_ROW = 24;
 /**
- * Chips per row before the strip wraps. The strip is `flex-wrap` in a card
- * ~211px wide inside its padding and border, and the chips run 55–95px, so two
- * always fit and three sometimes do — assuming two is the estimate that rounds
- * up.
+ * The widest a meta chip may draw. A config-driven chip carries whatever a repo
+ * puts in `meta:`, and one wide enough to push a two-chip row onto three is a
+ * card drawn taller than the box measured for it — so the card caps it here.
  *
- * "Two always fit" used to be an observation about chips whose text this file
- * could see. A config-driven meta chip carries whatever a repo puts in `meta:`,
- * so NodeCard caps one at `max-w-24` (96px) and two capped chips come to 196px
- * — still inside 211. That cap is what keeps this number true, and it is the
- * reason it exists.
+ * Exported because `CHIPS_PER_ROW` is derived from it, and the two used to be
+ * joined only by a comment: this file said "96px", the card said `max-w-24`,
+ * and nothing checked. `chipsFitOneRow` below is that check.
+ */
+export const CHIP_MAX_WIDTH = 96;
+
+/** `gap-1` between chips in the strip. */
+const CHIP_GAP = 4;
+
+/**
+ * A card's interior: `w-60` less `px-3` on both sides, the right border, and
+ * the left accent bar at its widest (5px, on a frontier card). The narrowest
+ * interior any card has, which is the one the chip arithmetic has to hold in.
+ */
+const CARD_INTERIOR = NODE_WIDTH - 12 - 12 - 5 - 1;
+
+/**
+ * Chips per row before the strip wraps. The strip is `flex-wrap`, and the
+ * chips run 55–96px, so two always fit and three sometimes do — assuming two is
+ * the estimate that rounds up, which is the safe direction: a third chip that
+ * did fit costs a row of whitespace, where a second one that did not would cost
+ * an overlap.
+ *
+ * Two *always* fitting is the half that must be true rather than generous, and
+ * it is true because of the cap above. `chipsFitOneRow` pins it.
  */
 const CHIPS_PER_ROW = 2;
+
+/**
+ * Whether `CHIPS_PER_ROW` chips, each as wide as the cap allows, still fit on
+ * one row of a card. The premise the strip estimate rests on: if this is ever
+ * false, a two-chip card draws two rows where the estimate left one.
+ */
+export function chipsFitOneRow(count: number): boolean {
+  return count * CHIP_MAX_WIDTH + (count - 1) * CHIP_GAP <= CARD_INTERIOR;
+}
 
 /**
  * What a card draws on top of its own content. Filter chrome is not in the
