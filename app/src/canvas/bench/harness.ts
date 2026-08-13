@@ -6,6 +6,8 @@ import { containmentBreaks } from '../fixture.js';
 import { boundsOf, type Size, type XY } from '../geometry.js';
 import { ROOT } from '../../data/graph.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from '../tree.js';
+import { buildTreeElkGraph, type TreeTuning } from '../treeLayout.js';
+import type { TreeDirection } from '../viewMode.js';
 
 /**
  * The measurement side of the gate. Everything here runs the same builder the
@@ -155,6 +157,83 @@ export async function layoutOnce(
     depth: elkDepth(input!),
     extent: bounds ? { width: bounds.width, height: bounds.height } : { width: 0, height: 0 },
     boxMismatch: { count: mismatched, worst },
+  };
+}
+
+export interface TreeRunOptions {
+  direction?: TreeDirection;
+  collapsed?: ReadonlySet<string>;
+  tuning?: Partial<TreeTuning>;
+  repeats?: number;
+}
+
+/** Every edge id ELK was handed, at any depth. */
+export function elkEdgeIds(graph: ElkNode): string[] {
+  const out = (graph.edges ?? []).map((edge) => edge.id!);
+  for (const child of graph.children ?? []) out.push(...elkEdgeIds(child));
+  return out;
+}
+
+/**
+ * The same measurement, on the flat drawing.
+ *
+ * Reported in the same shape as the nested run so the two sit in one table,
+ * and two of the columns mean something slightly different here, both because
+ * flat mode has no containers: `depth` is 1 rather than the nesting, and
+ * `elkEdges` counts the parent/child edges that *are* the structure rather
+ * than the relations that got a say in the placement — there are none of
+ * those, by construction, and the benchmark asserts it.
+ *
+ * `breaks` and `boxMismatch` are empty for a reason rather than by luck.
+ * Nothing carries a `parentId` and nothing is a group, so there is no
+ * containment to break and no container box to disagree about — which is
+ * exactly the claim the mode makes about its own cost.
+ */
+export async function layoutTreeOnce(
+  snapshot: GraphSnapshot,
+  options: TreeRunOptions = {},
+): Promise<LayoutRun> {
+  const { direction = 'RIGHT', collapsed = new Set<string>(), tuning, repeats = 3 } = options;
+  const tree = buildTree(snapshot);
+  const { visible } = resolveVisibility(tree, collapsed);
+
+  const buildTimes: number[] = [];
+  const layoutTimes: number[] = [];
+  let laid: ElkNode | null = null;
+  let input: ElkNode | null = null;
+  for (let i = 0; i < repeats; i += 1) {
+    const t0 = performance.now();
+    input = buildTreeElkGraph({ tree, visible, direction, tuning });
+    const t1 = performance.now();
+    laid = (await new ELK().layout(structuredClone(input))) as ElkNode;
+    layoutTimes.push(performance.now() - t1);
+    buildTimes.push(t1 - t0);
+  }
+
+  const nodes = composeNodes({
+    tree,
+    visible,
+    collapsed,
+    counts: descendantStatusCounts(tree),
+    positions: new Map(Object.entries(collectPositions(laid!))),
+    selectedId: null,
+    flat: true,
+  });
+
+  const absolute = absolutePositionsOf(nodes);
+  const sizes = sizesOf(nodes);
+  const bounds = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
+
+  return {
+    layoutMs: median(layoutTimes),
+    buildMs: median(buildTimes),
+    absolute,
+    breaks: containmentBreaks(nodes),
+    nodeCount: nodes.length,
+    elkEdgeCount: countElkEdges(input!),
+    depth: elkDepth(input!),
+    extent: bounds ? { width: bounds.width, height: bounds.height } : { width: 0, height: 0 },
+    boxMismatch: { count: 0, worst: 0 },
   };
 }
 

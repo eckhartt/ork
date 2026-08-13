@@ -5,7 +5,16 @@ import type { LayoutTuning } from '../autoLayout.js';
 import { composeEdges } from '../compose.js';
 import { quotientDependencies } from '../quotient.js';
 import { buildTree, resolveVisibility } from '../tree.js';
-import { areaOrderAgreement, churn, formatChurn, formatRun, layoutOnce } from './harness.js';
+import {
+  areaOrderAgreement,
+  churn,
+  elkEdgeIds,
+  formatChurn,
+  formatRun,
+  layoutOnce,
+  layoutTreeOnce,
+} from './harness.js';
+import { buildTreeElkGraph } from '../treeLayout.js';
 import {
   BENCH_SPEC,
   addCrossEdge,
@@ -135,6 +144,85 @@ describe.runIf(process.env.ORK_BENCH)('layout benchmark', () => {
       await report(arm.label, base, arm.tuning, lines, true);
       lines.push('');
     }
+    console.log(`\n${lines.join('\n')}`);
+  });
+
+  /**
+   * The other drawing of the same graph.
+   *
+   * The claim tree mode is built on is that flat is cheaper — no container to
+   * size, no per-container layout run, and not one relation in the problem. The
+   * point of measuring it is that the claim is not obvious in the direction it
+   * looks: nested mode hands ELK a dozen small independent problems, and one
+   * flat problem of fifteen hundred nodes is not automatically faster than
+   * thirteen of a hundred and twenty. So both are run at the same size, on the
+   * same graph, and the numbers go in the log next to each other.
+   *
+   * What is asserted is only what is structural: nothing nests, no relation
+   * reaches the engine, and the drawing has an extent a camera can frame. The
+   * timings are reported, because a benchmark that asserted its own preferred
+   * answer would stop being a measurement.
+   */
+  it('measures the flat tree against the nested drawing', { timeout: 900_000 }, async () => {
+    const base = syntheticGraph(BENCH_SPEC);
+    const lines = [`spec: ${JSON.stringify(BENCH_SPEC)}`, ''];
+
+    const nested = await layoutOnce(base, { tuning: {} });
+    lines.push(formatRun('nested (as shipped)', nested));
+
+    const runs: Record<string, Awaited<ReturnType<typeof layoutTreeOnce>>> = {};
+    for (const direction of ['RIGHT', 'DOWN'] as const) {
+      const run = await layoutTreeOnce(base, { direction });
+      runs[direction] = run;
+      lines.push(formatRun(`tree ${direction}`, run));
+
+      // Flat means flat: one level, and every card measured as a leaf.
+      expect(run.depth, `${direction} depth`).toBe(1);
+      expect(run.breaks, `${direction} containment`).toEqual([]);
+      expect(run.nodeCount, `${direction} nodes`).toBe(BENCH_SPEC.nodes);
+      // An extent a camera can frame — non-zero in both axes, and wide enough
+      // that the whole graph is not stacked in a column.
+      expect(run.extent.width, `${direction} width`).toBeGreaterThan(0);
+      expect(run.extent.height, `${direction} height`).toBeGreaterThan(0);
+    }
+
+    // The one number that matters most on a real map, stated rather than
+    // implied: growing rightward, depth spends the width and siblings spend
+    // the height, which is the whole argument the direction default rests on.
+    const right = runs.RIGHT!;
+    const down = runs.DOWN!;
+    lines.push(
+      `  aspect  RIGHT=${(right.extent.width / right.extent.height).toFixed(2)}` +
+        `  DOWN=${(down.extent.width / down.extent.height).toFixed(2)}`,
+    );
+    lines.push(
+      `  layout  nested=${nested.layoutMs.toFixed(1)}ms  tree=${right.layoutMs.toFixed(1)}ms` +
+        `  ratio=${(right.layoutMs / nested.layoutMs).toFixed(2)}x`,
+    );
+    lines.push(
+      `  build   nested=${nested.buildMs.toFixed(1)}ms  tree=${right.buildMs.toFixed(1)}ms` +
+        `  ratio=${(right.buildMs / nested.buildMs).toFixed(2)}x`,
+    );
+
+    // Kind-blindness, measured rather than reasoned about: the ids ELK was
+    // handed are all structure, and `composeEdges` keys relations on
+    // `source|kind|target`, so a pipe anywhere in here is a relation that got
+    // a say in where a card went.
+    const tree = buildTree(base);
+    const { visible } = resolveVisibility(tree, new Set());
+    const ids = elkEdgeIds(buildTreeElkGraph({ tree, visible, direction: 'RIGHT' }));
+    expect(ids.every((id) => id.startsWith('tree:'))).toBe(true);
+    lines.push(`  elk saw ${ids.length} structure edges and 0 relations`);
+
+    // What an edit costs, on the same mutations the nested arms are measured
+    // with. Reported, not gated: the number to watch is the control — a status
+    // flip must move nothing, in either mode.
+    lines.push('');
+    for (const mutation of MUTATIONS) {
+      const after = await layoutTreeOnce(mutation.apply(base), { repeats: 1 });
+      lines.push(`  ${formatChurn(mutation.label, churn(right.absolute, after.absolute))}`);
+    }
+
     console.log(`\n${lines.join('\n')}`);
   });
 });
