@@ -1,23 +1,47 @@
 # ork
 
-A desktop control plane for AI-assisted development. The human sees the whole
-development effort as a canvas of connected, nested nodes — plans, specs,
-research, sessions, features — and directs the flow from there. The core bet:
-context assembly, not session management, is where agentic development
-actually fails, so the product is a durable *context graph* over real
-development artifacts, kept in git.
+**A desktop control plane for AI-assisted development.** Your project's plan
+lives as a graph of markdown nodes on a git branch. Agent sessions read it,
+work it, and write their results back through a CLI. You steer the whole
+effort from a canvas.
 
 > **Status:** early and moving fast. The pieces described below work and are
 > tested, but interfaces, the node taxonomy, and the on-disk format may still
 > change without ceremony.
 
+## The idea
+
+Agentic development doesn't usually fail inside a session — it fails between
+them. The plan lives in a chat scrollback, the decisions live in another one,
+and every new session starts by re-deriving context that already existed
+yesterday. Session managers multiply the sessions; they don't fix the memory.
+
+ork's bet is that **context assembly is the real problem**, and that the fix
+is a durable *context graph* kept where development artifacts already live:
+in git. Plans, specs, decisions, research findings, and session close-outs
+are markdown nodes on an orphan branch of your own repository — versioned,
+diffable, greppable, and readable by any agent that can run a CLI.
+
+Three things fall out of that:
+
+- **Agents start warm.** A session opens with `ork ls`, reads the nodes that
+  matter, and knows the plan, the decisions behind it, and what the last
+  session left open.
+- **Decisions survive.** A decision node freezes when it's done. Changing
+  course is a new node with a `supersedes` edge — the graph remembers what
+  was believed, and when, and why it changed.
+- **The human sees the whole board.** The desktop app renders the graph as a
+  canvas of nested, connected nodes — what's active, what's blocked, what
+  needs *you* — and every body renders as a document, because the record is
+  the product.
+
 ## How it works
 
 `ork init` creates an orphan `orchestrator` branch in your repository and
-materializes it as a hidden worktree under `.git/ork/`. Every node of the plan
-is one markdown file with YAML frontmatter on that branch: a title, a type, a
-status, edges to other nodes, and a body that renders in the app. The audit
-log is git itself — `ork log <ref>` is a node's history.
+materializes it as a hidden worktree under `.git/ork/`. Every node of the
+plan is one markdown file with YAML frontmatter on that branch: a title, a
+type, a status, edges to other nodes, and a body that renders in the app.
+The audit log is git itself — `ork log <ref>` is a node's history.
 
 The default taxonomy (each repo can change it in `config.yml` on the data
 branch):
@@ -30,8 +54,8 @@ branch):
 
 A few rules do most of the work:
 
-- Decisions are immutable once `done`; changing course means a new node with a
-  `supersedes` edge. The graph is append-only — there is no delete, only
+- Decisions are immutable once `done`; changing course means a new node with
+  a `supersedes` edge. The graph is append-only — there is no delete, only
   `archived`.
 - `blocked` is never stored. It is derived from incoming `blocks` edges, and
   `ork frontier <ref>` computes what is takeable right now: open, unblocked,
@@ -57,6 +81,11 @@ sessions the graph vocabulary and the workflows on top of it:
 - **`ork-tickets`** — cuts an ACKed spec into tracer-bullet build tickets,
   sequenced by `blocks` edges; `ork frontier` is the work queue.
 
+Together they form a pipeline: **chart → interview → spec → tickets →
+build**, with the human ruling on every decision and the graph carrying the
+context between sessions. The skills are generated from your taxonomy, not
+shipped as static text — rename a type in `config.yml` and the skills follow.
+
 The wayfinder/interview/spec workflow is adapted from
 [Matt Pocock's skills](https://github.com/mattpocock/skills) (MIT) —
 reworked to run natively on the graph. See [NOTICE](NOTICE).
@@ -77,7 +106,17 @@ ork edge add <ref> blocks <target>
 ork bind <ref> --pr 142 --branch feat/x
 ```
 
-## Layout
+## Architecture
+
+```mermaid
+flowchart LR
+    human(["you"]) --> app["desktop app<br/>Tauri + React canvas"]
+    agents(["agent sessions<br/>Claude Code"]) --> cli["ork CLI"]
+    app <-->|"WebSocket"| daemon["ork daemon"]
+    cli -->|"RPC, or direct<br/>store fallback"| daemon
+    daemon -->|"git"| orch[("orchestrator branch<br/>markdown nodes")]
+    orch -.->|"orphan branch of"| repo[("your repository")]
+```
 
 ```
 packages/core     # graph library: schema, validation, git-backed store, writer queue
@@ -88,11 +127,11 @@ spike             # step-0 webview spike (disposable)
 scripts           # seed-from-readme.mjs — historical one-time bootstrap
 ```
 
-The CLI talks to the daemon when one is running and falls back to direct
-store access when not. The daemon is the only long-lived process: it watches
-the data branch, serves the app over a unix socket (with a loopback TCP +
-bearer-token listener for the webview), and broadcasts changes to every
-connected client.
+The daemon is the only long-lived process: it watches the data branch, serves
+the app over a unix socket (plus a loopback TCP + bearer-token listener for
+the webview), and broadcasts changes to every connected client. The CLI talks
+to the daemon when one is running and falls back to direct store access when
+not — so `ork` works with nothing else installed or launched.
 
 ## Getting started
 
@@ -101,6 +140,10 @@ Prerequisites:
 - Node ≥ 20.19 (the app's Vite 7 dev server wants Node ≥ 22)
 - git ≥ 2.42 recommended (older versions get a fallback `init` path)
 - Rust stable ≥ 1.85 — only for building the desktop app
+
+Platform honesty: the CLI and daemon are developed and tested on macOS and
+should work on Linux (unix sockets; Windows is untested and unlikely to work
+yet). The desktop app is developed on macOS; other platforms are unexplored.
 
 ```sh
 npm install
@@ -116,6 +159,9 @@ ork create group "My first plan" --status active
 ork ls
 ork write-skill     # installs the agent skills into .claude/skills/
 ```
+
+From there, open a Claude Code session in that repository and ask it to look
+at the plan — the installed skill teaches it the rest.
 
 ### Desktop app
 
@@ -144,6 +190,15 @@ npm run build       # tsc -b for the three packages
 
 Tests are vitest throughout. The CLI suite exercises the built `dist/`, so
 build before testing.
+
+## Contributing
+
+Issues and pull requests are welcome. Fair warning about the shape of the
+project: this public repository mirrors `main` from a private working
+repository — where ork is developed *with* ork, plan-graph and all — so
+merges may arrive as mirror pushes rather than one-by-one PR merges. Open an
+issue first for anything larger than a fix, and expect the taxonomy and
+on-disk format to still be in motion.
 
 ## License
 
