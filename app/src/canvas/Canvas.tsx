@@ -21,8 +21,10 @@ import {
   CanvasActionsContext,
   ConnectingContext,
   DropTargetContext,
+  SpotlightContext,
   type CanvasActions,
 } from './actions.js';
+import { EDGE_STYLE, flowEdgesOf, spotlightOf } from './overlay.js';
 import { buildElkGraph } from './autoLayout.js';
 import {
   absolutePositionsOf,
@@ -89,48 +91,6 @@ import { chipsBySnapshot } from './wayfinder.js';
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
 const edgeTypes: EdgeTypes = { floating: FloatingEdge };
-
-// Static edge styling only — the spike's second finding: dash-offset
-// animation repaints the world in WKWebView. Relation kinds are colors.
-const EDGE_STYLE: Record<string, { stroke: string; strokeWidth: number; dash?: string }> = {
-  relates: { stroke: 'oklch(0.5 0.02 260)', strokeWidth: 1 },
-  implements: { stroke: 'oklch(0.65 0.14 250)', strokeWidth: 1.5 },
-  supersedes: { stroke: 'oklch(0.62 0.15 320)', strokeWidth: 1.5, dash: '6 3' },
-  blocks: { stroke: 'oklch(0.6 0.19 25)', strokeWidth: 2 },
-};
-
-/**
- * A relation that ends inside something collapsed: same colour, dashed, counted.
- *
- * Denser than it looks like it needs to be, on purpose. The anchor sits exactly
- * on the node outline — measured, not assumed — but a dash pattern can put its
- * gap at the very end of the path, and a 5px gap zoomed 4x reads as an edge
- * stopping 20px short in mid-air. More on than off keeps the ending legible.
- */
-const LIFTED_DASH = '4 3';
-
-/**
- * The tree skeleton: containment, drawn as a line.
- *
- * Ink rather than one of the kind colours above, because it is not a relation
- * and must not be read as one. It is also the one thing on a tree canvas that
- * never changes strength — the relations move around it.
- */
-const TREE_EDGE_STYLE = { stroke: 'oklch(0.5 0.015 260)', strokeWidth: 1.5 } as const;
-
-/**
- * How much of a relation is left when nothing is asking about it.
- *
- * Tree mode draws every relation all the time, which is the honest thing to do
- * and would be unreadable at full strength: on a real map the relations
- * outnumber the tree edges and cross it everywhere. Muted, they read as texture
- * — you can see that this part of the map is tangled and that part is not —
- * and the node under the pointer brings its own back to full.
- *
- * Low enough to sit under the skeleton, high enough to survive being zoomed
- * out. An opacity swap and nothing else: no transition, no animation.
- */
-const RELATION_MUTED = 0.22;
 
 /** Nested mode has no structure edges. One shared empty array, so the memo holds. */
 const NO_TREE_EDGES: readonly TreeEdge[] = [];
@@ -490,41 +450,19 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const emphasised = overlay ? (hovered ?? selectedId) : null;
 
-  const flowEdges = useMemo<Edge[]>(() => {
-    // Structure first, so the relations drawn after it land on top of it.
-    const out: Edge[] = structure.map((edge) => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      type: 'floating' as const,
-      style: TREE_EDGE_STYLE,
-    }));
-    for (const edge of edges) {
-      const style = EDGE_STYLE[edge.kind] ?? EDGE_STYLE.relates!;
-      const picked = edge.id === pickedEdge;
-      // Always full strength in nested mode. In tree mode, only for the
-      // relations of whatever is being pointed at or is selected — with
-      // nothing chosen, the whole overlay rests muted.
-      const strong = !overlay || edge.source === emphasised || edge.target === emphasised;
-      out.push({
-        id: edge.id,
-        source: edge.source,
-        target: edge.target,
-        type: 'floating' as const,
-        // The label goes with the strength. A kind name over every relation on
-        // a muted overlay is a second drawing competing with the first, and the
-        // colour already says which kind it is.
-        data: strong ? { label: edge.count > 1 ? `${edge.kind} ×${edge.count}` : edge.kind } : {},
-        style: {
-          stroke: style.stroke,
-          strokeWidth: picked ? style.strokeWidth + 2 : style.strokeWidth,
-          strokeDasharray: edge.lifted ? LIFTED_DASH : style.dash,
-          ...(strong ? {} : { opacity: RELATION_MUTED }),
-        },
-      });
-    }
-    return out;
-  }, [edges, structure, pickedEdge, overlay, emphasised]);
+  /**
+   * The cards the spotlight leaves lit. Null at rest and throughout nested mode,
+   * which is what makes every card's fade a single `null` check.
+   */
+  const spotlight = useMemo(
+    () => (overlay ? spotlightOf(edges, emphasised) : null),
+    [overlay, edges, emphasised],
+  );
+
+  const flowEdges = useMemo<Edge[]>(
+    () => flowEdgesOf({ structure, edges, pickedEdge, overlay, emphasised }),
+    [edges, structure, pickedEdge, overlay, emphasised],
+  );
 
   /**
    * Selection, xyflow's own measurements, and — for as long as a reparent drag
@@ -871,6 +809,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     <CanvasActionsContext.Provider value={actions}>
       <ConnectingContext.Provider value={connectingFrom}>
         <DropTargetContext.Provider value={dropTarget}>
+        <SpotlightContext.Provider value={spotlight}>
           <div
             ref={frame}
             className="relative h-full w-full"
@@ -1060,6 +999,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               </div>
             )}
           </div>
+        </SpotlightContext.Provider>
         </DropTargetContext.Provider>
       </ConnectingContext.Provider>
     </CanvasActionsContext.Provider>
