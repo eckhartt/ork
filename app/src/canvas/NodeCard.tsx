@@ -360,7 +360,8 @@ function BlockedChip({ count }: { count: number }) {
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
 export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
-  const { snap, counts, collapsed, context, hiddenDescendants, hiddenRelations, chips } = data;
+  const { snap, counts, collapsed, container, context, hiddenDescendants, hiddenRelations, chips } =
+    data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const archived = snap.fm.status === 'archived';
@@ -409,7 +410,13 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           style={{ background: STATUS_COLOR[snap.fm.status] }}
         />
         <span>{snap.fm.status}</span>
-        {collapsed ? (
+        {/* A card with children under it, whether or not they are on screen.
+            Collapsed, that is any card in either mode. Expanded, it is a
+            parent in tree mode — nested mode draws those as `GroupCard` and
+            never reaches this branch — and the badge is the subtree count the
+            box used to carry in its header. The control costs no height either
+            way: it sits in this row, which `cardSize` already measures. */}
+        {collapsed || container ? (
           <button
             type="button"
             className="ml-auto flex items-center gap-1 rounded hover:bg-ink-800"
@@ -417,9 +424,9 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
               swallow(event);
               toggleCollapse(snap.fm.id);
             }}
-            title="expand group"
+            title={collapsed ? 'expand group' : 'collapse group'}
           >
-            <span className="text-ink-400">▸</span>
+            <span className="text-ink-400">{collapsed ? '▸' : '▾'}</span>
             <StatusBadge counts={counts} hidden={hiddenDescendants} />
           </button>
         ) : (
