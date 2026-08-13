@@ -20,6 +20,7 @@ import {
   renderInterviewSkill,
   renderSkill,
   renderSpecSkill,
+  renderTicketsSkill,
   renderWayfinderSkill,
   writeSkill,
 } from './skill.js';
@@ -717,11 +718,16 @@ program
       const wayfinder = renderWayfinderSkill(config);
       const interview = renderInterviewSkill(config);
       const spec = renderSpecSkill(config);
+      // `ork-tickets` has one gate of its own on top of those: a type that can
+      // hold a branch and a PR. A taxonomy with nothing buildable in it can
+      // still plan and still spec — it just has nowhere to put a build ticket.
+      const tickets = renderTicketsSkill(config);
       const skills: Record<string, string> = {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
         ...(interview ? { 'ork-interview': interview } : {}),
         ...(spec ? { 'ork-spec': spec } : {}),
+        ...(tickets ? { 'ork-tickets': tickets } : {}),
       };
       if (opts.print !== undefined) {
         const name = opts.print === true ? 'ork' : String(opts.print);

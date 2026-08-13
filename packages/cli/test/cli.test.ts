@@ -714,14 +714,22 @@ describe('ork write-skill', () => {
     const result = await orkJson(['write-skill', '--dir', dir]);
     expect(result.source).toBe('graph');
     // The CLI reference, the wayfinder workflow that uses it, the interview
-    // loop that resolves the tickets a map is made of, and the synthesis that
-    // turns a finished map into one document somebody can build from.
-    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
+    // loop that resolves the tickets a map is made of, the synthesis that turns
+    // a finished map into one document, and the decomposition of that document
+    // into the queue agents build from.
+    expect(result.skills).toEqual([
+      'ork',
+      'ork-wayfinder',
+      'ork-interview',
+      'ork-spec',
+      'ork-tickets',
+    ]);
     expect(result.written).toEqual([
       join(dir, 'ork', 'SKILL.md'),
       join(dir, 'ork-wayfinder', 'SKILL.md'),
       join(dir, 'ork-interview', 'SKILL.md'),
       join(dir, 'ork-spec', 'SKILL.md'),
+      join(dir, 'ork-tickets', 'SKILL.md'),
     ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
@@ -733,6 +741,9 @@ describe('ork write-skill', () => {
       'name: ork-interview',
     );
     expect(await readFile(join(dir, 'ork-spec', 'SKILL.md'), 'utf8')).toContain('name: ork-spec');
+    expect(await readFile(join(dir, 'ork-tickets', 'SKILL.md'), 'utf8')).toContain(
+      'name: ork-tickets',
+    );
     await rm(dir, { recursive: true, force: true });
   });
 
@@ -1135,6 +1146,141 @@ describe('ork write-skill', () => {
     await rm(fresh, { recursive: true, force: true });
   });
 
+  it('spells the tickets workflow out in full, for an agent holding nothing else', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-tickets'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-tickets\n/);
+
+    // The precondition: a draft spec has been through neither gate, and
+    // tickets cut from one are claimed before anybody notices.
+    expect(skill).toContain('## The spec must be ACKed first');
+    expect(skill).toMatch(/still a draft/);
+    expect(skill).toContain('ork-spec');
+    expect(skill).toMatch(/agreed-looking mistakes/);
+
+    // Build tickets are features, not decisions, and they say so in meta.
+    expect(skill).toContain('a `feature` node, child of the build group');
+    expect(skill).toContain('`ticket=build`');
+    expect(skill).toContain('--meta ticket=build');
+    expect(skill).toContain('--edge implements:<spec>');
+
+    // Tracer bullets, all four rules, and the failure mode they rule out.
+    expect(skill).toMatch(/narrow but complete\*\* path through every layer/);
+    expect(skill).toMatch(/demoable or verifiable on its own/);
+    expect(skill).toMatch(/one fresh context window/);
+    expect(skill).toMatch(/Prefactoring first/);
+    expect(skill).toMatch(/horizontal ticket is the failure mode/);
+
+    // Expand, migrate, contract — with the batches each their own ticket.
+    expect(skill).toContain('## Wide refactors: expand, migrate, contract');
+    expect(skill).toMatch(/\*\*Expand\*\* — add the new form beside the old/);
+    expect(skill).toMatch(/each batch its own ticket/);
+    expect(skill).toMatch(/\*\*Contract\*\* — delete the old form once no caller remains/);
+    expect(skill).toMatch(/blast radius/);
+
+    // The quiz gate: a numbered prose round, three questions, nothing created
+    // until the owner says so out loud.
+    expect(skill).toContain('## Quiz the owner (mandatory)');
+    expect(skill).toMatch(/Create nothing until the owner approves the breakdown/);
+    expect(skill).toContain('**Blocked by**');
+    expect(skill).toContain('**What it delivers**');
+    expect(skill).toMatch(/granularity feel right/);
+    expect(skill).toMatch(/Should any tickets be merged, or split further/);
+    expect(skill).toMatch(/do not wrap it in a structured question tool/);
+    expect(skill).toMatch(/Publish on explicit approval\s*\n?only/);
+    expect(skill).toMatch(/silence is not approval/);
+
+    // The build group is a sibling, and the map stays a closed artifact.
+    expect(skill).toContain('ork create group "<effort> — build"');
+    expect(skill).toMatch(/sibling of the map\*\* — never under the/);
+    expect(skill).toMatch(/closed planning artifact/);
+    expect(skill).toContain('ork edge add <spec> relates <build group>');
+
+    // Acceptance criteria in the body; blocking lives in edges, not prose.
+    expect(skill).toContain('## Acceptance criteria');
+    expect(skill).toContain('- [ ]');
+    expect(skill).toMatch(/No "Blocked by" section/);
+    expect(skill).toContain('ork edge add <blocker> blocks <blocked>');
+    expect(skill).toContain('second pass');
+
+    // Ready for an agent is computed, never labelled or stored.
+    expect(skill).toMatch(/no `ready-for-agent` label/);
+    expect(skill).toContain('ork frontier <build group>');
+    expect(skill).toMatch(/stored copy of a derived\s+state is wrong/);
+
+    // Carried over verbatim from the skills either side of it.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toMatch(/One slice per session/);
+    expect(skill).toContain('ork prompt close.md');
+    expect(skill).toContain('ork session close --node <ticket> --stdin');
+    expect(skill).toMatch(/Bodies render as markdown in the app/);
+    expect(skill).toContain('## Refer by name');
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /** Both directions of the pipeline seam, so neither half is a dead end. */
+  it('cross-references the spec and tickets skills to each other', async () => {
+    const spec = (await ork(['write-skill', '--print', 'ork-spec'])).stdout;
+    const tickets = (await ork(['write-skill', '--print', 'ork-tickets'])).stdout;
+    expect(spec).toContain('## Then hand it off');
+    expect(spec.slice(spec.indexOf('## Then hand it off'))).toContain('ork-tickets');
+    expect(tickets.slice(0, tickets.indexOf('## What a build ticket is'))).toContain('ork-spec');
+    // And the wayfinder ritual names both, from the section that ends it.
+    const wayfinder = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
+    const finished = wayfinder.slice(wayfinder.indexOf('## When the map is finished'));
+    expect(finished).toContain('ork-spec');
+    expect(finished).toContain('ork-tickets');
+  });
+
+  /**
+   * The build ticket type is whatever this repo gives a worktree and bindings
+   * to — the thing an agent opens a branch against — never the literal name
+   * `feature`. And a taxonomy with nothing buildable in it can still plan and
+   * still spec; it just has nowhere to put a build ticket, so that one skill
+   * drops out on its own while the rest keep generating.
+   */
+  it('derives the build ticket type by behavior, and gates on it alone', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-tkdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+
+    await writeFile(configPath, original.replace(/^  feature:$/m, '  slice:'));
+    const renamed = (await ork(['write-skill', '--print', 'ork-tickets'], { cwd: fresh })).stdout;
+    expect(renamed).toContain('a `slice` node, child of the build group');
+    expect(renamed).toContain('ork create slice "<title>"');
+    expect(renamed).not.toContain('`feature` node');
+
+    // Take away the worktree and the bindings and nothing is buildable.
+    await writeFile(
+      configPath,
+      original.replace(/^    bindings: \[pr, branch\]$/m, '').replace(/^    worktree: true$/m, ''),
+    );
+    const gone = await ork(['write-skill', '--print', 'ork-tickets'], { cwd: fresh });
+    expect(gone.code).toBe(1);
+    expect(gone.stderr).toMatch(/no skill 'ork-tickets'/);
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-tknonedir-'));
+    const result = JSON.parse(
+      (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
+    );
+    // Planning and specs survive; only the build half drops out.
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
+    // And nothing left standing points at the skill that was gated away.
+    for (const name of result.skills as string[]) {
+      const text = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
+      expect(text, name).not.toContain('ork-tickets');
+    }
+    await rm(dir, { recursive: true, force: true });
+    await rm(fresh, { recursive: true, force: true });
+  });
+
   /**
    * Blocking is the frontier's spine. A taxonomy without it cannot express
    * wayfinding at all, and half a workflow is worse than none — so the skill is
@@ -1169,6 +1315,10 @@ describe('ork write-skill', () => {
     expect(noSpec.code).toBe(1);
     expect(noSpec.stderr).toMatch(/no skill 'ork-spec'/);
 
+    const noTickets = await ork(['write-skill', '--print', 'ork-tickets'], { cwd: fresh });
+    expect(noTickets.code).toBe(1);
+    expect(noTickets.stderr).toMatch(/no skill 'ork-tickets'/);
+
     const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
@@ -1180,6 +1330,7 @@ describe('ork write-skill', () => {
     expect(cli).not.toContain('ork-wayfinder');
     expect(cli).not.toContain('ork-interview');
     expect(cli).not.toContain('ork-spec');
+    expect(cli).not.toContain('ork-tickets');
     await rm(dir, { recursive: true, force: true });
     await rm(fresh, { recursive: true, force: true });
   });
