@@ -230,7 +230,10 @@ export class OrkDaemon {
       const result = await method.apply(this.client, request.args);
       // Mutations broadcast promptly; the watcher is the belt-and-braces path
       // for edits that bypass the daemon (hand edits, pulls, second machines).
-      if (!['info', 'snapshot', 'resolve', 'readLayout', 'readPrompt', 'nodeHistory'].includes(op)) {
+      // writeLayout is canvas workspace state (view mode, saved layout), not
+      // graph data — broadcasting it would cost every client a redundant
+      // relayout for a change that alters no node.
+      if (!['info', 'snapshot', 'resolve', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory'].includes(op)) {
         this.scheduleBroadcast();
       }
       return { ok: true, result };
