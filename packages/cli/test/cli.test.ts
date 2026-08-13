@@ -688,6 +688,13 @@ describe('ork write-skill', () => {
     expect(before.stdout).toContain('- `session` — app-generated; never create by hand');
     expect(before.stdout).not.toContain('`spike`');
 
+    // Bodies are app-rendered markdown documents, and the close-out is written
+    // for the next session from the shipped shape — the gs-router field
+    // finding this pins: agents wrote terminal-compressed one-line blobs.
+    expect(before.stdout).toContain('Bodies are read in the app, not the terminal');
+    expect(before.stdout).toContain('ork prompt close.md');
+    expect(before.stdout).toMatch(/written for the \*\*next\*\* session/);
+
     // Change the taxonomy on the data branch; the skill must follow it.
     const configPath = join(info.dataDir, 'config.yml');
     const original = await readFile(configPath, 'utf8');
@@ -741,6 +748,9 @@ describe('ork write-skill', () => {
     // Claiming, both halves of it.
     expect(skill).toContain('ork meta <ticket> claimed=<your name>');
     expect(skill).toContain('ork status <ticket> active');
+    // The close-out is a markdown document from the shipped shape, not a blob.
+    expect(skill).toContain('ork prompt close.md');
+    expect(skill).toMatch(/Bodies render as markdown in the app/);
     // Out of scope is triage, not a resolution.
     expect(skill).toContain('ork archive <ticket>');
     expect(skill).toContain('scope=out');
@@ -844,6 +854,10 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/as\s+prose in the conversation/);
     expect(skill).toMatch(/never put a summary, a resolution, or an ACK inside it/);
     expect(skill).toMatch(/Do not wrap the summary in a structured\s+question tool/);
+
+    // Records are app-rendered markdown documents from the shipped shape.
+    expect(skill).toContain('ork prompt close.md');
+    expect(skill).toMatch(/Bodies render as markdown in the app/);
 
     // The freeze ordering: a decision frozen at done cannot be given its answer
     // afterwards, so the write must come first.
