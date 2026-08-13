@@ -2,6 +2,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
 import type { OrkCardNode, OrkGroupNode } from './compose.js';
+import { containerHeaderHeight } from './geometry.js';
 import type { StatusCounts } from './tree.js';
 import { facetsOf, type MetaChip } from './wayfinder.js';
 
@@ -371,9 +372,21 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
 }
 
 /**
- * An expanded group: a container its children are laid out inside. The title
- * chip hangs above the box rather than inside it, so the whole interior stays
- * usable and a child dragged to the top-left corner cannot bury the label.
+ * An expanded group: a container its children are laid out inside.
+ *
+ * The header is drawn inside the box's own top edge, in the band
+ * `CONTAINER_PADDING.top` holds clear of the children. It used to hang above
+ * the box as one flex row, which cost the title twice over: the row was free of
+ * the box's width, so it ran past the right border whenever the chips stacked
+ * up, and the title was the only item in it with `min-width: 0` to give, so the
+ * chips took the title's width before their own. A container with a couple of
+ * meta chips drew its title at nothing at all.
+ *
+ * So the title gets a line of its own, at the size a leaf card draws its title:
+ * on a map where every resolved decision is a container, the question is the
+ * one thing on the node worth reading. The row above it holds everything that
+ * used to crowd it out and is clipped to the box, never wrapped — a header that
+ * grew a row would be a header taller than the padding reserved for it.
  */
 export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
   const { snap, counts, context, hiddenDescendants, hiddenRelations, chips } = data;
@@ -392,7 +405,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
         : null;
   return (
     <div
-      className="group h-full w-full rounded-xl border"
+      className="group relative h-full w-full rounded-xl border"
       style={{
         borderColor: receiving
           ? DROP_TARGET_COLOR
@@ -407,40 +420,56 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
-      <div className="absolute -top-[22px] left-0 flex max-w-full items-center gap-1.5 rounded-t-md border border-b-0 border-ink-800 bg-ink-900 px-2 py-0.5 text-[10px]">
-        <button
-          type="button"
-          className="text-ink-400 hover:text-ink-50"
-          onClick={(event) => {
-            swallow(event);
-            toggleCollapse(snap.fm.id);
-          }}
-          title="collapse group"
-        >
-          ▾
-        </button>
-        <span className="uppercase tracking-wide" style={{ color: typeColor }}>
-          {snap.fm.type}
-        </span>
-        <span
-          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-          style={{ background: STATUS_COLOR[snap.fm.status] }}
-        />
-        <span
-          className="truncate"
+      <div
+        className="absolute inset-x-0 top-0 flex flex-col gap-0.5 overflow-hidden rounded-t-[11px] px-2.5 pt-1.5 pb-1"
+        style={{
+          height: containerHeaderHeight(snap.fm.title),
+          // A step up from the box's own translucent fill rather than a border:
+          // it separates the header from the interior without spending a pixel
+          // the height arithmetic would have to account for.
+          background: 'color-mix(in oklch, var(--color-ink-900) 92%, transparent)',
+        }}
+      >
+        {/* One row, clipped, never wrapped, and nothing in it shrinks: a chip
+            squeezed to a sliver reads as badly as one that is not there, and a
+            second row would be height nothing reserved. */}
+        <div className="flex h-5 items-center gap-1.5 overflow-hidden text-[10px] leading-4 [&>*]:shrink-0">
+          <button
+            type="button"
+            className="text-ink-400 hover:text-ink-50"
+            onClick={(event) => {
+              swallow(event);
+              toggleCollapse(snap.fm.id);
+            }}
+            title="collapse group"
+          >
+            ▾
+          </button>
+          <span className="uppercase tracking-wide" style={{ color: typeColor }}>
+            {snap.fm.type}
+          </span>
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: STATUS_COLOR[snap.fm.status] }}
+          />
+          <StatusBadge counts={counts} hidden={hiddenDescendants} />
+          {facets.needsMe && <NeedsMeChip />}
+          {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
+          {chips.map((chip) => (
+            <MetaChipView key={chip.key} chip={chip} />
+          ))}
+          {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
+        </div>
+        {/* `line-clamp-2` and `containerTitleLines` are the same cap said to
+            the browser and to the estimate; a third line would be drawn over
+            the first row of children. */}
+        <div
+          className="line-clamp-2 text-sm leading-snug"
           style={{ color: context ? 'var(--color-ink-400)' : 'var(--color-ink-50)' }}
+          title={snap.fm.title}
         >
           {snap.fm.title}
-        </span>
-        <StatusBadge counts={counts} hidden={hiddenDescendants} />
-        {/* The strip hangs above the box on `absolute`, so everything on it is
-            free of the container's own size. */}
-        {facets.needsMe && <NeedsMeChip />}
-        {snap.derived.blocked && <BlockedChip count={facets.blockedBy} />}
-        {chips.map((chip) => (
-          <MetaChipView key={chip.key} chip={chip} />
-        ))}
-        {hiddenRelations > 0 && <OutsideViewChip count={hiddenRelations} />}
+        </div>
       </div>
       <Handle
         type="source"

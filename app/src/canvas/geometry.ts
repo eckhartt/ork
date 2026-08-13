@@ -17,10 +17,94 @@ export interface Rect extends XY, Size {}
 export const NODE_WIDTH = 240;
 
 /**
- * A container's usable interior starts inside this padding. `top` is the
- * deepest because a nested group hangs its title chip above its own box.
+ * A container's header, drawn inside its own top edge: a row of type, status
+ * and chips, and the title on a line of its own underneath.
+ *
+ * The header used to hang *above* the box as a single flex row, and that is how
+ * a node that gained children came to lose its title. `truncate` gives a flex
+ * item `min-width: 0`, so the title was the one thing in that row that could
+ * shrink, and every badge and chip beside it took its width first. Measured on
+ * the rendered DOM: a container carrying a status badge, two meta chips and an
+ * "outside this view" chip drew its title 0px wide, and the strip's last chip
+ * painted 126px past the box's right border.
+ *
+ * Inside the box the header is bounded by the one thing that cannot be
+ * overrun — the box itself — and the title gets a line nothing competes for.
+ * The cost is vertical, and it is the whole reason the two constants below are
+ * derived rather than written down twice: what the header draws, the top
+ * padding has to reserve, or ELK lays the first row of children out underneath
+ * it.
  */
-export const CONTAINER_PADDING = { top: 36, right: 20, bottom: 20, left: 20 } as const;
+
+/** `text-sm leading-snug` — the line a leaf card draws its own title on. */
+const CONTAINER_TITLE_LINE = 20;
+
+/**
+ * Characters per title line, at the *narrowest* a container is ever drawn.
+ *
+ * The narrowest is `CONTAINER_MIN_SIZE.width`, whose header interior is 258px —
+ * about 35 characters of `text-sm`. Thirty is the deliberate under-count: a
+ * wider container fits more per line, never fewer, so rounding the estimate
+ * down here can only ever reserve a second line for a title that turned out to
+ * need one line. That is the safe direction. The unsafe one draws a header
+ * taller than the padding that was reserved for it.
+ */
+const CONTAINER_TITLE_CHARS = 30;
+
+/**
+ * The title stops at two lines, and `line-clamp-2` is what stops it — an
+ * allowance of ~70 characters at the narrowest, more in any real container.
+ * Past that the header would cost more vertical space than the children it is
+ * labelling, and every ancestor pays it again.
+ */
+const CONTAINER_TITLE_MAX_LINES = 2;
+
+/** Everything in the header that is not the title: padding, meta row, gap. */
+const CONTAINER_HEADER_CHROME = 32;
+
+/** Between the bottom of the header and the top of the first child. */
+const CONTAINER_HEADER_GAP = 8;
+
+/** How many lines `GroupCard` draws the title on, and reserves room for. */
+export function containerTitleLines(title: string): number {
+  return Math.min(
+    CONTAINER_TITLE_MAX_LINES,
+    Math.max(1, Math.ceil(title.length / CONTAINER_TITLE_CHARS)),
+  );
+}
+
+/**
+ * The drawn height of a container's header. The single source of truth: the
+ * card sets its header to exactly this, and `containerPaddingFor` reserves
+ * exactly this. Two constants that had to agree would be two constants that
+ * eventually did not.
+ */
+export function containerHeaderHeight(title: string): number {
+  return CONTAINER_HEADER_CHROME + containerTitleLines(title) * CONTAINER_TITLE_LINE;
+}
+
+/**
+ * A container's usable interior starts inside this padding. `top` covers the
+ * header a container with a one-line title draws; a container whose title takes
+ * two gets the deeper padding from `containerPaddingFor` instead, and ELK is
+ * told per container which one it is.
+ */
+export const CONTAINER_PADDING = {
+  top: CONTAINER_HEADER_CHROME + CONTAINER_TITLE_LINE + CONTAINER_HEADER_GAP,
+  right: 20,
+  bottom: 20,
+  left: 20,
+} as const;
+
+/** The padding ELK must be told for one container, given the title it draws. */
+export function containerPaddingFor(title: string): {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+} {
+  return { ...CONTAINER_PADDING, top: containerHeaderHeight(title) + CONTAINER_HEADER_GAP };
+}
 
 export const CONTAINER_MIN_SIZE: Size = { width: NODE_WIDTH + 40, height: 96 };
 

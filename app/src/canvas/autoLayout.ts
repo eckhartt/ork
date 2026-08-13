@@ -1,6 +1,6 @@
 import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
-import { CONTAINER_PADDING, cardSize, type XY } from './geometry.js';
+import { CONTAINER_PADDING, cardSize, containerPaddingFor, type XY } from './geometry.js';
 import type { ComposedEdge } from './compose.js';
 import { quotientDependencies } from './quotient.js';
 import type { GraphTree } from './tree.js';
@@ -12,7 +12,11 @@ import type { MetaChip } from './wayfinder.js';
  * screen and spaces siblings to the wrong outline, so containers overlap by
  * exactly the difference. A test pins them together.
  */
-const PADDING = `[top=${CONTAINER_PADDING.top},left=${CONTAINER_PADDING.left},bottom=${CONTAINER_PADDING.bottom},right=${CONTAINER_PADDING.right}]`;
+function paddingSpec(padding: { top: number; left: number; bottom: number; right: number }): string {
+  return `[top=${padding.top},left=${padding.left},bottom=${padding.bottom},right=${padding.right}]`;
+}
+
+const PADDING = paddingSpec(CONTAINER_PADDING);
 
 /**
  * The knobs the benchmark drives both sides of. Everything else about the
@@ -228,6 +232,18 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       node.width = size.width;
       node.height = size.height;
       return node;
+    }
+    // A container draws a header inside its own top edge, and how tall that
+    // header is depends on the title it has to hold. Told per container rather
+    // than through the shared options, because a padding that is right for the
+    // average title is a padding that is wrong for the long ones — and wrong
+    // here means ELK placing the first row of children under the header.
+    const snap = tree.byId.get(id);
+    if (snap) {
+      node.layoutOptions = {
+        ...options,
+        'elk.padding': paddingSpec(containerPaddingFor(snap.fm.title)),
+      };
     }
     node.children = children.map(build);
     return node;

@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { NodeSnapshot } from '@ork/core/types';
-import { NODE_WIDTH, cardSize, type CardChrome } from './geometry.js';
+import {
+  CONTAINER_PADDING,
+  NODE_WIDTH,
+  cardSize,
+  containerHeaderHeight,
+  containerPaddingFor,
+  containerTitleLines,
+  type CardChrome,
+} from './geometry.js';
 import { node } from './fixture.js';
 import { facetsOf } from './wayfinder.js';
 
@@ -247,5 +255,76 @@ describe('cardSize', () => {
         }
       }
     }
+  });
+});
+
+/**
+ * A container's header is the same class of number as `cardSize`, and a worse
+ * one to get wrong: a card estimated short overlaps the row beneath it, but a
+ * header estimated short is drawn over the first row of its own children,
+ * because ELK is told to keep them clear by exactly this much.
+ *
+ * The second opinion, from GroupCard's DOM rather than from the function:
+ *
+ *   `pt-1.5` and `pb-1`, the meta row at `h-5`, a `gap-0.5`, then the title at
+ *   `leading-snug` on however many lines `line-clamp-2` lets it have.
+ */
+function renderedHeaderHeight(title: string, lines: number): number {
+  const padding = 6 + 4;
+  const metaRow = 20;
+  const gap = 2;
+  return padding + metaRow + gap + Math.min(2, Math.max(1, lines)) * 20;
+}
+
+describe('containerHeaderHeight', () => {
+  const short = 'a short title';
+  // The field case: a wayfinder decision, which is the node that gains children
+  // and therefore the node that was losing its title.
+  const long = 'Who calls gs-router, and how does its own auth work end to end?';
+
+  it('gives a short title one line and a long one two', () => {
+    expect(containerTitleLines(short)).toBe(1);
+    expect(containerTitleLines(long)).toBe(2);
+  });
+
+  it('never asks for a third line, however long the title', () => {
+    // `line-clamp-2` is the other half of this: the browser will not draw a
+    // third line, so reserving one would only be wasted height — and reserving
+    // fewer than are drawn is the failure this pair exists to prevent.
+    expect(containerTitleLines('x'.repeat(4000))).toBe(2);
+  });
+
+  it('grows by exactly one line when the title needs a second', () => {
+    expect(containerHeaderHeight('x'.repeat(31))).toBe(containerHeaderHeight('x'.repeat(30)) + 20);
+  });
+
+  it('never comes in under the header that actually draws', () => {
+    // The corpus: titles either side of every line boundary, against a height
+    // derived from the card's DOM rather than from the function under test.
+    for (const length of [0, 1, 12, 29, 30, 31, 59, 60, 61, 63, 95, 240, 4000]) {
+      const title = 'x'.repeat(length);
+      expect(containerHeaderHeight(title), `title ${length}`).toBeGreaterThanOrEqual(
+        renderedHeaderHeight(title, containerTitleLines(title)),
+      );
+    }
+  });
+
+  it('is covered by the padding ELK is told to leave', () => {
+    // Box agreement, as one assertion: whatever the header draws, the top
+    // padding reserves it and then some. Two constants that had to agree would
+    // be two constants that eventually did not, so there is only the one.
+    for (const length of [1, 30, 31, 63, 240]) {
+      const title = 'x'.repeat(length);
+      expect(containerPaddingFor(title).top, `title ${length}`).toBeGreaterThan(
+        containerHeaderHeight(title),
+      );
+    }
+  });
+
+  it('leaves the shared constant as the one-line case', () => {
+    // `CONTAINER_PADDING` is what the root and every leaf still get; a
+    // container is told its own. They have to start from the same place.
+    expect(CONTAINER_PADDING.top).toBe(containerPaddingFor(short).top);
+    expect(containerPaddingFor(long).top).toBeGreaterThan(CONTAINER_PADDING.top);
   });
 });
