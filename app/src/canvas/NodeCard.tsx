@@ -1,9 +1,10 @@
 import type { ReactNode } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import type { NodeStatus } from '@ork/core/types';
-import { useCanvasActions, useConnectingFrom, useDropTarget } from './actions.js';
+import { useCanvasActions, useConnectingFrom, useDropTarget, useSpotlight } from './actions.js';
 import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
 import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
+import { SPOTLIGHT_DIM } from './overlay.js';
 import type { StatusCounts } from './tree.js';
 import { facetsOf, type MetaChip } from './wayfinder.js';
 
@@ -360,11 +361,16 @@ function BlockedChip({ count }: { count: number }) {
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
 export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
-  const { snap, counts, collapsed, context, hiddenDescendants, hiddenRelations, chips } = data;
+  const { snap, counts, collapsed, container, context, hiddenDescendants, hiddenRelations, chips } =
+    data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const archived = snap.fm.status === 'archived';
   const receiving = useDropTarget() === id;
+  // Tree mode's spotlight. Null at rest and in nested mode, so this whole line
+  // is false everywhere the overlay is not running.
+  const spotlight = useSpotlight();
+  const shadowed = spotlight !== null && !spotlight.has(id);
   const facets = facetsOf(snap);
   // Suppressed on a context card for the same reason its type and title are
   // muted there: it is on screen to hold a child up, not as an answer, and a
@@ -397,7 +403,17 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
         // interior and changes no outside dimension the estimate knows about.
         borderLeftWidth: accent ? 5 : 3,
         borderStyle: context ? 'dashed' : 'solid',
-        opacity: archived ? 0.55 : facets.blockedBy > 0 ? BLOCKED_OPACITY : 1,
+        // The spotlight wins outright rather than multiplying: an archived card
+        // at 0.55 of a quarter is a card that is not there, and the point of
+        // this fade is to keep the surroundings readable while the answer is
+        // somewhere else.
+        opacity: shadowed
+          ? SPOTLIGHT_DIM
+          : archived
+            ? 0.55
+            : facets.blockedBy > 0
+              ? BLOCKED_OPACITY
+              : 1,
       }}
     >
       <Handle type="target" position={Position.Top} className={anchorClass} />
@@ -409,7 +425,13 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           style={{ background: STATUS_COLOR[snap.fm.status] }}
         />
         <span>{snap.fm.status}</span>
-        {collapsed ? (
+        {/* A card with children under it, whether or not they are on screen.
+            Collapsed, that is any card in either mode. Expanded, it is a
+            parent in tree mode — nested mode draws those as `GroupCard` and
+            never reaches this branch — and the badge is the subtree count the
+            box used to carry in its header. The control costs no height either
+            way: it sits in this row, which `cardSize` already measures. */}
+        {collapsed || container ? (
           <button
             type="button"
             className="ml-auto flex items-center gap-1 rounded hover:bg-ink-800"
@@ -417,9 +439,9 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
               swallow(event);
               toggleCollapse(snap.fm.id);
             }}
-            title="expand group"
+            title={collapsed ? 'expand group' : 'collapse group'}
           >
-            <span className="text-ink-400">▸</span>
+            <span className="text-ink-400">{collapsed ? '▸' : '▾'}</span>
             <StatusBadge counts={counts} hidden={hiddenDescendants} />
           </button>
         ) : (

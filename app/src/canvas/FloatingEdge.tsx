@@ -7,6 +7,7 @@ import {
   type EdgeProps,
   type InternalNode,
 } from '@xyflow/react';
+import { SPOTLIGHT_EDGE_Z } from './overlay.js';
 
 /**
  * Edges anchor to whichever side of each card faces the other end, instead of
@@ -64,6 +65,17 @@ export function FloatingEdge({ id, source, target, style, data }: EdgeProps) {
     targetPosition: sideOf(targetNode, targetPoint),
   });
   const label = typeof data?.label === 'string' ? data.label : null;
+  /**
+   * A lit relation is drawn above the cards, and its label has to go with it.
+   * xyflow renders the edge-label portal *before* the node layer, so a label
+   * left to itself sits under every card — which is exactly the clipping the
+   * elevation exists to prevent. The path's own lift is the `zIndex` on the
+   * edge object; this is the same lift, said to the label.
+   *
+   * Unset at rest, and in nested mode, where every label has always sat under
+   * the cards.
+   */
+  const elevated = data?.elevated === true;
 
   return (
     <>
@@ -79,6 +91,7 @@ export function FloatingEdge({ id, source, target, style, data }: EdgeProps) {
               color: 'var(--color-ink-400)',
               fontSize: 9,
               opacity: (style?.opacity as number | undefined) ?? 1,
+              ...(elevated ? { zIndex: SPOTLIGHT_EDGE_Z } : {}),
             }}
           >
             {label}

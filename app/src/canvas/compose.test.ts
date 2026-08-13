@@ -201,6 +201,162 @@ describe('composeNodes', () => {
   });
 });
 
+describe('composeNodes in tree mode', () => {
+  function flat(collapsed = new Set<string>()) {
+    const { visible } = resolveVisibility(tree, collapsed);
+    return composeNodes({
+      tree,
+      visible,
+      collapsed,
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: null,
+      flat: true,
+    });
+  }
+
+  it('nests nothing at all', () => {
+    for (const node of flat()) {
+      expect(node.type, node.id).toBe('ork');
+      expect(node.parentId, node.id).toBeUndefined();
+      // No box means no derived size: every card measures itself.
+      expect(node.style, node.id).toBeUndefined();
+    }
+  });
+
+  it('still draws every node, parents included', () => {
+    expect(flat().map((n) => n.id)).toEqual(['a', 'a1', 'a2', 'b']);
+  });
+
+  it('tells a parent card that it is one', () => {
+    const nodes = flat();
+    expect(nodes.find((n) => n.id === 'a')?.data.container).toBe(true);
+    expect(nodes.find((n) => n.id === 'a')?.data.counts.total).toBe(2);
+    expect(nodes.find((n) => n.id === 'b')?.data.container).toBe(false);
+  });
+
+  it('collapses exactly as nested mode does', () => {
+    const nodes = flat(new Set(['a']));
+    expect(nodes.map((n) => n.id)).toEqual(['a', 'b']);
+    const parent = nodes.find((n) => n.id === 'a')!;
+    expect(parent.data.collapsed).toBe(true);
+    // Collapsed, it is no longer holding anything on screen — the badge is the
+    // count, and the count is the same one nested mode shows.
+    expect(parent.data.container).toBe(false);
+    expect(parent.data.counts.total).toBe(2);
+  });
+
+  it('draws a card whose parent the layout has not placed yet', () => {
+    // The case nested mode has to hold back, because a `parentId` xyflow
+    // cannot resolve puts the card nowhere near where it belongs. Flat has no
+    // parentId to resolve, so the card is simply placed and the edge to it
+    // arrives with the next layout.
+    const moved = buildTree(
+      graph(node('a'), node('a1', { parent: 'c' }), node('a2', { parent: 'a' }), node('b'), node('c')),
+    );
+    const { visible } = resolveVisibility(moved, new Set());
+    const nodes = composeNodes({
+      tree: moved,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(moved),
+      positions: laidOut, // laid out before 'c' existed
+      selectedId: null,
+      flat: true,
+    });
+    // `c` itself has no position and so is not drawn; `a1` is, which is the
+    // whole difference. (The order is the tree walk's, and nothing reads it
+    // here — with no nesting there is no parent-before-child rule to keep.)
+    expect(nodes.map((n) => n.id).sort()).toEqual(['a', 'a1', 'a2', 'b']);
+  });
+
+  it('carries the same filter marks, selection and chips as nested mode', () => {
+    // The card is the same card. Everything that is about the node rather than
+    // about the box has to survive the mode switch untouched, or the two modes
+    // are drawing two different graphs.
+    const { visible } = resolveVisibility(tree, new Set());
+    const input = {
+      tree,
+      visible,
+      collapsed: new Set<string>(),
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: 'a1',
+      contextOnly: new Set(['a']),
+      hiddenDescendants: new Map([['a', 3]]),
+      hiddenRelations: new Map([['b', 2]]),
+      chips: new Map([['a2', [{ key: 'ticket', value: 'research' }]]]),
+    };
+    const nested = composeNodes(input);
+    const tree_ = composeNodes({ ...input, flat: true });
+    for (const id of ['a', 'a1', 'a2', 'b']) {
+      const from = nested.find((n) => n.id === id)!;
+      const to = tree_.find((n) => n.id === id)!;
+      expect(to.selected, id).toBe(from.selected);
+      expect(to.data.context, id).toBe(from.data.context);
+      expect(to.data.hiddenDescendants, id).toBe(from.data.hiddenDescendants);
+      expect(to.data.hiddenRelations, id).toBe(from.data.hiddenRelations);
+      expect(to.data.chips, id).toEqual(from.data.chips);
+      expect(to.data.counts, id).toEqual(from.data.counts);
+      expect(to.data.collapsed, id).toBe(from.data.collapsed);
+    }
+  });
+
+  /**
+   * The pin the whole mode rests on: with the toggle off, nothing changed.
+   *
+   * Written as the literal array rather than as a comparison against another
+   * call, because a comparison would go on passing if both sides drifted the
+   * same way. Every field xyflow reads is in here — a new one appearing, a
+   * `parentId` going missing, a container that stopped being a group — and any
+   * of those is a nested canvas that draws differently than it did before tree
+   * mode existed.
+   */
+  it('leaves nested composition exactly as it was', () => {
+    const { visible } = resolveVisibility(tree, new Set());
+    const nested = composeNodes({
+      tree,
+      visible,
+      collapsed: new Set(),
+      counts: descendantStatusCounts(tree),
+      positions: laidOut,
+      selectedId: null,
+    });
+    expect(nested.map(({ id, type, position, parentId, selected, style }) => ({
+      id,
+      type,
+      position,
+      parentId,
+      selected,
+      style,
+    }))).toEqual([
+      {
+        id: 'a',
+        type: 'orkGroup',
+        position: { x: 0, y: 0 },
+        parentId: undefined,
+        selected: false,
+        style: { width: 320 + cardSize(snapshot.nodes[2]!).width + CONTAINER_PADDING.right, height: 36 + cardSize(snapshot.nodes[1]!).height + CONTAINER_PADDING.bottom },
+      },
+      { id: 'a1', type: 'ork', position: { x: 20, y: 36 }, parentId: 'a', selected: false, style: undefined },
+      { id: 'a2', type: 'ork', position: { x: 320, y: 36 }, parentId: 'a', selected: false, style: undefined },
+      { id: 'b', type: 'ork', position: { x: 700, y: 0 }, parentId: undefined, selected: false, style: undefined },
+    ]);
+    // And the flag, given its resting value, changes nothing.
+    expect(
+      composeNodes({
+        tree,
+        visible,
+        collapsed: new Set(),
+        counts: descendantStatusCounts(tree),
+        positions: laidOut,
+        selectedId: null,
+        flat: false,
+      }),
+    ).toEqual(nested);
+  });
+});
+
 describe('withContainerSizes', () => {
   it('sizes a container to hold its children plus padding, and nothing more', () => {
     const container = compose().find((n) => n.id === 'a')!;

@@ -41,3 +41,23 @@ export const DropTargetContext = createContext<string | null>(null);
 export function useDropTarget(): string | null {
   return useContext(DropTargetContext);
 }
+
+/**
+ * The cards tree mode's spotlight is leaving lit — the one being pointed at or
+ * selected, and everything its relations reach. Every other card fades.
+ *
+ * Null is the resting state, and the only state nested mode ever has. It is not
+ * the same as an empty set: a card with no relations lights itself alone, which
+ * is a true answer, and null is how "nobody asked" stays distinguishable from
+ * it.
+ *
+ * A context for the same reason as the two above — every card needs the answer
+ * and it changes on a hover. The alternative is putting it in node `data`,
+ * which would rebuild the whole node array on every hover and remount every
+ * card with it.
+ */
+export const SpotlightContext = createContext<ReadonlySet<string> | null>(null);
+
+export function useSpotlight(): ReadonlySet<string> | null {
+  return useContext(SpotlightContext);
+}

@@ -22,6 +22,13 @@ export interface OrkNodeData extends Record<string, unknown> {
    */
   counts: StatusCounts;
   collapsed: boolean;
+  /**
+   * Has children on screen right now. In nested mode that also means it is
+   * drawn as a box, and `GroupCard` is the only thing that ever sees it true.
+   * In tree mode there are no boxes, so it reaches the leaf card instead and
+   * means what it says: this one is a parent, give it the collapse control and
+   * the subtree badge.
+   */
   container: boolean;
   /**
    * On screen to hold a match rather than as one: xyflow cannot place a child
@@ -66,6 +73,18 @@ export interface ComposeInput {
   counts: ReadonlyMap<string, StatusCounts>;
   positions: ReadonlyMap<string, XY>;
   selectedId: string | null;
+  /**
+   * Tree mode: nothing nests. Every node is a plain card at an absolute
+   * position, with no `parentId` and no group box anywhere — containment is
+   * drawn as edges instead, so the array xyflow gets is one flat list.
+   *
+   * Absent is nested mode, unchanged down to the object it emits. That is
+   * deliberate and pinned: the two modes share this function so a card cannot
+   * come to mean two different things, and the way to keep that honest is for
+   * the mode nobody asked about to compose exactly as it did before tree mode
+   * existed.
+   */
+  flat?: boolean;
   // The three below describe what a filter took away, and all three are absent
   // in the canvas's resting state — an unfiltered composition should not have
   // to say "nothing, nothing, and nothing".
@@ -96,9 +115,15 @@ const NO_CHIP_MAP: ReadonlyMap<string, readonly MetaChip[]> = new Map();
  * reached yet is left out rather than dropped at the origin: it appears when
  * the next layout lands, a frame or so later. A child of such a node goes with
  * it — see below.
+ *
+ * In tree mode none of the nesting applies: no node carries a `parentId`, no
+ * node is a group, and the positions are already absolute. What survives is
+ * everything that is about the node rather than about the box — the counts,
+ * the collapse state, the filter chrome and the chips are composed identically,
+ * which is what lets one card component draw both modes.
  */
 export function composeNodes(input: ComposeInput): OrkFlowNode[] {
-  const { tree, visible, collapsed, counts, positions, selectedId } = input;
+  const { tree, visible, collapsed, counts, positions, selectedId, flat = false } = input;
   const contextOnly = input.contextOnly ?? NONE;
   const hiddenDescendants = input.hiddenDescendants ?? NO_COUNTS;
   const hiddenRelations = input.hiddenRelations ?? NO_COUNTS;
@@ -118,7 +143,12 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
     // reparent a node onto one created since the last run and the child has a
     // position while its new parent does not. Hold the child back too; both
     // arrive together on the next layout.
-    if (parent !== ROOT && !emitted.has(parent)) continue;
+    //
+    // Flat mode has nothing to be relative to and so nothing to hold back: a
+    // card there is placed in canvas coordinates, and a parent that has not
+    // been laid out yet costs the tree an edge for one frame, not a card in
+    // the wrong place.
+    if (!flat && parent !== ROOT && !emitted.has(parent)) continue;
     const hasVisibleChildren =
       !collapsed.has(id) && (tree.childrenOf.get(id) ?? []).some((c) => visible.has(c.fm.id));
     const data: OrkNodeData = {
@@ -133,16 +163,23 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
     };
     const node = {
       id,
-      type: hasVisibleChildren ? ('orkGroup' as const) : ('ork' as const),
+      // A parent in tree mode is a leaf card with edges coming out of it. The
+      // `container` flag above still says it has children — that is what puts
+      // the collapse control and the subtree badge on the card — but there is
+      // no box, so there is no group node either.
+      type: hasVisibleChildren && !flat ? ('orkGroup' as const) : ('ork' as const),
       position: positions.get(id) ?? { x: 0, y: 0 },
       data,
       selected: id === selectedId,
-      ...(parent === ROOT ? {} : { parentId: parent }),
+      ...(flat || parent === ROOT ? {} : { parentId: parent }),
     };
     emitted.add(id);
     out.push(node as OrkFlowNode);
   }
-  return withContainerSizes(out);
+  // Nothing in a flat array is a container, so there is no size to derive —
+  // and at fifteen hundred cards, a pass that would return every node
+  // untouched is worth not making.
+  return flat ? out : withContainerSizes(out);
 }
 
 function styleSize(node: OrkFlowNode): Size | null {
