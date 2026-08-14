@@ -39,6 +39,45 @@ describe('validateFrontmatter', () => {
     expect(problemsOf({ ...base(), title: '  ' })[0]).toMatch(/title/);
   });
 
+  /**
+   * Status is checked against the node's own type, which is what stops a typo
+   * inventing one and what lets the refusal say where to go instead. A name one
+   * type declares is not thereby legal on another: `ruled` is a decision word.
+   */
+  describe('status is per type', () => {
+    it('accepts every name the type declares and no others', () => {
+      for (const status of ['planned', 'draft', 'living', 'filed', 'retired']) {
+        expect(problemsOf({ ...base(), type: 'doc', status }), status).toEqual([]);
+      }
+      expect(problemsOf({ ...base(), type: 'doc', status: 'done' })).toHaveLength(1);
+      expect(problemsOf({ ...base(), type: 'feature', status: 'living' })).toHaveLength(1);
+    });
+
+    it('names the type and lists what it would have accepted', () => {
+      const problem = problemsOf({ ...base(), type: 'decision', status: 'done' })[0]!;
+      expect(problem).toContain("for type 'decision'");
+      expect(problem).toContain('proposed | deciding | ruled | moot');
+      expect(problem).toContain('"done"');
+    });
+
+    it('reads an unmigrated type through the legacy vocabulary', () => {
+      // A type whose entry declares no statuses keeps working exactly as it did
+      // before the rework, so a data branch the migration has not reached is
+      // still readable by this build.
+      const legacy = parseConfig('edgeTypes: [relates]\ntypes:\n  memo:\n');
+      const memo = { ...base(), type: 'memo' };
+      expect(validateFrontmatter({ ...memo, status: 'idea' }, legacy).status).toBe('idea');
+      try {
+        validateFrontmatter({ ...memo, status: 'planned' }, legacy);
+        throw new Error('expected a rejection');
+      } catch (err) {
+        expect((err as OrkValidationError).problems[0]).toContain(
+          'idea | active | done | archived',
+        );
+      }
+    });
+  });
+
   it('rejects bindings not allowed for the type: research + pr', () => {
     const problems = problemsOf({ ...base(), type: 'research', bindings: { pr: 7 } });
     expect(problems[0]).toMatch(/not valid for type 'research'/);

@@ -188,23 +188,123 @@ describe('node lifecycle', () => {
     expect(graduated.fm.type).toBe('feature');
   });
 
-  it('freezes done decisions: body and edits refused, archive allowed', async () => {
-    const dec = await store.createNode({ type: 'decision', title: 'Use Tauri', status: 'active' });
+  /**
+   * The target's vocabulary is part of its contract, and a node's status is
+   * rarely a word the new type speaks — no type but `doc` declares `draft`. If
+   * retype simply refused, a doc could never become anything: there is no
+   * status the user could set first that `feature` would accept. So the status
+   * travels, translated to the same category said the target's way.
+   */
+  describe('retype translates the status it carries', () => {
+    it('keeps the category and takes the target’s word for it', async () => {
+      const d = await store.createNode({ type: 'doc', title: 'was a draft' });
+      await store.setStatus(d.fm.id, 'draft'); // active category
+      expect((await store.retype(d.fm.id, 'feature')).fm.status).toBe('active');
+
+      const f = await store.createNode({ type: 'feature', title: 'was dropped' });
+      await store.setStatus(f.fm.id, 'dropped');
+      expect((await store.retype(f.fm.id, 'decision')).fm.status).toBe('moot');
+    });
+
+    it('keeps a name the target happens to share', async () => {
+      const f = await store.createNode({ type: 'feature', title: 'shared word' });
+      await store.setStatus(f.fm.id, 'active');
+      expect((await store.retype(f.fm.id, 'bug')).fm.status).toBe('active');
+    });
+
+    it('falls back to the default when the target cannot say that category', async () => {
+      // `session` declares only `closed`, so a todo node retyped into one has
+      // nowhere else to land.
+      const g = await store.createNode({ type: 'group', title: 'not really a group' });
+      expect(g.fm.status).toBe('todo');
+      expect((await store.retype(g.fm.id, 'doc')).fm.status).toBe('planned');
+    });
+
+    it('says so in the commit subject rather than moving a status silently', async () => {
+      const d = await store.createNode({ type: 'doc', title: 'audited' });
+      await store.retype(d.fm.id, 'feature');
+      expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toBe(
+        `node: retype ${d.fm.id} → feature (status planned → todo)`,
+      );
+    });
+  });
+
+  it('is born at its type’s first-listed status, every seeded type', async () => {
+    const born: Record<string, string> = {};
+    for (const type of ['feature', 'bug', 'spike', 'doc', 'research', 'group', 'decision']) {
+      born[type] = (await store.createNode({ type, title: `a ${type}` })).fm.status;
+    }
+    expect(born).toEqual({
+      feature: 'todo',
+      bug: 'todo',
+      spike: 'todo',
+      doc: 'planned',
+      research: 'todo',
+      group: 'todo',
+      // A decision starts as a question, not as a ruling.
+      decision: 'proposed',
+    });
+    // The session record is the interesting one: it declares a single status
+    // and is born terminal, because it records something that already happened.
+    const parent = await store.createNode({ type: 'feature', title: 'worked on' });
+    const record = await store.createNode({
+      type: 'session',
+      title: 'session: worked on',
+      parent: parent.fm.id,
+    });
+    expect(record.fm.status).toBe('closed');
+  });
+
+  it('refuses a status the node’s type does not declare, and lists the legal ones', async () => {
+    const doc = await store.createNode({ type: 'doc', title: 'the glossary' });
+    const err = await store.setStatus(doc.fm.id, 'done').catch((e: OrkError) => e);
+    expect((err as OrkError).message).toContain("for type 'doc'");
+    expect((err as OrkError).message).toContain('planned | draft | living | filed | retired');
+    // …and the node on disk is untouched by the attempt.
+    expect((await store.load(true)).get(doc.fm.id)?.fm.status).toBe('planned');
+  });
+
+  it('freezes a decision at both terminal categories, and leaves a living doc editable', async () => {
+    const dec = await store.createNode({
+      type: 'decision',
+      title: 'Use Tauri',
+      status: 'deciding',
+    });
     await store.setBody(dec.fm.id, 'Locked on spike evidence.');
-    await store.setStatus(dec.fm.id, 'done');
+    await store.setStatus(dec.fm.id, 'ruled');
     await expect(store.setBody(dec.fm.id, 'rewrite history')).rejects.toThrow(OrkFrozenError);
     await expect(store.setTitle(dec.fm.id, 'nope')).rejects.toThrow(OrkFrozenError);
-    await expect(store.setStatus(dec.fm.id, 'active')).rejects.toThrow(OrkFrozenError);
-    const archived = await store.setStatus(dec.fm.id, 'archived');
-    expect(archived.fm.status).toBe('archived');
+    await expect(store.setStatus(dec.fm.id, 'deciding')).rejects.toThrow(OrkFrozenError);
+    // The refusal names what the node actually is, not what decisions used to
+    // be called, and still says what to do instead.
+    const err = await store.setBody(dec.fm.id, 'x').catch((e: OrkError) => e);
+    expect((err as OrkError).message).toMatch(/^decision \S+ is ruled and frozen/);
+    expect((err as OrkError).message).toMatch(/supersede it with a new decision/);
+    // The one legal edit on a frozen node, unchanged.
+    expect((await store.setStatus(dec.fm.id, 'archived')).fm.status).toBe('archived');
+
+    // Dropped is terminal too: a moot question is as settled as a ruled one,
+    // and editing a dead question into a live one is the same forgery.
+    const moot = await store.createNode({ type: 'decision', title: 'Ship on Tuesday?' });
+    await store.setStatus(moot.fm.id, 'moot');
+    await expect(store.setBody(moot.fm.id, 'actually')).rejects.toThrow(OrkFrozenError);
+
+    // `living` is a done-category status, but doc is not a freezing type — a
+    // current document stays editable forever, which is why the word exists.
+    const glossary = await store.createNode({ type: 'doc', title: 'glossary' });
+    await store.setStatus(glossary.fm.id, 'living');
+    expect((await store.setBody(glossary.fm.id, 'a current definition')).body).toBe(
+      'a current definition',
+    );
+    expect((await store.setTitle(glossary.fm.id, 'the glossary')).fm.title).toBe('the glossary');
   });
 
   it('supersession derives across store loads', async () => {
-    const old = await store.createNode({ type: 'decision', title: 'old way', status: 'done' });
+    const old = await store.createNode({ type: 'decision', title: 'old way', status: 'ruled' });
     const neu = await store.createNode({
       type: 'decision',
       title: 'new way',
-      status: 'done',
+      status: 'ruled',
       edges: [{ to: old.fm.id, type: 'supersedes' }],
     });
     const graph = await store.load(true);
@@ -224,7 +324,7 @@ describe('node lifecycle', () => {
     const copy = `nodes/${node.fm.id}-zz-stale-copy.md`;
     await writeFile(
       join(store.dataDir, copy),
-      `---\nid: ${node.fm.id}\ntype: doc\ntitle: stale copy\nstatus: idea\n---\n`,
+      `---\nid: ${node.fm.id}\ntype: doc\ntitle: stale copy\nstatus: planned\n---\n`,
     );
 
     const graph = await store.load(true);
@@ -239,7 +339,7 @@ describe('node lifecycle', () => {
     const write = async (id: string, parent: string, slug: string) => {
       await writeFile(
         join(store.dataDir, 'nodes', `${id}-${slug}.md`),
-        `---\nid: ${id}\ntype: doc\ntitle: ${slug}\nstatus: idea\nparent: ${parent}\n---\n`,
+        `---\nid: ${id}\ntype: doc\ntitle: ${slug}\nstatus: planned\nparent: ${parent}\n---\n`,
       );
     };
     const good = await store.createNode({ type: 'doc', title: 'good' });
@@ -279,7 +379,7 @@ describe('node lifecycle', () => {
     const byHand = newUlid();
     await writeFile(
       join(store.dataDir, 'nodes', 'hand-named-plan.md'),
-      `---\nid: ${byHand}\ntype: doc\ntitle: by hand\nstatus: idea\n---\n`,
+      `---\nid: ${byHand}\ntype: doc\ntitle: by hand\nstatus: planned\n---\n`,
     );
     await store.load(true);
     expect((await store.resolve('hand-named')).fm.id).toBe(byHand);
@@ -292,6 +392,32 @@ describe('node lifecycle', () => {
     expect(graph.nodes.size).toBe(1);
     expect(graph.problems).toHaveLength(1);
     expect(graph.problems[0]?.file).toBe('nodes/broken.md');
+  });
+
+  /**
+   * A broken taxonomy is a broken repo and fails the load outright; one node
+   * written against the wrong vocabulary is not. It goes to the problem channel
+   * — reported by name, never quietly defaulted to something plausible — and
+   * every other node still loads, because a graph you cannot open is a graph
+   * you cannot fix.
+   */
+  it('reports a node whose status its type does not declare, and loads the rest', async () => {
+    const good = await store.createNode({ type: 'doc', title: 'good' });
+    const stray = newUlid();
+    await writeFile(
+      join(store.dataDir, 'nodes', `${stray}-stray.md`),
+      `---\nid: ${stray}\ntype: doc\ntitle: stray\nstatus: ruled\n---\n`,
+    );
+
+    const graph = await store.load(true);
+    expect([...graph.nodes.keys()]).toEqual([good.fm.id]);
+    expect(graph.problems).toHaveLength(1);
+    expect(graph.problems[0]?.file).toBe(`nodes/${stray}-stray.md`);
+    // The message has to carry the way out: which type refused, and what it
+    // would have accepted.
+    expect(graph.problems[0]?.message).toContain("for type 'doc'");
+    expect(graph.problems[0]?.message).toContain('planned | draft | living | filed | retired');
+    expect(graph.problems[0]?.message).toContain('"ruled"');
   });
 });
 
@@ -309,7 +435,6 @@ describe('app-authored records', () => {
     return store.createNode({
       type: 'session',
       title: 'session: worked on',
-      status: 'done',
       parent: target.fm.id,
       body: summary,
     });
@@ -319,6 +444,8 @@ describe('app-authored records', () => {
     const record = await sessionRecord();
     expect(record.fm.type).toBe('session');
     expect(record.body).toBe(summary);
+    // Its type declares one status and it is born there.
+    expect(record.fm.status).toBe('closed');
   });
 
   it('refuses setBody, setTitle and retype once written', async () => {
@@ -351,7 +478,10 @@ describe('app-authored records', () => {
     const record = await sessionRecord();
     const other = await store.createNode({ type: 'group', title: 'triage' });
 
-    expect((await store.setStatus(record.fm.id, 'active')).fm.status).toBe('active');
+    // Setting a session to its own single status is a legal no-op; there is
+    // nowhere else for it to go, and the type says so.
+    expect((await store.setStatus(record.fm.id, 'closed')).fm.status).toBe('closed');
+    await expect(store.setStatus(record.fm.id, 'active')).rejects.toThrow(/status must be one of/);
     expect((await store.setParent(record.fm.id, other.fm.id)).fm.parent).toBe(other.fm.id);
     expect((await store.setMeta(record.fm.id, { reviewed: true })).fm.meta?.reviewed).toBe(true);
     const edged = await store.addEdge(record.fm.id, { to: other.fm.id, type: 'relates' });
@@ -480,10 +610,10 @@ describe('layout', () => {
 describe('history', () => {
   it('parses real git output, newest commit first', async () => {
     const node = await store.createNode({ type: 'doc', title: 'Historied' });
-    await store.setStatus(node.fm.id, 'active');
+    await store.setStatus(node.fm.id, 'draft');
     const entries = parseNodeHistory(await store.nodeHistory(node.fm.id));
     expect(entries).toHaveLength(2);
-    expect(entries[0]?.subject).toBe(`node: status ${node.fm.id} → active`);
+    expect(entries[0]?.subject).toBe(`node: status ${node.fm.id} → draft`);
     expect(entries[1]?.subject).toContain('node: create');
     for (const entry of entries) {
       expect(entry.sha).toMatch(/^[0-9a-f]{7,}$/);

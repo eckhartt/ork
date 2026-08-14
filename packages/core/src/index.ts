@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './status.js';
 export * from './ids.js';
 export * from './fm.js';
 export * from './config.js';

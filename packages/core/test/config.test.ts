@@ -22,9 +22,9 @@ describe('parseConfig', () => {
     const config = parseConfig(DEFAULT_CONFIG_YML);
     expect(config.edgeTypes).toEqual(['relates', 'implements', 'supersedes', 'blocks']);
     expect(config.types.feature?.bindings).toEqual(['pr', 'branch']);
-    expect(config.types.decision?.freezeAtDone).toBe(true);
+    expect(config.types.decision?.freezeAtTerminal).toBe(true);
     expect(config.types.research?.session?.permissionMode).toBe('readOnly');
-    expect(config.types.group).toEqual({ contextWeight: 0.2 });
+    expect(config.types.group?.contextWeight).toBe(0.2);
   });
 
   it('rejects a scalar bindings value instead of iterating its characters', () => {
@@ -100,6 +100,112 @@ describe('parseConfig', () => {
       expect(errorOf(withFeature('    chips:\n      ticket: flavour')).message).toContain(
         'types.feature.chips',
       );
+    });
+  });
+
+  describe('statuses', () => {
+    /**
+     * The shape as the ruling wrote it, copied out of the spec verbatim. If
+     * this stops parsing, config has drifted from the decision that fixed it.
+     */
+    const SPEC_SNIPPET = `edgeTypes: [relates]
+types:
+  decision:
+    statuses:
+      - { name: proposed, category: todo }
+      - { name: deciding, category: active }
+      - { name: ruled,    category: done }
+      - { name: moot,     category: dropped }
+    actionable: true
+    freezeAtTerminal: true
+`;
+
+    it('parses the spec snippet as written, order and all', () => {
+      const rule = parseConfig(SPEC_SNIPPET).types.decision;
+      expect(rule?.statuses).toEqual([
+        { name: 'proposed', category: 'todo' },
+        { name: 'deciding', category: 'active' },
+        { name: 'ruled', category: 'done' },
+        { name: 'moot', category: 'dropped' },
+      ]);
+      expect(rule?.actionable).toBe(true);
+      expect(rule?.freezeAtTerminal).toBe(true);
+    });
+
+    const statuses = (...lines: string[]) =>
+      withFeature(['    statuses:', ...lines.map((l) => `      - ${l}`)].join('\n'));
+
+    it('rejects a category outside the fixed four', () => {
+      // The category set is closed. A repo inventing 'blocked' or 'triage' here
+      // would be inventing a fifth branch of every query in the system.
+      const err = errorOf(statuses('{ name: todo, category: triage }'));
+      expect(err.code).toBe('ORK_CONFIG');
+      expect(err.message).toContain('types.feature.statuses[0].category');
+      expect(err.message).toContain('"triage"');
+      expect(err.message).toContain('todo | active | done | dropped');
+    });
+
+    it('rejects a duplicated name and says which one', () => {
+      const err = errorOf(
+        statuses('{ name: todo, category: todo }', '{ name: todo, category: done }'),
+      );
+      expect(err.code).toBe('ORK_CONFIG');
+      expect(err.message).toContain('types.feature.statuses[1].name');
+      expect(err.message).toContain('"todo"');
+      expect(err.message).toMatch(/appears once per type/);
+    });
+
+    it('rejects an empty status list', () => {
+      const err = errorOf(withFeature('    statuses: []'));
+      expect(err.code).toBe('ORK_CONFIG');
+      expect(err.message).toContain('types.feature.statuses');
+      expect(err.message).toMatch(/no status has no lifecycle/);
+    });
+
+    it('rejects an actionable type with nothing to take', () => {
+      // `actionable` means "its todo nodes are the frontier". A type with no
+      // todo-category name promises work it can never offer.
+      const err = errorOf(
+        `${statuses('{ name: shipped, category: done }')}    actionable: true\n`,
+      );
+      expect(err.code).toBe('ORK_CONFIG');
+      expect(err.message).toContain('types.feature.actionable');
+      expect(err.message).toContain('todo category');
+    });
+
+    it('rejects a status that is not a { name, category } mapping', () => {
+      expect(errorOf(statuses('todo')).message).toContain('types.feature.statuses[0]');
+      expect(errorOf(withFeature('    statuses: todo')).message).toContain(
+        'types.feature.statuses',
+      );
+      expect(errorOf(statuses('{ name: todo, category: todo, colour: red }')).message).toMatch(
+        /unknown keys: colour/,
+      );
+      expect(errorOf(statuses('{ category: todo }')).message).toContain(
+        'types.feature.statuses[0].name',
+      );
+    });
+
+    it('leaves an unmigrated type alone rather than inventing a vocabulary', () => {
+      // Absent is not empty: a type that has not been migrated yet speaks the
+      // legacy vocabulary, and saying nothing must not be a load error or no
+      // existing repo could be opened by this build.
+      expect(parseConfig(withFeature('    contextWeight: 0.5')).types.feature?.statuses).toBe(
+        undefined,
+      );
+    });
+  });
+
+  it('keeps freezeAtTerminal and its deprecated spelling in step', () => {
+    // Transitional: the CLI and the app still read `freezeAtDone`, and configs
+    // in the wild still write it. Either spelling sets both until they migrate.
+    expect(parseConfig(withFeature('    freezeAtTerminal: true')).types.feature).toMatchObject({
+      freezeAtTerminal: true,
+      freezeAtDone: true,
+    });
+    expect(parseConfig(withFeature('    freezeAtDone: true')).types.feature).toMatchObject({
+      freezeAtTerminal: true,
+      freezeAtDone: true,
     });
   });
 

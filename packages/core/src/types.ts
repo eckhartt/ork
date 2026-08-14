@@ -3,8 +3,20 @@
  * locked in the design doc: closed core, `meta:` as the only open surface.
  */
 
+/**
+ * @deprecated The flat status list, replaced by the per-type vocabularies each
+ * type declares in config. It survives as the vocabulary of an unmigrated type
+ * — `LEGACY_STATUSES` in `status.ts` is this list plus its categories — and as
+ * an import the CLI and the app still hold. Their tickets remove it.
+ */
 export const NODE_STATUSES = ['idea', 'active', 'done', 'archived'] as const;
-export type NodeStatus = (typeof NODE_STATUSES)[number];
+
+/**
+ * A status name. Open, because the legal set is per type and lives in config:
+ * `statusNames(type, config)` says what a type accepts and
+ * `statusCategory(type, status, config)` says what a name means.
+ */
+export type NodeStatus = string;
 
 export interface EdgeSpec {
   to: string;
@@ -91,10 +103,16 @@ export class OrkFormatError extends OrkError {
   }
 }
 
+/**
+ * Freezing is no longer a decision's private habit, and the terminal status is
+ * no longer called `done`, so the message names the type and status the node
+ * actually carries. The supersede hint stays: reopening has always been a new
+ * node plus a `supersedes` edge, and that is the sentence people act on.
+ */
 export class OrkFrozenError extends OrkError {
-  constructor(id: string) {
+  constructor(id: string, type: string, status: string) {
     super(
-      `decision ${id} is done and frozen — supersede it with a new decision instead`,
+      `${type} ${id} is ${status} and frozen — supersede it with a new ${type} instead`,
       'ORK_FROZEN',
     );
     this.name = 'OrkFrozenError';

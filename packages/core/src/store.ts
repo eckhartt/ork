@@ -10,6 +10,14 @@ import { newUlid, slugify } from './ids.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { parseConfig, type OrkConfig } from './config.js';
 import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT } from './defaults.js';
+import {
+  defaultStatus,
+  isTerminalCategory,
+  statusCategory,
+  statusNames,
+  statusesOf,
+  LEGACY_ARCHIVED_STATUS,
+} from './status.js';
 import { validateFrontmatter } from './validate.js';
 import {
   OrkAppAuthoredError,
@@ -380,7 +388,7 @@ export class OrkStore {
         problems.push({ file: rel, message: (err as Error).message });
       }
     }
-    this.cached = Graph.fromNodes(nodes, problems);
+    this.cached = Graph.fromNodes(nodes, problems, this.config);
     return this.cached;
   }
 
@@ -423,8 +431,17 @@ export class OrkStore {
 
   // ── mutations (every path commits through the queue) ────────────────
 
+  /**
+   * A freezing type stops accepting edits at either terminal category — a
+   * decision that was ruled and one that went moot are both settled, and a
+   * dead question quietly edited into a live one is the same forgery either
+   * way. Non-freezing types never freeze, which is what keeps a doc editable
+   * forever at `living` despite `living` being a done-category status.
+   */
   private frozen(node: OrkNode): boolean {
-    return !!this.config.types[node.fm.type]?.freezeAtDone && node.fm.status === 'done';
+    const rule = this.config.types[node.fm.type];
+    if (!(rule?.freezeAtTerminal ?? rule?.freezeAtDone)) return false;
+    return isTerminalCategory(statusCategory(node.fm.type, node.fm.status, this.config));
   }
 
   /**
@@ -448,7 +465,10 @@ export class OrkStore {
         id: newUlid(),
         type: input.type,
         title: input.title,
-        status: input.status ?? 'idea',
+        // A node is born at its type's first-listed status: `todo` for a
+        // feature, `proposed` for a decision, `closed` for a session record
+        // that has no earlier state to be in.
+        status: input.status ?? defaultStatus(input.type, this.config),
       };
       if (input.parent) raw.parent = input.parent;
       if (input.edges?.length) raw.edges = input.edges;
@@ -476,7 +496,8 @@ export class OrkStore {
 
   private async patchNode(
     id: string,
-    message: string,
+    /** A function when the subject can only be written once the edit is known. */
+    message: string | ((node: OrkNode) => string),
     apply: (node: OrkNode, graph: Graph) => void,
     opts: { allowFrozen?: boolean; rewritesRecord?: boolean } = {},
   ): Promise<OrkNode> {
@@ -484,7 +505,9 @@ export class OrkStore {
       const graph = await this.load(true);
       const existing = graph.get(id);
       if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
-      if (!opts.allowFrozen && this.frozen(existing)) throw new OrkFrozenError(id);
+      if (!opts.allowFrozen && this.frozen(existing)) {
+        throw new OrkFrozenError(id, existing.fm.type, existing.fm.status);
+      }
       // setBody, setTitle and retype rewrite the record itself; status,
       // archive, parent, meta, edges and bindings only move it around the
       // graph, and stay open so triage can still file a session record away.
@@ -519,7 +542,11 @@ export class OrkStore {
       }
 
       const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
-      await this.writeAndCommit(node.file, serializeNodeFile(node.fm, node.body), message);
+      await this.writeAndCommit(
+        node.file,
+        serializeNodeFile(node.fm, node.body),
+        typeof message === 'string' ? message : message(node),
+      );
       return node;
     });
   }
@@ -532,7 +559,7 @@ export class OrkStore {
       (node) => {
         node.fm.status = status;
       },
-      { allowFrozen: status === 'archived' },
+      { allowFrozen: status === LEGACY_ARCHIVED_STATUS },
     );
   }
 
@@ -555,12 +582,40 @@ export class OrkStore {
     });
   }
 
-  /** Retype passes the target type's full validation (design decision 16). */
+  /**
+   * Retype passes the target type's full validation (design decision 16) —
+   * which now includes the target's status vocabulary, and a node's status is
+   * rarely a word the new type speaks. So the status comes along, translated:
+   * the same category, said the target's way.
+   *
+   * Without that, retype deadlocks. A doc is `planned | draft | living | filed
+   * | retired` and no other type declares any of those names, so no status the
+   * user could set first would let the node move, and it would be a doc
+   * forever. The translation is the migration's own rule — map by category —
+   * applied to the one other operation that changes a node's type.
+   */
+  private translateStatus(node: NodeFrontmatter, target: string): string {
+    const legal = statusNames(target, this.config);
+    if (legal.includes(node.status)) return node.status;
+    const category = statusCategory(node.type, node.status, this.config);
+    const sameCategory = statusesOf(target, this.config).find((s) => s.category === category);
+    // A target that cannot express the category at all — a session record has
+    // only `closed` — takes its default. There is nowhere else to put it.
+    return sameCategory?.name ?? defaultStatus(target, this.config);
+  }
+
   async retype(id: string, type: string): Promise<OrkNode> {
+    let from: string | undefined;
     return this.patchNode(
       id,
-      `node: retype ${id} → ${type}`,
+      // A translated status is named in the subject rather than left silent:
+      // the commit log is where this graph's history gets read back from.
+      (node) =>
+        `node: retype ${id} → ${type}` +
+        (from === node.fm.status ? '' : ` (status ${from} → ${node.fm.status})`),
       (node) => {
+        from = node.fm.status;
+        node.fm.status = this.translateStatus(node.fm, type);
         node.fm.type = type;
       },
       { rewritesRecord: true },
@@ -627,7 +682,7 @@ export class OrkStore {
 
   /** There is no delete anywhere in the system. */
   async archive(id: string): Promise<OrkNode> {
-    return this.setStatus(id, 'archived');
+    return this.setStatus(id, LEGACY_ARCHIVED_STATUS);
   }
 
   // ── layout ──────────────────────────────────────────────────────────

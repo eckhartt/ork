@@ -1,3 +1,5 @@
+import type { OrkConfig } from './config.js';
+import { isInPlay, statusCategory, statusFactsOf } from './status.js';
 import type { OrkNode, ParseProblem } from './types.js';
 
 export interface ReverseEdge {
@@ -16,9 +18,16 @@ export class Graph {
   readonly problems: ParseProblem[] = [];
   private childrenIx = new Map<string | null, string[]>();
   private reverseIx = new Map<string, ReverseEdge[]>();
+  /**
+   * The taxonomy the derived statuses are read against — a status name means
+   * nothing without the type that declared it. A graph built without one reads
+   * every type as unmigrated, which is what the legacy vocabulary is for.
+   */
+  private config: OrkConfig | undefined;
 
-  static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = []): Graph {
+  static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = [], config?: OrkConfig): Graph {
     const g = new Graph();
+    g.config = config;
     g.problems.push(...problems);
     g.absorb(nodes);
     g.evictParentCycles();
@@ -148,26 +157,37 @@ export class Graph {
   }
 
   /**
-   * Blocked derives from incoming `blocks` edges whose source is still in
-   * play (idea | active). Done and archived sources stop blocking.
+   * Blocked derives from incoming `blocks` edges whose source is still in play:
+   * a todo- or active-category status, not archived. A blocker that reached
+   * either terminal category — finished or dropped — stops blocking, whatever
+   * its type happens to call that state.
    */
   blockers(id: string): OrkNode[] {
     return this.reverseEdges(id)
       .filter((e) => e.type === 'blocks')
       .map((e) => this.nodes.get(e.from))
-      .filter((n): n is OrkNode => !!n && (n.fm.status === 'idea' || n.fm.status === 'active'));
+      .filter((n): n is OrkNode => !!n && isInPlay(statusFactsOf(n.fm), this.config));
   }
 
   isBlocked(id: string): boolean {
     return this.blockers(id).length > 0;
   }
 
-  /** Superseded derives from an incoming `supersedes` edge from a done decision. */
+  /**
+   * Superseded derives from an incoming `supersedes` edge from a decision that
+   * has actually been made — a done-category status, `ruled` in the shipped
+   * vocabulary. A proposal to supersede supersedes nothing.
+   */
   supersededBy(id: string): OrkNode[] {
     return this.reverseEdges(id)
       .filter((e) => e.type === 'supersedes')
       .map((e) => this.nodes.get(e.from))
-      .filter((n): n is OrkNode => !!n && n.fm.type === 'decision' && n.fm.status === 'done');
+      .filter(
+        (n): n is OrkNode =>
+          !!n &&
+          n.fm.type === 'decision' &&
+          statusCategory(n.fm.type, n.fm.status, this.config) === 'done',
+      );
   }
 
   isSuperseded(id: string): boolean {

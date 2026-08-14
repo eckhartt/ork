@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { parseConfig } from '../src/config.js';
+import { DEFAULT_CONFIG_YML } from '../src/defaults.js';
 import { Graph } from '../src/graph.js';
 import type { NodeFrontmatter, OrkNode } from '../src/types.js';
+
+const config = parseConfig(DEFAULT_CONFIG_YML);
 
 let counter = 0;
 function mk(fm: Partial<NodeFrontmatter> & { id: string }): OrkNode {
@@ -65,6 +69,76 @@ describe('Graph', () => {
       mk({ id: C, type: 'decision', status: 'done' }),
     ]);
     expect(pending.isSuperseded(C)).toBe(false);
+  });
+
+  /**
+   * The derivations read a status through the type that declared it, so what
+   * blocks is a category and never a word. Renaming a status in config cannot
+   * change any of this; only moving it to another category can.
+   */
+  describe('under the two-layer taxonomy', () => {
+    const blocker = (status: string, type = 'feature') =>
+      Graph.fromNodes(
+        [mk({ id: A, type, status, edges: [{ to: C, type: 'blocks' }] }), mk({ id: C })],
+        [],
+        config,
+      );
+
+    it('blocks while the blocker is in a todo or active category', () => {
+      expect(blocker('todo').isBlocked(C)).toBe(true);
+      expect(blocker('active').isBlocked(C)).toBe(true);
+      // Said in another type's words, the same two categories.
+      expect(blocker('proposed', 'decision').isBlocked(C)).toBe(true);
+      expect(blocker('deciding', 'decision').isBlocked(C)).toBe(true);
+      expect(blocker('draft', 'doc').isBlocked(C)).toBe(true);
+    });
+
+    it('stops blocking at a dropped-category status, not only at done', () => {
+      // The fault this rework exists to fix: work nobody will ever do went on
+      // blocking, because there was no way to say it was dropped.
+      expect(blocker('dropped').isBlocked(C)).toBe(false);
+      expect(blocker('moot', 'decision').isBlocked(C)).toBe(false);
+      expect(blocker('retired', 'doc').isBlocked(C)).toBe(false);
+      expect(blocker('done').isBlocked(C)).toBe(false);
+      expect(blocker('living', 'doc').isBlocked(C)).toBe(false);
+    });
+
+    it('stops blocking when the blocker is archived', () => {
+      expect(blocker('archived').isBlocked(C)).toBe(false);
+    });
+
+    it('derives superseded from a decision that was actually ruled', () => {
+      const ruled = Graph.fromNodes(
+        [
+          mk({
+            id: A,
+            type: 'decision',
+            status: 'ruled',
+            edges: [{ to: C, type: 'supersedes' }],
+          }),
+          mk({ id: C, type: 'decision', status: 'ruled' }),
+        ],
+        [],
+        config,
+      );
+      expect(ruled.isSuperseded(C)).toBe(true);
+
+      // A proposal to supersede supersedes nothing.
+      const proposed = Graph.fromNodes(
+        [
+          mk({
+            id: A,
+            type: 'decision',
+            status: 'proposed',
+            edges: [{ to: C, type: 'supersedes' }],
+          }),
+          mk({ id: C, type: 'decision', status: 'ruled' }),
+        ],
+        [],
+        config,
+      );
+      expect(proposed.isSuperseded(C)).toBe(false);
+    });
   });
 
   it('gives a duplicated id to the lowest path and reports the shadowed file', () => {

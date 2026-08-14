@@ -1,8 +1,8 @@
 import { isUlid } from './ids.js';
 import type { OrkConfig } from './config.js';
+import { LEGACY_ARCHIVED_STATUS, statusNames } from './status.js';
 import {
   CORE_KEYS,
-  NODE_STATUSES,
   OrkValidationError,
   type EdgeSpec,
   type NodeFrontmatter,
@@ -45,9 +45,20 @@ export function validateFrontmatter(raw: Record<string, unknown>, config: OrkCon
     problems.push('title is required and must be a non-empty string');
   }
 
-  if (!NODE_STATUSES.includes(raw.status as NodeStatus)) {
+  // Status is checked against the node's own type, which is why a typo cannot
+  // invent one and the message can list the legal names. A node carrying a name
+  // its type does not declare is a per-node problem: reported here, collected by
+  // the loader, and never silently defaulted to something plausible.
+  //
+  // TRANSITIONAL: `archived` is accepted on every type while archiving is still
+  // a status write. It goes with the archived flag.
+  const legal = statusNames(typeof type === 'string' ? type : '', config);
+  const declared = typeof raw.status === 'string' && legal.includes(raw.status);
+  if (!declared && raw.status !== LEGACY_ARCHIVED_STATUS) {
     problems.push(
-      `status must be one of ${NODE_STATUSES.join(' | ')}, got ${JSON.stringify(raw.status)}`,
+      `status must be one of ${legal.join(' | ')}` +
+        (typeof type === 'string' && type.length > 0 ? ` for type '${type}'` : '') +
+        `, got ${JSON.stringify(raw.status)}`,
     );
   }
 

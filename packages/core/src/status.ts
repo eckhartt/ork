@@ -1,0 +1,145 @@
+import type { OrkConfig } from './config.js';
+
+/**
+ * The status taxonomy, both layers.
+ *
+ * A node's status has a **name** its type declares in config, and every name
+ * maps to one of four fixed **categories**. Names are for humans and differ per
+ * type — a decision is `ruled`, a doc is `filed`, a feature is `done`. Code
+ * branches on the category, never on the name, so renaming a status in config
+ * cannot change behavior.
+ *
+ * Everything here is a pure function of a node's fields plus the config, which
+ * is why it lives on the browser-safe subpath: the CLI and the canvas import
+ * the same takeability predicate rather than each writing their own, which is
+ * how they came to disagree about the frontier in the first place.
+ */
+
+export const STATUS_CATEGORIES = ['todo', 'active', 'done', 'dropped'] as const;
+export type StatusCategory = (typeof STATUS_CATEGORIES)[number];
+
+/** The two categories a node stops at. `freezeAtTerminal` fires on both. */
+export const TERMINAL_CATEGORIES: readonly StatusCategory[] = ['done', 'dropped'];
+
+/** One entry of a type's ordered `statuses:` list. */
+export interface StatusDecl {
+  name: string;
+  category: StatusCategory;
+}
+
+/**
+ * TRANSITIONAL. The pre-rework flat status list, still the vocabulary of any
+ * type whose config entry declares no `statuses:` — every type on a data branch
+ * that has not been migrated yet.
+ *
+ * `archived` is here because until the archived-flag ticket lands, archiving is
+ * still a status write. It is the only name accepted on a type that *has*
+ * declared its statuses, so `ork archive` keeps working across the rework.
+ * Both go away with the migration.
+ */
+export const LEGACY_ARCHIVED_STATUS = 'archived';
+export const LEGACY_STATUSES: readonly StatusDecl[] = [
+  { name: 'idea', category: 'todo' },
+  { name: 'active', category: 'active' },
+  { name: 'done', category: 'done' },
+  { name: LEGACY_ARCHIVED_STATUS, category: 'dropped' },
+];
+
+/** TRANSITIONAL: reads the archived axis off the legacy status value. */
+export function isArchivedStatus(status: string): boolean {
+  return status === LEGACY_ARCHIVED_STATUS;
+}
+
+/**
+ * The statuses a type declares, in declaration order. Never empty, so every
+ * function below is total: `parseConfig` refuses an empty list, but a config
+ * built in code rather than parsed has no such gate, and a type with no
+ * vocabulary would otherwise crash the lookups rather than fail its own load.
+ */
+export function statusesOf(type: string, config?: OrkConfig): readonly StatusDecl[] {
+  const declared = config?.types[type]?.statuses;
+  return declared && declared.length > 0 ? declared : LEGACY_STATUSES;
+}
+
+/** The legal status names for a type — what an error message lists. */
+export function statusNames(type: string, config?: OrkConfig): string[] {
+  return statusesOf(type, config).map((s) => s.name);
+}
+
+/** A new node of this type is born here: the first name declared. */
+export function defaultStatus(type: string, config?: OrkConfig): string {
+  return statusesOf(type, config)[0]!.name;
+}
+
+/**
+ * The category a status maps to, or undefined if the name belongs to no
+ * vocabulary this type knows. The legacy table is consulted second so that a
+ * derivation never crashes on a node the validator already reported — and so
+ * that `archived` resolves to `dropped` while it is still a status.
+ */
+export function statusCategory(
+  type: string,
+  status: string,
+  config?: OrkConfig,
+): StatusCategory | undefined {
+  const declared = statusesOf(type, config).find((s) => s.name === status);
+  if (declared) return declared.category;
+  return LEGACY_STATUSES.find((s) => s.name === status)?.category;
+}
+
+export function isTerminalCategory(category: StatusCategory | undefined): boolean {
+  return category !== undefined && TERMINAL_CATEGORIES.includes(category);
+}
+
+/** The status facts every derivation below is a function of. */
+export interface NodeStatusFacts {
+  type: string;
+  status: string;
+  archived: boolean;
+}
+
+/**
+ * The one adapter between a node's stored fields and the facts the predicates
+ * take. While archiving is a status this reads the archived axis out of the
+ * status; when the flag lands, this line changes and no predicate does.
+ */
+export function statusFactsOf(fm: { type: string; status: string }): NodeStatusFacts {
+  return { type: fm.type, status: fm.status, archived: isArchivedStatus(fm.status) };
+}
+
+/** A blocker blocks while it is still in play: todo or active, not archived. */
+export function isInPlay(node: NodeStatusFacts, config?: OrkConfig): boolean {
+  if (node.archived) return false;
+  const category = statusCategory(node.type, node.status, config);
+  return category === 'todo' || category === 'active';
+}
+
+/**
+ * A claim is the `claimed` meta key, alone. Setting an active-category status
+ * beside it is workflow convention, not mechanism — assuming a claim implies an
+ * active status is precisely the bug that let the canvas offer claimed work.
+ */
+export function isClaimed(meta: Record<string, unknown> | undefined): boolean {
+  const claimed = meta?.claimed;
+  return claimed !== undefined && claimed !== null && claimed !== false && claimed !== '';
+}
+
+export interface TakeabilityInput extends NodeStatusFacts {
+  blocked: boolean;
+  claimed: boolean;
+}
+
+/**
+ * The frontier, defined once. A node is takeable when all five hold: its type
+ * carries the config's `actionable` marker, its status category is `todo`,
+ * nothing in play blocks it, nobody claimed it, and it is not archived.
+ *
+ * The CLI composes this with map scoping; the canvas calls it per node. One
+ * function, so what glows on screen is what an agent would actually take.
+ */
+export function isTakeable(node: TakeabilityInput, config: OrkConfig): boolean {
+  if (node.archived) return false;
+  if (config.types[node.type]?.actionable !== true) return false;
+  if (statusCategory(node.type, node.status, config) !== 'todo') return false;
+  return !node.blocked && !node.claimed;
+}
