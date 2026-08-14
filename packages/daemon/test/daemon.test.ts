@@ -189,7 +189,7 @@ describe('OrkDaemon', () => {
     const id = newUlid();
     await writeFile(
       join(daemon.store.dataDir, 'nodes', `${id}-hand-edit.md`),
-      serializeNodeFile({ id, type: 'doc', title: 'Hand edit', status: 'idea' }, 'External write.'),
+      serializeNodeFile({ id, type: 'doc', title: 'Hand edit', status: 'planned' }, 'External write.'),
     );
     const event = (await graphEvent) as Extract<ServerEvent, { type: 'graph' }>;
     expect(event.snapshot.nodes.some((n) => n.fm.id === id)).toBe(true);

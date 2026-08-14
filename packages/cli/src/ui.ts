@@ -6,12 +6,21 @@ import type { GraphSnapshot, NodeSnapshot } from '@ork/core';
  * { "error": { "code", "message" } } so scripts never parse prose.
  */
 
+/**
+ * `status` is the name the node carries, which is per type. `category` is the
+ * name's fixed meaning and `archived` the separate visibility axis — both are
+ * derived server-side and both are always present, so a consumer asking a
+ * cross-type question ("everything unfinished", "what is hidden") never
+ * re-implements the mapping or has to tell absent from false.
+ */
 export function nodeJson(node: NodeSnapshot, withBody = false): Record<string, unknown> {
   const out: Record<string, unknown> = {
     id: node.fm.id,
     type: node.fm.type,
     title: node.fm.title,
     status: node.fm.status,
+    category: node.derived.category ?? null,
+    archived: node.derived.archived,
     parent: node.fm.parent ?? null,
     edges: node.fm.edges ?? [],
     bindings: node.fm.bindings ?? {},
@@ -30,8 +39,16 @@ export function shortId(id: string): string {
   return id.slice(0, 10).toLowerCase();
 }
 
+/**
+ * Facts about a node that its own frontmatter line cannot show. Archived is
+ * here rather than in the status column because it is no longer a status: the
+ * column says what happened to the node, and this says whether you should be
+ * seeing it — which, in a listing that had to be asked for (`--all`,
+ * `--archived`), is the thing that distinguishes one row from the next.
+ */
 export function badge(node: NodeSnapshot): string {
   const parts: string[] = [];
+  if (node.derived.archived) parts.push('📦 archived');
   if (node.derived.blocked) parts.push('⛔ blocked');
   if (node.derived.superseded) parts.push('↯ superseded');
   return parts.length ? `  [${parts.join(', ')}]` : '';
