@@ -16,11 +16,11 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** A dock that remembers what it was told, in the order it was told. */
 function dockRecorder() {
-  const calls: Array<number | undefined> = [];
+  const calls: Array<number | 'offline' | undefined> = [];
   return {
     calls,
-    set: async (count: number | undefined) => {
-      calls.push(count);
+    set: async (order: number | 'offline' | undefined) => {
+      calls.push(order);
     },
   };
 }
@@ -57,7 +57,7 @@ describe('createBadgeApplier', () => {
     // Two counts racing through an async set could land newest-first and
     // leave a stale badge standing. The chain is what forbids it: the second
     // set is not even started until the first has settled.
-    const calls: Array<number | undefined> = [];
+    const calls: Array<number | 'offline' | undefined> = [];
     const gates: Array<() => void> = [];
     const apply = createBadgeApplier((count) => {
       calls.push(count);
@@ -74,8 +74,47 @@ describe('createBadgeApplier', () => {
     expect(calls).toEqual([3, undefined]);
   });
 
+  it('a downed connection replaces the count with the danger order', async () => {
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    apply(3);
+    apply('offline');
+    await settle();
+    expect(dock.calls).toEqual([3, 'offline']);
+  });
+
+  it('coming back replaces the danger order with the count again', async () => {
+    // The same count as before the outage still passes the dedupe: the state
+    // moved to 'offline' in between, so the badge is genuinely stale.
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    apply(3);
+    apply('offline');
+    apply(3);
+    await settle();
+    expect(dock.calls).toEqual([3, 'offline', 3]);
+  });
+
+  it('never tells the dock it is offline twice', async () => {
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    apply('offline');
+    apply('offline');
+    await settle();
+    expect(dock.calls).toEqual(['offline']);
+  });
+
+  it('recovering to zero clears rather than counting', async () => {
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    apply('offline');
+    apply(0);
+    await settle();
+    expect(dock.calls).toEqual(['offline', undefined]);
+  });
+
   it('a set that failed does not wedge the one after it', async () => {
-    const calls: Array<number | undefined> = [];
+    const calls: Array<number | 'offline' | undefined> = [];
     let broken = true;
     const apply = createBadgeApplier(async (count) => {
       calls.push(count);
