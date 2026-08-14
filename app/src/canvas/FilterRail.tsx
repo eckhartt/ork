@@ -22,6 +22,7 @@ import {
   type FacetCounts,
 } from './rail.js';
 import {
+  ActivityIcon,
   CollapseIcon,
   FilterIcon,
   FrontierIcon,
@@ -75,6 +76,9 @@ export interface FilterRailProps {
   onViewChange: (next: CanvasView) => void;
   onCollapseAll: () => void;
   onExpandAll: () => void;
+  /** Whether the activity drawer is open — the toggle lives in the view group. */
+  activityOpen: boolean;
+  onToggleActivity: () => void;
 }
 
 /** Which popover is open. One at a time — opening any closes the rest. */
@@ -643,6 +647,8 @@ export function FilterRail({
   onViewChange,
   onCollapseAll,
   onExpandAll,
+  activityOpen,
+  onToggleActivity,
 }: FilterRailProps) {
   const [menu, setMenu] = useState<RailMenu>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -733,6 +739,28 @@ export function FilterRail({
       onChange={(next) => onChange({ ...state, types: next })}
     />
   );
+  /**
+   * The drawer's toggle, in the view group: what the feed shows is a way of
+   * looking at the graph, not a filter on it. The drawer also closes from its
+   * own header, so this reads back the open state rather than owning it.
+   */
+  const activityToggle = (
+    <button
+      type="button"
+      onClick={onToggleActivity}
+      title="activity — what changed since you last looked"
+      className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
+      style={{
+        borderColor: activityOpen ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: activityOpen ? 'var(--color-ink-800)' : undefined,
+        color: activityOpen ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+      }}
+    >
+      <ActivityIcon />
+      activity
+    </button>
+  );
+
   const viewBody = (
     <div className="flex flex-col gap-[7px] p-1">
       <span className={GROUP_LABEL}>view</span>
@@ -762,6 +790,7 @@ export function FilterRail({
           expand
         </RailButton>
       </div>
+      {activityToggle}
     </div>
   );
 
@@ -816,6 +845,13 @@ export function FilterRail({
               </Pop>
             )}
           </div>
+          <StripButton
+            title="activity — what changed since you last looked"
+            active={activityOpen}
+            onClick={onToggleActivity}
+          >
+            <ActivityIcon />
+          </StripButton>
         </div>
         <div className="flex flex-col gap-1.5">
           <StripButton
@@ -939,6 +975,7 @@ export function FilterRail({
             expand
           </RailButton>
         </div>
+        {activityToggle}
       </div>
 
       <div className="flex flex-col gap-[7px]">

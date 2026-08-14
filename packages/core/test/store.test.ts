@@ -843,6 +843,35 @@ describe('history', () => {
   });
 });
 
+describe('activity log', () => {
+  it('returns recent commits newest first, hash + ISO timestamp + raw subject', async () => {
+    const node = await store.createNode({ type: 'feature', title: 'Recent' });
+    await store.setStatus(node.fm.id, 'active');
+    const log = await store.activityLog(50);
+    // Newest first: the status commit precedes the create, and both sit on
+    // top of the branch's `ork init:` seed commit.
+    expect(log[0]?.subject).toBe(`node: status ${node.fm.id} → active`);
+    expect(log[1]?.subject).toBe(`node: create ${node.fm.id} recent`);
+    expect(log[log.length - 1]?.subject).toMatch(/^ork init: /);
+    for (const entry of log) {
+      expect(entry.hash).toMatch(/^[0-9a-f]{40}$/);
+      expect(Number.isNaN(Date.parse(entry.timestamp))).toBe(false);
+    }
+  });
+
+  it('honours the bound', async () => {
+    await store.createNode({ type: 'feature', title: 'One' });
+    await store.createNode({ type: 'feature', title: 'Two' });
+    expect(await store.activityLog(2)).toHaveLength(2);
+  });
+
+  it('refuses a count outside 1..max as validation, not as a git error', async () => {
+    for (const bad of [0, -1, 1.5, 501, Number.NaN]) {
+      await expect(store.activityLog(bad)).rejects.toMatchObject({ code: 'ORK_VALIDATION' });
+    }
+  });
+});
+
 describe('sync', () => {
   it('pushes to and pulls from a bare origin', async () => {
     const bare = await mkdtemp(join(tmpdir(), 'ork-origin-'));

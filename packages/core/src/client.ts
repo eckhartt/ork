@@ -1,6 +1,6 @@
 import { OrkStore, type CreateNodeInput, type SyncResult } from './store.js';
 import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
-import type { OrkInfo } from './protocol.js';
+import type { ActivityCommit, OrkInfo } from './protocol.js';
 import type { EdgeSpec, NodeStatus } from './types.js';
 
 /**
@@ -34,6 +34,7 @@ export interface OrkClient {
   readPrompt(name: string): Promise<string>;
   sync(): Promise<SyncResult>;
   nodeHistory(id: string): Promise<string>;
+  activityLog(count: number): Promise<ActivityCommit[]>;
   close(): Promise<void>;
 }
 
@@ -138,6 +139,10 @@ export class DirectClient implements OrkClient {
 
   nodeHistory(id: string): Promise<string> {
     return this.store.nodeHistory(id);
+  }
+
+  activityLog(count: number): Promise<ActivityCommit[]> {
+    return this.store.activityLog(count);
   }
 
   async close(): Promise<void> {

@@ -42,8 +42,27 @@ export const CLIENT_OPS = [
   'readPrompt',
   'sync',
   'nodeHistory',
+  'activityLog',
 ] as const;
 export type ClientOp = (typeof CLIENT_OPS)[number];
+
+/**
+ * One commit in the data branch's recent history — the activity feed's raw
+ * material. The subject is returned unparsed: the grammar it follows is the
+ * store's commit-subject grammar, and the feed's derivation (drop `layout:`,
+ * coalesce bursts, resolve titles) is presentation, which belongs to the
+ * client that draws it.
+ *
+ * Declared here rather than in `git.ts` so a browser client can name the
+ * shape without reaching the machinery that produces it.
+ */
+export interface ActivityCommit {
+  /** Full commit hash. */
+  hash: string;
+  /** Author time, strict ISO 8601 with timezone (`%aI`). */
+  timestamp: string;
+  subject: string;
+}
 
 export interface RpcRequest {
   op: ClientOp;

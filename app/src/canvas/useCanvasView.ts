@@ -16,6 +16,7 @@ import {
   type VisibilityDeviations,
 } from './visibility.js';
 import { DEFAULT_PANEL_WIDTH, readPanelWidth, writePanelWidth } from './splitPane.js';
+import { DEFAULT_ACTIVITY_OPEN, readActivityOpen, writeActivityOpen } from './activityPrefs.js';
 
 /**
  * A toggle is deliberate and rare, and every save here is a commit on the data
@@ -38,6 +39,9 @@ export interface CanvasPrefs {
   /** Where the canvas/panel divider sits — the panel's width in px. */
   panelWidth: number;
   setPanelWidth: (next: number) => void;
+  /** Whether the activity drawer is open along the bottom of the canvas region. */
+  activityOpen: boolean;
+  setActivityOpen: (next: boolean) => void;
 }
 
 /**
@@ -62,6 +66,7 @@ export function useCanvasPrefs(): CanvasPrefs {
   const [view, setView] = useState<CanvasView>(DEFAULT_VIEW);
   const [visibility, setVisibility] = useState<VisibilityDeviations>(NO_DEVIATIONS);
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
+  const [activityOpen, setActivityOpen] = useState(DEFAULT_ACTIVITY_OPEN);
   /** The whole layout document as last read or written. */
   const stored = useRef<unknown>(null);
   const loaded = useRef(false);
@@ -86,6 +91,7 @@ export function useCanvasPrefs(): CanvasPrefs {
         setView(readView(data));
         setVisibility(readVisibility(data));
         setPanelWidth(readPanelWidth(data));
+        setActivityOpen(readActivityOpen(data));
       })
       .catch((err: unknown) => {
         // A canvas that cannot read its own preferences still opens, in the
@@ -103,14 +109,15 @@ export function useCanvasPrefs(): CanvasPrefs {
       !loaded.current ||
       (sameView(view, readView(stored.current)) &&
         sameVisibility(visibility, readVisibility(stored.current)) &&
-        panelWidth === readPanelWidth(stored.current))
+        panelWidth === readPanelWidth(stored.current) &&
+        activityOpen === readActivityOpen(stored.current))
     ) {
       return;
     }
     const timer = setTimeout(() => {
-      const next = writePanelWidth(
-        writeVisibility(writeView(stored.current, view), visibility),
-        panelWidth,
+      const next = writeActivityOpen(
+        writePanelWidth(writeVisibility(writeView(stored.current, view), visibility), panelWidth),
+        activityOpen,
       );
       stored.current = next;
       void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
@@ -120,7 +127,7 @@ export function useCanvasPrefs(): CanvasPrefs {
       });
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [view, visibility, panelWidth]);
+  }, [view, visibility, panelWidth, activityOpen]);
 
   return {
     view,
@@ -136,5 +143,7 @@ export function useCanvasPrefs(): CanvasPrefs {
     ),
     panelWidth,
     setPanelWidth: useCallback((next: number) => setPanelWidth(next), []),
+    activityOpen,
+    setActivityOpen: useCallback((next: boolean) => setActivityOpen(next), []),
   };
 }

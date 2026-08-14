@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import type { ActivityCommit } from './protocol.js';
 
 const execFileP = promisify(execFile);
 
@@ -80,4 +81,22 @@ export function parseNodeHistory(text: string): HistoryEntry[] {
     if (match) entries.push({ sha: match[1]!, date: match[2]!, subject: match[3]! });
   }
   return entries;
+}
+
+/** `git log` format for the activity feed. parseActivityLog below is its inverse. */
+export const ACTIVITY_FORMAT = '%H %aI %s';
+
+/**
+ * Structured form of `activityLog()` output, following `parseNodeHistory`
+ * exactly: the full hash and the strict-ISO author date are both space-free,
+ * so the subject is everything after the second space — arrows, parens and
+ * spaces included.
+ */
+export function parseActivityLog(text: string): ActivityCommit[] {
+  const commits: ActivityCommit[] = [];
+  for (const line of text.split('\n')) {
+    const match = /^(\S+) (\S+) ?(.*)$/.exec(line);
+    if (match) commits.push({ hash: match[1]!, timestamp: match[2]!, subject: match[3]! });
+  }
+  return commits;
 }

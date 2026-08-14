@@ -171,6 +171,42 @@ describe('OrkDaemon', () => {
     await expect(OrkDaemon.start({ repoRoot: repo })).rejects.toThrow(/already serving/);
   });
 
+  /**
+   * The activity feed's one daemon requirement: a bounded, read-only log RPC
+   * returning hash + ISO timestamp + raw subject, newest first. Same error
+   * shape as every other op; no write surface anywhere near it.
+   */
+  it('serves the bounded activity log over /rpc', async () => {
+    const made = await rpc('create', [{ type: 'feature', title: 'Feed fodder' }]);
+    expect(made.ok).toBe(true);
+
+    const log = await rpc('activityLog', [10]);
+    expect(log.ok).toBe(true);
+    expect(log.result.length).toBeGreaterThan(0);
+    expect(log.result.length).toBeLessThanOrEqual(10);
+    // Newest first: the create this test just made is at the top.
+    expect(log.result[0].subject).toBe(`node: create ${made.result.fm.id} feed-fodder`);
+    for (const entry of log.result) {
+      expect(entry.hash).toMatch(/^[0-9a-f]{40}$/);
+      expect(Number.isNaN(Date.parse(entry.timestamp))).toBe(false);
+      expect(typeof entry.subject).toBe('string');
+    }
+
+    // The bound is validated like any other bad argument — the daemon's
+    // ordinary error shape, not a transport failure.
+    const bad = await rpc('activityLog', [0]);
+    expect(bad.ok).toBe(false);
+    expect(bad.error.code).toBe('ORK_VALIDATION');
+    const huge = await rpc('activityLog', [100_000]);
+    expect(huge.ok).toBe(false);
+    expect(huge.error.code).toBe('ORK_VALIDATION');
+
+    // The create above scheduled a debounced broadcast; let it fire before the
+    // next test registers a graph listener, or that test's first event is this
+    // test's stale snapshot.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  });
+
   it('sends hello then broadcasts after a socket mutation', async () => {
     const ws = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
     const hello = (await nextEvent(ws, 'hello')) as Extract<ServerEvent, { type: 'hello' }>;
