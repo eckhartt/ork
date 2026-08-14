@@ -28,6 +28,7 @@ export interface OrkClient {
   setMeta(id: string, patch: Record<string, unknown>): Promise<NodeSnapshot>;
   setBody(id: string, body: string): Promise<NodeSnapshot>;
   archive(id: string): Promise<NodeSnapshot>;
+  restore(id: string): Promise<NodeSnapshot>;
   readLayout(canvasId: string): Promise<unknown | null>;
   writeLayout(canvasId: string, data: unknown): Promise<boolean>;
   readPrompt(name: string): Promise<string>;
@@ -113,6 +114,10 @@ export class DirectClient implements OrkClient {
 
   async archive(id: string): Promise<NodeSnapshot> {
     return this.view((await this.store.archive(id)).fm.id);
+  }
+
+  async restore(id: string): Promise<NodeSnapshot> {
+    return this.view((await this.store.restore(id)).fm.id);
   }
 
   readLayout(canvasId: string): Promise<unknown | null> {

@@ -8,20 +8,45 @@
   --color-ink-850: oklch(0.24 0.014 260);
   --color-ink-800: oklch(0.28 0.016 260);
   --color-ink-700: oklch(0.35 0.018 260);
+  /* The edge of a checked box in the facet menus. Referenced but never
+     declared until now, which is a border nobody chose. */
+  --color-ink-500: oklch(0.55 0.019 260);
+  /* The quiet ink: what a card the filter kept only as a container is drawn in,
+     and now also a status whose name its type does not declare. Three files
+     already referenced it — `var(--color-ink-600)` on an undeclared token
+     resolves to nothing at all, which is a colour nobody chose. */
+  --color-ink-600: oklch(0.47 0.019 260);
   --color-ink-400: oklch(0.62 0.02 260);
   --color-ink-200: oklch(0.82 0.015 260);
   --color-ink-50: oklch(0.95 0.005 260);
 
   --color-type-feature: oklch(0.72 0.16 250);
+  /* The two types the rework added. A bug is a feature's shape with the
+     opposite sign, so it takes the warning end of the wheel; a spike sits
+     between feature and decision because that is what it is — code written to
+     answer a question. */
+  --color-type-bug: oklch(0.68 0.19 10);
+  --color-type-spike: oklch(0.7 0.14 285);
   --color-type-doc: oklch(0.75 0.1 160);
   --color-type-research: oklch(0.78 0.14 85);
   --color-type-session: oklch(0.65 0.05 260);
   --color-type-group: oklch(0.6 0.03 260);
   --color-type-decision: oklch(0.7 0.17 320);
 
-  --color-status-idea: oklch(0.65 0.02 260);
+  /* One token per status *category*, not per status name. A repo that renames
+     `done` to `shipped` in its config changes a word on screen and nothing
+     else; a repo that invents a fifth colour cannot, because the category set
+     is closed in core. `dropped` is the state that had no colour while
+     abandonment hid inside archiving — muted rust, so it reads as "stopped on
+     purpose" without competing with `--color-danger`. */
+  --color-status-todo: oklch(0.65 0.02 260);
   --color-status-active: oklch(0.75 0.15 150);
   --color-status-done: oklch(0.6 0.1 250);
+  --color-status-dropped: oklch(0.58 0.07 40);
+
+  /* Not a category: archived is the other axis, and a node carries it *and* an
+     outcome. It stays a colour of its own so a badge can say "4 dropped, 2 of
+     them archived" without the two counts fighting over one swatch. */
   --color-status-archived: oklch(0.45 0.01 260);
 
   --color-danger: oklch(0.65 0.2 25);

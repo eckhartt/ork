@@ -1,8 +1,8 @@
 import { isUlid } from './ids.js';
 import type { OrkConfig } from './config.js';
+import { statusNames } from './status.js';
 import {
   CORE_KEYS,
-  NODE_STATUSES,
   OrkValidationError,
   type EdgeSpec,
   type NodeFrontmatter,
@@ -45,10 +45,28 @@ export function validateFrontmatter(raw: Record<string, unknown>, config: OrkCon
     problems.push('title is required and must be a non-empty string');
   }
 
-  if (!NODE_STATUSES.includes(raw.status as NodeStatus)) {
+  // Status is checked against the node's own type, which is why a typo cannot
+  // invent one and the message can list the legal names. A node carrying a name
+  // its type does not declare is a per-node problem: reported here, collected by
+  // the loader, and never silently defaulted to something plausible.
+  //
+  // `archived` is no longer among them on any type that declares its statuses:
+  // it left the status axis for its own key. It survives only as a name in the
+  // legacy vocabulary, which is what an unmigrated type still speaks.
+  const legal = statusNames(typeof type === 'string' ? type : '', config);
+  if (typeof raw.status !== 'string' || !legal.includes(raw.status)) {
     problems.push(
-      `status must be one of ${NODE_STATUSES.join(' | ')}, got ${JSON.stringify(raw.status)}`,
+      `status must be one of ${legal.join(' | ')}` +
+        (typeof type === 'string' && type.length > 0 ? ` for type '${type}'` : '') +
+        `, got ${JSON.stringify(raw.status)}`,
     );
+  }
+
+  // Absent when false, so `false` is accepted on the way in and normalized
+  // away below rather than rejected — a hand-editor who writes it means
+  // exactly what its absence means, and the next write drops the key.
+  if (raw.archived !== undefined && raw.archived !== null && typeof raw.archived !== 'boolean') {
+    problems.push(`archived must be true or absent, got ${JSON.stringify(raw.archived)}`);
   }
 
   if (raw.parent !== undefined && raw.parent !== null) {
@@ -118,6 +136,15 @@ export function validateFrontmatter(raw: Record<string, unknown>, config: OrkCon
   if (raw.meta !== undefined && raw.meta !== null) {
     if (typeof raw.meta !== 'object' || Array.isArray(raw.meta)) {
       problems.push('meta must be a mapping');
+    } else if ('archived' in (raw.meta as Record<string, unknown>)) {
+      // meta is the open surface and any other key is welcome there. This one
+      // is refused because it is the only key that would look like it worked:
+      // `meta: {archived: true}` reads as archiving the node and does nothing
+      // at all, where `meta: {status: done}` is obviously not the status.
+      problems.push(
+        "meta.archived is not the archive flag — 'archived' is core frontmatter; " +
+          'set it at the top level, or use `ork archive`',
+      );
     }
   }
 
@@ -129,6 +156,10 @@ export function validateFrontmatter(raw: Record<string, unknown>, config: OrkCon
     title: (raw.title as string).trim(),
     status: raw.status as NodeStatus,
   };
+  // The one place the absent-when-false invariant is enforced: `false` never
+  // reaches the frontmatter, so the serializer has no case to handle and no
+  // consumer has two shapes to test for.
+  if (raw.archived === true) fm.archived = true;
   if (raw.parent !== undefined && raw.parent !== null) fm.parent = raw.parent as string;
   if (edges.length > 0) fm.edges = edges;
   if (raw.bindings && Object.keys(raw.bindings as object).length > 0) {

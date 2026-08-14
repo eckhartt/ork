@@ -36,6 +36,7 @@ export const CLIENT_OPS = [
   'setMeta',
   'setBody',
   'archive',
+  'restore',
   'readLayout',
   'writeLayout',
   'readPrompt',

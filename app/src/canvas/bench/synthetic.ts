@@ -1,4 +1,9 @@
-import { NODE_STATUSES, type GraphSnapshot, type NodeSnapshot, type NodeStatus } from '@ork/core/types';
+import {
+  STATUS_CATEGORIES,
+  type GraphSnapshot,
+  type NodeSnapshot,
+  type StatusCategory,
+} from '@ork/core/types';
 
 /**
  * A graph the size of the one we promise to draw, generated rather than
@@ -10,6 +15,14 @@ import { NODE_STATUSES, type GraphSnapshot, type NodeSnapshot, type NodeStatus }
  * So: no `Math.random`, no `Date.now`. Everything here is a pure function of the
  * seed, down to the order the edges come out in.
  */
+
+/**
+ * The statuses the generated graph uses. The names are the category words
+ * themselves — this graph has no config behind it, and what the benchmark
+ * needs from a status is a spread of states to colour and count, not a
+ * vocabulary. A real repo's names are its own; the categories are everyone's.
+ */
+const BENCH_STATUSES: readonly StatusCategory[] = STATUS_CATEGORIES;
 
 /** mulberry32 — small, fast, and identical on every platform we run on. */
 function rng(seed: number): () => number {
@@ -213,13 +226,14 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
 
   const nodes: NodeSnapshot[] = ids.map((id, i) => {
     const title = TITLES[Math.floor(next() * TITLES.length)]!;
-    const status: NodeStatus = NODE_STATUSES[Math.floor(next() * NODE_STATUSES.length)]!;
+    const status = BENCH_STATUSES[Math.floor(next() * BENCH_STATUSES.length)]!;
     const parent = parentOf.get(id);
     const own = edges.get(id);
+    const type = depth.get(id)! < 2 ? 'plan' : 'feature';
     return {
       fm: {
         id,
-        type: depth.get(id)! < 2 ? 'plan' : 'feature',
+        type,
         title: `${title} ${i}`,
         status,
         ...(parent ? { parent } : {}),
@@ -227,7 +241,17 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
       },
       body: '',
       file: `nodes/${id}.md`,
-      derived: { blocked: false, blockers: [], superseded: false, supersededBy: [] },
+      derived: {
+        // The name is the category here, and archiving is its own axis now: a
+        // tenth of the graph is put away, spread over every state, which is the
+        // shape a badge counting two axes has to draw.
+        category: status,
+        archived: i % 10 === 0,
+        blocked: false,
+        blockers: [],
+        superseded: false,
+        supersededBy: [],
+      },
     };
   });
 
@@ -264,12 +288,19 @@ export function addNode(snapshot: GraphSnapshot, parentFraction = 0.4): GraphSna
       id: benchId(snapshot.nodes.length + 1),
       type: 'feature',
       title: 'a node that did not exist a moment ago',
-      status: 'idea',
+      status: 'todo',
       parent: parent.fm.id,
     },
     body: '',
     file: 'nodes/added.md',
-    derived: { blocked: false, blockers: [], superseded: false, supersededBy: [] },
+    derived: {
+      category: 'todo',
+      archived: false,
+      blocked: false,
+      blockers: [],
+      superseded: false,
+      supersededBy: [],
+    },
   });
   return out;
 }

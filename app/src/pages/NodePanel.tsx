@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react';
-import type { NodeSnapshot, NodeStatus } from '@ork/core/types';
+import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
+import { isFrozen, statusOptionsFor } from '../data/taxonomy.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { discardDraft, flushDraft, useDraftStatus, type SaveState } from '../editor/drafts.js';
-
-const STATUSES: NodeStatus[] = ['idea', 'active', 'done', 'archived'];
 
 const SAVE_BADGE: Record<SaveState, string | null> = {
   clean: null,
@@ -43,10 +42,15 @@ export function NodePanel({
     setTitleDraft(node.fm.title);
   }, [node.fm.id, node.fm.title]);
 
-  const rule = info?.config.types[node.fm.type];
-  const frozen = !!rule?.freezeAtDone && node.fm.status === 'done';
+  const config = info?.config ?? null;
+  const rule = config?.types[node.fm.type];
+  // Both from the live config, never from a status word written here: which
+  // names this type offers, and whether it has stopped at one of them.
+  const statuses = statusOptionsFor(node, config);
+  const frozen = isFrozen(node, config);
   const machineAuthored = rule?.humanAuthored === false;
   const readOnly = frozen || machineAuthored;
+  const archived = node.derived.archived;
 
   const act = (op: Parameters<typeof rpc>[0], args: unknown[]) => {
     setActionError(null);
@@ -59,17 +63,26 @@ export function NodePanel({
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
             <span>{node.fm.type}</span>
+            {/* Exactly this type's declared names, in the order config lists
+                them. Disabled rather than hidden on a frozen node: the store
+                refuses the write, and a picker that silently did nothing would
+                be a worse way to learn that than one that says it is shut. */}
             <select
               value={node.fm.status}
+              disabled={readOnly}
               onChange={(e) => act('setStatus', [node.fm.id, e.target.value])}
-              className="rounded border border-ink-700 bg-ink-850 px-1 py-0.5 text-[10px] text-ink-200"
+              className="rounded border border-ink-700 bg-ink-850 px-1 py-0.5 text-[10px] text-ink-200 disabled:opacity-50"
+              title={
+                readOnly ? 'this node refuses edits' : `status — the ${node.fm.type} vocabulary`
+              }
             >
-              {STATUSES.map((status) => (
-                <option key={status} value={status}>
-                  {status}
+              {statuses.map((status) => (
+                <option key={status.name} value={status.name}>
+                  {status.declared ? status.name : `${status.name} (not declared)`}
                 </option>
               ))}
             </select>
+            {archived && <span title="archived — restore to bring it back">📦 archived</span>}
             {node.derived.blocked && <span style={{ color: 'var(--color-danger)' }}>⛔ blocked</span>}
             {node.derived.superseded && <span>↯ superseded</span>}
             {SAVE_BADGE[draft.state] && (
@@ -118,7 +131,12 @@ export function NodePanel({
 
       {frozen && (
         <div className="border-b border-ink-800 bg-ink-850 px-3 py-1.5 text-[11px] text-ink-400">
-          Done decisions are frozen. Changing your mind is a new decision with a supersedes edge.
+          {/* The type and the word this repo actually uses, because the rule
+              fires at any terminal category now: a `moot` decision is as shut
+              as a `ruled` one, and a banner naming neither would be describing
+              a vocabulary that no longer exists. */}
+          This {node.fm.type} is {node.fm.status} and frozen. Changing your mind is a new node
+          with a supersedes edge.
         </div>
       )}
       {machineAuthored && (
@@ -209,17 +227,31 @@ export function NodePanel({
         />
       </div>
 
-      {node.fm.status !== 'archived' && (
-        <div className="border-t border-ink-800 px-3 py-1.5">
+      {/* One control, both directions, keyed on the flag rather than on a
+          status word — archiving stopped being a verdict about the work and
+          became a question about whether you want to see it. Offered on a
+          frozen node too: the archived flag is the one edit a frozen node
+          still accepts, in both directions, and the status beside it is
+          untouched either way. */}
+      <div className="border-t border-ink-800 px-3 py-1.5">
+        {archived ? (
+          <button
+            onClick={() => act('restore', [node.fm.id])}
+            className="text-[11px] text-ink-400 hover:text-ink-50"
+            title="Bring it back into view. Its status is whatever it already was."
+          >
+            restore node
+          </button>
+        ) : (
           <button
             onClick={() => act('archive', [node.fm.id])}
             className="text-[11px] text-ink-400 hover:text-ink-50"
-            title="There is no delete; archive is the only removal."
+            title="There is no delete; archive puts it away without changing what happened to it."
           >
             archive node
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </aside>
   );
 }

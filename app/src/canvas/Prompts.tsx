@@ -211,15 +211,22 @@ export function EdgeKindBody({
 
 export interface CreateBodyProps {
   types: readonly string[];
+  /**
+   * Where a node of this type is born: its type's first declared status. Asked
+   * per type rather than stated once, because each type declares its own words
+   * — a new decision is `proposed` where a new feature is `todo` — and this
+   * line is only worth drawing if it says what the store will actually write.
+   */
+  bornAt: (type: string) => string;
   onSubmit: (draft: { type: string; title: string }) => void;
   onCancel: () => void;
 }
 
 /**
- * Type and title, and nothing else: status is `idea` by definition of being new,
- * and everything past that is the detail panel's job.
+ * Type and title, and nothing else: a new node's status is its type's own
+ * opening word, and everything past that is the detail panel's job.
  */
-export function CreateBody({ types, onSubmit, onCancel }: CreateBodyProps) {
+export function CreateBody({ types, bornAt, onSubmit, onCancel }: CreateBodyProps) {
   const [type, setType] = useState(() => (types.includes('feature') ? 'feature' : (types[0] ?? '')));
   const [title, setTitle] = useState('');
   // The taxonomy arrives with the connection, so there is a moment where it is
@@ -251,7 +258,7 @@ export function CreateBody({ types, onSubmit, onCancel }: CreateBodyProps) {
         className="rounded border border-ink-700 bg-ink-850 px-1.5 py-0.5 text-[11px] text-ink-50"
       />
       <div className="flex items-center justify-between text-[10px] text-ink-400">
-        <span>status: idea</span>
+        <span>status: {bornAt(type)}</span>
         <button
           type="button"
           onClick={() => onSubmit({ type, title })}

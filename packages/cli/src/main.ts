@@ -4,13 +4,21 @@ import { Command } from 'commander';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
+  MIGRATION_RECORD_FILE,
   OrkStore,
+  STATUS_CATEGORIES,
+  migrateBranch,
   parseConfig,
   parseNodeHistory,
+  readOverrides,
+  statusNames,
+  statusesOf,
+  type MigrationResult,
   type NodeSnapshot,
   type NodeStatus,
   type OrkClient,
   type OrkConfig,
+  type StatusCategory,
 } from '@ork/core';
 import { openClient } from './open.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
@@ -86,23 +94,63 @@ async function bodyFromFlags(opts: {
 
 interface Filters {
   all?: boolean;
+  archived?: boolean;
   type?: string;
   status?: string;
+  category?: string;
 }
 
 /**
- * Shared listing filters: archived is hidden unless asked for, and asking by
- * `--status archived` counts as asking. Returning nothing to a caller who
- * named the status is a trap, not a semantic.
+ * Shared listing filters. Archived is its own axis now: hidden by default,
+ * included by `--all`, and asked for on its own by `--archived` — which opens
+ * the gate it filters on, because returning nothing to a caller who named the
+ * axis is a trap, not a semantic.
+ *
+ * `--status` matches the name the node carries and `--category` the category
+ * that name maps to, so a cross-type question ("everything unfinished") is
+ * answerable without knowing any type's vocabulary. Both come off the snapshot:
+ * `derived.category` is resolved server-side against the config, so the CLI
+ * never maps a name itself.
  */
 function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
-  const wantsArchived = !!opts.all || opts.status === 'archived';
+  const wantsArchived = !!opts.all || !!opts.archived;
   return nodes.filter(
     (node) =>
-      (wantsArchived || node.fm.status !== 'archived') &&
+      (wantsArchived || !node.derived.archived) &&
+      (!opts.archived || node.derived.archived) &&
       (!opts.type || node.fm.type === opts.type) &&
-      (!opts.status || node.fm.status === opts.status),
+      (!opts.status || node.fm.status === opts.status) &&
+      (!opts.category || node.derived.category === opts.category),
   );
+}
+
+/**
+ * The two filter values that can be wrong in a way the graph cannot answer.
+ *
+ * `--category` is checked because the category set is closed and fixed by the
+ * model: a name outside it is a typo, and silently matching nothing would hide
+ * that. `--status` is deliberately NOT checked against the declared names — a
+ * node carrying a status its type does not declare is a reported problem the
+ * graph still loads, and refusing to filter for that name would make exactly
+ * those nodes unfindable.
+ *
+ * `archived` is refused outright. It was a status before it became a flag, so
+ * it is the one wrong answer a user is likely to have muscle memory for, and
+ * every listing that used to answer it now has a flag of its own. The word is
+ * spelled here rather than taken from core's transitional legacy table: this
+ * guard outlives that table, which goes with the migration.
+ */
+function checkFilters(opts: Filters): void {
+  if (opts.status === 'archived') {
+    throw new Error(
+      "'archived' is not a status — it is a flag now; use --archived (or --all to include archived nodes)",
+    );
+  }
+  if (opts.category && !STATUS_CATEGORIES.includes(opts.category as StatusCategory)) {
+    throw new Error(
+      `--category expects one of ${STATUS_CATEGORIES.join(' | ')}, got '${opts.category}'`,
+    );
+  }
 }
 
 /**
@@ -217,8 +265,18 @@ program
       else {
         process.stdout.write(`branch:  ${info.branch}\n`);
         process.stdout.write(`data:    ${info.dataDir}\n`);
-        process.stdout.write(`types:   ${Object.keys(info.config.types).join(', ')}\n`);
         process.stdout.write(`edges:   ${info.config.edgeTypes.join(', ')}\n`);
+        // Statuses are per type now, so the flat list a reader used to get from
+        // `types:` would be a lie. This is where `ork status` sends someone who
+        // named a status their node's type does not declare, so it prints the
+        // legal set for every type rather than making them go and read config.
+        const types = Object.keys(info.config.types);
+        const width = Math.max(...types.map((name) => name.length));
+        process.stdout.write('types:\n');
+        for (const name of types) {
+          const statuses = statusNames(name, info.config).join(' | ');
+          process.stdout.write(`  ${name.padEnd(width)}  ${statuses}\n`);
+        }
       }
     }),
   );
@@ -230,15 +288,26 @@ program
   .description('list children of a node (roots when omitted)')
   .option('--tree', 'recurse into the subtree')
   .option('--all', 'include archived nodes')
+  .option('--archived', 'only archived nodes')
   .option('--type <type>', 'filter by node type')
-  .option('--status <status>', 'filter by status')
+  .option('--status <status>', 'filter by status name (per type; see ork info)')
+  .option('--category <category>', `filter by status category (${STATUS_CATEGORIES.join('|')})`)
   .option('--json', 'machine-readable output')
-  .action(async (ref: string | undefined, opts: Record<string, unknown>) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (ref: string | undefined, opts: Record<string, unknown>) => {
+    validated(!!opts.json, () => checkFilters(opts as Filters));
+    return withClient(!!opts.json, async ({ client, json }) => {
       const snapshot = await client.snapshot();
-      snapshot.nodes = visible(snapshot.nodes, opts as Filters);
       let rootId: string | null = null;
       if (ref) rootId = (await client.resolve(ref)).fm.id;
+      // The listing root frames the question; it is never one of the answers,
+      // because walkTree lists descendants. Filtering it out would therefore
+      // print nothing rather than fewer rows: walkTree adopts orphans, so the
+      // root's children would re-parent onto the top level and the walk from
+      // the root would find an empty bucket. `ls <map> --category todo` — the
+      // obvious use — asks about children whose map is rarely todo itself.
+      const root = snapshot.nodes.find((node) => node.fm.id === rootId);
+      snapshot.nodes = visible(snapshot.nodes, opts as Filters);
+      if (root && !snapshot.nodes.includes(root)) snapshot.nodes.push(root);
       // Both output modes enumerate the same walk, so --tree means the same
       // thing to a script as it does on a terminal.
       const maxDepth = opts.tree ? Infinity : 0;
@@ -255,8 +324,8 @@ program
       for (const problem of snapshot.problems) {
         process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
       }
-    }),
-  );
+    });
+  });
 
 program
   .command('show <ref>')
@@ -307,11 +376,14 @@ program
   .command('search <query>')
   .description('substring search over titles and bodies')
   .option('--all', 'include archived nodes')
+  .option('--archived', 'only archived nodes')
   .option('--type <type>', 'filter by node type')
-  .option('--status <status>', 'filter by status')
+  .option('--status <status>', 'filter by status name (per type; see ork info)')
+  .option('--category <category>', `filter by status category (${STATUS_CATEGORIES.join('|')})`)
   .option('--json', 'machine-readable output')
-  .action(async (query: string, opts: Filters & { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (query: string, opts: Filters & { json?: boolean }) => {
+    validated(!!opts.json, () => checkFilters(opts));
+    return withClient(!!opts.json, async ({ client, json }) => {
       if (query.trim() === '') throw new Error('search needs a non-empty query');
       const snapshot = await client.snapshot();
       snapshot.nodes = visible(snapshot.nodes, opts);
@@ -336,8 +408,8 @@ program
         process.stdout.write(`${nodeLine(hit.node)}\n`);
         if (hit.excerpt) process.stdout.write(`    ${hit.excerpt}\n`);
       }
-    }),
-  );
+    });
+  });
 
 program
   .command('backlinks <ref>')
@@ -368,15 +440,23 @@ program
 
 program
   .command('frontier <ref>')
-  .description('takeable children of a map: status idea, no open blocker, unclaimed')
+  .description(
+    'takeable children of a map: an actionable type at a todo status, unblocked, unclaimed, not archived',
+  )
   .option('--tree', 'the whole subtree under the map, not just direct children')
-  .option('--blocked', 'the complement: open children that are blocked, and by what')
+  .option('--blocked', 'the complement: children still in play that are blocked, and by what')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { tree?: boolean; blocked?: boolean; json?: boolean }) =>
     withClient(!!opts.json, async ({ client, json }) => {
       const map = await client.resolve(ref);
-      const snapshot = await client.snapshot();
-      const entries = frontierOf(snapshot, map.fm.id, { tree: opts.tree, blocked: opts.blocked });
+      // Takeability is a function of the node AND the config that declares
+      // which types are actionable and what each status means, so the frontier
+      // reads both rather than assuming a vocabulary.
+      const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
+      const entries = frontierOf(snapshot, map.fm.id, info.config, {
+        tree: opts.tree,
+        blocked: opts.blocked,
+      });
       // One walk, two renderings: a script reading --json sees the set the
       // terminal printed, down to the order.
       if (json) {
@@ -454,7 +534,7 @@ program
   .command('create <type> <title>')
   .description('create a node')
   .option('--parent <ref>', 'parent node')
-  .option('--status <status>', 'initial status (default: idea)')
+  .option('--status <status>', "initial status (default: the type's first declared name)")
   .option('--body <text>', 'body text')
   .option('--body-stdin', 'read body from stdin')
   .option('--body-file <path>', 'read body from a file')
@@ -499,7 +579,7 @@ program
   });
 
 const simpleMutations: [string, string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
-  ['status <ref> <status>', 'set status (idea|active|done|archived)', (c, id, s) => c.setStatus(id, s as NodeStatus)],
+  ['status <ref> <status>', "set status (the node type's own names — `ork info` lists them)", (c, id, s) => c.setStatus(id, s as NodeStatus)],
   ['retitle <ref> <title>', 'set the title (frontmatter is authoritative; slug never changes)', (c, id, t) => c.setTitle(id, t)],
   ['retype <ref> <type>', 'retype a node (validated against the target type)', (c, id, t) => c.retype(id, t)],
 ];
@@ -612,18 +692,29 @@ program
     }),
   );
 
-program
-  .command('archive <ref>')
-  .description('archive a node (there is no delete)')
-  .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
-      const node = await client.resolve(ref);
-      const updated = await client.archive(node.fm.id);
-      if (json) printJson(nodeJson(updated));
-      else process.stdout.write(`${nodeLine(updated)}\n`);
-    }),
-  );
+/**
+ * Archiving is visibility housekeeping, not a verdict: it sets a flag and
+ * leaves the status alone, so the graph still says what happened to the node,
+ * and `restore` puts it back. Ruling something out of scope is two acts now —
+ * set its dropped-category status, then archive it. There is still no delete.
+ */
+for (const [verb, method, description] of [
+  ['archive', 'archive', 'hide a node from listings, status untouched (there is no delete)'],
+  ['restore', 'restore', 'unhide an archived node — the reverse of archive'],
+] as const) {
+  program
+    .command(`${verb} <ref>`)
+    .description(description)
+    .option('--json', 'machine-readable output')
+    .action(async (ref: string, opts: { json?: boolean }) =>
+      withClient(!!opts.json, async ({ client, json }) => {
+        const node = await client.resolve(ref);
+        const updated = await client[method](node.fm.id);
+        if (json) printJson(nodeJson(updated));
+        else process.stdout.write(`${nodeLine(updated)}\n`);
+      }),
+    );
+}
 
 program
   .command('sync')
@@ -639,6 +730,77 @@ program
       }
     }),
   );
+
+// ── migration ─────────────────────────────────────────────────────────
+
+/**
+ * The one-shot rewrite the format gate's "migrate first" names. It lives on the
+ * CLI rather than in a script beside it for exactly that reason: the error
+ * every old-format branch now prints tells the reader to migrate, and the thing
+ * it tells them to run has to be part of the binary that printed it.
+ *
+ * It bypasses the daemon and the format gate both — the daemon would refuse a
+ * branch this build cannot open, and that branch is the only kind worth
+ * migrating.
+ */
+function renderMigration(result: MigrationResult): void {
+  const out = process.stdout;
+  if (result.noop) {
+    out.write(`already migrated — format ${result.format.to}, nothing to do\n`);
+    return;
+  }
+  out.write(
+    `migrate: format ${JSON.stringify(result.format.from)} → ${result.format.to} on '${result.branch}'\n`,
+  );
+  const counts = { subject: 0, blob: 0, fallback: 0 };
+  for (const change of result.changes) if (change.recovery) counts[change.recovery] += 1;
+  const overrides = result.changes.filter((change) => change.reason === 'override').length;
+  const archived = result.changes.filter((change) => change.to.archived).length;
+  out.write(`  ${result.changes.length} nodes restated, ${archived} of them archived\n`);
+  out.write(`    ${counts.subject} recovered from commit subjects\n`);
+  out.write(`    ${counts.blob} recovered from an earlier version of the node file\n`);
+  out.write(`    ${counts.fallback} from the per-type fallback\n`);
+  out.write(`    ${overrides} set by the override table\n`);
+  if (result.configChanged) out.write('  config.yml flipped to the seed taxonomy\n');
+  if (result.addedPrompts.length) out.write(`  prompts added: ${result.addedPrompts.join(', ')}\n`);
+  // A dry run is where someone checks the recovered outcomes before they become
+  // the graph's official account of its own past, so it prints every one.
+  if (result.commit === null) {
+    for (const change of result.changes) {
+      const flag = change.to.archived ? ' 📦' : '';
+      out.write(
+        `  ${shortId(change.id)}  ${change.type.padEnd(8)} ${change.from.status} → ${change.to.status}` +
+          `  (${change.reason}${change.recovery ? ` via ${change.recovery}` : ''})${flag}\n`,
+      );
+    }
+  }
+  for (const warning of result.warnings) process.stderr.write(`warn: ${warning}\n`);
+  if (result.commit === null) out.write('dry run — nothing written\n');
+  else out.write(`committed ${result.commit.slice(0, 9)}  (record: ${MIGRATION_RECORD_FILE})\n`);
+}
+
+program
+  .command('migrate')
+  .description('rewrite this data branch to the current format, in one commit')
+  .option('--overrides <path>', 'per-node status exceptions (YAML or JSON: id → status)')
+  .option('--dry-run', 'compute and print the whole migration without writing it')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { overrides?: string; dryRun?: boolean; json?: boolean }) => {
+    try {
+      const overrides = opts.overrides ? await readOverrides(opts.overrides) : {};
+      // Not openClient: a daemon speaks the graph, and a branch that needs
+      // migrating is one this build declines to load as a graph at all.
+      const store = await OrkStore.openUnchecked(process.cwd());
+      const result = await migrateBranch(store.dataDir, store.branch, {
+        overrides,
+        ...(opts.dryRun ? { dryRun: true } : {}),
+      });
+      if (opts.json) printJson(result);
+      else renderMigration(result);
+    } catch (err) {
+      fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
 
 // ── sessions ──────────────────────────────────────────────────────────
 
@@ -667,10 +829,18 @@ session
       if (filled.length < 40) {
         throw new Error('summary is too thin to be a durable artifact — say what changed');
       }
+      // A session record is born terminal — it records something that already
+      // happened, so it has no earlier state to be in — and the session type
+      // declares exactly one status for it. Reading that name from config
+      // rather than writing a literal is what keeps the record honest when the
+      // vocabulary is renamed; a type that predates the taxonomy declares none,
+      // and the legacy done-category name is still the right answer there.
+      const { config } = await client.info();
+      const status = statusesOf('session', config).find((s) => s.category === 'done')?.name;
       const node = await client.create({
         type: 'session',
         title: opts.title ?? `session: ${target.fm.title}`,
-        status: 'done',
+        ...(status ? { status } : {}),
         parent: target.fm.id,
         body: summary,
       });

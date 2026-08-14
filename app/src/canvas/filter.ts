@@ -1,7 +1,7 @@
-import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
+import type { GraphSnapshot, NodeSnapshot } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { subtreeIds, type GraphTree, type StatusCounts } from './tree.js';
-import { facetsOf } from './wayfinder.js';
+import { NO_FACETS, type NodeFacets } from './wayfinder.js';
 
 /**
  * What the canvas is currently showing less than everything for. Workspace
@@ -15,8 +15,19 @@ import { facetsOf } from './wayfinder.js';
  * narrows nothing.
  */
 export interface FilterState {
-  /** Statuses to keep. Empty keeps every status. */
-  statuses: ReadonlySet<NodeStatus>;
+  /**
+   * Status **names** to keep. Empty keeps every status.
+   *
+   * Names rather than categories, because the options the bar offers are names:
+   * a checkbox reading `filed` that also kept every `living` doc and every
+   * `done` feature would not be doing what it says. The facet groups those
+   * names by category and colours them by category, which is how the bar says
+   * that a doc's `filed` and a feature's `done` are one state in two words —
+   * ticking a whole group is the category question, asked out of the parts it
+   * is actually made of. (`ork ls --category` is where that question has a
+   * single answer; this side of the wire, the visible list is the contract.)
+   */
+  statuses: ReadonlySet<string>;
   /** Node types to keep. Empty keeps every type. */
   types: ReadonlySet<string>;
   /**
@@ -94,13 +105,23 @@ export function facetSummary(
   return listed.length <= budget ? listed : `${chosen[0]} +${chosen.length - 1}`;
 }
 
-function matches(snap: NodeSnapshot, state: FilterState, needle: string): boolean {
+function matches(
+  snap: NodeSnapshot,
+  state: FilterState,
+  needle: string,
+  facets: ReadonlyMap<string, NodeFacets>,
+): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
   // One more clause in the same conjunction rather than a pathway of its own:
   // it composes with the facets above by construction, and the projection below
   // goes on being the only thing that decides what stays on screen.
-  if (state.needsMe && !facetsOf(snap).needsMe) return false;
+  //
+  // The facets are the ones the cards are drawn from, handed in rather than
+  // derived here: "needs you" is takeability plus a flag, takeability is core's
+  // answer against the repo's config, and a filter that recomputed it would be
+  // the third copy of a question that already had two disagreeing answers.
+  if (state.needsMe && !facets.get(snap.fm.id)?.needsMe) return false;
   if (needle.length === 0) return true;
   // Body as well as title: the snapshot already holds every body in memory, so
   // this is a scan over what we have rather than a fetch or an index, and a
@@ -119,13 +140,14 @@ function matches(snap: NodeSnapshot, state: FilterState, needle: string): boolea
 export function matchNodes(
   tree: GraphTree,
   state: FilterState,
+  facets: ReadonlyMap<string, NodeFacets> = NO_FACETS,
   scope: ReadonlySet<string> = new Set(tree.byId.keys()),
 ): Set<string> {
   const needle = state.text.trim().toLowerCase();
   const out = new Set<string>();
   for (const id of scope) {
     const snap = tree.byId.get(id);
-    if (snap && matches(snap, state, needle)) out.add(id);
+    if (snap && matches(snap, state, needle, facets)) out.add(id);
   }
   return out;
 }
@@ -185,7 +207,11 @@ export interface FilterProjection {
  * changes what is laid out without touching how — the layout engine is given a
  * smaller graph and reflows to it, and knows nothing about filters at all.
  */
-export function projectTree(tree: GraphTree, state: FilterState): FilterProjection {
+export function projectTree(
+  tree: GraphTree,
+  state: FilterState,
+  facets: ReadonlyMap<string, NodeFacets> = NO_FACETS,
+): FilterProjection {
   // A focus on a node that has since been deleted is not an empty canvas: the
   // id outlives the node (it is in the URL), and answering with nothing at all
   // would look like a broken app rather than a stale link.
@@ -193,7 +219,7 @@ export function projectTree(tree: GraphTree, state: FilterState): FilterProjecti
   const scope: ReadonlySet<string> =
     root === ROOT ? new Set(tree.byId.keys()) : subtreeIds(tree, root);
   const predicates = hasPredicates(state);
-  const matched = predicates ? matchNodes(tree, state, scope) : scope;
+  const matched = predicates ? matchNodes(tree, state, facets, scope) : scope;
   const kept = predicates ? keepSet(tree, scope, matched) : scope;
 
   // `tree.ordered` is parents-first, and a subsequence of it still is — which

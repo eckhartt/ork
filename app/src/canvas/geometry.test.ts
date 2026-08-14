@@ -14,7 +14,7 @@ import {
   containerTitleLines,
   type CardChrome,
 } from './geometry.js';
-import { node } from './fixture.js';
+import { TEST_CONFIG, node } from './fixture.js';
 import { facetsOf } from './wayfinder.js';
 
 /**
@@ -80,7 +80,7 @@ function renderedHeight(snap: NodeSnapshot, chrome: CardChrome = {}): number {
 function renderedChipCount(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   return (
     [
-      facetsOf(snap).needsMe,
+      Boolean(chrome.needsMe),
       snap.derived.blocked,
       snap.derived.superseded,
       Boolean(snap.fm.bindings?.pr),
@@ -191,25 +191,37 @@ describe('cardSize', () => {
     });
 
     describe('and the needs-you chip', () => {
-      // Read off the node rather than handed in, so there is no caller that can
-      // forget it — and nothing to pass here to prove that.
+      // Handed in rather than read off the node, because it stopped being a
+      // fact about the node: "needs you" is the hitl flag and *takeability*,
+      // and takeability is a question about the repo's config. What keeps a
+      // caller from forgetting it is that `compose.ts` reads it off the same
+      // facets object the card draws from — proven a few tests down, where the
+      // count and the rendered strip are crossed over the whole corpus.
       const needy = (over: Parameters<typeof node>[1] = {}) =>
-        node('a', { title: 'title', type: 'decision', meta: { hitl: 'yes' }, ...over });
+        node('a', { title: 'title', type: 'decision', status: 'proposed', ...over });
 
       it('leaves a row for a card that is waiting on a person', () => {
-        expect(cardSize(needy()).height).toBe(cardSize(titled('title')).height + 24);
+        expect(cardSize(needy(), { needsMe: true }).height).toBe(
+          cardSize(titled('title')).height + 24,
+        );
       });
 
       it('leaves none for a flagged ticket nobody can start yet', () => {
-        // Blocked or claimed, the chip is not drawn, so the row is not left.
+        // Blocked, claimed or archived, the facet is false, so no row is left —
+        // and the facet is what this is handed.
         const plain = cardSize(titled('title')).height;
-        expect(cardSize(needy({ status: 'active' })).height).toBe(plain);
-        expect(cardSize(needy({ blocked: true })).height).toBe(plain + 24); // the blocked chip
-        expect(cardSize(node('a', { title: 'title', type: 'decision' })).height).toBe(plain);
+        const flagged = { meta: { hitl: 'yes' } };
+        const blocked = needy({ ...flagged, blocked: true });
+        const claimed = needy({ meta: { hitl: 'yes', claimed: 'opus-3' } });
+        expect(facetsOf(blocked, TEST_CONFIG).needsMe).toBe(false);
+        expect(facetsOf(claimed, TEST_CONFIG).needsMe).toBe(false);
+        expect(cardSize(claimed, { needsMe: false }).height).toBe(plain);
+        expect(cardSize(blocked, { needsMe: false }).height).toBe(plain + 24); // the blocked chip
+        expect(cardSize(needy()).height).toBe(plain);
       });
 
       it('shares the strip with the chips already there', () => {
-        expect(cardSize(needy(), { metaChips: 1 }).height).toBe(
+        expect(cardSize(needy(), { needsMe: true, metaChips: 1 }).height).toBe(
           cardSize(titled('title')).height + 24,
         );
       });
@@ -296,7 +308,7 @@ describe('cardSize', () => {
     const titles = ['x', 'x'.repeat(31), 'x'.repeat(95)];
     for (const title of titles) {
       for (const hitl of [false, true]) {
-        for (const status of ['idea', 'active'] as const) {
+        for (const status of ['proposed', 'deciding'] as const) {
           for (const blocked of [false, true]) {
             for (const metaChips of [0, 2]) {
               for (const hiddenRelations of [0, 3]) {
@@ -307,7 +319,14 @@ describe('cardSize', () => {
                   blocked,
                   ...(hitl ? { meta: { hitl: 'yes' } } : {}),
                 });
-                const chrome = { hiddenRelations, metaChips };
+                // Composed the way the canvas composes it, so the crossing
+                // covers the pairs that are actually reachable: a flagged
+                // ticket that is blocked or already deciding draws no chip.
+                const chrome = {
+                  hiddenRelations,
+                  metaChips,
+                  needsMe: facetsOf(snap, TEST_CONFIG).needsMe,
+                };
                 expect(
                   cardSize(snap, chrome).height,
                   `title ${title.length} hitl=${hitl} status=${status} blocked=${blocked} meta=${metaChips} hidden=${hiddenRelations}`,
@@ -392,7 +411,7 @@ describe('chipCount', () => {
     // chips, so a disagreement is a strip drawn on rows nobody reserved. Every
     // state crossed with every kind of chrome, for both strips.
     const flags = [false, true];
-    for (const hitl of flags) {
+    for (const needsMe of flags) {
       for (const blocked of flags) {
         for (const superseded of flags) {
           for (const pr of flags) {
@@ -401,16 +420,16 @@ describe('chipCount', () => {
                 const base = node('a', {
                   title: 'title',
                   type: 'decision',
+                  status: 'proposed',
                   blocked,
-                  ...(hitl ? { meta: { hitl: 'yes' } } : {}),
                 });
                 const snap: NodeSnapshot = {
                   ...base,
                   fm: { ...base.fm, ...(pr ? { bindings: { pr: 7 } } : {}) },
                   derived: { ...base.derived, superseded },
                 };
-                const chrome = { metaChips, hiddenRelations };
-                const where = `hitl=${hitl} blocked=${blocked} superseded=${superseded} pr=${pr} meta=${metaChips} hidden=${hiddenRelations}`;
+                const chrome = { metaChips, hiddenRelations, needsMe };
+                const where = `needsMe=${needsMe} blocked=${blocked} superseded=${superseded} pr=${pr} meta=${metaChips} hidden=${hiddenRelations}`;
                 expect(chipCount(snap, chrome), where).toBe(renderedChipCount(snap, chrome));
               }
             }
@@ -441,10 +460,21 @@ describe('chipCount', () => {
     // wants a blocked one, so they cannot both precede it. The strip always
     // draws its first three positions, so the chip is always one of them —
     // however many keys the repo configured on top.
-    const needy = node('a', { title: 'title', type: 'decision', meta: { hitl: 'yes' } });
-    const blocked = node('a', { title: 'title', type: 'decision', blocked: true });
-    expect(facetsOf(needy).needsMe && needy.derived.blocked).toBe(false);
-    expect(facetsOf(blocked).needsMe).toBe(false);
+    const needy = node('a', {
+      title: 'title',
+      type: 'decision',
+      status: 'proposed',
+      meta: { hitl: 'yes' },
+    });
+    const blocked = node('a', {
+      title: 'title',
+      type: 'decision',
+      status: 'proposed',
+      blocked: true,
+      meta: { hitl: 'yes' },
+    });
+    expect(facetsOf(needy, TEST_CONFIG).needsMe && needy.derived.blocked).toBe(false);
+    expect(facetsOf(blocked, TEST_CONFIG).needsMe).toBe(false);
 
     const snap: NodeSnapshot = {
       ...blocked,

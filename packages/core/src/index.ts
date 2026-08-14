@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './status.js';
 export * from './ids.js';
 export * from './fm.js';
 export * from './config.js';
@@ -11,3 +12,4 @@ export * from './protocol.js';
 export * from './git.js';
 export * from './queue.js';
 export * from './store.js';
+export * from './migrate.js';

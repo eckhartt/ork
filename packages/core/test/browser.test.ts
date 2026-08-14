@@ -64,14 +64,20 @@ describe('the @ork/core/types entry', () => {
     expect(foreignImports(closure)).toEqual([]);
   });
 
-  it('is exactly the model, the graph, the snapshot and the protocol', () => {
+  it('is exactly the model, the statuses, the graph, the snapshot and the protocol', () => {
     // Pinned rather than sampled: adding a module to the browser surface is a
     // deliberate act with a bundle cost, so it should cost a line here too.
+    //
+    // `status.ts` is here because the takeability predicate has to be — the
+    // canvas calling the same function as the CLI is the entire point of it,
+    // and that is only possible on this side of the line. It takes an
+    // `OrkConfig` type-only, so the YAML parser stays out of the closure.
     expect(modulesIn(closure)).toEqual([
       'browser.ts',
       'graph.ts',
       'protocol.ts',
       'snapshot.ts',
+      'status.ts',
       'types.ts',
     ]);
   });

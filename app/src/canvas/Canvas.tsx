@@ -14,9 +14,10 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { NodeSnapshot } from '@ork/core/types';
+import { defaultStatus, type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
+import { statusFacetGroups } from '../data/taxonomy.js';
 import {
   CanvasActionsContext,
   ConnectingContext,
@@ -86,7 +87,7 @@ import {
   type Mutation,
   type NodeBox,
 } from './writer.js';
-import { chipsBySnapshot } from './wayfinder.js';
+import { chipsBySnapshot, facetsBySnapshot } from './wayfinder.js';
 
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
@@ -241,12 +242,27 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   /**
+   * The planning facets — frontier, needs-you, blocked-by — for every node in
+   * the graph, resolved against the repo's live config once per broadcast.
+   *
+   * Takeability is core's answer to a question about the config, so nothing
+   * downstream may work it out for itself: the "needs you" filter selects on
+   * these, the layout engine reserves a chip row from them, and the cards draw
+   * them. One derivation, so the three cannot come to disagree — which is the
+   * fault the shared predicate exists to close, and the canvas had it.
+   */
+  const facets = useMemo(
+    () => facetsBySnapshot(snapshot ?? { nodes: [], problems: [] }, info?.config ?? null),
+    [snapshot, info],
+  );
+
+  /**
    * The whole point of the projection: everything downstream — visibility,
    * composition, the ELK input — runs on a smaller *graph*, not on the real one
    * with things marked hidden. Filtering therefore changes what is laid out and
    * nothing about how, and the layout engine never learns filters exist.
    */
-  const projection = useMemo(() => projectTree(tree, filter), [tree, filter]);
+  const projection = useMemo(() => projectTree(tree, filter, facets), [tree, filter, facets]);
   const viewTree = projection.tree;
 
   const { visible, representative } = useMemo(
@@ -297,10 +313,21 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     edges,
     hiddenRelations,
     chips,
+    facets,
     canvasView,
   });
   useEffect(() => {
-    view.current = { tree, viewTree, visible, collapsed, edges, hiddenRelations, chips, canvasView };
+    view.current = {
+      tree,
+      viewTree,
+      visible,
+      collapsed,
+      edges,
+      hiddenRelations,
+      chips,
+      facets,
+      canvasView,
+    };
   });
 
   // ── layout ───────────────────────────────────────────────────────────
@@ -327,6 +354,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       edges: e,
       hiddenRelations: h,
       chips: m,
+      facets: f,
       canvasView: w,
     } = view.current;
     if (v.size === 0) return;
@@ -345,6 +373,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             direction: w.direction,
             hiddenRelations: h,
             chips: m,
+            facets: f,
           })
         : buildElkGraph({
             tree: t,
@@ -353,6 +382,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
             edges: e,
             hiddenRelations: h,
             chips: m,
+            facets: f,
           }),
     )
       .then((placed) => {
@@ -381,7 +411,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     // that arrives after the graph changes what every card is sized to without
     // changing a single node. `canvasView` is the whole of the mode switch:
     // asking for a different drawing is asking for a different layout.
-  }, [viewTree, visible, collapsed, edges, chips, canvasView, relayout]);
+  }, [viewTree, visible, collapsed, edges, chips, facets, canvasView, relayout]);
 
   // ── the flow arrays ──────────────────────────────────────────────────
 
@@ -398,6 +428,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
         hiddenDescendants,
         hiddenRelations,
         chips,
+        facets,
         flat: drawnMode === 'tree',
       }),
     );
@@ -414,6 +445,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     hiddenDescendants,
     hiddenRelations,
     chips,
+    facets,
   ]);
 
   /**
@@ -635,6 +667,10 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
 
   const types = useMemo(() => (info ? creatableTypes(info.config) : []), [info]);
   const filterTypes = useMemo(() => (info ? filterableTypes(info.config) : []), [info]);
+  // Every status name any type in this repo declares, grouped by category. Like
+  // the types above it is empty until the daemon has said hello: the app holds
+  // no status vocabulary of its own to show in the meantime.
+  const filterStatuses = useMemo(() => statusFacetGroups(info?.config ?? null), [info]);
   const kinds = useMemo<EdgeKind[]>(
     () =>
       (info ? edgeKinds(info.config) : []).map((name) => {
@@ -895,6 +931,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                   state={filter}
                   onChange={applyFilter}
                   types={filterTypes}
+                  statuses={filterStatuses}
                   focusTitle={
                     projection.root === ROOT ? null : titleOf(tree, projection.root)
                   }
@@ -932,6 +969,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
               >
                 <CreateBody
                   types={types}
+                  bornAt={(type) => defaultStatus(type, info?.config)}
                   onCancel={closePrompt}
                   onSubmit={(draft) => {
                     void commit(createMutation({ ...draft, parent: prompt.parent })).then((made) => {

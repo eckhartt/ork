@@ -1,4 +1,9 @@
-import type { GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
+import {
+  STATUS_CATEGORIES,
+  type GraphSnapshot,
+  type NodeSnapshot,
+  type StatusCategory,
+} from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 
 /**
@@ -103,13 +108,30 @@ export function resolveVisibility(tree: GraphTree, collapsed: ReadonlySet<string
   return { visible, representative };
 }
 
+/**
+ * What a collapsed card says about the subtree it is hiding.
+ *
+ * By **category**, not by status name. There is no longer one status list to
+ * key a total map on — each type declares its own names — so a badge counting
+ * names would have as many buckets as the repo has words, and a doc's `filed`
+ * would sit apart from a feature's `done` while meaning the same thing. The
+ * four categories are closed and shared, which is exactly what a summary wants.
+ *
+ * `archived` is counted *beside* the categories rather than as one of them,
+ * because it is the other axis: an archived node still carries the outcome it
+ * reached, and burying it in a fifth bucket would re-lose the fact the split
+ * exists to keep. So the buckets need not sum to `total` — a node counted as
+ * `dropped` may also be counted as archived, and a node whose status its type
+ * does not declare (a reported problem) is in `total` alone.
+ */
 export interface StatusCounts {
   total: number;
-  byStatus: Record<NodeStatus, number>;
+  byCategory: Record<StatusCategory, number>;
+  archived: number;
 }
 
-function emptyCounts(): StatusCounts {
-  return { total: 0, byStatus: { idea: 0, active: 0, done: 0, archived: 0 } };
+export function emptyCounts(): StatusCounts {
+  return { total: 0, byCategory: { todo: 0, active: 0, done: 0, dropped: 0 }, archived: 0 };
 }
 
 /**
@@ -127,10 +149,14 @@ export function descendantStatusCounts(tree: GraphTree): Map<string, StatusCount
     if (!into) continue;
     const own = counts.get(node.fm.id)!;
     into.total += own.total + 1;
-    into.byStatus[node.fm.status] += 1;
-    for (const status of Object.keys(own.byStatus) as NodeStatus[]) {
-      into.byStatus[status] += own.byStatus[status];
-    }
+    // The daemon's answer, not a second derivation of it. Undefined is a status
+    // the node's type does not declare, which is a problem the graph already
+    // reported; it counts in the total and in no bucket.
+    const category = node.derived.category;
+    if (category) into.byCategory[category] += 1;
+    if (node.derived.archived) into.archived += 1;
+    for (const key of STATUS_CATEGORIES) into.byCategory[key] += own.byCategory[key];
+    into.archived += own.archived;
   }
   return counts;
 }

@@ -38,6 +38,20 @@ async function ork(
   });
 }
 
+/**
+ * Every status word a generated skill puts inside an `ork` command — the two
+ * shapes that carry one: the argument of `ork status` and the value of a
+ * `--status` filter. Prose is deliberately not scanned: "a loose idea has
+ * arrived" is English, and only what a session would actually run has to be a
+ * name the config declares.
+ */
+function statusWordsIn(skill: string): string[] {
+  return [
+    ...[...skill.matchAll(/--status ([a-z][a-z-]*)/g)],
+    ...[...skill.matchAll(/ork status <[^>]+> ([a-z][a-z-]*)/g)],
+  ].map((match) => match[1]!);
+}
+
 async function orkJson(args: string[], opts: { input?: string } = {}): Promise<any> {
   const result = await ork([...args, '--json'], opts);
   expect(result.code, result.stdout + result.stderr).toBe(0);
@@ -73,6 +87,26 @@ describe('ork CLI', () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toMatch(/ork init/);
     await rm(elsewhere, { recursive: true, force: true });
+  });
+
+  /**
+   * Where `ork status` sends a user it just rejected. Statuses are per type
+   * now, so a flat list would be a lie and there is nowhere else to read the
+   * legal ones short of opening config.yml.
+   */
+  it('info prints each type with its own statuses, beside the edge types', async () => {
+    const info = await ork(['info']);
+    expect(info.code).toBe(0);
+    expect(info.stdout).toMatch(/^edges: +relates, implements, supersedes, blocks$/m);
+    expect(info.stdout).toMatch(/^ {2}feature {3}todo \| active \| done \| dropped$/m);
+    expect(info.stdout).toMatch(/^ {2}decision {2}proposed \| deciding \| ruled \| moot$/m);
+    expect(info.stdout).toMatch(/^ {2}doc {7}planned \| draft \| living \| filed \| retired$/m);
+    expect(info.stdout).toMatch(/^ {2}session {3}closed$/m);
+    // Every type the taxonomy declares is listed, not a chosen few.
+    const json = await orkJson(['info']);
+    for (const type of Object.keys(json.config.types)) {
+      expect(info.stdout, type).toContain(`\n  ${type} `);
+    }
   });
 
   it('creates and lists nodes, resolves prefixes', async () => {
@@ -139,7 +173,10 @@ describe('ork CLI', () => {
     });
     expect(closed.type).toBe('session');
     expect(closed.parent).toBe(feature.id);
-    expect(closed.status).toBe('done');
+    // The session type declares exactly one status and the record is born at
+    // it — read from config, never a literal the CLI carries of its own.
+    expect(closed.status).toBe('closed');
+    expect(closed.category).toBe('done');
   });
 
   /**
@@ -165,16 +202,38 @@ describe('ork CLI', () => {
 
     // The record still reads back as the app wrote it.
     expect((await ork(['body', record.id])).stdout).toContain('shipped the audited thing');
-    // Archiving it is triage, not a rewrite.
-    expect((await orkJson(['archive', record.id])).status).toBe('archived');
+    // Archiving it is triage, not a rewrite: the flag moves, the record of what
+    // happened does not.
+    const archived = await orkJson(['archive', record.id]);
+    expect(archived.archived).toBe(true);
+    expect(archived.status).toBe('closed');
   });
 
   it('decision freeze surfaces through the CLI', async () => {
-    const dec = await orkJson(['create', 'decision', 'Lock the stack', '--status', 'active']);
-    await orkJson(['status', dec.id, 'done']);
+    const dec = await orkJson(['create', 'decision', 'Lock the stack', '--status', 'deciding']);
+    await orkJson(['status', dec.id, 'ruled']);
     const edit = await ork(['retitle', dec.id, 'rewrite']);
     expect(edit.code).toBe(1);
     expect(edit.stderr).toMatch(/frozen/);
+  });
+
+  it('refuses a status the node type does not declare, and names the legal set', async () => {
+    const doc = await orkJson(['create', 'doc', 'Typo target']);
+    const typo = await ork(['status', doc.id, 'activ']);
+    expect(typo.code).toBe(1);
+    // The error is the whole point: a rejected user needs the vocabulary, not
+    // just a refusal, because the vocabulary is per type and they cannot guess.
+    expect(typo.stderr).toMatch(/planned \| draft \| living \| filed \| retired/);
+    expect(typo.stderr).toMatch(/doc/);
+    // A work word is legal on a feature and illegal on a doc — that asymmetry
+    // is the model, so both halves are pinned.
+    expect((await ork(['status', doc.id, 'done'])).code).toBe(1);
+    const feature = await orkJson(['create', 'feature', 'Work word target']);
+    expect((await orkJson(['status', feature.id, 'done'])).status).toBe('done');
+    expect((await ork(['status', feature.id, 'living'])).code).toBe(1);
+
+    // And the status the type does declare still lands.
+    expect((await orkJson(['status', doc.id, 'living'])).status).toBe('living');
   });
 
   it('errors are JSON on --json', async () => {
@@ -350,7 +409,10 @@ describe('ork export', () => {
     const dump = JSON.parse(bare.stdout);
     expect(bare.stdout).toBe((await ork(['export', '--json'])).stdout);
     const archived = dump.nodes.find((n: any) => n.id === doomed.id);
-    expect(archived.status).toBe('archived');
+    // Export is the whole graph, hidden nodes included — and the hidden one
+    // still says what it was, because archiving no longer overwrites that.
+    expect(archived.archived).toBe(true);
+    expect(archived.status).toBe('planned');
   });
 
   it('reports failure as JSON on stdout, exit 1', async () => {
@@ -423,10 +485,14 @@ describe('ork backlinks', () => {
       [source.id, 'relates'],
       [retired.id, 'relates'],
     ]);
-    expect(result.backlinks[2].status).toBe('archived');
+    expect(result.backlinks[2].archived).toBe(true);
+    expect(result.backlinks[2].status).toBe('planned');
 
     const human = await ork(['backlinks', target.id]);
-    expect(human.stdout).toMatch(/←implements {2}\w+ {2}idea/);
+    expect(human.stdout).toMatch(/←implements {2}\w+ {2}proposed/);
+    // The archived referrer is listed, and says so where the status column no
+    // longer can.
+    expect(human.stdout).toMatch(/Retired referrer {2}\[📦 archived\]/);
   });
 
   it('is empty for an unreferenced node and errors on an unknown ref', async () => {
@@ -494,7 +560,7 @@ describe('ork prompt', () => {
 describe('ork frontier', () => {
   /**
    * One map carrying every case the frontier has to separate. Edges are wired
-   * before any status moves, because a done `decision` is frozen and cannot
+   * before any status moves, because a ruled `decision` is frozen and cannot
    * grow an edge afterwards.
    */
   let map: any;
@@ -504,6 +570,8 @@ describe('ork frontier', () => {
     map = await orkJson(['create', 'group', 'Wayfinder map']);
     const ticket = async (title: string, args: string[] = []) =>
       orkJson(['create', 'decision', title, '--parent', map.id, ...args]);
+    const child = async (type: string, title: string) =>
+      orkJson(['create', type, title, '--parent', map.id]);
 
     const free = await ticket('Free ticket');
     const openGate = await ticket('Open gate');
@@ -515,6 +583,16 @@ describe('ork frontier', () => {
     const claimed = await ticket('Claimed ticket', ['--meta', 'claimed=warboss']);
     const active = await ticket('Active ticket');
     const claimedBlocked = await ticket('Claimed but blocked');
+    // The other three actionable types, each born at its own todo name.
+    const feature = await child('feature', 'Feature ticket');
+    const bug = await child('bug', 'Bug ticket');
+    const spike = await child('spike', 'Spike ticket');
+    // Todo-category, unblocked and unclaimed, and still not takeable: neither
+    // type carries the actionable marker. Findings and scope are not tickets.
+    const doc = await child('doc', 'Reference doc');
+    const group = await child('group', 'Sub-scope');
+    const dropped = await ticket('Dropped ticket');
+    const archivedTodo = await ticket('Archived ticket');
     const sub = await orkJson(['create', 'decision', 'Sub ticket', '--parent', free.id]);
 
     await orkJson(['edge', 'add', openGate.id, 'blocks', waiting.id]);
@@ -523,10 +601,13 @@ describe('ork frontier', () => {
     await orkJson(['edge', 'add', archivedGate.id, 'blocks', afterArchived.id]);
 
     await orkJson(['body', doneGate.id, '--text', 'resolved before freezing']);
-    await orkJson(['status', doneGate.id, 'done']);
+    await orkJson(['status', doneGate.id, 'ruled']);
     await orkJson(['archive', archivedGate.id]);
-    await orkJson(['status', active.id, 'active']);
-    await orkJson(['status', claimedBlocked.id, 'active']);
+    await orkJson(['status', active.id, 'deciding']);
+    await orkJson(['status', claimedBlocked.id, 'deciding']);
+    await orkJson(['status', dropped.id, 'moot']);
+    // Archived while its status stays takeable — the flag alone must exclude it.
+    await orkJson(['archive', archivedTodo.id]);
 
     ids = {
       free: free.id,
@@ -537,31 +618,90 @@ describe('ork frontier', () => {
       claimed: claimed.id,
       active: active.id,
       claimedBlocked: claimedBlocked.id,
+      feature: feature.id,
+      bug: bug.id,
+      spike: spike.id,
+      doc: doc.id,
+      group: group.id,
+      dropped: dropped.id,
+      archivedTodo: archivedTodo.id,
       sub: sub.id,
     };
   });
 
-  it('takes idea, unblocked and unclaimed — and nothing else', async () => {
+  it('takes an actionable type at a todo status, unblocked and unclaimed — and nothing else', async () => {
     const result = await orkJson(['frontier', map.id]);
     expect(result.map).toBe(map.id);
     expect(result.mode).toBe('frontier');
     // A blocker that is itself takeable stays on the frontier: `Open gate`.
+    // All four actionable types appear, each at its own todo name.
     expect(result.nodes.map((n: any) => n.id)).toEqual([
       ids.free,
       ids.openGate,
       ids.afterDone,
       ids.afterArchived,
+      ids.feature,
+      ids.bug,
+      ids.spike,
     ]);
-    expect(result.count).toBe(4);
-    // The exclusions, named: an open blocker blocks, a claim reserves, and a
-    // status past `idea` is no longer on offer.
-    const excluded = result.nodes.map((n: any) => n.id);
-    expect(excluded).not.toContain(ids.waiting);
-    expect(excluded).not.toContain(ids.claimed);
-    expect(excluded).not.toContain(ids.active);
+    expect(result.count).toBe(7);
+    expect(result.nodes.map((n: any) => n.type)).toContain('feature');
+    expect(result.nodes.map((n: any) => n.type)).toContain('bug');
+    expect(result.nodes.map((n: any) => n.type)).toContain('spike');
+    expect(result.nodes.map((n: any) => n.type)).toContain('decision');
+    // Whatever the name, every one of them is todo-category.
+    expect(result.nodes.every((n: any) => n.category === 'todo')).toBe(true);
+
+    // The exclusions, one disqualifier each: an open blocker blocks, a claim
+    // reserves, a status past todo is no longer on offer, a non-actionable type
+    // is never on offer, a dropped ticket is settled, and an archived one is
+    // out of sight even though its status still says todo.
+    const listed = result.nodes.map((n: any) => n.id);
+    expect(listed).not.toContain(ids.waiting);
+    expect(listed).not.toContain(ids.claimed);
+    expect(listed).not.toContain(ids.active);
+    expect(listed).not.toContain(ids.doc);
+    expect(listed).not.toContain(ids.group);
+    expect(listed).not.toContain(ids.dropped);
+    expect(listed).not.toContain(ids.archivedTodo);
   });
 
-  it('a done or archived blocker stops blocking; an open one does not', async () => {
+  /**
+   * The canvas bug this predicate exists to close, run from the CLI end: a
+   * claim disqualifies on its own, with no status change behind it. Nothing
+   * may infer "claimed" from "active" or the reverse.
+   */
+  it('excludes a claimed ticket whose status never moved', async () => {
+    const claimed = await orkJson(['show', ids.claimed]);
+    expect(claimed.status).toBe('proposed');
+    expect(claimed.category).toBe('todo');
+    expect(claimed.blocked).toBe(false);
+    expect(claimed.archived).toBe(false);
+    expect((await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id)).not.toContain(
+      ids.claimed,
+    );
+  });
+
+  /**
+   * Archiving is visibility, not a verdict, so the archived ticket still reads
+   * as takeable work — and is still off the frontier until it is restored.
+   */
+  it('an archived ticket returns to the frontier when restored', async () => {
+    const hidden = await orkJson(['show', ids.archivedTodo]);
+    expect(hidden.archived).toBe(true);
+    expect(hidden.category).toBe('todo');
+
+    await orkJson(['restore', ids.archivedTodo]);
+    expect((await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id)).toContain(
+      ids.archivedTodo,
+    );
+    await orkJson(['archive', ids.archivedTodo]);
+    expect((await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id)).not.toContain(
+      ids.archivedTodo,
+    );
+  });
+
+  it('a terminal or archived blocker stops blocking; one still in play does not', async () => {
     const ready = (await orkJson(['frontier', map.id])).nodes.map((n: any) => n.id);
     expect(ready).toContain(ids.afterDone);
     expect(ready).toContain(ids.afterArchived);
@@ -608,8 +748,8 @@ describe('ork frontier', () => {
     await orkJson(['meta', ids.free, 'claimed=warboss']);
     const during = await orkJson(['frontier', map.id]);
     expect(during.nodes.map((n: any) => n.id)).not.toContain(ids.free);
-    // A claim is a claim regardless of status: still `idea`, still unblocked.
-    expect((await orkJson(['show', ids.free])).status).toBe('idea');
+    // A claim is a claim regardless of status: still `proposed`, still unblocked.
+    expect((await orkJson(['show', ids.free])).status).toBe('proposed');
 
     await orkJson(['meta', ids.free, 'claimed=']);
     const after = await orkJson(['frontier', map.id]);
@@ -655,20 +795,134 @@ describe('pipe hangups', () => {
 });
 
 describe('archived visibility', () => {
-  it('--status archived returns archived nodes without --all, for ls and search', async () => {
+  it('--archived returns archived nodes without --all, for ls and search', async () => {
     const gone = await orkJson(['create', 'doc', 'Frobnicator by request']);
     await orkJson(['archive', gone.id]);
+    const live = await orkJson(['create', 'doc', 'Frobnicator in service']);
 
-    const listed = await orkJson(['ls', '--status', 'archived']);
+    // Asking for the axis opens the gate on it: `--archived` would otherwise
+    // filter to nodes it had already hidden and always answer nothing.
+    const listed = await orkJson(['ls', '--archived']);
     expect(listed.nodes.map((n: any) => n.id)).toContain(gone.id);
-    expect(listed.nodes.every((n: any) => n.status === 'archived')).toBe(true);
+    expect(listed.nodes.map((n: any) => n.id)).not.toContain(live.id);
+    expect(listed.nodes.every((n: any) => n.archived === true)).toBe(true);
 
-    const found = await orkJson(['search', 'frobnicator', '--status', 'archived']);
+    const found = await orkJson(['search', 'frobnicator', '--archived']);
     expect(found.results.map((r: any) => r.id)).toEqual([gone.id]);
 
-    // Naming the status is what opens the gate; the plain listing still hides it.
+    // --all is the wider question — everything, hidden or not.
+    const all = await orkJson(['search', 'frobnicator', '--all']);
+    expect(all.results.map((r: any) => r.id)).toEqual([gone.id, live.id]);
+
+    // Naming the axis is what opens the gate; the plain listing still hides it.
     expect((await orkJson(['ls'])).nodes.map((n: any) => n.id)).not.toContain(gone.id);
-    expect((await orkJson(['search', 'frobnicator'])).count).toBe(0);
+    expect((await orkJson(['search', 'frobnicator'])).count).toBe(1);
+  });
+
+  /**
+   * `--status archived` was how you asked for hidden nodes before archiving
+   * became a flag. The word is not a status any more, and answering nothing to
+   * the gesture everyone has muscle memory for would be the worst of both — so
+   * it is refused, pointing at the flag that replaced it.
+   */
+  it('refuses --status archived and names the flag that replaced it', async () => {
+    for (const args of [
+      ['ls', '--status', 'archived'],
+      ['search', 'frobnicator', '--status', 'archived'],
+    ]) {
+      const result = await ork(args);
+      expect(result.code, args.join(' ')).toBe(1);
+      expect(result.stderr, args.join(' ')).toMatch(/is not a status/);
+      expect(result.stderr, args.join(' ')).toMatch(/--archived/);
+    }
+    // And as JSON, on the same channel every other refusal uses.
+    const json = await ork(['ls', '--status', 'archived', '--json']);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout).error.code).toBe('ORK_VALIDATION');
+  });
+
+  /**
+   * The cross-type question the category layer exists for: "everything
+   * unfinished" has to answer over a graph whose types share no status names.
+   */
+  it('--category filters by the fixed layer, across vocabularies', async () => {
+    const scope = await orkJson(['create', 'group', 'Category scope']);
+    const kid = async (type: string, title: string, status?: string) =>
+      orkJson(['create', type, title, '--parent', scope.id, ...(status ? ['--status', status] : [])]);
+
+    const planned = await kid('doc', 'Doc not started');
+    const draft = await kid('doc', 'Doc underway', 'draft');
+    const filed = await kid('doc', 'Doc finished', 'filed');
+    const retired = await kid('doc', 'Doc abandoned', 'retired');
+    const todo = await kid('feature', 'Feature not started');
+    const proposed = await kid('decision', 'Decision not started');
+
+    // Three types, three vocabularies, one answer.
+    const open = await orkJson(['ls', scope.id, '--category', 'todo']);
+    expect(open.nodes.map((n: any) => n.id)).toEqual([planned.id, todo.id, proposed.id]);
+    expect(open.nodes.map((n: any) => n.status)).toEqual(['planned', 'todo', 'proposed']);
+
+    expect((await orkJson(['ls', scope.id, '--category', 'active'])).nodes.map((n: any) => n.id))
+      .toEqual([draft.id]);
+    expect((await orkJson(['ls', scope.id, '--category', 'done'])).nodes.map((n: any) => n.id))
+      .toEqual([filed.id]);
+    expect((await orkJson(['ls', scope.id, '--category', 'dropped'])).nodes.map((n: any) => n.id))
+      .toEqual([retired.id]);
+
+    // It joins --status rather than replacing it, and joins --type too.
+    expect(
+      (await orkJson(['ls', scope.id, '--category', 'todo', '--type', 'doc'])).nodes.map(
+        (n: any) => n.id,
+      ),
+    ).toEqual([planned.id]);
+    expect(
+      (await orkJson(['ls', scope.id, '--category', 'todo', '--status', 'planned'])).nodes.map(
+        (n: any) => n.id,
+      ),
+    ).toEqual([planned.id]);
+    // A status and a category that disagree select nothing rather than either.
+    expect(
+      (await orkJson(['ls', scope.id, '--category', 'done', '--status', 'planned'])).nodes,
+    ).toEqual([]);
+
+    // Archived is still its own axis: hidden from a category listing unless asked.
+    await orkJson(['archive', retired.id]);
+    expect((await orkJson(['ls', scope.id, '--category', 'dropped'])).nodes).toEqual([]);
+    expect(
+      (await orkJson(['ls', scope.id, '--category', 'dropped', '--all'])).nodes.map((n: any) => n.id),
+    ).toEqual([retired.id]);
+    expect(
+      (await orkJson(['ls', scope.id, '--category', 'dropped', '--archived'])).nodes.map(
+        (n: any) => n.id,
+      ),
+    ).toEqual([retired.id]);
+
+    // The category set is closed, so a name outside it is a typo, not an
+    // empty answer.
+    const typo = await ork(['ls', scope.id, '--category', 'todoo']);
+    expect(typo.code).toBe(1);
+    expect(typo.stderr).toMatch(/--category expects one of todo \| active \| done \| dropped/);
+  });
+
+  it('restore reverses archive, and both states show in JSON', async () => {
+    const node = await orkJson(['create', 'feature', 'Round trip', '--status', 'active']);
+    expect(node.archived).toBe(false);
+
+    const archived = await orkJson(['archive', node.id]);
+    expect(archived.archived).toBe(true);
+    // The status is what the archive verb must not touch — that is the whole
+    // reason the axis was split off it.
+    expect(archived.status).toBe('active');
+    expect(archived.category).toBe('active');
+    expect((await orkJson(['ls'])).nodes.map((n: any) => n.id)).not.toContain(node.id);
+
+    const restored = await orkJson(['restore', node.id]);
+    expect(restored.archived).toBe(false);
+    expect(restored.status).toBe('active');
+    expect((await orkJson(['ls'])).nodes.map((n: any) => n.id)).toContain(node.id);
+
+    // Restoring something that was never archived is a no-op, not an error.
+    expect((await orkJson(['restore', node.id])).archived).toBe(false);
   });
 });
 
@@ -686,7 +940,15 @@ describe('ork write-skill', () => {
     const before = await ork(['write-skill', '--print'], { cwd: fresh });
     expect(before.stdout).toContain('- `feature` — bindings: pr, branch; gets a git worktree');
     expect(before.stdout).toContain('- `session` — app-generated; never create by hand');
-    expect(before.stdout).not.toContain('`spike`');
+    // Statuses are per type, so the skill lists them per type — the vocabulary
+    // an agent is told to use is the one this repo's config declares.
+    expect(before.stdout).toContain('- `decision`: `proposed` | `deciding` | `ruled` | `moot`');
+    expect(before.stdout).toContain('- `session`: `closed`');
+    // The synthetic control has to be a type the seed taxonomy does not ship,
+    // so that its appearance can only come from the config edit below. `spike`
+    // played this part until it became a real type.
+    expect(before.stdout).not.toContain('`gizmo`');
+    expect(before.stdout).not.toContain('`whittling`');
 
     // Bodies are app-rendered markdown documents, and the close-out is written
     // for the next session from the shipped shape — the gs-router field
@@ -695,17 +957,32 @@ describe('ork write-skill', () => {
     expect(before.stdout).toContain('ork prompt close.md');
     expect(before.stdout).toMatch(/written for the \*\*next\*\* session/);
 
-    // Change the taxonomy on the data branch; the skill must follow it.
+    // Change the taxonomy on the data branch; the skill must follow it. The
+    // control type declares its own status vocabulary, because statuses are
+    // now per type: a word nothing in the seed config uses can only have
+    // reached the skill by being read off this edit.
     const configPath = join(info.dataDir, 'config.yml');
     const original = await readFile(configPath, 'utf8');
     await writeFile(
       configPath,
-      original.replace('  - blocks', '  - blocks\n  - discovers') + '\n  spike:\n    worktree: true\n',
+      original.replace('  - blocks', '  - blocks\n  - discovers') +
+        `
+  gizmo:
+    worktree: true
+    statuses:
+      - { name: whittling, category: todo }
+      - { name: carving,   category: active }
+      - { name: carved,    category: done }
+      - { name: splinters, category: dropped }
+`,
     );
     const after = await ork(['write-skill', '--print'], { cwd: fresh });
     expect(after.stdout).toContain('`discovers`');
-    expect(after.stdout).toContain('- `spike` — gets a git worktree');
-    expect(after.stdout).toContain('# types: feature|doc|research|group|decision|spike');
+    expect(after.stdout).toContain('- `gizmo` — gets a git worktree');
+    expect(after.stdout).toContain('# types: feature|bug|spike|doc|research|group|decision|gizmo');
+    expect(after.stdout).toContain(
+      '- `gizmo`: `whittling` | `carving` | `carved` | `splinters`',
+    );
     await rm(fresh, { recursive: true, force: true });
   });
 
@@ -831,23 +1108,39 @@ describe('ork write-skill', () => {
     const skill = (await ork(['write-skill', '--print', 'ork-wayfinder'])).stdout;
     expect(skill).toMatch(/^---\nname: ork-wayfinder\n/);
 
-    // The ordering rule this whole workflow turns on: a decision freezes at
-    // done, so an empty frozen body is a resolution nothing can repair.
+    // The ordering rule this whole workflow turns on: a decision freezes when
+    // it settles, so an empty frozen body is a resolution nothing can repair.
     const writeAt = skill.indexOf('ork body <ticket> --stdin');
-    const closeAt = skill.indexOf('ork status <ticket> done');
+    const closeAt = skill.indexOf('ork status <ticket> ruled');
     expect(writeAt).toBeGreaterThan(-1);
     expect(closeAt).toBeGreaterThan(writeAt);
     expect(skill).toContain('bricked');
 
-    // Claiming, both halves of it.
+    // Claiming: the key is the mechanism, the status beside it is convention.
     expect(skill).toContain('ork meta <ticket> claimed=<your name>');
-    expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toContain('ork status <ticket> deciding');
+    expect(skill).toMatch(/The `claimed` key is the claim/);
     // The close-out is a markdown document from the shipped shape, not a blob.
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
-    // Out of scope is triage, not a resolution.
-    expect(skill).toContain('ork archive <ticket>');
-    expect(skill).toContain('scope=out');
+    // Out of scope is a verdict plus housekeeping, in that order, inside the
+    // section that teaches it: the scope note first (the verdict freezes the
+    // ticket against any further meta), then the status, then the flag.
+    const ritual = skill.slice(skill.indexOf('## Out of scope'));
+    const scopeAt = ritual.indexOf('scope=out');
+    const mootAt = ritual.indexOf('ork status <ticket> moot');
+    const archiveAt = ritual.indexOf('ork archive <ticket>');
+    expect(scopeAt).toBeGreaterThan(-1);
+    expect(mootAt).toBeGreaterThan(scopeAt);
+    expect(archiveAt).toBeGreaterThan(mootAt);
+    // Archiving is not the verdict any more, and the skill says so.
+    expect(skill).toMatch(/Archiving alone would hide the/);
+    expect(skill).toMatch(/`archived` is \*\*not\*\* one of these/);
+    expect(skill).toContain('ork restore <ticket>');
+    // A blocker stops blocking at either terminal status, or when archived.
+    expect(skill).toMatch(
+      /blocker stops blocking once it is settled either way — `ruled` or `moot`/,
+    );
     // Flavors, the HITL flag, and the one-per-session constraint.
     for (const flavor of ['research', 'prototype', 'grilling', 'task']) {
       expect(skill, flavor).toContain(`\`ticket=${flavor}\``);
@@ -953,19 +1246,21 @@ describe('ork write-skill', () => {
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
 
-    // The freeze ordering: a decision frozen at done cannot be given its answer
-    // afterwards, so the write must come first.
+    // The freeze ordering: a decision frozen once settled cannot be given its
+    // answer afterwards, so the write must come first.
     const writeAt = skill.indexOf('ork body <ticket> --stdin');
-    const closeAt = skill.indexOf('ork status <ticket> done');
+    const closeAt = skill.indexOf('ork status <ticket> ruled');
     expect(writeAt).toBeGreaterThan(-1);
     expect(closeAt).toBeGreaterThan(writeAt);
 
-    // HITL discipline: claim both halves, release both halves, never answer
-    // the human's side.
+    // HITL discipline: claim, release, never answer the human's side. The
+    // claim is the meta key — the status is the courtesy half, and the skill
+    // has to say which is which or a session releases the wrong one.
     expect(skill).toContain('ork meta <ticket> claimed=<your name>');
-    expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toContain('ork status <ticket> deciding');
+    expect(skill).toMatch(/The claim is the `claimed` meta key, alone/);
     expect(skill).toMatch(/ork meta <ticket> claimed=\s+#/);
-    expect(skill).toContain('ork status <ticket> idea');
+    expect(skill).toContain('ork status <ticket> proposed');
     expect(skill).toMatch(/has broken it/);
 
     // Domain modeling, all four session behaviors.
@@ -981,7 +1276,14 @@ describe('ork write-skill', () => {
     expect(skill).toContain('Update it the moment a term resolves');
     expect(skill).toContain('ork body <glossary> --stdin');
     expect(skill).toMatch(/No glossary yet\?/);
-    expect(skill).toContain('ork create doc "domain glossary" --status active');
+    // A living document takes the doc type's living word, not its record one —
+    // the glossary is never finished, and `filed` would say it was.
+    expect(skill).toContain('ork create doc "domain glossary" --status living');
+    expect(skill).toMatch(/It stays `living`/);
+    // The parked summary is the opposite intent in the same type: a record.
+    expect(skill).toContain(
+      'ork create doc "<what was decided, in a phrase>" --status filed --body-stdin',
+    );
 
     // The ADR bar, all three clauses — and what happens below it.
     expect(skill).toContain('Reversal costs something real');
@@ -1025,7 +1327,7 @@ describe('ork write-skill', () => {
     const after = (await ork(['write-skill', '--print', 'ork-interview'], { cwd: fresh })).stdout;
     // The document type is picked by weight, not by falling back to the map.
     expect(after).toContain('ork search "domain glossary" --type handbook');
-    expect(after).toContain('ork create handbook "domain glossary" --status active');
+    expect(after).toContain('ork create handbook "domain glossary" --status living');
     expect(after).not.toContain('--type doc');
     expect(after).not.toContain('--type epic');
     expect(after).toContain('ork create verdict "<the question, sharply phrased>"');
@@ -1057,9 +1359,13 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/Do not re-open them/);
     expect(skill).toMatch(/gap in the map/);
     expect(skill).toContain('ork-wayfinder');
-    // It refuses to paper a guess over a ticket nobody resolved.
+    // It refuses to paper a guess over a ticket nobody resolved. "Everything
+    // still open" is a cross-type question, so it is asked by category — a
+    // per-type status name would miss the map's research and doc children.
     expect(skill).toContain('ork frontier <map>');
-    expect(skill).toContain('ork ls <map> --status done');
+    expect(skill).toContain('ork ls <map> --status ruled');
+    expect(skill).toContain('ork ls <map> --category todo');
+    expect(skill).toContain('ork ls <map> --category active');
     expect(skill).toMatch(/Do not synthesize around an open decision/);
 
     // The upstream template, all seven sections.
@@ -1103,13 +1409,17 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/Take no action before that ACK/);
     expect(skill).toContain('ork-tickets');
 
-    // Draft is `active`; `done` is the ACK, and it comes after the review.
+    // A spec is a document, and it takes document words: the draft is the
+    // doc type's active name, the ACKed spec its record name. Not `living` —
+    // this skill's whole discipline is that an ACKed spec is never edited.
     const draftAt = skill.indexOf('ork create doc "<what it specifies> — spec"');
-    const doneAt = skill.indexOf('ork status <spec> done');
+    const doneAt = skill.indexOf('ork status <spec> filed');
     expect(draftAt).toBeGreaterThan(-1);
     expect(doneAt).toBeGreaterThan(skill.indexOf('## The adversarial review'));
     expect(doneAt).toBeGreaterThan(draftAt);
-    expect(skill).toContain('--status active');
+    expect(skill).toContain('--status draft');
+    expect(skill).toContain('| the ACKed spec | status `filed`');
+    expect(skill).not.toContain('--status living');
 
     // Revisions are new documents. The store will not stop you editing a done
     // `doc` in place — saying so is the point, since the rule is discipline.
@@ -1178,7 +1488,9 @@ describe('ork write-skill', () => {
     // The precondition: a draft spec has been through neither gate, and
     // tickets cut from one are claimed before anybody notices.
     expect(skill).toContain('## The spec must be ACKed first');
-    expect(skill).toMatch(/still a draft/);
+    // The gate is stated in the spec type's own words, both sides of it.
+    expect(skill).toContain('- **`filed`** — ACKed. Go.');
+    expect(skill).toContain('- **`draft`**, or anything else — still a draft');
     expect(skill).toContain('ork-spec');
     expect(skill).toMatch(/agreed-looking mistakes/);
 
@@ -1232,9 +1544,15 @@ describe('ork write-skill', () => {
     expect(skill).toContain('ork frontier <build group>');
     expect(skill).toMatch(/stored copy of a derived\s+state is wrong/);
 
-    // Carried over verbatim from the skills either side of it.
+    // Carried over verbatim from the skills either side of it. A build ticket
+    // is a feature, so its own vocabulary is the plain one — and the claim is
+    // still the meta key, whatever the status beside it says.
     expect(skill).toContain('ork meta <ticket> claimed=<your name>');
     expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toContain('| a claim | the `claimed` meta key |');
+    expect(skill).toMatch(/The `claimed` key is the claim/);
+    expect(skill).toMatch(/status back to `todo`/);
+    expect(skill).toContain('ork status <ticket> done');
     expect(skill).toMatch(/One slice per session/);
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toContain('ork session close --node <ticket> --stdin');
@@ -1282,10 +1600,13 @@ describe('ork write-skill', () => {
     expect(renamed).toContain('ork create slice "<title>"');
     expect(renamed).not.toContain('`feature` node');
 
-    // Take away the worktree and the bindings and nothing is buildable.
+    // Take away the worktree and the bindings and nothing is buildable. Every
+    // occurrence, not the first: the taxonomy ships three buildable types, and
+    // a non-global regex here stripped `feature` alone and left `bug` standing,
+    // so the gate under test never closed.
     await writeFile(
       configPath,
-      original.replace(/^    bindings: \[pr, branch\]$/m, '').replace(/^    worktree: true$/m, ''),
+      original.replace(/^    bindings: \[[^\]]*\]$/gm, '').replace(/^    worktree: true$/gm, ''),
     );
     const gone = await ork(['write-skill', '--print', 'ork-tickets'], { cwd: fresh });
     expect(gone.code).toBe(1);
@@ -1360,6 +1681,135 @@ describe('ork write-skill', () => {
     await rm(fresh, { recursive: true, force: true });
   });
 
+  /**
+   * Every status word the skills put inside an `ork` command, checked against
+   * the config that has to accept it. A generated skill is the only
+   * documentation an agent session gets, so a status name the taxonomy dropped
+   * does not read as a typo in one — it reads as an instruction, and the
+   * session follows it into an exit-1 naming names it has never heard of. This
+   * is the status half of the command-surface walk above.
+   */
+  it('names only statuses the live config declares, in every skill', async () => {
+    const info = await orkJson(['info']);
+    const declared = Object.values(info.config.types as Record<string, any>).flatMap(
+      (rule) => (rule.statuses ?? []).map((status: { name: string }) => status.name) as string[],
+    );
+    expect(declared).toContain('ruled');
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-skillvocab-'));
+    const written = await orkJson(['write-skill', '--dir', dir]);
+    let checked = 0;
+    for (const name of written.skills as string[]) {
+      const skill = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
+      for (const word of statusWordsIn(skill)) {
+        expect(declared, `${name}: teaches the status '${word}'`).toContain(word);
+        checked += 1;
+      }
+      // `archived` left the status axis for a flag of its own. No instruction
+      // may set it as a status, and none may filter on it as one — the CLI
+      // refuses both, and a skill teaching either is teaching an exit-1.
+      expect(skill, name).not.toMatch(/--status archived/);
+      expect(skill, name).not.toMatch(/status `archived`/);
+    }
+    // A silent zero would pass this test while checking nothing.
+    expect(checked).toBeGreaterThan(12);
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * The status half of the derivation discipline the type names already hold
+   * to. A repo that calls its ruling `settled` and its current document
+   * `current` gets skills that say so — every command example, every table
+   * row, in all five. The prose *about* a status stays put, because it is keyed
+   * by the category, which no repo can rename.
+   */
+  it('takes every status name in every skill from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-stdrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+
+    // Every name moves; every category stays. `name:` is what is rewritten, so
+    // `category: done` and friends are untouched and the two layers stay
+    // legible in the diff.
+    await writeFile(
+      configPath,
+      original
+        .replace(/name: todo\b/g, 'name: queued')
+        .replace(/name: active\b/g, 'name: underway')
+        .replace(/name: done\b/g, 'name: shipped')
+        .replace(/name: dropped\b/g, 'name: binned')
+        .replace(/name: proposed\b/g, 'name: tabled')
+        .replace(/name: deciding\b/g, 'name: chewing')
+        .replace(/name: ruled\b/g, 'name: settled')
+        .replace(/name: moot\b/g, 'name: dead')
+        .replace(/name: draft\b/g, 'name: sketch')
+        .replace(/name: living\b/g, 'name: current')
+        .replace(/name: filed\b/g, 'name: shelved'),
+    );
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-stdriftdir-'));
+    const written = JSON.parse(
+      (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
+    );
+    const skill = async (name: string) => readFile(join(dir, name, 'SKILL.md'), 'utf8');
+
+    // The CLI reference lists each type's own vocabulary, and its one status
+    // example speaks the type it names.
+    const cli = await skill('ork');
+    expect(cli).toContain('- `decision`: `tabled` | `chewing` | `settled` | `dead`');
+    expect(cli).toContain('ork status <ref> shipped');
+
+    // The wayfinder ritual: claim, release, resolve, rule out.
+    const wayfinder = await skill('ork-wayfinder');
+    expect(wayfinder).toContain('ork status <ticket> chewing');
+    expect(wayfinder).toContain('ork status <ticket> settled');
+    expect(wayfinder).toContain('ork status <ticket> dead');
+    expect(wayfinder).toContain('set the status back to `tabled`');
+    expect(wayfinder).toContain('| out of scope | a `dead` ticket, archived');
+    expect(wayfinder).toContain('ork ls <map> --status settled');
+    // The prose is keyed by category, so it followed the rename in place.
+    expect(wayfinder).toContain('- `settled` — **resolved**, and frozen');
+    expect(wayfinder).toContain('- `dead` — **ruled out**');
+
+    // The interview: the glossary is living, a parked summary is a record.
+    const interview = await skill('ork-interview');
+    expect(interview).toContain('ork create doc "domain glossary" --status current');
+    expect(interview).toContain('--status shelved --body-stdin');
+    expect(interview).toContain('ork status <ticket> tabled');
+
+    // The spec: drafted in the doc's active word, ACKed into its record word.
+    const spec = await skill('ork-spec');
+    expect(spec).toContain('--status sketch');
+    expect(spec).toContain('ork status <spec> shelved');
+    expect(spec).toContain('| the ACKed spec | status `shelved`');
+
+    // The build queue: a build ticket's own plain words.
+    const tickets = await skill('ork-tickets');
+    expect(tickets).toContain('- **`shelved`** — ACKed. Go.');
+    expect(tickets).toContain('ork status <ticket> underway');
+    expect(tickets).toContain('ork status <ticket> shipped');
+    expect(tickets).toMatch(/status back to `queued`/);
+
+    // And nothing anywhere still speaks the vocabulary this repo just left.
+    const renamed = new Set(['queued', 'underway', 'shipped', 'binned', 'tabled', 'chewing',
+      'settled', 'dead', 'sketch', 'current', 'shelved', 'closed', 'planned', 'retired']);
+    for (const name of written.skills as string[]) {
+      for (const word of statusWordsIn(await skill(name))) {
+        expect([...renamed], `${name}: teaches the status '${word}'`).toContain(word);
+      }
+    }
+
+    await rm(dir, { recursive: true, force: true });
+    await rm(fresh, { recursive: true, force: true });
+  });
+
   it('falls back to the seed taxonomy outside an ork repo, note on stderr', async () => {
     const bare = await mkdtemp(join(tmpdir(), 'ork-noskill-'));
     const result = await ork(['write-skill', '--print'], { cwd: bare });
@@ -1374,11 +1824,11 @@ describe('ork write-skill', () => {
 describe('ork log', () => {
   it('reports commits as structured JSON, newest first', async () => {
     const node = await orkJson(['create', 'doc', 'Logged doc']);
-    await orkJson(['status', node.id, 'active']);
+    await orkJson(['status', node.id, 'draft']);
     const log = await orkJson(['log', node.id]);
     expect(log.id).toBe(node.id);
     expect(log.commits).toHaveLength(2);
-    expect(log.commits[0].subject).toBe(`node: status ${node.id} → active`);
+    expect(log.commits[0].subject).toBe(`node: status ${node.id} → draft`);
     expect(log.commits[1].subject).toContain('node: create');
     for (const commit of log.commits) {
       expect(commit.sha).toMatch(/^[0-9a-f]{7,}$/);
@@ -1389,4 +1839,119 @@ describe('ork log', () => {
     expect(human.code).toBe(0);
     expect(human.stdout.trimEnd().split('\n')).toHaveLength(2);
   });
+});
+
+/**
+ * The ticket's demo, run as a test: a repo initialized by this binary, driven
+ * end to end in the new vocabulary and nothing else. It is deliberately not
+ * scoped to the shared fixture repo — a greenfield graph starting honest is
+ * the story, and a seed config that had drifted from the shipped taxonomy
+ * would show up here and nowhere else.
+ */
+describe('a fresh repo, in the new vocabulary end to end', () => {
+  let fresh: string;
+  const cli = (args: string[]) => ork(args, { cwd: fresh });
+  const cliJson = async (args: string[], opts: { input?: string } = {}) => {
+    const result = await ork([...args, '--json'], { ...opts, cwd: fresh });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+
+  beforeAll(async () => {
+    fresh = await mkdtemp(join(tmpdir(), 'ork-demo-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    await cliJson(['init']);
+  });
+
+  afterAll(async () => {
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  it('creates, claims, drops, archives, restores and queries — no dead words', async () => {
+    const map = await cliJson(['create', 'group', 'Ship the thing']);
+    const kid = (type: string, title: string) =>
+      cliJson(['create', type, title, '--parent', map.id]);
+
+    // Create: every actionable type is born at its own todo name.
+    const feature = await kid('feature', 'The feature');
+    const bug = await kid('bug', 'The regression');
+    const spike = await kid('spike', 'The investigation');
+    const decision = await kid('decision', 'The open question');
+    const doc = await kid('doc', 'The reference');
+    expect([feature, bug, spike].map((n) => n.status)).toEqual(['todo', 'todo', 'todo']);
+    expect(decision.status).toBe('proposed');
+    expect(doc.status).toBe('planned');
+    expect([feature, bug, spike, decision, doc].every((n) => n.category === 'todo')).toBe(true);
+
+    // The frontier offers the four actionable ones and not the doc.
+    const offered = (await cliJson(['frontier', map.id])).nodes.map((n: any) => n.id);
+    expect(offered).toEqual([feature.id, bug.id, spike.id, decision.id]);
+
+    // Claim: the frontier gives it up without the status moving at all.
+    await cliJson(['meta', feature.id, 'claimed=warboss']);
+    expect((await cliJson(['frontier', map.id])).nodes.map((n: any) => n.id)).not.toContain(
+      feature.id,
+    );
+    expect((await cliJson(['show', feature.id])).status).toBe('todo');
+    await cliJson(['status', feature.id, 'active']);
+    await cliJson(['status', feature.id, 'done']);
+
+    // Drop: the decision is ruled out, and stays settled.
+    await cliJson(['status', decision.id, 'moot']);
+    expect((await cliJson(['show', decision.id])).category).toBe('dropped');
+    expect((await cli(['retitle', decision.id, 'reopened'])).code).toBe(1);
+
+    // Archive: out of sight, and still saying what happened to it. The
+    // out-of-scope ritual is these two acts, never the archive alone.
+    const archived = await cliJson(['archive', decision.id]);
+    expect(archived.archived).toBe(true);
+    expect(archived.status).toBe('moot');
+    expect((await cliJson(['ls', map.id])).nodes.map((n: any) => n.id)).not.toContain(decision.id);
+
+    // Restore: reversible, status intact.
+    expect((await cliJson(['restore', decision.id])).status).toBe('moot');
+    expect((await cliJson(['ls', map.id])).nodes.map((n: any) => n.id)).toContain(decision.id);
+    await cliJson(['archive', decision.id]);
+
+    // Query: by name, by category across three vocabularies, and by the axis.
+    await cliJson(['status', doc.id, 'living']);
+    expect((await cliJson(['ls', map.id, '--status', 'living'])).nodes.map((n: any) => n.id)).toEqual([
+      doc.id,
+    ]);
+    expect((await cliJson(['ls', map.id, '--category', 'todo'])).nodes.map((n: any) => n.id)).toEqual([
+      bug.id,
+      spike.id,
+    ]);
+    expect((await cliJson(['ls', map.id, '--category', 'done'])).nodes.map((n: any) => n.id)).toEqual([
+      feature.id,
+      doc.id,
+    ]);
+    expect((await cliJson(['ls', map.id, '--archived'])).nodes.map((n: any) => n.id)).toEqual([
+      decision.id,
+    ]);
+
+    // Close out: the session record is born at the session type's one status.
+    const summary =
+      '## What changed\n- drove the whole vocabulary from the CLI\n## Decisions made\n- none\n## Open questions\n- none\n## Links\n- Commits: demo\n';
+    const record = await cliJson(['session', 'close', '--node', feature.id, '--stdin'], {
+      input: summary,
+    });
+    expect(record.status).toBe('closed');
+
+    // Nothing in the graph carries a word from the dead vocabulary.
+    const dump = JSON.parse((await cli(['export'])).stdout);
+    expect(dump.problems).toEqual([]);
+    expect(dump.nodes.map((n: any) => n.status)).not.toContain('idea');
+    expect(dump.nodes.map((n: any) => n.status)).not.toContain('archived');
+    expect(dump.nodes.every((n: any) => typeof n.archived === 'boolean')).toBe(true);
+    expect(dump.nodes.every((n: any) => n.category !== null)).toBe(true);
+    // Twenty-odd spawns of the real binary at ~200ms each sit right on vitest's
+    // 5s default, so this one goes red on a loaded machine and nowhere else.
+    // The budget is the only thing raised; every assertion above is unchanged.
+  }, 20_000);
 });

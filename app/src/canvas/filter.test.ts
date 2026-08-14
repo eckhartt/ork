@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { NodeSnapshot, NodeStatus } from '@ork/core/types';
+import type { NodeSnapshot } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
-import { graph, node } from './fixture.js';
+import { TEST_CONFIG, graph, node } from './fixture.js';
 import {
   NO_FILTER,
   facetSummary,
@@ -15,19 +15,20 @@ import {
   type FilterState,
 } from './filter.js';
 import { buildTree, descendantStatusCounts } from './tree.js';
+import { NO_FACETS, facetsBySnapshot } from './wayfinder.js';
 
 /** The fixture builds bodies empty; text search reads them. */
 const bodied = (snap: NodeSnapshot, body: string): NodeSnapshot => ({ ...snap, body });
 
 const filter = (over: Partial<FilterState> = {}): FilterState => ({ ...NO_FILTER, ...over });
-const statuses = (...list: NodeStatus[]) => new Set(list);
+const statuses = (...list: string[]) => new Set(list);
 const ids = (set: ReadonlySet<string>) => [...set].sort();
 
 describe('matchNodes', () => {
   const tree = buildTree(
     graph(
       node('a', { status: 'active', type: 'feature', title: 'Canvas filtering' }),
-      node('b', { status: 'idea', type: 'doc', title: 'Layout notes' }),
+      node('b', { status: 'planned', type: 'doc', title: 'Layout notes' }),
       node('c', { status: 'done', type: 'feature', title: 'Worktrees' }),
     ),
   );
@@ -69,62 +70,103 @@ describe('matchNodes', () => {
 
   describe('needs me', () => {
     /**
-     * Four tickets and a decoy: flagged and startable, flagged but blocked,
-     * flagged but already claimed, unflagged, and a flagged node of a type that
-     * has no frontier at all.
+     * Five flagged nodes and a decoy: startable, blocked, already claimed,
+     * archived, unflagged, and a flagged node of a type with no frontier at
+     * all. The one that passes is the one a person could actually pick up.
      */
-    const waiting = buildTree(
-      graph(
-        node('ready', { type: 'decision', meta: { hitl: 'yes' }, title: 'pick a palette' }),
-        node('stuck', { type: 'decision', meta: { hitl: 'yes' }, blocked: true }),
-        node('claimed', { type: 'decision', status: 'active', meta: { hitl: 'yes' } }),
-        node('quiet', { type: 'decision' }),
-        node('feat', { type: 'feature', meta: { hitl: 'yes' } }),
-      ),
+    const waitingGraph = graph(
+      node('ready', {
+        type: 'decision',
+        status: 'proposed',
+        meta: { hitl: 'yes' },
+        title: 'pick a palette',
+      }),
+      node('stuck', { type: 'decision', status: 'proposed', meta: { hitl: 'yes' }, blocked: true }),
+      node('claimed', {
+        type: 'decision',
+        status: 'proposed',
+        meta: { hitl: 'yes', claimed: 'opus-3' },
+      }),
+      node('shelved', {
+        type: 'decision',
+        status: 'proposed',
+        archived: true,
+        meta: { hitl: 'yes' },
+      }),
+      node('quiet', { type: 'decision', status: 'proposed' }),
+      node('doc', { type: 'doc', status: 'planned', meta: { hitl: 'yes' } }),
     );
+    const waiting = buildTree(waitingGraph);
+    /** The facets the cards are drawn from, handed in rather than re-derived —
+     *  which is the whole reason they are computed once per broadcast. */
+    const facets = facetsBySnapshot(waitingGraph, TEST_CONFIG);
 
     it('keeps only what is flagged and startable', () => {
-      expect(ids(matchNodes(waiting, filter({ needsMe: true })))).toEqual(['ready']);
+      expect(ids(matchNodes(waiting, filter({ needsMe: true }), facets))).toEqual(['ready']);
     });
 
     it('keeps everything when it is off, which is the resting state', () => {
       expect(NO_FILTER.needsMe).toBe(false);
-      expect(ids(matchNodes(waiting, NO_FILTER))).toEqual([
+      expect(ids(matchNodes(waiting, NO_FILTER, facets))).toEqual([
         'claimed',
-        'feat',
+        'doc',
         'quiet',
         'ready',
+        'shelved',
         'stuck',
       ]);
+    });
+
+    it('keeps a flagged feature, now that a feature can be taken', () => {
+      // The widening, seen through the filter: needs-you is hitl ∧ takeable,
+      // and takeable stopped meaning "is a decision".
+      const withFeature = graph(
+        node('feat', { type: 'feature', status: 'todo', meta: { hitl: 'yes' } }),
+      );
+      expect(
+        ids(
+          matchNodes(
+            buildTree(withFeature),
+            filter({ needsMe: true }),
+            facetsBySnapshot(withFeature, TEST_CONFIG),
+          ),
+        ),
+      ).toEqual(['feat']);
+    });
+
+    it('keeps nothing before the daemon has said hello', () => {
+      // No config, no takeability, no needs-you — rather than everything.
+      expect(ids(matchNodes(waiting, filter({ needsMe: true })))).toEqual([]);
     });
 
     it('intersects with the other facets rather than widening them', () => {
       // Composed, not special-cased: with a status facet that excludes the one
       // needs-you ticket the answer is nothing, not "and the needs-you ones".
       expect(
-        ids(matchNodes(waiting, filter({ needsMe: true, statuses: statuses('active') }))),
+        ids(matchNodes(waiting, filter({ needsMe: true, statuses: statuses('deciding') }), facets)),
       ).toEqual([]);
       expect(
-        ids(matchNodes(waiting, filter({ needsMe: true, types: new Set(['feature']) }))),
+        ids(matchNodes(waiting, filter({ needsMe: true, types: new Set(['doc']) }), facets)),
       ).toEqual([]);
-      expect(ids(matchNodes(waiting, filter({ needsMe: true, text: 'palette' })))).toEqual([
+      expect(ids(matchNodes(waiting, filter({ needsMe: true, text: 'palette' }), facets))).toEqual([
         'ready',
       ]);
-      expect(ids(matchNodes(waiting, filter({ needsMe: true, text: 'nothing here' })))).toEqual(
-        [],
-      );
+      expect(
+        ids(matchNodes(waiting, filter({ needsMe: true, text: 'nothing here' }), facets)),
+      ).toEqual([]);
     });
   });
 
   it('never looks outside the scope it was given', () => {
-    expect(ids(matchNodes(tree, filter({ types: new Set(['feature']) }), new Set(['c'])))).toEqual([
-      'c',
-    ]);
+    expect(
+      ids(matchNodes(tree, filter({ types: new Set(['feature']) }), NO_FACETS, new Set(['c']))),
+    ).toEqual(['c']);
   });
 });
 
 describe('the facet dropdowns', () => {
-  const STATUSES = ['idea', 'active', 'done', 'archived'];
+  /** A type's declared names, in its own declaration order. */
+  const STATUSES = ['todo', 'active', 'done', 'dropped'];
 
   describe('toggleFacet', () => {
     it('puts a value in and takes it out again', () => {
@@ -153,19 +195,19 @@ describe('the facet dropdowns', () => {
 
     it('names the selection while it fits', () => {
       expect(facetSummary(STATUSES, new Set(['active']))).toBe('active');
-      expect(facetSummary(STATUSES, new Set(['idea', 'done']))).toBe('idea, done');
+      expect(facetSummary(STATUSES, new Set(['todo', 'done']))).toBe('todo, done');
     });
 
     it('counts the rest once the names stop fitting', () => {
-      expect(facetSummary(STATUSES, new Set(['idea', 'active', 'done', 'archived']))).toBe(
-        'idea +3',
+      expect(facetSummary(STATUSES, new Set(['todo', 'active', 'done', 'dropped']))).toBe(
+        'todo +3',
       );
     });
 
     it('reads the same however the selection was clicked', () => {
       // Taxonomy order, not click order: the same filter always looks the same.
-      const forwards = facetSummary(STATUSES, new Set(['idea', 'done']));
-      const backwards = facetSummary(STATUSES, new Set(['done', 'idea']));
+      const forwards = facetSummary(STATUSES, new Set(['todo', 'done']));
+      const backwards = facetSummary(STATUSES, new Set(['done', 'todo']));
       expect(forwards).toBe(backwards);
     });
 
@@ -175,7 +217,7 @@ describe('the facet dropdowns', () => {
     });
 
     it('takes the budget as an argument so the caller can be narrower', () => {
-      expect(facetSummary(STATUSES, new Set(['idea', 'done']), 4)).toBe('idea +1');
+      expect(facetSummary(STATUSES, new Set(['todo', 'done']), 4)).toBe('todo +1');
     });
   });
 });
@@ -214,11 +256,11 @@ describe('hasPredicates and isNarrowed', () => {
  */
 const shaped = buildTree(
   graph(
-    node('a', { status: 'idea', type: 'group', title: 'alpha' }),
-    node('a1', { parent: 'a', status: 'idea', type: 'group', title: 'alpha one' }),
+    node('a', { status: 'todo', type: 'group', title: 'alpha' }),
+    node('a1', { parent: 'a', status: 'todo', type: 'group', title: 'alpha one' }),
     node('a1x', { parent: 'a1', status: 'active', type: 'feature', title: 'deep match' }),
     node('a2', { parent: 'a', status: 'done', type: 'feature', title: 'alpha two' }),
-    node('b', { status: 'idea', type: 'group', title: 'beta' }),
+    node('b', { status: 'todo', type: 'group', title: 'beta' }),
     node('b1', { parent: 'b', status: 'active', type: 'feature', title: 'beta one' }),
   ),
 );
@@ -304,7 +346,7 @@ describe('projectTree', () => {
 
   it('drops a matching node’s own children when they do not match', () => {
     // Matching is not "and everything under it" — that is what focus is for.
-    const projected = projectTree(shaped, filter({ statuses: statuses('idea') }));
+    const projected = projectTree(shaped, filter({ statuses: statuses('todo') }));
     expect(projected.tree.ordered.map((n) => n.fm.id)).toEqual(['a', 'a1', 'b']);
     expect(projected.tree.byId.has('a1x')).toBe(false);
   });
@@ -400,10 +442,10 @@ describe('hiddenDescendantCounts', () => {
 describe('hiddenRelationCounts', () => {
   const related = graph(
     node('a', { status: 'active', edges: [{ to: 'b', type: 'blocks' }] }),
-    node('b', { status: 'idea' }),
+    node('b', { status: 'todo' }),
     node('c', { status: 'active', edges: [{ to: 'd', type: 'relates' }] }),
     node('d', { status: 'active' }),
-    node('e', { status: 'idea', edges: [{ to: 'nowhere', type: 'relates' }] }),
+    node('e', { status: 'todo', edges: [{ to: 'nowhere', type: 'relates' }] }),
   );
   const tree = buildTree(related);
 

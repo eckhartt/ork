@@ -1,5 +1,6 @@
 import * as YAML from 'yaml';
 import { OrkError } from './types.js';
+import { STATUS_CATEGORIES, type StatusCategory, type StatusDecl } from './status.js';
 
 /**
  * Type config is the session dispatch table and the behavioral contract
@@ -21,13 +22,34 @@ export interface SessionProfile {
 }
 
 export interface TypeRule {
+  /**
+   * This type's own status vocabulary, in order. The first name is what a new
+   * node of the type is born at; every name maps to one of the four fixed
+   * categories. Absent means the type has not been migrated to the two-layer
+   * taxonomy yet and speaks the legacy vocabulary — see `LEGACY_STATUSES`.
+   */
+  statuses?: StatusDecl[];
+  /**
+   * Do this type's todo-category nodes count as takeable work? The marker the
+   * shared takeability predicate reads. A research node is findings and a group
+   * is scope, so neither carries it.
+   */
+  actionable?: boolean;
   /** Binding keys this type may carry. Absent/empty = no bindings allowed. */
   bindings?: string[];
   /** Present iff this type spawns sessions. */
   session?: SessionProfile;
   /** Does this type get a git worktree when a session spawns? */
   worktree?: boolean;
-  /** Body/frontmatter freeze when status reaches done (decision). */
+  /** Body/frontmatter freeze once status reaches a terminal category (decision). */
+  freezeAtTerminal?: boolean;
+  /**
+   * @deprecated The pre-rework spelling of `freezeAtTerminal`, which froze at
+   * the single status `done`. parseConfig keeps the two in step in both
+   * directions so an unmigrated config still freezes and a consumer that has
+   * not been rewritten yet still reads a value. Removed with the CLI and app
+   * tickets.
+   */
   freezeAtDone?: boolean;
   /** false for app-generated types (session records). */
   humanAuthored?: boolean;
@@ -55,7 +77,14 @@ export interface OrkConfig {
   types: Record<string, TypeRule>;
 }
 
-const BOOLEAN_FIELDS = ['worktree', 'freezeAtDone', 'humanAuthored', 'mandatoryContext'] as const;
+const BOOLEAN_FIELDS = [
+  'worktree',
+  'actionable',
+  'freezeAtTerminal',
+  'freezeAtDone',
+  'humanAuthored',
+  'mandatoryContext',
+] as const;
 const STRING_LIST_FIELDS = ['skills', 'allowedTools', 'disallowedTools'] as const;
 const PERMISSION_MODES = ['default', 'acceptEdits', 'readOnly'] as const;
 
@@ -75,6 +104,10 @@ function badField(path: string, value: unknown, expected: string): never {
     `config.yml: ${path} must be ${expected}, got ${JSON.stringify(value)}${hint}`,
     'ORK_CONFIG',
   );
+}
+
+function configError(message: string): never {
+  throw new OrkError(`config.yml: ${message}`, 'ORK_CONFIG');
 }
 
 function isStringList(value: unknown): boolean {
@@ -104,6 +137,57 @@ function checkSession(path: string, value: unknown): void {
   const mode = session.permissionMode;
   if (mode !== undefined && mode !== null && !PERMISSION_MODES.includes(mode as never)) {
     badField(`${path}.permissionMode`, mode, `one of ${PERMISSION_MODES.join(' | ')}`);
+  }
+}
+
+/**
+ * A broken taxonomy is a broken repo, so every fault here is a hard error at
+ * load rather than a per-node problem: the alternative is a graph whose nodes
+ * are judged against a vocabulary nobody meant to write.
+ */
+function checkStatuses(typeName: string, rule: Record<string, unknown>): void {
+  const at = (field: string) => `types.${typeName}.${field}`;
+  const raw = rule.statuses;
+  // Absent is the unmigrated type: it speaks the legacy vocabulary until the
+  // migration writes its list. Empty is a different thing — someone tried.
+  if (raw === undefined || raw === null) return;
+  if (!Array.isArray(raw)) {
+    badField(at('statuses'), raw, 'a list of { name, category } mappings');
+  }
+  if (raw.length === 0) {
+    configError(`${at('statuses')} is empty — a type with no status has no lifecycle`);
+  }
+
+  const seen = new Set<string>();
+  raw.forEach((entry, i) => {
+    const where = at(`statuses[${i}]`);
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      badField(where, entry, 'a mapping with name and category');
+    }
+    const status = entry as Record<string, unknown>;
+    const extra = Object.keys(status).filter((key) => key !== 'name' && key !== 'category');
+    if (extra.length > 0) {
+      configError(`${where} has unknown keys: ${extra.join(', ')} — a status is exactly { name, category }`);
+    }
+    if (typeof status.name !== 'string' || status.name.length === 0) {
+      badField(`${where}.name`, status.name, 'a non-empty status name');
+    }
+    if (!STATUS_CATEGORIES.includes(status.category as StatusCategory)) {
+      badField(`${where}.category`, status.category, `one of ${STATUS_CATEGORIES.join(' | ')}`);
+    }
+    if (seen.has(status.name)) {
+      configError(
+        `${where}.name duplicates ${JSON.stringify(status.name)} — a status name appears once per type`,
+      );
+    }
+    seen.add(status.name);
+  });
+
+  if (rule.actionable === true && !raw.some((entry) => (entry as StatusDecl).category === 'todo')) {
+    configError(
+      `${at('actionable')} is true but no status is in the todo category — ` +
+        'an actionable type needs a state its work can be taken from',
+    );
   }
 }
 
@@ -150,6 +234,8 @@ function checkTypeRule(name: string, rule: Record<string, unknown>): void {
   }
 
   if (rule.session !== undefined && rule.session !== null) checkSession(at('session'), rule.session);
+
+  checkStatuses(name, rule);
 }
 
 export function parseConfig(yamlText: string): OrkConfig {
@@ -187,7 +273,16 @@ export function parseConfig(yamlText: string): OrkConfig {
   const normalized: Record<string, TypeRule> = {};
   for (const [name, rule] of Object.entries(types as Record<string, unknown>)) {
     if (rule !== null) checkTypeRule(name, rule as Record<string, unknown>);
-    normalized[name] = (rule ?? {}) as TypeRule;
+    const typeRule = { ...((rule ?? {}) as TypeRule) };
+    // TRANSITIONAL: keep the freeze key's two spellings in step, so a config
+    // written either way behaves the same and a consumer reading either sees a
+    // value. Both lines go when `freezeAtDone` does.
+    if (typeRule.freezeAtTerminal === undefined && typeRule.freezeAtDone !== undefined) {
+      typeRule.freezeAtTerminal = typeRule.freezeAtDone;
+    } else if (typeRule.freezeAtDone === undefined && typeRule.freezeAtTerminal !== undefined) {
+      typeRule.freezeAtDone = typeRule.freezeAtTerminal;
+    }
+    normalized[name] = typeRule;
   }
   return { edgeTypes: edgeTypes as string[], types: normalized };
 }

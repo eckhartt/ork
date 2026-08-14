@@ -3,10 +3,56 @@
  * After init the branch copy is authoritative; these are templates, not policy.
  */
 
-export const MANIFEST_FORMAT = 1;
+/**
+ * The data format this build writes, and the newest it can read.
+ *
+ * Format 2 is the taxonomy rework: per-type status vocabularies, and `archived`
+ * as its own frontmatter key rather than a status. The bump exists for one
+ * direction. A format-1 binary opening format-2 data finds no `archived` status
+ * anywhere and every decision holding a status word it has never heard of —
+ * frozen decisions would come quietly unfrozen. Its own equality check refuses
+ * the branch instead, with the migrate-first message.
+ */
+export const MANIFEST_FORMAT = 2;
+
+/**
+ * The oldest format this build can still open.
+ *
+ * TRANSITIONAL at 1: ork's own data branch is unmigrated until the cutover, and
+ * a binary that refused it would take the graph away from everyone the day this
+ * lands. The floor rises to 2 with the migration, and format-1 data is then
+ * refused exactly as format-2 data is refused by a format-1 binary.
+ *
+ * The stamp is never rewritten by an ordinary write — only the migration
+ * restamps it — so a format-1 branch stays openable by an old binary until it
+ * is actually migrated.
+ */
+export const MIN_MANIFEST_FORMAT = 2;
 
 export const DEFAULT_CONFIG_YML = `# ork taxonomy v0 — behavioral contracts per node type.
-# A type exists only when the app or an agent branches on it.
+#
+# A type earns its place when something branches on it. Usually that is
+# behavior — which bindings it may carry, whether a session gets a worktree,
+# whether it freezes — but purpose alone is enough: 'bug' and 'feature' run
+# identical machinery and exist apart so that "does this change the product, or
+# restore it?" stays a question the graph can answer.
+#
+# Statuses have two layers. Each type declares its own status NAMES, in order,
+# and every name maps to one of four fixed CATEGORIES:
+#
+#   todo | active | done | dropped
+#
+# Code branches on the category; people read the name. So a decision is
+# 'proposed' where a feature is 'todo', a doc that is current is 'living'
+# rather than 'done', and "everything unfinished" is still one question across
+# all of them. The first name listed is where a new node of that type is born.
+#
+#   actionable: true        its todo-category nodes are takeable work — the
+#                           frontier is exactly the unblocked, unclaimed,
+#                           unarchived todo nodes of actionable types
+#   freezeAtTerminal: true  edits are refused once the status reaches done or
+#                           dropped; changing your mind is a new node plus a
+#                           supersedes edge
 edgeTypes:
   - relates
   - implements
@@ -15,6 +61,12 @@ edgeTypes:
 
 types:
   feature:
+    statuses:
+      - { name: todo,    category: todo }
+      - { name: active,  category: active }
+      - { name: done,    category: done }
+      - { name: dropped, category: dropped }
+    actionable: true
     bindings: [pr, branch]
     worktree: true
     session:
@@ -28,7 +80,62 @@ types:
     contextWeight: 0.7
     chips: [claimed, ticket]
 
+  bug:
+    # Feature's machinery exactly. The distinction is the filing predicate —
+    # does this change the product, or restore behavior it was meant to have?
+    # Kept apart so the bug-to-feature ratio is a query rather than archaeology.
+    statuses:
+      - { name: todo,    category: todo }
+      - { name: active,  category: active }
+      - { name: done,    category: done }
+      - { name: dropped, category: dropped }
+    actionable: true
+    bindings: [pr, branch]
+    worktree: true
+    session:
+      prompt: feature.md
+      closeTemplate: close.md
+      permissionMode: acceptEdits
+    traversal:
+      implements: 0.8
+      relates: 0.5
+      blocks: 0.9
+    contextWeight: 0.7
+    chips: [claimed, ticket]
+
+  spike:
+    # Throwaway investigation code: a branch and a worktree, deliberately no PR
+    # binding. The output is knowledge written back into the node; the code is
+    # expected to be discarded.
+    statuses:
+      - { name: todo,    category: todo }
+      - { name: active,  category: active }
+      - { name: done,    category: done }
+      - { name: dropped, category: dropped }
+    actionable: true
+    bindings: [branch]
+    worktree: true
+    session:
+      prompt: spike.md
+      closeTemplate: close.md
+      permissionMode: acceptEdits
+    traversal:
+      relates: 0.7
+      implements: 0.5
+    contextWeight: 0.6
+    chips: [claimed, ticket]
+
   doc:
+    # Document words, not work words. 'living' is a document that is current and
+    # stays editable — it ends by being superseded, never by being finished.
+    # 'filed' is a finished record. Both are done-category, so "everything
+    # unfinished" reads them correctly without knowing either name.
+    statuses:
+      - { name: planned, category: todo }
+      - { name: draft,   category: active }
+      - { name: living,  category: done }
+      - { name: filed,   category: done }
+      - { name: retired, category: dropped }
     traversal:
       relates: 0.6
       supersedes: 0.4
@@ -37,6 +144,12 @@ types:
   research:
     # Read-only envelope, no worktree, bindings.pr invalid.
     # Done means findings written back into the node body.
+    # Not actionable: findings are not a ticket somebody takes.
+    statuses:
+      - { name: todo,    category: todo }
+      - { name: active,  category: active }
+      - { name: done,    category: done }
+      - { name: dropped, category: dropped }
     worktree: false
     session:
       prompt: research.md
@@ -47,17 +160,36 @@ types:
     contextWeight: 0.9
 
   session:
-    # App-generated close-out records; never human-authored.
+    # App-generated close-out records; never human-authored. Born terminal: a
+    # record of something that already happened has no earlier state to be in,
+    # so 'closed' is the only status it can hold.
+    statuses:
+      - { name: closed, category: done }
     humanAuthored: false
     contextWeight: 0.4
 
   group:
+    # Scope, not work. Not actionable: you take a group's children, never the
+    # group.
+    statuses:
+      - { name: todo,    category: todo }
+      - { name: active,  category: active }
+      - { name: done,    category: done }
+      - { name: dropped, category: dropped }
     contextWeight: 0.2
 
   decision:
-    # Body freezes at done; changing your mind is a new decision with a
-    # supersedes edge. Accepted decisions in lineage are mandatory context.
-    freezeAtDone: true
+    # Ruling words. Freezes at both terminal categories — a ruled decision and a
+    # moot one are equally settled — so changing your mind is a new decision
+    # with a supersedes edge. Accepted decisions in lineage are mandatory
+    # context.
+    statuses:
+      - { name: proposed, category: todo }
+      - { name: deciding, category: active }
+      - { name: ruled,    category: done }
+      - { name: moot,     category: dropped }
+    actionable: true
+    freezeAtTerminal: true
     mandatoryContext: true
     contextWeight: 1.0
     chips: [ticket, claimed, hitl]
@@ -84,6 +216,32 @@ dedicated git worktree on branch {{branch}}.
 - Stay inside this worktree; commit your work with clear messages.
 - When done, run \`ork session close\` and fill in the summary template.
 - If blocked, say exactly what is missing and stop.
+`,
+  'spike.md': `You are a spike session. You are working in a dedicated git
+worktree on branch {{branch}}, and the code you write there is expected to be
+thrown away.
+
+# Spike
+
+{{title}}
+
+{{body}}
+
+# Context
+
+{{context}}
+
+# Rules
+
+- Answer the question by building the smallest thing that answers it. Cut every
+  corner that does not change the answer.
+- The deliverable is knowledge, not code: write what you learned back into the
+  node with \`ork node body {{id}} --stdin\` — the numbers you measured, the
+  approach that worked, the ones that did not and why.
+- Name what would have to be built properly if this is taken forward. There is
+  no PR binding on a spike; nothing here ships as it stands.
+- If the answer arrives early, stop early and say so.
+- Close with \`ork session close\`.
 `,
   'research.md': `You are a read-only research session. You may read anything, execute
 nothing destructive, and write only your findings.
@@ -125,7 +283,9 @@ nothing destructive, and write only your findings.
 ## Out of scope
 
 <!-- Work consciously ruled past the destination. One line each: the gist, why
-     it is out, and the archived ticket's short id and title if it had one.
+     it is out, and the ticket's short id and title if it had one. Ruling one
+     out is both acts — the dropped-category status says what was decided, then
+     archiving puts it away — so the verdict survives being hidden.
      Never graduates — redrawing the destination starts a fresh map. -->
 
 <!-- There is deliberately no "Decisions so far" section. The listing of this

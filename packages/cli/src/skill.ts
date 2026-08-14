@@ -1,6 +1,12 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { NODE_STATUSES, type NodeStatus, type OrkConfig, type TypeRule } from '@ork/core';
+import {
+  statusNames,
+  statusesOf,
+  type OrkConfig,
+  type StatusCategory,
+  type TypeRule,
+} from '@ork/core';
 
 /**
  * `ork write-skill` installs the tool's skill file into per-agent skill
@@ -8,28 +14,93 @@ import { NODE_STATUSES, type NodeStatus, type OrkConfig, type TypeRule } from '@
  * contract: a skill costs nothing until invoked, unlike MCP schemas.
  *
  * The taxonomy is rendered from the live config rather than spelled out
- * here: a second copy of the type and edge lists drifts the moment
+ * here: a second copy of the type, edge and status lists drifts the moment
  * config.yml changes, and the skill is what agent sessions believe.
  * Everything is composed by interpolation — no placeholder substitution,
  * so config values can never be read as replacement patterns.
  */
 
+/**
+ * The name a type gives a category. Every status word in every skill below
+ * comes through here: the generator knows which type each instruction operates
+ * on and asks the live config what that type calls the state, so renaming a
+ * status in config moves the instruction with it. Nothing below spells one out.
+ *
+ * The prose *about* a status is keyed by category and lives here, because what
+ * `dropped` means to a map does not change when a repo renames it; only the
+ * word does.
+ *
+ * A type declaring no name for a category falls back to the one it is born at —
+ * an instruction carrying a real command has to name something the CLI accepts.
+ */
+function statusFor(config: OrkConfig, type: string, category: StatusCategory): string {
+  const declared = statusesOf(type, config);
+  return declared.find((status) => status.category === category)?.name ?? declared[0]!.name;
+}
+
+/**
+ * The two done-category intents a document type distinguishes, told apart by
+ * declaration order — order is data in a `statuses:` list. The living one is
+ * first: current, editable forever, ended only by being superseded. The record
+ * a document becomes once it is finished is last. A type with one done name
+ * means the same thing by both, which is every work type.
+ */
+function livingStatus(config: OrkConfig, type: string): string {
+  return statusFor(config, type, 'done');
+}
+
+function recordStatus(config: OrkConfig, type: string): string {
+  const done = statusesOf(type, config).filter((status) => status.category === 'done');
+  return done.length > 0 ? done[done.length - 1]!.name : statusFor(config, type, 'done');
+}
+
 /** Only the rules that change what an agent should do with a type. */
-function typeNotes(rule: TypeRule): string {
+function typeNotes(config: OrkConfig, name: string, rule: TypeRule): string {
   const notes: string[] = [];
   if (rule.humanAuthored === false) notes.push('app-generated; never create by hand');
-  if (rule.freezeAtDone) notes.push('frozen once done');
+  if (rule.freezeAtTerminal) {
+    const terminal = new Set([
+      statusFor(config, name, 'done'),
+      statusFor(config, name, 'dropped'),
+    ]);
+    notes.push(`frozen once ${[...terminal].map((status) => `\`${status}\``).join(' or ')}`);
+  }
   if (rule.bindings?.length) notes.push(`bindings: ${rule.bindings.join(', ')}`);
   if (rule.worktree) notes.push('gets a git worktree');
   if (rule.session?.permissionMode === 'readOnly') notes.push('read-only sessions');
+  if (rule.actionable) notes.push('takeable work');
   return notes.length ? ` — ${notes.join('; ')}` : '';
+}
+
+/**
+ * Statuses are per type now, so the skill lists them per type — but types that
+ * share a vocabulary share a line, because five identical lists is noise a
+ * reader skips rather than reads.
+ */
+function statusVocabularies(config: OrkConfig): string {
+  const groups: { names: string[]; types: string[] }[] = [];
+  for (const type of Object.keys(config.types)) {
+    const names = statusNames(type, config);
+    const key = names.join(' | ');
+    const group = groups.find((entry) => entry.names.join(' | ') === key);
+    if (group) group.types.push(type);
+    else groups.push({ names, types: [type] });
+  }
+  const quoted = (words: string[]): string[] => words.map((word) => `\`${word}\``);
+  return groups
+    .map(({ names, types }) => `- ${quoted(types).join(', ')}: ${quoted(names).join(' | ')}`)
+    .join('\n');
 }
 
 export function renderSkill(config: OrkConfig): string {
   const types = Object.entries(config.types);
   const authorable = types.filter(([, rule]) => rule.humanAuthored !== false).map(([name]) => name);
-  const frozen = types.filter(([, rule]) => rule.freezeAtDone).map(([name]) => name);
+  const frozen = types.filter(([, rule]) => rule.freezeAtTerminal).map(([name]) => name);
   const list = (names: string[]): string => names.map((name) => `\`${name}\``).join(' | ');
+  // The `ork status` example needs a type to speak for: the one an agent is
+  // most likely to be holding — what this repo builds from — falling back to
+  // whatever it can author at all.
+  const example = ticketsTaxonomy(config)?.build ?? authorable[0] ?? types[0]?.[0] ?? 'feature';
 
   const rules = [
     ...(config.edgeTypes.includes('blocks')
@@ -37,10 +108,13 @@ export function renderSkill(config: OrkConfig): string {
       : []),
     ...(frozen.length && config.edgeTypes.includes('supersedes')
       ? [
-          `- Done ${list(frozen)} nodes are frozen. Record a change of mind as a new\n  node with a \`supersedes\` edge to the old one.`,
+          `- Settled ${list(frozen)} nodes are frozen — at a \`done\` status and at a
+  \`dropped\` one alike. Record a change of mind as a new node with a
+  \`supersedes\` edge to the old one.`,
         ]
       : []),
-    '- There is no delete. `ork archive <ref>` is the only removal.',
+    `- There is no delete. \`ork archive <ref>\` is the only removal, and
+  \`ork restore <ref>\` reverses it.`,
   ];
 
   return `---
@@ -61,10 +135,20 @@ Node refs: full ULID, unique ULID prefix, or a filename slug fragment.
 
 Node types in this repository:
 
-${types.map(([name, rule]) => `- \`${name}\`${typeNotes(rule)}`).join('\n')}
+${types.map(([name, rule]) => `- \`${name}\`${typeNotes(config, name, rule)}`).join('\n')}
 
 Edge types: ${list(config.edgeTypes)}
-Statuses: ${list([...NODE_STATUSES])}
+
+Statuses are declared per type, and every name maps to one of four fixed
+categories — \`todo\` | \`active\` | \`done\` | \`dropped\`. People read the name; every
+cross-type question asks by category (\`--category\`), never by name:
+
+${statusVocabularies(config)}
+
+\`archived\` is not a status. It is a separate flag — \`ork archive <ref>\` sets it,
+\`ork restore <ref>\` clears it — that hides a node from listings without touching
+what happened to it. What a node's status says it is stays true after it is put
+away.
 
 ## Reading context
 
@@ -74,7 +158,7 @@ ork ls <ref> --tree        # subtree under a node
 ork show <ref> --body      # one node with its markdown body
 ork search <query>         # substring match over titles and bodies
 ork backlinks <ref>        # every node whose edges point AT this one
-ork frontier <ref>         # children that are takeable now: open, unblocked, unclaimed
+ork frontier <ref>         # children takeable now: todo, unblocked, unclaimed, unarchived
 ork prompt <name>          # a body/session template from the data branch
 ork export                 # the whole graph as one JSON document
 ork log <ref>              # git history of a node
@@ -85,7 +169,8 @@ ork log <ref>              # git history of a node
 \`\`\`sh
 ork create <type> "Title" --parent <ref> --body-stdin   # types: ${authorable.join('|')}
 ork body <ref> --stdin      # replace a node body (research findings go here)
-ork status <ref> done       # ${NODE_STATUSES.join(' | ')}
+ork status <ref> ${statusFor(config, example, 'done')}       # ${example}: ${statusNames(example, config).join(' | ')} — per type
+ork archive <ref>           # hide it without changing what happened to it
 ork edge add <ref> <type> <target>   # ${config.edgeTypes.join('|')}
 ork bind <ref> --pr 142 --branch feat/x
 \`\`\`
@@ -152,7 +237,7 @@ EOF
 export interface WayfinderTaxonomy {
   /** Container the map itself is. */
   map: string;
-  /** Ticket type: frozen at done, so its body is the durable resolution. */
+  /** Ticket type: frozen once settled, so its body is the durable resolution. */
   ticket: string;
   /** Read-only type a research ticket hangs its findings on, if the repo has one. */
   research: string | null;
@@ -179,7 +264,7 @@ function containerType(config: OrkConfig, ticket: string): string | null {
       !rule.session &&
       !rule.bindings?.length &&
       !rule.worktree &&
-      !rule.freezeAtDone,
+      !rule.freezeAtTerminal,
   );
   if (candidates.length === 0) return null;
   const byName = candidates.find(([name]) => name === 'group');
@@ -191,7 +276,7 @@ function containerType(config: OrkConfig, ticket: string): string | null {
 
 export function wayfinderTaxonomy(config: OrkConfig): WayfinderTaxonomy | null {
   if (!config.edgeTypes.includes('blocks')) return null;
-  const ticket = Object.entries(config.types).find(([, rule]) => rule.freezeAtDone)?.[0];
+  const ticket = Object.entries(config.types).find(([, rule]) => rule.freezeAtTerminal)?.[0];
   if (!ticket) return null;
   const map = containerType(config, ticket);
   if (!map) return null;
@@ -208,16 +293,34 @@ export function wayfinderTaxonomy(config: OrkConfig): WayfinderTaxonomy | null {
 }
 
 /**
- * What each status means to a map. Keying it by NodeStatus is the drift guard
- * that matters most here: adding or renaming a status stops the build rather
- * than shipping a workflow that silently skips it.
+ * What each status means to a map, keyed by **category** — the layer that is
+ * fixed. A repo that renames `ruled` to `settled` changes the word the skill
+ * prints, never the meaning printed beside it, and a config that adds a name
+ * gets prose for it for free. Keying this by name is what let the old copy go
+ * stale the moment the vocabulary moved.
+ *
+ * `archived` is deliberately absent: it left the status axis and became a flag.
+ * ARCHIVED_ROLE below is where the skill says so.
  */
-const STATUS_ROLE: Record<NodeStatus, string> = {
-  idea: '**open**. The question is asked and nobody has taken it.',
-  active: '**claimed**. A session is resolving it right now.',
+const STATUS_ROLE: Record<StatusCategory, string> = {
+  todo: '**open**. The question is asked and nobody has taken it.',
+  active: '**being worked**. A session is resolving it right now.',
   done: '**resolved**, and frozen: the body is the answer, permanently.',
-  archived: '**out of scope**. Ruled past the destination; never graduates.',
+  dropped: `**ruled out** — decided against, or past the destination. Frozen exactly
+  like a resolution, because a dead question must not be quietly edited into a
+  live one.`,
 };
+
+/**
+ * The archived flag, in the same voice as the statuses it is no longer one of.
+ * A ticket's status says what happened to it; the flag says whether you should
+ * be looking at it. Two questions, two answers — which is the point of the
+ * split, and the thing a session that learned the old model gets wrong.
+ */
+const ARCHIVED_ROLE = `\`archived\` is **not** one of these. It is a separate flag — \`ork archive <ticket>\`
+sets it and \`ork restore <ticket>\` clears it — that hides a ticket from listings
+while leaving its status exactly as it was. Ruling a ticket out of scope is both
+acts: the status is the verdict, the flag is the housekeeping.`;
 
 /**
  * The wayfinder workflow in ork verbs. Its own skill rather than a section of
@@ -232,9 +335,13 @@ export function renderWayfinderSkill(config: OrkConfig): string | null {
   const t = wayfinderTaxonomy(config);
   if (!t) return null;
 
-  const statuses = NODE_STATUSES.map((status) => `- \`${status}\` — ${STATUS_ROLE[status]}`).join(
-    '\n',
-  );
+  const open = statusFor(config, t.ticket, 'todo');
+  const working = statusFor(config, t.ticket, 'active');
+  const resolved = statusFor(config, t.ticket, 'done');
+  const ruledOut = statusFor(config, t.ticket, 'dropped');
+  const statuses = statusesOf(t.ticket, config)
+    .map((status) => `- \`${status.name}\` — ${STATUS_ROLE[status.category]}`)
+    .join('\n');
 
   const researchFlavor = t.research
     ? `- \`ticket=research\` (AFK) — a fact outside this working directory that a
@@ -301,13 +408,15 @@ wherever a ref is wanted, so the readable form is also the usable one.
 | the resolution | the same body, rewritten before the ticket is closed |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | the frontier | \`ork frontier <map>\` |
-| a claim | \`claimed\` meta, plus status \`active\` |
+| a claim | the \`claimed\` meta key |
 | the fog | prose in the map body, under "Not yet specified" |
-| out of scope | an archived ticket, plus a line in the map body |
+| out of scope | a \`${ruledOut}\` ticket, archived, plus a line in the map body |
 
 Ticket status is the whole lifecycle:
 
 ${statuses}
+
+${ARCHIVED_ROLE}
 
 ## The map body
 
@@ -324,7 +433,7 @@ the map's resolved children is the index, and each resolved ticket's frozen body
 is the detail.
 
 \`\`\`sh
-ork ls <map> --status done     # the index — every decision made, in order
+ork ls <map> --status ${resolved}     # the index — every decision made, in order
 ork ls <map>                   # every live ticket under the map
 \`\`\`
 
@@ -374,14 +483,15 @@ ork edge add <blocker> ${t.blocks} <blocked>
 \`\`\`
 
 \`\`\`sh
-ork frontier <map>              # takeable now: open, unblocked, unclaimed
+ork frontier <map>              # takeable now: ${open}, unblocked, unclaimed, unarchived
 ork frontier <map> --blocked    # what is waiting, and on what
 ork frontier <map> --tree       # widen past direct children
 \`\`\`
 
 A ticket leaves the frontier the moment it is claimed, blocked, or resolved. A
-blocker stops blocking when it reaches \`done\` or \`archived\` — resolving a ticket
-and ruling one out of scope both open the way past it.
+blocker stops blocking once it is settled either way — \`${resolved}\` or \`${ruledOut}\` — or
+once it is archived. Resolving a ticket and ruling one out of scope both open
+the way past it.
 
 ## Fog of war
 
@@ -406,20 +516,32 @@ so it lives in exactly one place.
 
 Fog only ever gathers *toward* the destination, so work beyond the destination
 is not fog — it is out of scope, and it never graduates. When a ticket turns out
-to sit past the destination, do not resolve it:
+to sit past the destination, do not resolve it. Say why, rule it out, then put
+it away:
 
 \`\`\`sh
-ork archive <ticket>
 ork meta <ticket> scope=out reason="past the destination — separate effort"
+ork status <ticket> ${ruledOut}
+ork archive <ticket>
 \`\`\`
 
-Then leave one line in the map body's **Out of scope** section: the gist, why it
-is out, and the ticket's title and short id. Archiving is a scoping act, not a
-step on the route, which is why it does not belong in the index of decisions.
+**Both acts, in that order.** \`${ruledOut}\` is the verdict — it is what the graph
+answers with forever after when asked what became of this ticket — and
+archiving is what takes it out of the way. Archiving alone would hide the
+ticket while saying nothing about why, and a later reader could not tell a
+ruling from a tidy-up. The scope note goes on first because a \`${t.ticket}\` freezes
+the moment its status is settled, and after that the flag is the only thing
+left that may be written.
 
-Rule a ticket out **while it is still open**. Once it reaches \`done\` it is
-frozen, and a frozen ticket will not take the scope note — which is the right
-answer, because a resolved ticket was on the route.
+Then leave one line in the map body's **Out of scope** section: the gist, why it
+is out, and the ticket's title and short id. Ruling out of scope is a scoping
+act, not a step on the route, which is why it does not belong in the index of
+decisions.
+
+Rule a ticket out **while it is still open**. Once it is settled — \`${resolved}\` as
+much as \`${ruledOut}\` — it is frozen, and a frozen ticket will not take the scope
+note. For a resolved one that is the right answer, because a resolved ticket
+was on the route.
 
 ## Chart the map
 
@@ -455,29 +577,35 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    skip it:
    \`\`\`sh
    ork meta <ticket> claimed=<your name>
-   ork status <ticket> active
+   ork status <ticket> ${working}
    \`\`\`
+   **The \`claimed\` key is the claim** — the frontier tests that key and nothing
+   else, so the ticket is yours the moment it is set and stays yours until it
+   is cleared. Moving the status is the courtesy half: it tells a human reading
+   the map what is happening. Neither substitutes for the other.
 3. **Check the flag.** \`hitl=yes\` means the human resolves it with you. If they
-   are not here, release the claim (\`ork meta <ticket> claimed=\`), set it back
-   to \`idea\`, and say so. Do not answer it for them.
+   are not here, release the claim (\`ork meta <ticket> claimed=\` — the empty
+   value deletes the key), set the status back to \`${open}\`, and say so. Do not
+   answer it for them.
 4. **Resolve it.** Zoom as needed: \`ork show <ref> --body\` on any related or
    resolved ticket, \`ork backlinks <ref>\` for what points at it. Follow whatever
    the map's **Notes** section tells you to.
 5. **Write the resolution into the ticket body, and only then close it:**
    \`\`\`sh
    ork body <ticket> --stdin      # the answer, and what it rules out
-   ork status <ticket> done       # freezes the body — irreversibly
+   ork status <ticket> ${resolved}       # freezes the body — irreversibly
    \`\`\`
    **This order is not a style preference.** A \`${t.ticket}\` freezes the instant it
-   reaches \`done\`. Close first and the body is frozen as the question, with no
+   reaches \`${resolved}\`. Close first and the body is frozen as the question, with no
    way to ever write the answer into it — the resolution is bricked, and the
    only repair is a whole new ticket. Write, verify with \`ork body <ticket>\`,
    then close.
 6. **Update the map.** Graduate the fog this answer made specifiable into new
    tickets (create, then wire \`${t.blocks}\` in a second pass) and clear those
    patches from "Not yet specified". If the answer put a ticket past the
-   destination, archive it out of scope rather than resolving it. Do not append
-   anything to a "Decisions so far" list — there is none, by design.
+   destination, rule it out of scope — \`${ruledOut}\`, then archive — rather than
+   resolving it. Do not append anything to a "Decisions so far" list — there is
+   none, by design.
 7. **Close the session.** \`ork prompt close.md\` prints the close-out shape;
    fill it as a markdown document — decisions with their why, what moved with
    pointers, open questions sharp enough to act on cold — and pipe it to
@@ -493,7 +621,7 @@ ${revision}
 
 ## When the map is finished
 
-The frontier is empty, every ticket is resolved or archived out of scope, and
+The frontier is empty, every ticket is resolved or ruled out of scope, and
 there is nothing left to decide before someone builds. **The way is clear — the
 map is done.** What follows is a different job, with its own skill:
 
@@ -516,11 +644,11 @@ going has stopped reading the map it is acting on.
   takes \`--json\`; failures exit 1.
 - \`ork ls <ref>\`, \`ork show <ref> --body\`, \`ork search <query>\`,
   \`ork backlinks <ref>\` read; \`ork create\`, \`ork body\`, \`ork status\`,
-  \`ork meta\`, \`ork edge add\`, \`ork archive\` write.
+  \`ork meta\`, \`ork edge add\`, \`ork archive\`, \`ork restore\` write.
 - \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released.
-- **There is no delete.** \`ork archive\` is the only removal, and archived nodes
-  stay readable with \`--all\`.
+  claim is released, and clearing the key is the whole of releasing it.
+- **There is no delete.** \`ork archive\` is the only removal, \`ork restore\`
+  reverses it, and archived nodes stay readable with \`--all\`.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Concurrent sessions may be working the same map. The claim is what keeps you
@@ -552,7 +680,7 @@ function documentType(config: OrkConfig, ticket: string, map: string): string {
       !rule.session &&
       !rule.bindings?.length &&
       !rule.worktree &&
-      !rule.freezeAtDone,
+      !rule.freezeAtTerminal,
   );
   const byName = candidates.find(([name]) => name === 'doc');
   if (byName) return byName[0];
@@ -585,6 +713,15 @@ export function interviewTaxonomy(config: OrkConfig): InterviewTaxonomy | null {
 export function renderInterviewSkill(config: OrkConfig): string | null {
   const t = interviewTaxonomy(config);
   if (!t) return null;
+
+  const open = statusFor(config, t.ticket, 'todo');
+  const working = statusFor(config, t.ticket, 'active');
+  const resolved = statusFor(config, t.ticket, 'done');
+  // The glossary is the living document the whole skill turns on; a parked
+  // summary is a record. Same type, opposite intents, so they take opposite
+  // done-category names.
+  const living = livingStatus(config, t.glossary);
+  const filed = recordStatus(config, t.glossary);
 
   const findings = t.research
     ? `A substantial answer gets its own \`${t.research}\` node so the next session can
@@ -725,15 +862,20 @@ work it too:
 
 \`\`\`sh
 ork meta <ticket> claimed=<your name>
-ork status <ticket> active
+ork status <ticket> ${working}
 \`\`\`
+
+**The claim is the \`claimed\` meta key, alone.** That key is what a concurrent
+session tests before taking a ticket; the status beside it is how a human
+reading the map sees that somebody is on it. Setting the status without the key
+claims nothing.
 
 \`hitl=yes\` means this ticket resolves **only** through live exchange. If the
 human is not here — or leaves mid-interview — release it and stop:
 
 \`\`\`sh
 ork meta <ticket> claimed=          # empty value deletes the key
-ork status <ticket> idea
+ork status <ticket> ${open}
 \`\`\`
 
 An agent that answers the human's side of a HITL ticket has not resolved it, it
@@ -747,11 +889,11 @@ Once ACKed, write the resolution into the body **before** closing:
 ork body <ticket> --stdin      # the question as finally understood, the answer,
                                # the alternatives weighed and why they lost
 ork body <ticket>              # read it back
-ork status <ticket> done       # freezes the body — irreversibly
+ork status <ticket> ${resolved}       # freezes the body — irreversibly
 \`\`\`
 
 **The order is the whole point.** A \`${t.ticket}\` freezes the instant it reaches
-\`done\`. Close first and you have frozen the question with no answer in it, and
+\`${resolved}\`. Close first and you have frozen the question with no answer in it, and
 no way to add one — the interview is spent and the record is empty. Write,
 verify, then close.
 
@@ -766,10 +908,11 @@ ${revision}
 
 ## Recording it — no ticket, no map
 
-The ACKed summary is still the artifact; the transcript is not. Offer to park it:
+The ACKed summary is still the artifact; the transcript is not. Offer to park it
+as a record — written once, finished when it lands:
 
 \`\`\`sh
-ork create ${t.glossary} "<what was decided, in a phrase>" --body-stdin
+ork create ${t.glossary} "<what was decided, in a phrase>" --status ${filed} --body-stdin
 \`\`\`
 
 with the decisions, the rejected alternatives, and the branches left open. If
@@ -821,14 +964,14 @@ runs long, and the term you did not write down is the one the next session
 re-litigates.
 
 Keep it a glossary. It says what words **mean** here — not how they are
-implemented, not what is planned, not a scratch pad. It stays \`active\`: a living
-document, updated forever, never closed.
+implemented, not what is planned, not a scratch pad. It stays \`${living}\`: a
+document that is current and editable forever, never a finished record.
 
 **No glossary yet?** Do not create one preemptively. At the first term that
 actually resolves, propose it:
 
 \`\`\`sh
-ork create ${t.glossary} "domain glossary" --status active --body-stdin
+ork create ${t.glossary} "domain glossary" --status ${living} --body-stdin
 \`\`\`
 
 ## When a ruling deserves its own node
@@ -852,11 +995,12 @@ ruling lives where the work is.
 - Refer to nodes by title and short id in anything a human reads — "the glossary
   (\`01kz9v2q3r\`)" — never a bare ULID.
 - \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released.
+  claim is released, and clearing the key is the whole of releasing it.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
-- There is no delete. \`ork archive <ref>\` is the only removal.
+- There is no delete. \`ork archive <ref>\` is the only removal, and
+  \`ork restore <ref>\` reverses it.
 `;
 }
 
@@ -904,12 +1048,19 @@ export function renderSpecSkill(config: OrkConfig): string | null {
   // session that follows it has no way to tell that from its own mistake.
   const tickets = ticketsTaxonomy(config) !== null;
 
+  const resolved = statusFor(config, t.ticket, 'done');
+  const draft = statusFor(config, t.spec, 'active');
+  // A spec is a record, not a living document: the whole discipline below is
+  // that it is never edited in place, and a revision is a new node. That is
+  // the record intent exactly, so it takes the record name.
+  const acked = recordStatus(config, t.spec);
+
   const revision = t.supersedes
     ? `\`\`\`sh
-ork create ${t.spec} "<title> (rev 2)" --parent <map> --status active \\
+ork create ${t.spec} "<title> (rev 2)" --parent <map> --status ${draft} \\
   --edge ${t.supersedes}:<old spec> --body-file /tmp/spec-rev2.md
 # review it and get it ACKed exactly like the first one, then:
-ork status <new> done
+ork status <new> ${acked}
 ork archive <old spec>
 \`\`\``
     : `Create a new \`${t.spec}\` carrying the revision, name in its opening lines which
@@ -926,7 +1077,7 @@ description: Synthesize a finished wayfinder map into one build-ready spec docum
 A map's decisions are resolved and the way to the destination is clear. What is
 left is to write it down as **one document somebody can build from**. This skill
 synthesizes that map into a **spec** — a \`${t.spec}\` node, child of the map — and
-does not let it reach \`done\` until a fresh adversarial reader has attacked it
+does not let it reach \`${acked}\` until a fresh adversarial reader has attacked it
 and the owner has ACKed what survived.
 
 ## Synthesis, not an interview
@@ -945,12 +1096,12 @@ as a ticket with \`ork-wayfinder\` first.
 | spec | ork |
 | --- | --- |
 | the spec | a \`${t.spec}\` node, child of the map |
-| the draft | status \`active\` |
-| the ACKed spec | status \`done\` |
+| the draft | status \`${draft}\` |
+| the ACKed spec | status \`${acked}\` — a finished record, never edited again |
 | what it synthesizes | the map's resolved \`${t.ticket}\` children |
-| what it rules out | the map body's out-of-scope, plus the archived tickets |
+| what it rules out | the map body's out-of-scope, plus the tickets ruled out |
 | a revision | a new \`${t.spec}\`${t.supersedes ? `, a \`${t.supersedes}\` edge, and the old one archived` : ' that names what it replaces, and the old one archived'} |
-| what it feeds | ${tickets ? 'the build tickets `ork-tickets` cuts from it' : 'the build'}, once it is \`done\` |
+| what it feeds | ${tickets ? 'the build tickets `ork-tickets` cuts from it' : 'the build'}, once it is \`${acked}\` |
 
 ## Refer by name
 
@@ -971,9 +1122,9 @@ often the thing that stops an implementer relitigating it.
 
 \`\`\`sh
 ork show <map> --body              # Destination, Notes, Out of scope
-ork ls <map> --status done         # the index of decisions, in order
+ork ls <map> --status ${resolved}        # the index of decisions, in order
 ork show <ref> --body              # every one of them
-ork ls <map> --all                 # what was archived out of scope, and why
+ork ls <map> --archived            # what was ruled out of scope, and why
 ork search "domain glossary" --type ${t.glossary}
 \`\`\`
 
@@ -981,13 +1132,13 @@ Then check the map is actually finished:
 
 \`\`\`sh
 ork frontier <map>                 # must be empty
-ork ls <map> --status idea
-ork ls <map> --status active
+ork ls <map> --category todo
+ork ls <map> --category active
 \`\`\`
 
-**Do not synthesize around an open decision.** Anything still \`idea\` or \`active\`
-is a hole the spec would have to paper over with a guess. Report which tickets
-are open, by title and short id, and stop.
+**Do not synthesize around an open decision.** Anything still in the \`todo\` or
+\`active\` category is a hole the spec would have to paper over with a guess.
+Report which tickets are open, by title and short id, and stop.
 
 Use the glossary's vocabulary throughout the spec. A spec that renames the
 domain's own terms makes every reader translate.
@@ -1053,12 +1204,12 @@ would turn synthesis back into an interview.
 ## Draft it
 
 \`\`\`sh
-ork create ${t.spec} "<what it specifies> — spec" --parent <map> --status active \\
+ork create ${t.spec} "<what it specifies> — spec" --parent <map> --status ${draft} \\
   --body-file /tmp/spec.md
 \`\`\`
 
-\`active\` means drafted, not agreed. The spec is not something to build from
-until it is \`done\`, and it does not reach \`done\` without the two gates below.
+\`${draft}\` means drafted, not agreed. The spec is not something to build from
+until it is \`${acked}\`, and it does not get there without the two gates below.
 
 ## The adversarial review (mandatory)
 
@@ -1088,7 +1239,7 @@ Park the review as its own \`${t.spec}\` node under the map, so the next reader 
 see what was attacked and what held:
 
 \`\`\`sh
-ork create ${t.spec} "Adversarial reader review — <spec title>" --parent <map> --body-stdin${
+ork create ${t.spec} "Adversarial reader review — <spec title>" --parent <map> --status ${acked} --body-stdin${
     t.relates
       ? `
 ork edge add <spec> ${t.relates} <review>`
@@ -1113,7 +1264,7 @@ then ask for confirmation in plain text: "confirm, or tell me what to change."
 Do not wrap it in a structured question tool: it is text to read, not a choice
 among options.
 
-**Take no action before that ACK.** Do not set the spec \`done\`, and do not start
+**Take no action before that ACK.** Do not set the spec \`${acked}\`, and do not start
 breaking it into work — tickets exist to decompose an *agreed* spec, and a build
 queue cut from an unagreed one is a queue of agreed-looking mistakes.
 
@@ -1121,14 +1272,14 @@ Once ACKed:
 
 \`\`\`sh
 ork body <spec>                # read it back whole
-ork status <spec> done         # this is the handoff, not a bookkeeping step
+ork status <spec> ${acked}         # this is the handoff, not a bookkeeping step
 \`\`\`
 
 ## Revisions are new documents
 
-Changed your mind after the spec is \`done\`? **Never edit it in place.** A
+Changed your mind after the spec is \`${acked}\`? **Never edit it in place.** A
 \`${t.spec}\` is not frozen by the store the way a \`${t.ticket}\` is — \`ork body\` will
-happily rewrite a done spec, and nothing will stop you. The rule is discipline,
+happily rewrite an ACKed spec, and nothing will stop you. The rule is discipline,
 and it is load-bearing: agents may already be building from that text, and a
 silent edit changes the contract under them mid-flight. "What did the builders
 read?" must always have an answer.
@@ -1144,11 +1295,11 @@ Often the map's last ticket is "assemble the spec". Claim it before you start,
 so a concurrent session does not do it too:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
-ork status <ticket> active
+ork meta <ticket> claimed=<your name>   # the key is the claim
+ork status <ticket> ${statusFor(config, t.ticket, 'active')}
 \`\`\`
 
-Its resolution — written into the body **before** \`ork status <ticket> done\`,
+Its resolution — written into the body **before** \`ork status <ticket> ${resolved}\`,
 which freezes it irreversibly — is a short pointer: the spec exists, here is its
 title and short id, here is what the review found. Not a second copy of the
 spec. Two copies of a document is one copy too many, and the one you forget to
@@ -1179,8 +1330,9 @@ enough to act on cold — and pipe it to \`ork session close --node <spec> --std
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.
 - \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released.
-- There is no delete. \`ork archive <ref>\` is the only removal.
+  claim is released, and clearing the key is the whole of releasing it.
+- There is no delete. \`ork archive <ref>\` is the only removal, and
+  \`ork restore <ref>\` reverses it.
 `;
 }
 
@@ -1214,7 +1366,7 @@ function buildType(config: OrkConfig, ticket: string): string | null {
     ([name, rule]) =>
       name !== ticket &&
       authorable(rule) &&
-      !rule.freezeAtDone &&
+      !rule.freezeAtTerminal &&
       rule.session?.permissionMode !== 'readOnly' &&
       (rule.worktree === true || !!rule.bindings?.length),
   );
@@ -1252,6 +1404,13 @@ export function renderTicketsSkill(config: OrkConfig): string | null {
   const t = ticketsTaxonomy(config);
   if (!t) return null;
 
+  const todo = statusFor(config, t.build, 'todo');
+  const working = statusFor(config, t.build, 'active');
+  const built = statusFor(config, t.build, 'done');
+  const draft = statusFor(config, t.spec, 'active');
+  const acked = recordStatus(config, t.spec);
+  const resolved = statusFor(config, t.ticket, 'done');
+
   const implementsFlag = t.implements ? ` --edge ${t.implements}:<spec>` : '';
   const provenance = t.implements
     ? `Every ticket carries an \`${t.implements}\` edge to the spec. That edge is the answer to
@@ -1265,11 +1424,11 @@ and name the spec by title and short id in the group's body.`;
     ? `\`\`\`sh
 ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
 ork bind <ticket>${t.bindings.includes('pr') ? ' --pr 142' : ''}${t.bindings.includes('branch') ? ' --branch feat/x' : ''}
-ork status <ticket> done
+ork status <ticket> ${built}
 \`\`\``
     : `\`\`\`sh
 ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
-ork status <ticket> done
+ork status <ticket> ${built}
 \`\`\``;
 
   return `---
@@ -1292,11 +1451,12 @@ Before anything else:
 ork show <spec> --body
 \`\`\`
 
-- **\`done\`** — ACKed. Go.
-- **\`active\`** — still a draft: it has not survived the adversarial review or the
-  owner's ACK. **Stop and say so**; \`ork-spec\` is what finishes it. Tickets cut
-  from an unagreed spec are a queue of agreed-looking mistakes, and by the time
-  anyone notices, agents have claimed them.
+- **\`${acked}\`** — ACKed. Go.
+- **\`${draft}\`**, or anything else — still a draft: it has not survived the
+  adversarial review or the owner's ACK. **Stop and say so**; \`ork-spec\` is
+  what finishes it. Tickets cut from an unagreed spec are a queue of
+  agreed-looking mistakes, and by the time anyone notices, agents have claimed
+  them.
 
 ## What a build ticket is
 
@@ -1308,7 +1468,7 @@ ork show <spec> --body
 | what it builds from | ${t.implements ? `an \`${t.implements}\` edge to the spec` : 'the build group it lives in'} |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | ready for an agent | \`ork frontier <build group>\` |
-| a claim | \`claimed\` meta, plus status \`active\` |
+| a claim | the \`claimed\` meta key |
 
 A build ticket is a **\`${t.build}\`, not a \`${t.ticket}\`**. The planning tickets under a
 map each ask a question and freeze the answer; these do work. Nothing here
@@ -1325,7 +1485,7 @@ illegible, and \`ork\` takes the short id anywhere a ref is wanted.
 
 \`\`\`sh
 ork show <spec> --body                  # the whole thing, not the excerpt
-ork ls <map> --status done              # the decisions behind it, for the why
+ork ls <map> --status ${resolved}             # the decisions behind it, for the why
 ork search "domain glossary" --type ${t.glossary}
 \`\`\`
 
@@ -1389,15 +1549,16 @@ so do not wrap it in a structured question tool. **Publish on explicit approval
 only** — silence is not approval, and neither is a reply about something else.
 
 Publishing early is not a small thing to undo: the moment these nodes exist,
-they are claimable, and pulling back a breakdown nobody agreed to means
-archiving tickets an agent may already be building.
+they are claimable, and pulling back a breakdown nobody agreed to means ruling
+tickets \`${statusFor(config, t.build, 'dropped')}\` and archiving them while an agent may already be building
+one.
 
 ## Publish
 
 The tickets go in a **new build group, sibling of the map** — never under the
 map. The map is a closed planning artifact: build tickets under it muddy what
-its \`done\` means, and every listing from then on interleaves planning with
-build.
+its \`${statusFor(config, t.map, 'done')}\` means, and every listing from then on interleaves planning
+with build.
 
 \`\`\`sh
 ork show <map> --json                       # read its parent
@@ -1462,10 +1623,11 @@ ork frontier <build group> --blocked    # what is waiting, and on what
 ## Ready for an agent is the frontier
 
 There is **no \`ready-for-agent\` label** here, and no status convention beyond
-the four that exist. A ticket is ready when it is open, unblocked and unclaimed
-— which is exactly what \`ork frontier <build group>\` computes, every time it is
-asked. Do not add a meta key that duplicates it: a stored copy of a derived
-state is wrong the moment a blocker closes, and it is wrong silently.
+the names a \`${t.build}\` declares. A ticket is ready when it is \`${todo}\`, unblocked,
+unclaimed and unarchived — which is exactly what \`ork frontier <build group>\`
+computes, every time it is asked. Do not add a meta key that duplicates it: a
+stored copy of a derived state is wrong the moment a blocker closes, and it is
+wrong silently.
 
 ## Working a ticket
 
@@ -1473,14 +1635,18 @@ Claim it before any work, so concurrent sessions skip it:
 
 \`\`\`sh
 ork meta <ticket> claimed=<your name>
-ork status <ticket> active
+ork status <ticket> ${working}
 \`\`\`
+
+**The \`claimed\` key is the claim.** The frontier tests that key alone, so the
+ticket is yours the moment it is set — the status beside it is what tells a
+human reading the listing that somebody is on it.
 
 **One slice per session.** A session that builds three has planned the second
 and third against a spec it stopped re-reading after the first, and a tracer
 bullet nobody demoed is just a horizontal slice with better paperwork. Release
 what you do not finish — \`ork meta <ticket> claimed=\` with an empty value, and
-status back to \`idea\`.
+status back to \`${todo}\`.
 
 Finish by checking off every acceptance criterion in the body:
 
@@ -1497,13 +1663,15 @@ not as a recap of yours.
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes \`--json\`; failures exit 1.
 - \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released.
+  claim is released, and clearing the key is the whole of releasing it.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: \`blocked\` comes from incoming \`${t.blocks}\`
-  edges and the frontier is computed from status, blockers and claims.
-- There is no delete. \`ork archive <ref>\` is the only removal.
+  edges and the frontier is computed from status, blockers, claims and the
+  archived flag.
+- There is no delete. \`ork archive <ref>\` is the only removal, and
+  \`ork restore <ref>\` reverses it.
 `;
 }
 

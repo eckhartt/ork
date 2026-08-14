@@ -30,6 +30,7 @@
  */
 
 export * from './types.js';
+export * from './status.js';
 export * from './graph.js';
 export * from './snapshot.js';
 export * from './protocol.js';
@@ -38,5 +39,9 @@ export * from './protocol.js';
  * Type-only: `config.ts` parses YAML, and clients read the config rather than
  * parse it. The declarations are free; `parseConfig` and its `yaml` dependency
  * stay on the node side.
+ *
+ * `status.ts` depends on this entry the same way — type-only — which is what
+ * lets the takeability predicate take a config without dragging the parser
+ * behind it.
  */
 export type { OrkConfig, SessionProfile, TypeRule } from './config.js';

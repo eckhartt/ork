@@ -1,3 +1,5 @@
+import type { OrkConfig } from './config.js';
+import { isInPlay, statusCategory, statusFactsOf, type StatusCategory } from './status.js';
 import type { OrkNode, ParseProblem } from './types.js';
 
 export interface ReverseEdge {
@@ -16,9 +18,16 @@ export class Graph {
   readonly problems: ParseProblem[] = [];
   private childrenIx = new Map<string | null, string[]>();
   private reverseIx = new Map<string, ReverseEdge[]>();
+  /**
+   * The taxonomy the derived statuses are read against — a status name means
+   * nothing without the type that declared it. A graph built without one reads
+   * every type as unmigrated, which is what the legacy vocabulary is for.
+   */
+  private config: OrkConfig | undefined;
 
-  static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = []): Graph {
+  static fromNodes(nodes: OrkNode[], problems: ParseProblem[] = [], config?: OrkConfig): Graph {
     const g = new Graph();
+    g.config = config;
     g.problems.push(...problems);
     g.absorb(nodes);
     g.evictParentCycles();
@@ -148,26 +157,60 @@ export class Graph {
   }
 
   /**
-   * Blocked derives from incoming `blocks` edges whose source is still in
-   * play (idea | active). Done and archived sources stop blocking.
+   * What a node's status *means*, read against the type that declared it. The
+   * graph holds the config, so this is the only place that can answer it — and
+   * answering it here is what lets the snapshot carry the category outward, so
+   * that no client re-implements the name-to-category mapping and none of them
+   * can disagree about it.
+   *
+   * Undefined only for a name the type does not declare, which the validator
+   * has already reported as a problem.
+   */
+  categoryOf(id: string): StatusCategory | undefined {
+    const node = this.nodes.get(id);
+    if (!node) return undefined;
+    return statusCategory(node.fm.type, node.fm.status, this.config);
+  }
+
+  /**
+   * Blocked derives from incoming `blocks` edges whose source is still in play:
+   * a todo- or active-category status, not archived. A blocker that reached
+   * either terminal category — finished or dropped — stops blocking, whatever
+   * its type happens to call that state.
    */
   blockers(id: string): OrkNode[] {
     return this.reverseEdges(id)
       .filter((e) => e.type === 'blocks')
       .map((e) => this.nodes.get(e.from))
-      .filter((n): n is OrkNode => !!n && (n.fm.status === 'idea' || n.fm.status === 'active'));
+      .filter((n): n is OrkNode => !!n && isInPlay(statusFactsOf(n.fm), this.config));
   }
 
   isBlocked(id: string): boolean {
     return this.blockers(id).length > 0;
   }
 
-  /** Superseded derives from an incoming `supersedes` edge from a done decision. */
+  /**
+   * Superseded derives from an incoming `supersedes` edge whose source has
+   * actually succeeded — a done-category status, in whatever words the source's
+   * own type uses: `ruled` for a decision, `living` or `filed` for a doc, `done`
+   * for the rest.
+   *
+   * The source's type is not consulted. A spec replaces a spec and a doc
+   * replaces a doc at least as often as a decision replaces a decision, and the
+   * edge means the same thing every time. What the edge does not mean on its
+   * own is that the replacement has happened: it is wired when the successor is
+   * drafted, by design. So a draft successor supersedes nothing, and one that
+   * is dropped or ruled moot goes back to superseding nothing — with no edge
+   * removed to say so. Same liveness pattern as blockers, for the same reason:
+   * a fact this derivable should never need edge surgery.
+   */
   supersededBy(id: string): OrkNode[] {
     return this.reverseEdges(id)
       .filter((e) => e.type === 'supersedes')
       .map((e) => this.nodes.get(e.from))
-      .filter((n): n is OrkNode => !!n && n.fm.type === 'decision' && n.fm.status === 'done');
+      .filter(
+        (n): n is OrkNode => !!n && statusCategory(n.fm.type, n.fm.status, this.config) === 'done',
+      );
   }
 
   isSuperseded(id: string): boolean {

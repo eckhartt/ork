@@ -9,7 +9,19 @@ import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { parseConfig, type OrkConfig } from './config.js';
-import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT } from './defaults.js';
+import {
+  DEFAULT_CONFIG_YML,
+  DEFAULT_PROMPTS,
+  MANIFEST_FORMAT,
+  MIN_MANIFEST_FORMAT,
+} from './defaults.js';
+import {
+  defaultStatus,
+  isTerminalCategory,
+  statusCategory,
+  statusNames,
+  statusesOf,
+} from './status.js';
 import { validateFrontmatter } from './validate.js';
 import {
   OrkAppAuthoredError,
@@ -47,6 +59,27 @@ export interface SyncResult {
   pulled: boolean;
   pushed: boolean;
   note?: string;
+}
+
+/**
+ * The format gate. A build opens a branch whose stamp falls in the range it
+ * understands and refuses everything else with the one migrate-first error the
+ * mechanism exists to give.
+ *
+ * The bounds are arguments rather than constants read from module scope so that
+ * both directions of the refusal are testable in this build: the previous
+ * build's bounds were (1, 1) and the build after the cutover has (2, 2), and a
+ * test that has to install an old binary to check the gate is a test nobody
+ * runs. In the store itself they are always this build's own.
+ */
+export function assertFormatSupported(
+  found: unknown,
+  min = MIN_MANIFEST_FORMAT,
+  max = MANIFEST_FORMAT,
+): void {
+  if (typeof found !== 'number' || !Number.isInteger(found) || found < min || found > max) {
+    throw new OrkFormatError(found, max);
+  }
 }
 
 const CANVAS_ID_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
@@ -91,6 +124,18 @@ export class OrkStore {
   private queue = new WriteQueue();
   private cached: Graph | null = null;
   private identityFlags: string[] = [];
+  private observedFormat = MANIFEST_FORMAT;
+
+  /**
+   * The format stamp this branch was opened at, which is not necessarily the
+   * one this build writes: a format-1 branch stays at 1 until the migration
+   * restamps it. Read by anything that has to know whether it is looking at
+   * migrated data. Read-only, because the stamp is a property of the branch and
+   * changing it is the migration's job, not an assignment.
+   */
+  get format(): number {
+    return this.observedFormat;
+  }
 
   private constructor(
     readonly repoRoot: string,
@@ -120,6 +165,22 @@ export class OrkStore {
 
   /** Open an initialized store. Adopts origin/<branch> on a fresh clone. */
   static async open(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
+    const store = await OrkStore.openUnchecked(cwd, opts);
+    await store.checkManifest();
+    return store;
+  }
+
+  /**
+   * The same, without the format gate — the migration's door, and the only one
+   * there is.
+   *
+   * Once the floor rises past a branch's stamp, `open` refuses that branch by
+   * design; that is what the gate is for. But the tool whose whole job is to
+   * raise the stamp has to be able to get in, or the migrate-first error names
+   * a command that cannot run. Nothing else may use this: a reader that skips
+   * the gate is reading a format it does not claim to understand.
+   */
+  static async openUnchecked(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
     const repoRoot = await OrkStore.repoRootOf(cwd);
     if (!(await OrkStore.branchExists(repoRoot, branch))) {
@@ -130,7 +191,7 @@ export class OrkStore {
       }
     }
     const store = await OrkStore.attach(repoRoot, branch, opts, false);
-    await store.checkManifest();
+    await store.readStamp();
     return store;
   }
 
@@ -270,15 +331,31 @@ export class OrkStore {
     await this.commitAll(`ork init: seed ${this.branch} branch (format ${MANIFEST_FORMAT})`);
   }
 
+  /**
+   * Read and check the branch's format stamp, and remember it. Remembering it
+   * is the point of the `format` field: nothing but the migration may restamp
+   * a branch, because a stamp bumped by an ordinary write would lock an old
+   * binary out of a branch nobody had migrated yet.
+   */
   private async checkManifest(): Promise<void> {
-    let manifest: unknown;
+    assertFormatSupported(await this.readStamp());
+  }
+
+  /**
+   * The stamp as the branch actually carries it, judged by nobody. Separate
+   * from the gate so that `openUnchecked` still reports the true format of a
+   * branch this build would refuse — the migration is about to change it, and
+   * it has to be able to say what it is changing it from.
+   */
+  private async readStamp(): Promise<unknown> {
     try {
-      manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
+      const manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
+      const found = (manifest as { format?: unknown })?.format;
+      if (typeof found === 'number') this.observedFormat = found;
+      return found;
     } catch {
-      throw new OrkFormatError(undefined, MANIFEST_FORMAT);
+      return undefined;
     }
-    const format = (manifest as { format?: unknown })?.format;
-    if (format !== MANIFEST_FORMAT) throw new OrkFormatError(format, MANIFEST_FORMAT);
   }
 
   // ── commits ─────────────────────────────────────────────────────────
@@ -380,7 +457,7 @@ export class OrkStore {
         problems.push({ file: rel, message: (err as Error).message });
       }
     }
-    this.cached = Graph.fromNodes(nodes, problems);
+    this.cached = Graph.fromNodes(nodes, problems, this.config);
     return this.cached;
   }
 
@@ -423,8 +500,17 @@ export class OrkStore {
 
   // ── mutations (every path commits through the queue) ────────────────
 
+  /**
+   * A freezing type stops accepting edits at either terminal category — a
+   * decision that was ruled and one that went moot are both settled, and a
+   * dead question quietly edited into a live one is the same forgery either
+   * way. Non-freezing types never freeze, which is what keeps a doc editable
+   * forever at `living` despite `living` being a done-category status.
+   */
   private frozen(node: OrkNode): boolean {
-    return !!this.config.types[node.fm.type]?.freezeAtDone && node.fm.status === 'done';
+    const rule = this.config.types[node.fm.type];
+    if (!(rule?.freezeAtTerminal ?? rule?.freezeAtDone)) return false;
+    return isTerminalCategory(statusCategory(node.fm.type, node.fm.status, this.config));
   }
 
   /**
@@ -448,7 +534,10 @@ export class OrkStore {
         id: newUlid(),
         type: input.type,
         title: input.title,
-        status: input.status ?? 'idea',
+        // A node is born at its type's first-listed status: `todo` for a
+        // feature, `proposed` for a decision, `closed` for a session record
+        // that has no earlier state to be in.
+        status: input.status ?? defaultStatus(input.type, this.config),
       };
       if (input.parent) raw.parent = input.parent;
       if (input.edges?.length) raw.edges = input.edges;
@@ -476,7 +565,8 @@ export class OrkStore {
 
   private async patchNode(
     id: string,
-    message: string,
+    /** A function when the subject can only be written once the edit is known. */
+    message: string | ((node: OrkNode) => string),
     apply: (node: OrkNode, graph: Graph) => void,
     opts: { allowFrozen?: boolean; rewritesRecord?: boolean } = {},
   ): Promise<OrkNode> {
@@ -484,7 +574,9 @@ export class OrkStore {
       const graph = await this.load(true);
       const existing = graph.get(id);
       if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
-      if (!opts.allowFrozen && this.frozen(existing)) throw new OrkFrozenError(id);
+      if (!opts.allowFrozen && this.frozen(existing)) {
+        throw new OrkFrozenError(id, existing.fm.type, existing.fm.status);
+      }
       // setBody, setTitle and retype rewrite the record itself; status,
       // archive, parent, meta, edges and bindings only move it around the
       // graph, and stay open so triage can still file a session record away.
@@ -519,21 +611,19 @@ export class OrkStore {
       }
 
       const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
-      await this.writeAndCommit(node.file, serializeNodeFile(node.fm, node.body), message);
+      await this.writeAndCommit(
+        node.file,
+        serializeNodeFile(node.fm, node.body),
+        typeof message === 'string' ? message : message(node),
+      );
       return node;
     });
   }
 
   async setStatus(id: string, status: NodeStatus): Promise<OrkNode> {
-    // The one legal edit on a frozen decision is archiving it.
-    return this.patchNode(
-      id,
-      `node: status ${id} → ${status}`,
-      (node) => {
-        node.fm.status = status;
-      },
-      { allowFrozen: status === 'archived' },
-    );
+    return this.patchNode(id, `node: status ${id} → ${status}`, (node) => {
+      node.fm.status = status;
+    });
   }
 
   async setTitle(id: string, title: string): Promise<OrkNode> {
@@ -555,12 +645,40 @@ export class OrkStore {
     });
   }
 
-  /** Retype passes the target type's full validation (design decision 16). */
+  /**
+   * Retype passes the target type's full validation (design decision 16) —
+   * which now includes the target's status vocabulary, and a node's status is
+   * rarely a word the new type speaks. So the status comes along, translated:
+   * the same category, said the target's way.
+   *
+   * Without that, retype deadlocks. A doc is `planned | draft | living | filed
+   * | retired` and no other type declares any of those names, so no status the
+   * user could set first would let the node move, and it would be a doc
+   * forever. The translation is the migration's own rule — map by category —
+   * applied to the one other operation that changes a node's type.
+   */
+  private translateStatus(node: NodeFrontmatter, target: string): string {
+    const legal = statusNames(target, this.config);
+    if (legal.includes(node.status)) return node.status;
+    const category = statusCategory(node.type, node.status, this.config);
+    const sameCategory = statusesOf(target, this.config).find((s) => s.category === category);
+    // A target that cannot express the category at all — a session record has
+    // only `closed` — takes its default. There is nowhere else to put it.
+    return sameCategory?.name ?? defaultStatus(target, this.config);
+  }
+
   async retype(id: string, type: string): Promise<OrkNode> {
+    let from: string | undefined;
     return this.patchNode(
       id,
-      `node: retype ${id} → ${type}`,
+      // A translated status is named in the subject rather than left silent:
+      // the commit log is where this graph's history gets read back from.
+      (node) =>
+        `node: retype ${id} → ${type}` +
+        (from === node.fm.status ? '' : ` (status ${from} → ${node.fm.status})`),
       (node) => {
+        from = node.fm.status;
+        node.fm.status = this.translateStatus(node.fm, type);
         node.fm.type = type;
       },
       { rewritesRecord: true },
@@ -625,9 +743,44 @@ export class OrkStore {
     );
   }
 
-  /** There is no delete anywhere in the system. */
+  /**
+   * The archived flag, both directions — the one edit a frozen node accepts.
+   *
+   * `allowFrozen` is passed for either value, not just for archiving. A frozen
+   * node that could be archived and never restored would be deletable by
+   * housekeeping, in a system whose first rule is that there is no delete.
+   *
+   * The subject records the status the node kept, because that is the whole
+   * point of the split: archiving no longer says what happened to a node, so
+   * the commit log has to be able to say it was still `ruled` when it was put
+   * away. The migration reads these subjects to recover the outcomes that
+   * archive-as-status erased, so the shape is stable.
+   */
+  private async setArchived(id: string, archived: boolean): Promise<OrkNode> {
+    const verb = archived ? 'archive' : 'restore';
+    return this.patchNode(
+      id,
+      (node) => `node: ${verb} ${id} (status ${node.fm.status})`,
+      (node) => {
+        if (archived) node.fm.archived = true;
+        else delete node.fm.archived;
+      },
+      { allowFrozen: true },
+    );
+  }
+
+  /**
+   * There is no delete anywhere in the system. Archiving is the only removal,
+   * and it answers "should I see this?" without touching what happened to the
+   * node — a dropped feature stays visibly dropped after it is archived.
+   */
   async archive(id: string): Promise<OrkNode> {
-    return this.setStatus(id, 'archived');
+    return this.setArchived(id, true);
+  }
+
+  /** Undoes an archive. The status was never touched, so it comes back intact. */
+  async restore(id: string): Promise<OrkNode> {
+    return this.setArchived(id, false);
   }
 
   // ── layout ──────────────────────────────────────────────────────────
