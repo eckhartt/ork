@@ -4,20 +4,9 @@ import { useCanvasActions, useConnectingFrom, useDropTarget, useSpotlight } from
 import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
 import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
 import { SPOTLIGHT_DIM } from './overlay.js';
-import { ARCHIVED_COLOR, CATEGORY_COLOR, CATEGORY_ORDER, categoryColor } from './palette.js';
+import { ARCHIVED_COLOR, CATEGORY_COLOR, CATEGORY_ORDER, TYPE_COLOR, categoryColor } from './palette.js';
 import type { StatusCounts } from './tree.js';
 import type { MetaChip, NodeFacets } from './wayfinder.js';
-
-const TYPE_COLOR: Record<string, string> = {
-  feature: 'var(--color-type-feature)',
-  bug: 'var(--color-type-bug)',
-  spike: 'var(--color-type-spike)',
-  doc: 'var(--color-type-doc)',
-  research: 'var(--color-type-research)',
-  session: 'var(--color-type-session)',
-  group: 'var(--color-type-group)',
-  decision: 'var(--color-type-decision)',
-};
 
 /**
  * A card the filter kept only because something under it matched. It is on

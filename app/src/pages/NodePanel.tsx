@@ -1,22 +1,54 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { isFrozen, statusOptionsFor } from '../data/taxonomy.js';
+import { typeColor } from '../canvas/palette.js';
+import { ConfirmBody, PromptButton } from '../canvas/Prompts.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
-import { discardDraft, flushDraft, useDraftStatus, type SaveState } from '../editor/drafts.js';
+import { MarkdownView } from '../editor/MarkdownView.js';
+import {
+  discardDraft,
+  draftSeed,
+  flushDraft,
+  holdDraft,
+  observeBody,
+  resumeDraft,
+  useDraftStatus,
+} from '../editor/drafts.js';
+import {
+  COPY_RESET_MS,
+  ENTRY_MODE,
+  copyText,
+  flushForExit,
+  metaRows,
+  relationCount,
+  relationCountLabel,
+  resolveMode,
+  saveLabel,
+  truncateId,
+  type PaneMode,
+  type PaneSnapshot,
+} from './paneState.js';
 
-const SAVE_BADGE: Record<SaveState, string | null> = {
-  clean: null,
-  dirty: '· unsaved',
-  saving: '· saving…',
-  saved: '· saved',
-  error: '· save failed',
-  held: '· unsaved · not saveable',
-};
+const TONE_COLOR = {
+  quiet: 'var(--color-ink-700)',
+  active: 'var(--color-ink-400)',
+  danger: 'var(--color-danger)',
+} as const;
 
 /**
- * Detail pane. The body is a real editor; frontmatter renders as chrome and
- * is mutated only through the API — raw YAML is never offered for editing.
+ * The detail pane: a reading surface first, an editor second.
+ *
+ * Read mode renders the body as static markdown; the segmented Read/Edit
+ * switch mounts the raw-source editor on demand. Frontmatter renders as
+ * chrome and is mutated only through the API — raw YAML is never offered for
+ * editing, and status is the only frontmatter editable here at all.
+ *
+ * The draft buffer lives in the draft store, never in this view: every exit
+ * from edit mode — toggle, node switch, pane close — flushes through the
+ * existing save path (`flushForExit` decides, always against the node being
+ * left), and the editor's own unmount flush stays underneath as the second
+ * line of defence.
  */
 export function NodePanel({
   node,
@@ -28,19 +60,19 @@ export function NodePanel({
   onOpen: (id: string) => void;
 }) {
   const { rpc, info } = useOrk();
-  // Keyed by node id, so the badge always describes the node in the header —
+  // Keyed by node id, so the footer always describes the node in the header —
   // a save reported by an editor this panel has already switched away from
   // updates that node's status, not this one's.
   const draft = useDraftStatus(node.fm.id);
+  const [requestedMode, setRequestedMode] = useState<PaneMode>(ENTRY_MODE);
+  // Per pane, not per node: survives node switches, resets when the pane
+  // closes (this component unmounts with it).
+  const [metaExpanded, setMetaExpanded] = useState(false);
+  const [kebab, setKebab] = useState<'closed' | 'menu' | 'confirm-archive'>('closed');
+  const [copied, setCopied] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(node.fm.title);
-
-  useEffect(() => {
-    setActionError(null);
-    setEditingTitle(false);
-    setTitleDraft(node.fm.title);
-  }, [node.fm.id, node.fm.title]);
 
   const config = info?.config ?? null;
   const rule = config?.types[node.fm.type];
@@ -51,33 +83,253 @@ export function NodePanel({
   const machineAuthored = rule?.humanAuthored === false;
   const readOnly = frozen || machineAuthored;
   const archived = node.derived.archived;
+  const mode = resolveMode(requestedMode, readOnly);
+
+  /** What an exit event should flush — always the state being left. */
+  const paneRef = useRef<PaneSnapshot>({ nodeId: node.fm.id, mode, readOnly });
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const kebabRef = useRef<HTMLDivElement>(null);
+
+  // Node switch: flush the node this pane is leaving (decided against *its*
+  // mode and writability, before paneRef catches up below), then reset the
+  // per-node chrome. Edit mode never survives a switch.
+  useEffect(() => {
+    const prev = paneRef.current;
+    if (prev.nodeId !== node.fm.id) {
+      const flush = flushForExit(prev, { kind: 'switch', nodeId: node.fm.id });
+      if (flush) void flushDraft(flush);
+      setRequestedMode(ENTRY_MODE);
+    }
+    setCopied(false);
+    setActionError(null);
+    setEditingTitle(false);
+    setTitleDraft(node.fm.title);
+    setKebab('closed');
+  }, [node.fm.id, node.fm.title]);
+
+  // Declared after the switch effect on purpose: it must see the previous
+  // snapshot before this one overwrites it.
+  useEffect(() => {
+    paneRef.current = { nodeId: node.fm.id, mode, readOnly };
+  });
+
+  // Pane close: the third exit, same flush.
+  useEffect(
+    () => () => {
+      const flush = flushForExit(paneRef.current, { kind: 'close' });
+      if (flush) void flushDraft(flush);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+
+  // A node that turns read-only mid-edit must not have its pending text
+  // pushed into the freeze: hold the draft, resume if it reopens. This lived
+  // on the always-mounted editor before; the editor only mounts in edit mode
+  // now, so the always-mounted panel carries it.
+  useEffect(() => {
+    if (readOnly) {
+      holdDraft(node.fm.id, 'the node became read-only before this edit could be saved');
+    } else {
+      resumeDraft(node.fm.id);
+    }
+  }, [node.fm.id, readOnly]);
+
+  // The kebab menu closes on outside click, Escape, and action selection.
+  useEffect(() => {
+    if (kebab === 'closed') return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setKebab('closed');
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!kebabRef.current?.contains(event.target as Node)) setKebab('closed');
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [kebab]);
+
+  const reading = mode === 'read';
+  // What read mode typesets: the graph's body unless the draft store holds
+  // something newer (an unsaved draft, or a save the broadcast has not caught
+  // up with — `observeBody` is the arbiter, exactly as for the editor).
+  const readSource = useMemo(
+    () => (reading ? (observeBody(node.fm.id, node.body) ?? draftSeed(node.fm.id, node.body)) : ''),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- draft.state and
+    // draft.revision re-run this when a flush lands or a draft is discarded.
+    [reading, node.fm.id, node.body, draft.state, draft.revision],
+  );
+
+  const rows = useMemo(() => metaRows(node), [node]);
 
   const act = (op: Parameters<typeof rpc>[0], args: unknown[]) => {
     setActionError(null);
     rpc(op, args).catch((err: Error) => setActionError(err.message));
   };
 
+  const switchMode = (next: PaneMode) => {
+    if (readOnly || next === mode) return;
+    // Leaving edit flushes through the existing save path before the editor
+    // view is destroyed; the buffer is already in the draft store either way.
+    const flush = flushForExit(paneRef.current, { kind: 'toggle', mode: next });
+    if (flush) void flushDraft(flush);
+    setRequestedMode(next);
+  };
+
+  const copyId = () => {
+    void copyText(node.fm.id).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), COPY_RESET_MS);
+    });
+  };
+
+  const color = typeColor(node.fm.type);
+  const footer = saveLabel(draft.state, mode, readOnly);
+
   // Sized by the page's split region, not by itself: the panel fills whatever
   // the divider says is the right-hand region. The divider is also the
   // boundary line, so there is no border-l here to double it.
   return (
-    <aside className="flex min-w-0 flex-1 flex-col bg-ink-900">
-      <div className="flex items-start gap-2 border-b border-ink-800 px-3 py-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
-            <span>{node.fm.type}</span>
-            {/* Exactly this type's declared names, in the order config lists
-                them. Disabled rather than hidden on a frozen node: the store
-                refuses the write, and a picker that silently did nothing would
-                be a worse way to learn that than one that says it is shut. */}
+    <aside className="flex min-w-0 flex-1 flex-col bg-ink-950">
+      {/* Header: every control 22px tall, radius 5px, one balanced row. */}
+      <div className="flex items-center gap-2.5 border-b border-ink-850 px-3 py-2.5">
+        <span
+          className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.1em]"
+          style={{ color }}
+        >
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: color }} />
+          {node.fm.type}
+        </span>
+        {readOnly ? (
+          // No mode switch at all: read mode is a frozen node's whole pane.
+          <span
+            className="ml-auto font-mono text-[10px] uppercase tracking-[0.08em] text-ink-600"
+            title={
+              machineAuthored
+                ? 'app-generated record — read-only'
+                : `this ${node.fm.type} is ${node.fm.status} and frozen — changing your mind is a new node with a supersedes edge`
+            }
+          >
+            frozen
+          </span>
+        ) : (
+          <div className="ml-auto flex h-[22px] items-center rounded-[5px] border border-ink-800 bg-ink-900 p-[2px]">
+            {(['read', 'edit'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => switchMode(m)}
+                aria-pressed={mode === m}
+                className={`flex h-full items-center rounded-[3px] px-[9px] text-[11px] ${
+                  mode === m ? 'bg-ink-800 text-ink-50' : 'text-ink-500 hover:text-ink-200'
+                }`}
+              >
+                {m === 'read' ? 'Read' : 'Edit'}
+              </button>
+            ))}
+          </div>
+        )}
+        <div ref={kebabRef} className="relative ml-0.5 flex items-center gap-0.5">
+          <button
+            type="button"
+            aria-label="node actions"
+            onClick={() => setKebab((open) => (open === 'closed' ? 'menu' : 'closed'))}
+            className="flex h-[22px] w-[22px] flex-col items-center justify-center gap-[2.5px] rounded-[5px] hover:bg-ink-800"
+          >
+            <span aria-hidden className="h-[3px] w-[3px] rounded-full bg-ink-400" />
+            <span aria-hidden className="h-[3px] w-[3px] rounded-full bg-ink-400" />
+            <span aria-hidden className="h-[3px] w-[3px] rounded-full bg-ink-400" />
+          </button>
+          <button
+            type="button"
+            aria-label="close panel"
+            onClick={onClose}
+            className="flex h-[22px] w-[22px] items-center justify-center rounded-[5px] text-[13px] text-ink-500 hover:bg-ink-800 hover:text-ink-50"
+          >
+            ✕
+          </button>
+          {kebab !== 'closed' && (
+            <div className="absolute right-0 top-full z-20 mt-1 w-60 rounded-md border border-ink-700 bg-ink-900 p-2 text-xs shadow-lg">
+              {kebab === 'confirm-archive' ? (
+                <ConfirmBody
+                  question={`Archive “${node.fm.title}”?`}
+                  note="There is no delete; archive puts it away without changing what happened to it."
+                  confirmLabel="archive"
+                  onCancel={() => setKebab('closed')}
+                  onConfirm={() => {
+                    act('archive', [node.fm.id]);
+                    setKebab('closed');
+                  }}
+                />
+              ) : archived ? (
+                <PromptButton
+                  title="Bring it back into view. Its status is whatever it already was."
+                  onClick={() => {
+                    act('restore', [node.fm.id]);
+                    setKebab('closed');
+                  }}
+                >
+                  restore node
+                </PromptButton>
+              ) : (
+                <PromptButton onClick={() => setKebab('confirm-archive')}>archive node</PromptButton>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Title and meta: fixed, in both modes. */}
+      <div className={`flex flex-col px-5.5 pb-3.5 pt-5 ${metaExpanded ? 'gap-3' : 'gap-2.5'}`}>
+        {editingTitle && !readOnly ? (
+          <input
+            autoFocus
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onBlur={() => setEditingTitle(false)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && titleDraft.trim()) {
+                act('setTitle', [node.fm.id, titleDraft.trim()]);
+                setEditingTitle(false);
+              }
+              if (e.key === 'Escape') setEditingTitle(false);
+            }}
+            className="-mx-0.5 rounded border border-ink-700 bg-ink-850 px-0.5 text-[20px] font-semibold leading-[1.28] tracking-[-0.01em] text-ink-50"
+          />
+        ) : (
+          <h1
+            className={`text-[20px] font-semibold leading-[1.28] tracking-[-0.01em] text-ink-50 [text-wrap:pretty] ${
+              readOnly ? '' : '-mx-0.5 cursor-text rounded px-0.5 hover:bg-ink-900'
+            }`}
+            onClick={() => !readOnly && setEditingTitle(true)}
+            title={readOnly ? undefined : 'click to rename'}
+          >
+            {node.fm.title}
+          </h1>
+        )}
+
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 font-mono text-[11px] text-ink-500">
+          {/* Status: the only editable frontmatter in the pane. Exactly this
+              type's declared names, in the order config lists them. Muted and
+              caretless on a frozen node — the store refuses the write. */}
+          <span className="relative inline-flex">
             <select
               value={node.fm.status}
               disabled={readOnly}
               onChange={(e) => act('setStatus', [node.fm.id, e.target.value])}
-              className="rounded border border-ink-700 bg-ink-850 px-1 py-0.5 text-[10px] text-ink-200 disabled:opacity-50"
               title={
                 readOnly ? 'this node refuses edits' : `status — the ${node.fm.type} vocabulary`
               }
+              className={`h-[22px] appearance-none rounded-[5px] border font-mono text-[11.5px] ${
+                readOnly
+                  ? 'border-ink-800 bg-ink-900 px-2 text-ink-400'
+                  : 'cursor-pointer border-ink-700 bg-ink-850 pl-2 pr-5 text-ink-50 hover:bg-ink-800'
+              }`}
             >
               {statuses.map((status) => (
                 <option key={status.name} value={status.name}>
@@ -85,70 +337,97 @@ export function NodePanel({
                 </option>
               ))}
             </select>
-            {archived && <span title="archived — restore to bring it back">📦 archived</span>}
-            {node.derived.blocked && <span style={{ color: 'var(--color-danger)' }}>⛔ blocked</span>}
-            {node.derived.superseded && <span>↯ superseded</span>}
-            {SAVE_BADGE[draft.state] && (
+            {!readOnly && (
               <span
-                className="ml-auto normal-case"
-                style={{
-                  color:
-                    draft.state === 'error' || draft.state === 'held'
-                      ? 'var(--color-danger)'
-                      : 'var(--color-ink-400)',
-                }}
+                aria-hidden
+                className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-[8px] leading-none text-ink-500"
               >
-                {SAVE_BADGE[draft.state]}
+                ▾
               </span>
             )}
-          </div>
-          {editingTitle && !readOnly ? (
-            <input
-              autoFocus
-              value={titleDraft}
-              onChange={(e) => setTitleDraft(e.target.value)}
-              onBlur={() => setEditingTitle(false)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && titleDraft.trim()) {
-                  act('setTitle', [node.fm.id, titleDraft.trim()]);
-                  setEditingTitle(false);
-                }
-                if (e.key === 'Escape') setEditingTitle(false);
-              }}
-              className="mt-0.5 w-full rounded border border-ink-700 bg-ink-850 px-1.5 py-0.5 text-sm text-ink-50"
-            />
-          ) : (
-            <div
-              className={`text-sm text-ink-50 ${readOnly ? '' : 'cursor-text hover:bg-ink-850'} rounded px-0.5 -mx-0.5`}
-              onClick={() => !readOnly && setEditingTitle(true)}
-              title={readOnly ? undefined : 'click to rename'}
-            >
-              {node.fm.title}
-            </div>
+          </span>
+          <span aria-hidden className="text-ink-700">
+            ·
+          </span>
+          <button
+            type="button"
+            onClick={copyId}
+            title={`copy ${node.fm.id}`}
+            className="inline-flex cursor-pointer items-center gap-[5px] border-b border-dotted border-ink-600 text-ink-400 hover:text-ink-200"
+          >
+            {copied ? 'copied' : truncateId(node.fm.id)}
+            <span aria-hidden className="text-[10px]">
+              ⧉
+            </span>
+          </button>
+          <span aria-hidden className="text-ink-700">
+            ·
+          </span>
+          <span>{relationCountLabel(relationCount(node))}</span>
+          {archived && (
+            <>
+              <span aria-hidden className="text-ink-700">
+                ·
+              </span>
+              <span
+                style={{ color: 'var(--color-status-archived)' }}
+                title="archived — restore from the ⋮ menu"
+              >
+                archived
+              </span>
+            </>
           )}
+          <span aria-hidden className="text-ink-700">
+            ·
+          </span>
+          <button
+            type="button"
+            onClick={() => setMetaExpanded((open) => !open)}
+            className={`cursor-pointer border-b border-dotted ${
+              metaExpanded ? 'border-ink-400 text-ink-200' : 'border-ink-600 hover:text-ink-200'
+            }`}
+          >
+            details {metaExpanded ? '▴' : '▾'}
+          </button>
         </div>
-        <button onClick={onClose} className="rounded px-1.5 text-ink-400 hover:bg-ink-800">
-          ✕
-        </button>
+
+        {/* Expanded on demand, instantly — WKWebView gets no free height
+            animation. Everything in the grid is read-only. */}
+        {metaExpanded && (
+          <div className="grid grid-cols-[64px_1fr] items-baseline gap-x-3.5 gap-y-2.5 rounded-md border border-ink-850 bg-ink-900 px-3.5 py-3">
+            {rows.map((row, i) => (
+              <Fragment key={`${row.key}:${i}`}>
+                <span className="text-[11px] uppercase tracking-[0.06em] text-ink-600">
+                  {row.key}
+                </span>
+                <span className="break-all font-mono text-[12px] leading-[1.5] text-ink-200">
+                  {row.values.map((value, j) => (
+                    <Fragment key={j}>
+                      {j > 0 && ' '}
+                      {value.nodeRef ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpen(value.nodeRef!)}
+                          title="open this node"
+                          className="cursor-pointer hover:[filter:brightness(1.2)]"
+                          style={{ color: 'var(--color-type-feature)' }}
+                        >
+                          {value.text}
+                        </button>
+                      ) : (
+                        value.text
+                      )}
+                    </Fragment>
+                  ))}
+                </span>
+              </Fragment>
+            ))}
+          </div>
+        )}
       </div>
 
-      {frozen && (
-        <div className="border-b border-ink-800 bg-ink-850 px-3 py-1.5 text-[11px] text-ink-400">
-          {/* The type and the word this repo actually uses, because the rule
-              fires at any terminal category now: a `moot` decision is as shut
-              as a `ruled` one, and a banner naming neither would be describing
-              a vocabulary that no longer exists. */}
-          This {node.fm.type} is {node.fm.status} and frozen. Changing your mind is a new node
-          with a supersedes edge.
-        </div>
-      )}
-      {machineAuthored && (
-        <div className="border-b border-ink-800 bg-ink-850 px-3 py-1.5 text-[11px] text-ink-400">
-          Session records are app-generated and read-only.
-        </div>
-      )}
       {(draft.state === 'error' || draft.state === 'held') && (
-        <div className="border-b border-ink-800 px-3 py-1.5 text-[11px]">
+        <div className="border-b border-t border-ink-850 px-5.5 py-1.5 text-[11px]">
           <div style={{ color: 'var(--color-danger)' }}>
             {draft.state === 'held'
               ? 'These edits can no longer be saved to this node.'
@@ -176,84 +455,40 @@ export function NodePanel({
         </div>
       )}
       {actionError && (
-        <div className="border-b border-ink-800 px-3 py-1.5 text-[11px]" style={{ color: 'var(--color-danger)' }}>
+        <div
+          className="border-t border-ink-850 px-5.5 py-1.5 text-[11px]"
+          style={{ color: 'var(--color-danger)' }}
+        >
           {actionError}
         </div>
       )}
 
-      <dl className="space-y-1 border-b border-ink-800 px-3 py-2 text-xs text-ink-200">
-        <div className="flex gap-2">
-          <dt className="w-14 shrink-0 text-ink-400">id</dt>
-          <dd className="truncate font-mono text-[11px]">{node.fm.id}</dd>
+      {/* The one region that scrolls. */}
+      {reading ? (
+        <div className="min-h-0 flex-1 overflow-y-auto px-5.5 pb-6 pt-0.5">
+          <MarkdownView source={readSource} onOpenNode={onOpen} />
         </div>
-        <div className="flex gap-2">
-          <dt className="w-14 shrink-0 text-ink-400">file</dt>
-          <dd className="truncate font-mono text-[11px]">{node.file}</dd>
+      ) : (
+        <div className="mx-3.5 mb-3.5 min-h-0 flex-1 overflow-hidden rounded-md border border-ink-800 bg-ink-900">
+          <BodyEditor
+            // Load-bearing: remounting per node keeps each node's doc and undo
+            // history to itself. Unsaved text is keyed by node id in the draft
+            // store now, so a save can no longer pair node A's text with node
+            // B's id — but that is defence in depth, not a reason to drop this.
+            key={node.fm.id}
+            nodeId={node.fm.id}
+            body={node.body}
+            readOnly={false}
+            autoFocus
+          />
         </div>
-        {Object.entries(node.fm.bindings ?? {}).map(([key, value]) => (
-          <div key={key} className="flex gap-2">
-            <dt className="w-14 shrink-0 text-ink-400">{key}</dt>
-            <dd>{String(value)}</dd>
-          </div>
-        ))}
-        {(node.fm.edges ?? []).map((edge) => (
-          <div key={`${edge.type}:${edge.to}`} className="flex gap-2">
-            <dt className="w-14 shrink-0 text-ink-400">{edge.type}</dt>
-            <dd>
-              <button
-                className="font-mono text-[11px] underline decoration-ink-700 hover:text-ink-50"
-                onClick={() => onOpen(edge.to)}
-              >
-                {edge.to.slice(0, 10).toLowerCase()}…
-              </button>
-            </dd>
-          </div>
-        ))}
-        {Object.entries(node.fm.meta ?? {}).map(([key, value]) => (
-          <div key={key} className="flex gap-2">
-            <dt className="w-14 shrink-0 text-ink-400">meta.{key}</dt>
-            <dd>{JSON.stringify(value)}</dd>
-          </div>
-        ))}
-      </dl>
+      )}
 
-      <div className="min-h-0 flex-1">
-        <BodyEditor
-          // Load-bearing: remounting per node keeps each node's doc and undo
-          // history to itself. Unsaved text is keyed by node id in the draft
-          // store now, so a save can no longer pair node A's text with node
-          // B's id — but that is defence in depth, not a reason to drop this.
-          key={node.fm.id}
-          nodeId={node.fm.id}
-          body={node.body}
-          readOnly={readOnly}
-        />
-      </div>
-
-      {/* One control, both directions, keyed on the flag rather than on a
-          status word — archiving stopped being a verdict about the work and
-          became a question about whether you want to see it. Offered on a
-          frozen node too: the archived flag is the one edit a frozen node
-          still accepts, in both directions, and the status beside it is
-          untouched either way. */}
-      <div className="border-t border-ink-800 px-3 py-1.5">
-        {archived ? (
-          <button
-            onClick={() => act('restore', [node.fm.id])}
-            className="text-[11px] text-ink-400 hover:text-ink-50"
-            title="Bring it back into view. Its status is whatever it already was."
-          >
-            restore node
-          </button>
-        ) : (
-          <button
-            onClick={() => act('archive', [node.fm.id])}
-            className="text-[11px] text-ink-400 hover:text-ink-50"
-            title="There is no delete; archive puts it away without changing what happened to it."
-          >
-            archive node
-          </button>
-        )}
+      <div className="flex items-center justify-between border-t border-ink-850 px-5.5 py-2.75">
+        <span />
+        <span className="font-mono text-[10px]" style={{ color: TONE_COLOR[footer.tone] }}>
+          {footer.text}
+        </span>
       </div>
     </aside>
   );
