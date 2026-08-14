@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Filter bar redesign</title><link rel="stylesheet" href="styles.css">
+<style>*{box-sizing:border-box}body{margin:0;background:oklch(0.16 0.01 260);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased;color:oklch(0.95 0.005 260)}a{color:oklch(0.72 0.16 250);text-decoration:none}a:hover{color:oklch(0.82 0.13 250)}
+.lbl{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:oklch(0.55 0.019 260)}
+.rule{border-bottom:1px solid oklch(0.28 0.016 260);padding-bottom:12px;font-family:ui-monospace,Menlo,monospace;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:oklch(0.62 0.02 260)}
+.frame{border:1px solid oklch(0.28 0.016 260);border-radius:8px;overflow:hidden;background:oklch(0.16 0.01 260)}
+.crumb{display:flex;align-items:center;gap:8px;padding:9px 14px;border-bottom:1px solid oklch(0.24 0.014 260);font-size:12.5px;color:oklch(0.95 0.005 260)}
+.crumb .h{color:oklch(0.47 0.019 260)}
+.ctl{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border:1px solid oklch(0.28 0.016 260);border-radius:5px;font-size:12px;color:oklch(0.62 0.02 260);white-space:nowrap}
+.ctl.on{background:oklch(0.28 0.016 260);border-color:oklch(0.35 0.018 260);color:oklch(0.95 0.005 260)}
+.ctl .c{font-size:8px;color:oklch(0.55 0.019 260)}
+.field{display:flex;align-items:center;gap:8px;height:26px;padding:0 10px;background:oklch(0.2 0.012 260);border:1px solid oklch(0.28 0.016 260);border-radius:5px;font-size:12px;color:oklch(0.47 0.019 260)}
+.field .k{margin-left:auto;font-family:ui-monospace,Menlo,monospace;font-size:10px;color:oklch(0.35 0.018 260);border:1px solid oklch(0.28 0.016 260);border-radius:3px;padding:0 4px}
+.seg{display:inline-flex;align-items:center;height:26px;background:oklch(0.2 0.012 260);border:1px solid oklch(0.28 0.016 260);border-radius:5px;padding:2px}
+.seg span{display:inline-flex;align-items:center;height:100%;padding:0 10px;border-radius:3px;font-size:12px;color:oklch(0.55 0.019 260)}
+.seg .on{background:oklch(0.28 0.016 260);color:oklch(0.95 0.005 260)}
+.div{width:1px;height:16px;background:oklch(0.28 0.016 260);flex:none}
+.count{display:flex;align-items:baseline;gap:6px}
+.count b{font-size:22px;line-height:1;font-weight:600;letter-spacing:-0.01em;color:oklch(0.95 0.005 260)}
+.count span{font-size:12px;color:oklch(0.55 0.019 260)}
+.applied{display:flex;align-items:center;gap:5px;background:oklch(0.2 0.012 260);border:1px solid oklch(0.35 0.018 260);border-radius:6px;padding:3px 4px 3px 8px}
+.applied .t{font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:0.06em;text-transform:uppercase;color:oklch(0.55 0.019 260);padding-right:2px}
+.ch{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 5px 0 9px;background:oklch(0.28 0.016 260);border-radius:4px;font-size:11.5px;color:oklch(0.95 0.005 260);white-space:nowrap}
+.ch i{font-style:normal;color:oklch(0.55 0.019 260);font-size:11px}
+.ch .fo{color:oklch(0.62 0.02 260)}
+.clr{font-size:11.5px;color:oklch(0.55 0.019 260);border-bottom:1px dotted oklch(0.35 0.018 260);white-space:nowrap}
+.canvas{height:150px;background:oklch(0.16 0.01 260);background-image:radial-gradient(oklch(0.28 0.016 260) 1px,transparent 1px);background-size:22px 22px}
+.rail{width:216px;flex:none;border-right:1px solid oklch(0.24 0.014 260);padding:14px 12px;display:flex;flex-direction:column;gap:16px}
+.rgrp{display:flex;flex-direction:column;gap:7px}
+.rlbl{font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:0.09em;text-transform:uppercase;color:oklch(0.47 0.019 260)}
+.row{display:flex;align-items:center;gap:8px;padding:9px 14px}
+.check{width:13px;height:13px;border:1px solid oklch(0.47 0.019 260);border-radius:3px;flex:none}
+.check.on{background:oklch(0.28 0.016 260);border-color:oklch(0.62 0.02 260);position:relative}
+.rowitem{display:flex;align-items:center;gap:9px;font-size:12.5px;color:oklch(0.62 0.02 260);height:24px}
+.rowitem.on{color:oklch(0.95 0.005 260)}
+
+.pop{width:236px;background:oklch(0.2 0.012 260);border:1px solid oklch(0.35 0.018 260);border-radius:7px;padding:5px;box-shadow:0 14px 36px oklch(0.1 0.01 260 / 0.7)}
+.grp{display:flex;flex-direction:column}
+.ghd{display:flex;align-items:center;gap:8px;height:24px;padding:0 8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:0.09em;text-transform:uppercase;color:oklch(0.55 0.019 260)}
+.ghd .all{margin-left:auto;text-transform:none;letter-spacing:0;font-size:10.5px;color:oklch(0.47 0.019 260)}
+.opt{display:flex;align-items:center;gap:9px;height:26px;padding:0 8px;border-radius:4px;font-size:12.5px;color:oklch(0.82 0.015 260)}
+.opt .n{margin-left:auto;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:oklch(0.47 0.019 260)}
+.opt.sel{background:oklch(0.24 0.014 260);color:oklch(0.95 0.005 260)}
+.bx{width:13px;height:13px;border:1px solid oklch(0.47 0.019 260);border-radius:3px;flex:none}
+.sep{height:1px;background:oklch(0.24 0.014 260);margin:4px 6px}
+.pft{display:flex;align-items:center;justify-content:space-between;padding:6px 8px 2px;font-size:11.5px;color:oklch(0.55 0.019 260)}
+</style></head>
+<body>
+<div style="min-height:100vh;padding:48px;display:flex;flex-direction:column;gap:52px;max-width:1400px;margin:0 auto">
+
+<div class="rule">Today · reference</div>
+<div class="frame">
+<div class="crumb"><b style="font-weight:600">ork</b><span class="h">orchestrator</span></div>
+<div class="crumb"><span class="h">⌂ /</span><span>feature requests</span></div>
+<div class="row" style="gap:8px;flex-wrap:wrap;border-bottom:1px solid oklch(0.24 0.014 260)">
+<span class="ctl">collapse all</span><span class="ctl">expand all</span>
+<span class="field" style="width:200px">search<span class="k">/</span></span>
+<span class="ctl">status: any<span class="c">▾</span></span><span class="ctl">type: any<span class="c">▾</span></span>
+<span class="ctl">frontier</span><span class="ctl">needs you</span><span class="ctl on">hide archived</span><span class="ctl on">hide session</span>
+<span class="ctl"><span style="color:oklch(0.47 0.019 260)">focused</span> feature requests <i style="font-style:normal;color:oklch(0.55 0.019 260)">✕</i></span>
+<span class="ctl" style="border-color:transparent">clear</span>
+<span style="font-size:12px;color:oklch(0.62 0.02 260)">13 of 214</span>
+<span class="seg" style="margin-left:auto"><span class="on">nested</span><span>tree</span></span>
+</div>
+<div class="canvas"></div>
+</div>
+
+<div class="rule">Rail · wide</div>
+<div class="frame" style="display:flex;align-items:stretch">
+<div class="rail">
+<div class="count" style="flex-direction:column;gap:2px;align-items:flex-start"><b>13</b><span>of 214 nodes</span></div>
+<span class="field">search<span class="k">/</span></span>
+<div class="rgrp"><span class="rlbl">view</span>
+<span class="seg" style="width:100%"><span class="on" style="flex:1;justify-content:center">nested</span><span style="flex:1;justify-content:center">tree</span></span>
+<div style="display:flex;gap:6px"><span class="ctl" style="flex:1;justify-content:center">collapse</span><span class="ctl" style="flex:1;justify-content:center">expand</span></div>
+</div>
+<div class="rgrp"><span class="rlbl">filters</span>
+<span class="rowitem"><span class="check"></span>frontier</span>
+<span class="rowitem"><span class="check"></span>needs you</span>
+<span class="rowitem on"><span class="check on"></span>hide archived</span>
+<span class="rowitem on"><span class="check on"></span>hide session</span>
+<span class="ctl" style="justify-content:space-between;margin-top:2px">status: any<span class="c">▾</span></span>
+<span class="ctl" style="justify-content:space-between">type: any<span class="c">▾</span></span>
+</div>
+<div class="rgrp" style="margin-top:auto"><span class="rlbl">applied 3</span>
+<div class="applied" style="flex-direction:column;align-items:stretch;gap:4px;padding:6px"><span class="ch" style="justify-content:space-between">hide archived <i>✕</i></span><span class="ch" style="justify-content:space-between">hide session <i>✕</i></span><span class="ch" style="justify-content:space-between"><span><span class="fo">focused</span> feature requests</span> <i>✕</i></span><span class="clr" style="text-align:center;padding-top:2px">clear all</span></div>
+</div>
+</div>
+<div style="flex:1;display:flex;flex-direction:column">
+<div class="crumb"><span class="h">⌂ /</span><span>feature requests</span></div>
+<div class="canvas" style="flex:1;height:auto;min-height:340px"></div>
+</div>
+</div>
+
+<div class="rule">Rail · narrow — collapsed to a strip</div>
+<div class="frame" style="width:640px;display:flex;align-items:stretch">
+<div class="rail" style="width:52px;padding:14px 8px;align-items:center;gap:14px">
+<div style="font-size:18px;font-weight:600;line-height:1">13</div>
+<span class="ctl" style="width:30px;padding:0;justify-content:center">⌕</span>
+<div style="display:flex;flex-direction:column;gap:6px"><span class="ctl on" style="width:30px;padding:0;justify-content:center;font-size:11px">⌗</span><span class="ctl" style="width:30px;padding:0;justify-content:center;font-size:11px">⌄</span></div>
+<div style="display:flex;flex-direction:column;gap:6px"><span class="ctl" style="width:30px;padding:0;justify-content:center;font-size:11px">◈</span><span class="ctl" style="width:30px;padding:0;justify-content:center;font-size:11px">☆</span></div>
+<div style="margin-top:auto;position:relative"><span class="ctl on" style="width:30px;padding:0;justify-content:center">⛭</span><span style="position:absolute;top:-4px;right:-4px;width:14px;height:14px;border-radius:999px;background:oklch(0.72 0.16 250);color:oklch(0.16 0.01 260);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center">3</span></div>
+</div>
+<div style="flex:1;display:flex;flex-direction:column">
+<div class="crumb"><span class="h">⌂ /</span><span>feature requests</span></div>
+<div class="row" style="gap:6px;border-bottom:1px solid oklch(0.24 0.014 260);flex-wrap:wrap"><span class="applied"><span class="t">applied</span><span class="ch">hide archived <i>✕</i></span><span class="ch">hide session <i>✕</i></span><span class="ch"><span class="fo">focused</span> feature requests <i>✕</i></span><span class="clr" style="margin:0 6px 0 3px">clear</span></span></div>
+<div class="canvas" style="flex:1;height:auto;min-height:220px"></div>
+</div>
+</div>
+
+<div class="rule">Applied cluster · states</div>
+<div style="display:flex;flex-direction:column;gap:14px">
+<div style="display:flex;align-items:center;gap:16px"><span class="lbl" style="width:120px">nothing applied</span><span style="font-size:12px;color:oklch(0.47 0.019 260)">no cluster — the row ends after the filter controls</span></div>
+<div style="display:flex;align-items:center;gap:16px"><span class="lbl" style="width:120px">one filter</span><span class="applied"><span class="t">applied 1</span><span class="ch">hide archived <i>✕</i></span><span class="clr" style="margin:0 6px 0 3px">clear</span></span></div>
+<div style="display:flex;align-items:center;gap:16px"><span class="lbl" style="width:120px">focused</span><span class="applied"><span class="t">applied 3</span><span class="ch">hide archived <i>✕</i></span><span class="ch">hide session <i>✕</i></span><span class="ch"><span class="fo">focused</span> feature requests <i>✕</i></span><span class="clr" style="margin:0 6px 0 3px">clear</span></span></div>
+<div style="display:flex;align-items:center;gap:16px"><span class="lbl" style="width:120px">overflow</span><span class="applied"><span class="t">applied 6</span><span class="ch">hide archived <i>✕</i></span><span class="ch">hide session <i>✕</i></span><span class="ch">status: active <i>✕</i></span><span class="ch" style="color:oklch(0.62 0.02 260);background:oklch(0.24 0.014 260)">+3 more<span class="c">▾</span></span><span class="clr" style="margin:0 6px 0 3px">clear</span></span></div>
+</div>
+
+<div class="rule">Status dropdown · current vs refined</div>
+<div style="display:flex;gap:56px;align-items:flex-start">
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">as built · clipped at 420</figcaption>
+<span class="ctl" style="width:236px;justify-content:space-between">status: any<span class="c">▾</span></span>
+<div class="pop" style="height:420px;overflow:hidden">
+<div class="grp"><div class="ghd" style="height:30px"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.02 260);flex:none"></span>todo</div>
+<div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.02 260);flex:none"></span>todo</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.02 260);flex:none"></span>planned</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.02 260);flex:none"></span>proposed</div>
+<div class="ghd" style="height:30px;margin-top:6px"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.15 150);flex:none"></span>active</div>
+<div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.15 150);flex:none"></span>active</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.15 150);flex:none"></span>draft</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.15 150);flex:none"></span>deciding</div>
+<div class="ghd" style="height:30px;margin-top:6px"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>done</div>
+<div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>done</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>living</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>filed</div><div class="opt" style="height:30px"><span class="bx"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>closed</div>
+</div></div></figure>
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">refined · whole list, no scroll</figcaption>
+<span class="ctl on" style="width:236px;justify-content:space-between">status: active<span class="c">▾</span></span>
+<div class="pop">
+<div class="grp"><div class="ghd"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.02 260);flex:none"></span>todo<span class="all">all</span></div><div class="opt"><span class="bx" style=""></span>todo<span class="n">48</span></div><div class="opt"><span class="bx" style=""></span>planned<span class="n">12</span></div><div class="opt"><span class="bx" style=""></span>proposed<span class="n">5</span></div></div>
+<div class="sep"></div>
+<div class="grp"><div class="ghd"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.15 150);flex:none"></span>active<span class="all">all</span></div><div class="opt sel"><span class="bx" style="background:oklch(0.75 0.15 150);border-color:oklch(0.75 0.15 150)"></span>active<span class="n">9</span></div><div class="opt"><span class="bx" style=""></span>draft<span class="n">3</span></div><div class="opt"><span class="bx" style=""></span>deciding<span class="n">1</span></div></div>
+<div class="sep"></div>
+<div class="grp"><div class="ghd"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.1 250);flex:none"></span>done<span class="all">all</span></div><div class="opt"><span class="bx" style=""></span>done<span class="n">96</span></div><div class="opt"><span class="bx" style=""></span>living<span class="n">14</span></div><div class="opt"><span class="bx" style=""></span>filed<span class="n">7</span></div><div class="opt"><span class="bx" style=""></span>closed<span class="n">11</span></div><div class="opt"><span class="bx" style=""></span>ruled<span class="n">2</span></div></div>
+<div class="sep"></div>
+<div class="grp"><div class="ghd"><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.58 0.07 40);flex:none"></span>dropped<span class="all">all</span></div><div class="opt"><span class="bx" style=""></span>dropped<span class="n">4</span></div><div class="opt"><span class="bx" style=""></span>retired<span class="n">2</span></div><div class="opt"><span class="bx" style=""></span>moot<span class="n">0</span></div></div>
+<div class="pft"><span>1 selected</span><span class="clr">clear</span></div>
+</div></figure>
+<div style="display:flex;flex-direction:column;gap:16px;padding-top:34px;max-width:280px">
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Colour once, not twice</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">The category dot stays on the header; items drop theirs and take the category colour in the checkbox when selected.</span></div>
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Counts</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">Right-aligned node count per status. Zero stays visible, greyed.</span></div>
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Take a category</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)"><b style="font-weight:600;color:oklch(0.82 0.015 260)">all</b> on the header selects its group — the common case is "everything active".</span></div>
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">26px rows, hairline groups</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">All 15 statuses fit without scrolling. Trigger reflects the selection.</span></div>
+</div>
+</div>
+
+<div class="rule">Type dropdown · current vs refined</div>
+<div style="display:flex;gap:56px;align-items:flex-start">
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">as built</figcaption>
+<span class="ctl" style="width:236px;justify-content:space-between">type: any<span class="c">▾</span></span>
+<div class="pop">
+<div class="opt" style="height:30px"><span class="bx"></span>feature</div><div class="opt" style="height:30px"><span class="bx"></span>bug</div><div class="opt" style="height:30px"><span class="bx"></span>spike</div><div class="opt" style="height:30px"><span class="bx"></span>doc</div><div class="opt" style="height:30px"><span class="bx"></span>research</div><div class="opt" style="height:30px"><span class="bx"></span>session</div><div class="opt" style="height:30px"><span class="bx"></span>group</div><div class="opt" style="height:30px"><span class="bx"></span>decision</div>
+</div></figure>
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">refined</figcaption>
+<span class="ctl on" style="width:236px;justify-content:space-between">type: feature<span class="c">▾</span></span>
+<div class="pop">
+<div class="ghd">types<span class="all">all</span></div>
+<div class="opt sel"><span class="bx" style="background:oklch(0.72 0.16 250);border-color:oklch(0.72 0.16 250)"></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.72 0.16 250);flex:none"></span>feature<span class="n">37</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.68 0.19 10);flex:none"></span>bug<span class="n">22</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.7 0.14 285);flex:none"></span>spike<span class="n">9</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.75 0.1 160);flex:none"></span>doc<span class="n">48</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.78 0.14 85);flex:none"></span>research<span class="n">14</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.65 0.05 260);flex:none"></span>session<span class="n">61</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.6 0.03 260);flex:none"></span>group<span class="n">8</span></div><div class="opt"><span class="bx" style=""></span><span style="width:6px;height:6px;border-radius:999px;background:oklch(0.7 0.17 320);flex:none"></span>decision<span class="n">15</span></div>
+<div class="pft"><span>1 selected</span><span class="clr">clear</span></div>
+</div></figure>
+<div style="display:flex;flex-direction:column;gap:16px;padding-top:34px;max-width:280px">
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Use the type colour</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">Every type already has a token and the canvas nodes are already coloured by it. The menu should be the legend.</span></div>
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Same rhythm as status</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">26px rows, checkbox takes the type colour when selected, counts right-aligned, one <b style="font-weight:600;color:oklch(0.82 0.015 260)">all</b>. Flat — no categories to group by.</span></div>
+<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:12.5px;font-weight:600">Order</span><span style="font-size:12.5px;line-height:1.55;color:oklch(0.62 0.02 260)">Kept as built. Worth deciding whether it should sort by count instead — <b style="font-weight:600;color:oklch(0.82 0.015 260)">session</b> and <b style="font-weight:600;color:oklch(0.82 0.015 260)">doc</b> dominate the graph.</span></div>
+</div>
+</div>
+
+</div>
+</body></html>
