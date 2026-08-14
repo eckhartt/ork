@@ -283,7 +283,9 @@ nothing destructive, and write only your findings.
 ## Out of scope
 
 <!-- Work consciously ruled past the destination. One line each: the gist, why
-     it is out, and the archived ticket's short id and title if it had one.
+     it is out, and the ticket's short id and title if it had one. Ruling one
+     out is both acts — the dropped-category status says what was decided, then
+     archiving puts it away — so the verdict survives being hidden.
      Never graduates — redrawing the destination starts a fresh map. -->
 
 <!-- There is deliberately no "Decisions so far" section. The listing of this
