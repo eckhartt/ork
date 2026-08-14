@@ -125,4 +125,46 @@ describe('validateFrontmatter', () => {
     const problems = problemsOf({ id: 'x', type: 'nope', title: '', status: 'zzz' });
     expect(problems.length).toBeGreaterThanOrEqual(4);
   });
+
+  /**
+   * Archived is core frontmatter, not a status and not a meta key. These four
+   * are the whole contract: the key parses, false is the same thing as absent,
+   * and both places somebody would plausibly put it instead are refused.
+   */
+  describe('the archived flag', () => {
+    it('parses as core frontmatter, and is absent when false', () => {
+      expect(validateFrontmatter({ ...base(), archived: true }, config).archived).toBe(true);
+      // Normalized rather than rejected: somebody writing it out longhand means
+      // exactly what its absence means, and the next write drops the key.
+      expect(validateFrontmatter({ ...base(), archived: false }, config).archived).toBeUndefined();
+      expect(validateFrontmatter(base(), config).archived).toBeUndefined();
+      expect(problemsOf({ ...base(), archived: 'yes' })[0]).toMatch(/archived must be true/);
+    });
+
+    it('refuses the meta-key placement, which would silently do nothing', () => {
+      const problems = problemsOf({ ...base(), meta: { archived: true } });
+      expect(problems[0]).toMatch(/meta\.archived is not the archive flag/);
+      expect(problems[0]).toMatch(/core frontmatter/);
+      // meta is otherwise as open as it ever was.
+      expect(problemsOf({ ...base(), meta: { claimed: 'warboss' } })).toEqual([]);
+    });
+
+    it('refuses `archived` as a status on a type that declares its own', () => {
+      // Archiving left the status axis, so a feature can no longer be put away
+      // by writing the word into status.
+      const problems = problemsOf({ ...base(), status: 'archived' });
+      expect(problems[0]).toMatch(/status must be one of todo \| active \| done \| dropped/);
+      expect(problems[0]).toMatch(/for type 'feature'/);
+    });
+
+    it('still reads `archived` as a status on an unmigrated type', () => {
+      // A type that declares no statuses speaks the legacy vocabulary, which is
+      // every type on a format-1 branch. Those files keep parsing until the
+      // migration rewrites them.
+      const legacy = parseConfig('edgeTypes: [relates]\ntypes:\n  feature: {}\n');
+      const fm = validateFrontmatter({ ...base(), status: 'archived' }, legacy);
+      expect(fm.status).toBe('archived');
+      expect(fm.archived).toBeUndefined();
+    });
+  });
 });

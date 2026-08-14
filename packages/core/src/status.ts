@@ -30,12 +30,13 @@ export interface StatusDecl {
 /**
  * TRANSITIONAL. The pre-rework flat status list, still the vocabulary of any
  * type whose config entry declares no `statuses:` — every type on a data branch
- * that has not been migrated yet.
+ * that has not been migrated yet. It goes with the migration.
  *
- * `archived` is here because until the archived-flag ticket lands, archiving is
- * still a status write. It is the only name accepted on a type that *has*
- * declared its statuses, so `ork archive` keeps working across the rework.
- * Both go away with the migration.
+ * `archived` stays in it because unmigrated node files hold it as a status —
+ * that is what the word meant before it became a flag, and those files must
+ * still parse. No type that declares its own statuses accepts the name, so on
+ * migrated data the entry is unreachable and the flag is the only archive
+ * mechanism there.
  */
 export const LEGACY_ARCHIVED_STATUS = 'archived';
 export const LEGACY_STATUSES: readonly StatusDecl[] = [
@@ -45,7 +46,7 @@ export const LEGACY_STATUSES: readonly StatusDecl[] = [
   { name: LEGACY_ARCHIVED_STATUS, category: 'dropped' },
 ];
 
-/** TRANSITIONAL: reads the archived axis off the legacy status value. */
+/** TRANSITIONAL: reads the archived axis off an unmigrated node's status. */
 export function isArchivedStatus(status: string): boolean {
   return status === LEGACY_ARCHIVED_STATUS;
 }
@@ -100,11 +101,24 @@ export interface NodeStatusFacts {
 
 /**
  * The one adapter between a node's stored fields and the facts the predicates
- * take. While archiving is a status this reads the archived axis out of the
- * status; when the flag lands, this line changes and no predicate does.
+ * take. Archived is its own axis now, so every predicate below reads the flag
+ * without knowing there is a flag — they take the fact.
+ *
+ * The status is still consulted for it, but only through the legacy name: an
+ * unmigrated node says `status: archived` and nothing else records that it is
+ * archived. A migrated node cannot reach that branch, because no type declares
+ * the name. The clause goes with the migration.
  */
-export function statusFactsOf(fm: { type: string; status: string }): NodeStatusFacts {
-  return { type: fm.type, status: fm.status, archived: isArchivedStatus(fm.status) };
+export function statusFactsOf(fm: {
+  type: string;
+  status: string;
+  archived?: boolean;
+}): NodeStatusFacts {
+  return {
+    type: fm.type,
+    status: fm.status,
+    archived: fm.archived === true || isArchivedStatus(fm.status),
+  };
 }
 
 /** A blocker blocks while it is still in play: todo or active, not archived. */

@@ -128,7 +128,7 @@ describe('OrkDaemon', () => {
       {
         type: 'session',
         title: 'session: RPC target',
-        status: 'done',
+        status: 'closed',
         parent: target.result.fm.id,
         body: 'Closed out over RPC.',
       },
@@ -148,8 +148,17 @@ describe('OrkDaemon', () => {
       expect(refused.error.message, op).toMatch(/app-authored/);
     }
 
-    // Archiving one is triage, not a rewrite, and stays available.
-    expect((await rpc('archive', [id])).result.fm.status).toBe('archived');
+    // Archiving one is triage, not a rewrite, and stays available — and it no
+    // longer overwrites the one status a session record is allowed to hold.
+    const archived = await rpc('archive', [id]);
+    expect(archived.result.fm.archived).toBe(true);
+    expect(archived.result.fm.status).toBe('closed');
+    expect(archived.result.derived.archived).toBe(true);
+    // Restore rides the same wire, which is the whole reason it is an op and
+    // not a flag some client sets for itself.
+    const restored = await rpc('restore', [id]);
+    expect(restored.result.fm.archived).toBeUndefined();
+    expect(restored.result.fm.status).toBe('closed');
 
     // Nor can a hand-written node be retyped into the app's provenance.
     const doc = await rpc('create', [{ type: 'doc', title: 'fake close-out' }]);

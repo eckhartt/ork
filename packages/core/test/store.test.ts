@@ -3,11 +3,16 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { DirectClient } from '../src/client.js';
+import { MANIFEST_FORMAT, MIN_MANIFEST_FORMAT } from '../src/defaults.js';
 import { git, gitOk, parseNodeHistory } from '../src/git.js';
 import { newUlid } from '../src/ids.js';
-import { OrkStore } from '../src/store.js';
+import { CLIENT_OPS } from '../src/protocol.js';
+import { assertFormatSupported, OrkStore } from '../src/store.js';
+import { toSnapshot } from '../src/snapshot.js';
 import {
   OrkAppAuthoredError,
+  OrkFormatError,
   OrkFrozenError,
   OrkNotInitializedError,
   type OrkError,
@@ -93,6 +98,64 @@ describe('OrkStore.init', () => {
     expect(await git(fresh, 'ls-tree', '--name-only', 'orchestrator')).toContain('config.yml');
     // Nothing was invented on the host branch to make room for ork.
     expect(await gitOk(fresh, 'rev-parse', '--verify', '--quiet', 'refs/heads/main')).toBe(false);
+  });
+});
+
+/**
+ * The format gate. Archived moved out of the status axis, which is a
+ * frontmatter change, so a build that has not learned about it must not be
+ * allowed to read the data: it would find no `archived` status anywhere and
+ * every decision holding a word it has never heard of, and frozen decisions
+ * would quietly come unfrozen. That is the failure the bump prevents.
+ */
+describe('the data format gate', () => {
+  it('stamps the current format on a fresh branch', async () => {
+    const manifest = JSON.parse(await readFile(join(store.dataDir, 'manifest.json'), 'utf8'));
+    expect(manifest.format).toBe(MANIFEST_FORMAT);
+    expect(MANIFEST_FORMAT).toBe(2);
+    expect(store.format).toBe(MANIFEST_FORMAT);
+  });
+
+  it('refuses data from the far side of a bump, in either direction', () => {
+    // The previous build's bounds were (1, 1). Its check on this build's data:
+    expect(() => assertFormatSupported(2, 1, 1)).toThrow(OrkFormatError);
+    expect(() => assertFormatSupported(2, 1, 1)).toThrow(
+      'data branch format is 2, this build expects 1 — migrate first',
+    );
+    // And the reverse, which is the build the cutover ships: once ork's own
+    // branch is migrated the floor rises to 2 and format-1 data is refused the
+    // same way.
+    expect(() => assertFormatSupported(1, 2, 2)).toThrow(
+      'data branch format is 1, this build expects 2 — migrate first',
+    );
+    // Nonsense in the stamp is not a version, it is a broken branch.
+    for (const bad of [undefined, null, '2', 2.5, 0]) {
+      expect(() => assertFormatSupported(bad), JSON.stringify(bad)).toThrow(OrkFormatError);
+    }
+  });
+
+  it('opens an unmigrated branch, and no ordinary write restamps it', async () => {
+    // TRANSITIONAL: ork's own data branch is format 1 until the cutover, so a
+    // build that refused it would take the graph away from everyone the day
+    // this landed. The floor rises to 2 with the migration.
+    expect(MIN_MANIFEST_FORMAT).toBe(1);
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
+    await git(store.dataDir, 'add', '-A');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 1');
+
+    const old = await OrkStore.open(repo);
+    expect(old.format).toBe(1);
+    // The stamp is the migration's to write. If an ordinary edit bumped it,
+    // the first person to run the new binary would lock everyone else out of a
+    // branch nobody had migrated.
+    await old.createNode({ type: 'doc', title: 'written by the new build' });
+    const manifest = JSON.parse(await readFile(join(old.dataDir, 'manifest.json'), 'utf8'));
+    expect(manifest.format).toBe(1);
+  });
+
+  it('refuses a branch whose manifest is missing or unreadable', async () => {
+    await rm(join(store.dataDir, 'manifest.json'));
+    await expect(OrkStore.open(repo)).rejects.toThrow(OrkFormatError);
   });
 });
 
@@ -280,8 +343,18 @@ describe('node lifecycle', () => {
     const err = await store.setBody(dec.fm.id, 'x').catch((e: OrkError) => e);
     expect((err as OrkError).message).toMatch(/^decision \S+ is ruled and frozen/);
     expect((err as OrkError).message).toMatch(/supersede it with a new decision/);
-    // The one legal edit on a frozen node, unchanged.
-    expect((await store.setStatus(dec.fm.id, 'archived')).fm.status).toBe('archived');
+    await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setMeta(dec.fm.id, { claimed: 'someone' })).rejects.toThrow(OrkFrozenError);
+
+    // The one legal edit on a frozen node — and it goes both ways. A node that
+    // could be archived and never restored would be deletable by housekeeping,
+    // in a system whose first rule is that there is no delete.
+    const archived = await store.archive(dec.fm.id);
+    expect(archived.fm.archived).toBe(true);
+    expect(archived.fm.status).toBe('ruled');
+    const restored = await store.restore(dec.fm.id);
+    expect(restored.fm.archived).toBeUndefined();
+    expect(restored.fm.status).toBe('ruled');
 
     // Dropped is terminal too: a moot question is as settled as a ruled one,
     // and editing a dead question into a live one is the same forgery.
@@ -297,6 +370,83 @@ describe('node lifecycle', () => {
       'a current definition',
     );
     expect((await store.setTitle(glossary.fm.id, 'the glossary')).fm.title).toBe('the glossary');
+  });
+
+  /**
+   * Archiving is visibility housekeeping, not a verdict. The tests below are
+   * the fault this rework exists to fix: archiving used to overwrite the status
+   * and so destroyed the answer to "what happened to it?" — after which nobody
+   * could tell whether a node had finished, died, or been replaced.
+   */
+  describe('archive and restore', () => {
+    it('sets the flag with the status untouched, and clears it again', async () => {
+      const feature = await store.createNode({ type: 'feature', title: 'ship the thing' });
+      await store.setStatus(feature.fm.id, 'dropped');
+
+      const archived = await store.archive(feature.fm.id);
+      expect(archived.fm.archived).toBe(true);
+      expect(archived.fm.status).toBe('dropped');
+
+      const restored = await store.restore(feature.fm.id);
+      // Absent, not false: one representation of not-archived, not two.
+      expect(restored.fm.archived).toBeUndefined();
+      expect(restored.fm.status).toBe('dropped');
+      expect(await readFile(join(store.dataDir, restored.file), 'utf8')).not.toContain('archived');
+    });
+
+    it('round-trips every status a type has, whatever the category', async () => {
+      // A dropped feature stays visibly dropped and a done one stays done —
+      // the two states archiving used to be unable to tell apart.
+      for (const status of ['todo', 'active', 'done', 'dropped']) {
+        const node = await store.createNode({ type: 'feature', title: `a ${status} feature` });
+        await store.setStatus(node.fm.id, status);
+        expect((await store.archive(node.fm.id)).fm.status).toBe(status);
+        const back = await store.restore(node.fm.id);
+        expect(back.fm.status, status).toBe(status);
+        expect(back.fm.archived).toBeUndefined();
+      }
+    });
+
+    it('records the preserved status in the commit subject', async () => {
+      // The migration recovers pre-archive statuses by reading these subjects,
+      // so the shape is load-bearing, not decoration.
+      const dec = await store.createNode({ type: 'decision', title: 'settled', status: 'ruled' });
+      await store.archive(dec.fm.id);
+      expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toBe(
+        `node: archive ${dec.fm.id} (status ruled)`,
+      );
+      await store.restore(dec.fm.id);
+      expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toBe(
+        `node: restore ${dec.fm.id} (status ruled)`,
+      );
+    });
+
+    it('is the only edit a frozen node accepts, in both directions', async () => {
+      const dec = await store.createNode({ type: 'decision', title: 'frozen', status: 'ruled' });
+      expect((await store.archive(dec.fm.id)).fm.archived).toBe(true);
+      // Still frozen while it is away: archiving is not a way in.
+      await expect(store.setBody(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
+      await expect(store.setTitle(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
+      await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
+      await expect(store.setStatus(dec.fm.id, 'moot')).rejects.toThrow(OrkFrozenError);
+      await expect(store.setMeta(dec.fm.id, { claimed: 'x' })).rejects.toThrow(OrkFrozenError);
+      // And it comes back out. Archiving a frozen node it could never leave
+      // would be a delete, and there is no delete.
+      expect((await store.restore(dec.fm.id)).fm.archived).toBeUndefined();
+    });
+
+    it('keeps an archived node out of play as a blocker', async () => {
+      const blocker = await store.createNode({ type: 'feature', title: 'in the way' });
+      const blocked = await store.createNode({ type: 'feature', title: 'waiting' });
+      await store.addEdge(blocker.fm.id, { to: blocked.fm.id, type: 'blocks' });
+      expect((await store.load(true)).isBlocked(blocked.fm.id)).toBe(true);
+      await store.archive(blocker.fm.id);
+      // Still `todo` — it was never done — but no longer anybody's problem.
+      expect((await store.load(true)).get(blocker.fm.id)?.fm.status).toBe('todo');
+      expect((await store.load(true)).isBlocked(blocked.fm.id)).toBe(false);
+      await store.restore(blocker.fm.id);
+      expect((await store.load(true)).isBlocked(blocked.fm.id)).toBe(true);
+    });
   });
 
   it('supersession derives across store loads', async () => {
@@ -488,8 +638,11 @@ describe('app-authored records', () => {
     expect(edged.fm.edges).toHaveLength(1);
     const unedged = await store.removeEdge(record.fm.id, { to: other.fm.id, type: 'relates' });
     expect(unedged.fm.edges).toBeUndefined();
-    // The Warboss's triage files these away; archiving must keep working.
-    expect((await store.archive(record.fm.id)).fm.status).toBe('archived');
+    // The Warboss's triage files these away; archiving must keep working, and
+    // it no longer overwrites the one status a session record is allowed.
+    const filed = await store.archive(record.fm.id);
+    expect(filed.fm.archived).toBe(true);
+    expect(filed.fm.status).toBe('closed');
   });
 
   it('reads the flag from live config, and leaves bindings alone', async () => {
@@ -604,6 +757,71 @@ describe('layout', () => {
     expect(again).toBe(false);
     expect(await store.readLayout('root')).toEqual({ nodes: { a: { x: 1, y: 2 } } });
     await expect(store.readLayout('../evil')).rejects.toThrow(/bad canvas id/);
+  });
+});
+
+/**
+ * The snapshot is the sole data plane, so a fact a client would otherwise
+ * re-derive belongs in it. Category, because no client should have to learn
+ * that a doc's `living` and a decision's `ruled` mean the same thing; archived,
+ * because where it is written changed once already.
+ */
+describe('the snapshot', () => {
+  it('carries the category and the archived flag on every node', async () => {
+    const doc = await store.createNode({ type: 'doc', title: 'the glossary' });
+    await store.setStatus(doc.fm.id, 'living');
+    const dec = await store.createNode({ type: 'decision', title: 'settled', status: 'ruled' });
+    const dropped = await store.createNode({ type: 'feature', title: 'not doing it' });
+    await store.setStatus(dropped.fm.id, 'dropped');
+    await store.archive(dropped.fm.id);
+
+    const snapshot = toSnapshot(await store.load(true));
+    const of = (id: string) => snapshot.nodes.find((n) => n.fm.id === id)!.derived;
+
+    // Every node, not just the interesting ones.
+    for (const node of snapshot.nodes) {
+      expect(node.derived.category, node.fm.title).toBeDefined();
+      expect(typeof node.derived.archived, node.fm.title).toBe('boolean');
+    }
+    // Two different words, one category — which is the whole reason to carry it.
+    expect(of(doc.fm.id).category).toBe('done');
+    expect(of(dec.fm.id).category).toBe('done');
+    expect(of(doc.fm.id).archived).toBe(false);
+    // And the fault this fixes: archived says nothing about the outcome, so
+    // both facts survive on the wire.
+    expect(of(dropped.fm.id)).toMatchObject({ category: 'dropped', archived: true });
+    expect(snapshot.nodes.find((n) => n.fm.id === dropped.fm.id)!.fm.status).toBe('dropped');
+  });
+});
+
+/**
+ * The client seam. The daemon dispatches `client[op]` and the socket client
+ * builds its methods by walking `CLIENT_OPS`, so both of those carry a new op
+ * the moment the list and the interface agree — which is what this checks.
+ */
+describe('the wire surface', () => {
+  it('implements every op the protocol declares, restore among them', async () => {
+    const client = new DirectClient(store);
+    expect(CLIENT_OPS).toContain('restore');
+    for (const op of CLIENT_OPS) {
+      expect(typeof (client as unknown as Record<string, unknown>)[op], op).toBe('function');
+    }
+  });
+
+  it('archives and restores through the client, snapshot and all', async () => {
+    const client = new DirectClient(store);
+    const feature = await client.create({ type: 'feature', title: 'reversible' });
+    await client.setStatus(feature.fm.id, 'done');
+
+    const archived = await client.archive(feature.fm.id);
+    expect(archived.fm.archived).toBe(true);
+    expect(archived.derived).toMatchObject({ archived: true, category: 'done' });
+
+    const restored = await client.restore(feature.fm.id);
+    expect(restored.fm.archived).toBeUndefined();
+    expect(restored.derived).toMatchObject({ archived: false, category: 'done' });
+    // What archiving used to destroy, and the reason it is a flag now.
+    expect(restored.fm.status).toBe('done');
   });
 });
 

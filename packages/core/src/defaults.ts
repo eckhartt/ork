@@ -3,7 +3,31 @@
  * After init the branch copy is authoritative; these are templates, not policy.
  */
 
-export const MANIFEST_FORMAT = 1;
+/**
+ * The data format this build writes, and the newest it can read.
+ *
+ * Format 2 is the taxonomy rework: per-type status vocabularies, and `archived`
+ * as its own frontmatter key rather than a status. The bump exists for one
+ * direction. A format-1 binary opening format-2 data finds no `archived` status
+ * anywhere and every decision holding a status word it has never heard of —
+ * frozen decisions would come quietly unfrozen. Its own equality check refuses
+ * the branch instead, with the migrate-first message.
+ */
+export const MANIFEST_FORMAT = 2;
+
+/**
+ * The oldest format this build can still open.
+ *
+ * TRANSITIONAL at 1: ork's own data branch is unmigrated until the cutover, and
+ * a binary that refused it would take the graph away from everyone the day this
+ * lands. The floor rises to 2 with the migration, and format-1 data is then
+ * refused exactly as format-2 data is refused by a format-1 binary.
+ *
+ * The stamp is never rewritten by an ordinary write — only the migration
+ * restamps it — so a format-1 branch stays openable by an old binary until it
+ * is actually migrated.
+ */
+export const MIN_MANIFEST_FORMAT = 1;
 
 export const DEFAULT_CONFIG_YML = `# ork taxonomy v0 — behavioral contracts per node type.
 #

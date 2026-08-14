@@ -34,6 +34,15 @@ export interface NodeFrontmatter {
   type: string;
   title: string;
   status: NodeStatus;
+  /**
+   * "Should I see this?" — a different question from "what happened to it?",
+   * which is what status answers. Archiving used to overwrite the status and
+   * so destroyed the outcome; as its own axis it preserves it.
+   *
+   * Typed `true` rather than `boolean` because the key is absent when false.
+   * That is the whole invariant: one representation of not-archived, not two.
+   */
+  archived?: true;
   parent?: string;
   edges?: EdgeSpec[];
   bindings?: NodeBindings;
@@ -46,6 +55,7 @@ export const CORE_KEYS = [
   'type',
   'title',
   'status',
+  'archived',
   'parent',
   'edges',
   'bindings',

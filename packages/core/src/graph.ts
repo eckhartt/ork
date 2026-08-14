@@ -1,5 +1,5 @@
 import type { OrkConfig } from './config.js';
-import { isInPlay, statusCategory, statusFactsOf } from './status.js';
+import { isInPlay, statusCategory, statusFactsOf, type StatusCategory } from './status.js';
 import type { OrkNode, ParseProblem } from './types.js';
 
 export interface ReverseEdge {
@@ -154,6 +154,22 @@ export class Graph {
 
   reverseEdges(id: string): ReverseEdge[] {
     return this.reverseIx.get(id) ?? [];
+  }
+
+  /**
+   * What a node's status *means*, read against the type that declared it. The
+   * graph holds the config, so this is the only place that can answer it — and
+   * answering it here is what lets the snapshot carry the category outward, so
+   * that no client re-implements the name-to-category mapping and none of them
+   * can disagree about it.
+   *
+   * Undefined only for a name the type does not declare, which the validator
+   * has already reported as a problem.
+   */
+  categoryOf(id: string): StatusCategory | undefined {
+    const node = this.nodes.get(id);
+    if (!node) return undefined;
+    return statusCategory(node.fm.type, node.fm.status, this.config);
   }
 
   /**

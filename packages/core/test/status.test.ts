@@ -8,6 +8,7 @@ import {
   isInPlay,
   isTakeable,
   statusCategory,
+  statusFactsOf,
   statusNames,
   type TakeabilityInput,
 } from '../src/status.js';
@@ -143,12 +144,38 @@ describe('the takeability predicate', () => {
     expect(isTakeable({ ...takeable, status: 'todo', claimed: true }, config)).toBe(false);
   });
 
-  it('refuses an archived node', () => {
+  it('refuses an archived node, whose status is otherwise untouched', () => {
+    // The point of the split: the node still says `todo`, because that is still
+    // true of it. Archived is a separate reason not to offer it.
     expect(isTakeable({ ...takeable, archived: true }, config)).toBe(false);
-    // While archiving is still a status write, that is where archived is read
-    // from — and the predicate never learns which, because it takes the fact.
-    expect(
-      isTakeable({ ...takeable, status: LEGACY_ARCHIVED_STATUS, archived: true }, config),
-    ).toBe(false);
+    expect(isTakeable({ ...takeable, status: 'todo', archived: true }, config)).toBe(false);
+  });
+});
+
+/**
+ * The one adapter between a node's stored fields and the facts every predicate
+ * above takes. It is the only place in the system that knows where the archived
+ * axis is written, which is what made moving it a one-line change.
+ */
+describe('statusFactsOf', () => {
+  it('reads the archived axis off the frontmatter flag', () => {
+    expect(statusFactsOf({ type: 'feature', status: 'done' }).archived).toBe(false);
+    expect(statusFactsOf({ type: 'feature', status: 'done', archived: true }).archived).toBe(true);
+    // The status comes through untouched — archiving no longer overwrites the
+    // outcome, so the facts carry both.
+    expect(statusFactsOf({ type: 'feature', status: 'dropped', archived: true })).toEqual({
+      type: 'feature',
+      status: 'dropped',
+      archived: true,
+    });
+  });
+
+  it('still reads it off an unmigrated node’s status', () => {
+    // TRANSITIONAL, and it goes with the migration: on a format-1 branch the
+    // status is the only record that a node was archived, and a node hidden
+    // before this build must not reappear under it.
+    const facts = statusFactsOf({ type: 'feature', status: LEGACY_ARCHIVED_STATUS });
+    expect(facts.archived).toBe(true);
+    expect(isInPlay(facts, config)).toBe(false);
   });
 });

@@ -1,4 +1,10 @@
-import { NODE_STATUSES, type GraphSnapshot, type NodeSnapshot, type NodeStatus } from '@ork/core/types';
+import {
+  NODE_STATUSES,
+  statusCategory,
+  type GraphSnapshot,
+  type NodeSnapshot,
+  type NodeStatus,
+} from '@ork/core/types';
 
 /**
  * A graph the size of the one we promise to draw, generated rather than
@@ -216,10 +222,11 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
     const status: NodeStatus = NODE_STATUSES[Math.floor(next() * NODE_STATUSES.length)]!;
     const parent = parentOf.get(id);
     const own = edges.get(id);
+    const type = depth.get(id)! < 2 ? 'plan' : 'feature';
     return {
       fm: {
         id,
-        type: depth.get(id)! < 2 ? 'plan' : 'feature',
+        type,
         title: `${title} ${i}`,
         status,
         ...(parent ? { parent } : {}),
@@ -227,7 +234,14 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
       },
       body: '',
       file: `nodes/${id}.md`,
-      derived: { blocked: false, blockers: [], superseded: false, supersededBy: [] },
+      derived: {
+        category: statusCategory(type, status),
+        archived: status === 'archived',
+        blocked: false,
+        blockers: [],
+        superseded: false,
+        supersededBy: [],
+      },
     };
   });
 
@@ -269,7 +283,14 @@ export function addNode(snapshot: GraphSnapshot, parentFraction = 0.4): GraphSna
     },
     body: '',
     file: 'nodes/added.md',
-    derived: { blocked: false, blockers: [], superseded: false, supersededBy: [] },
+    derived: {
+      category: 'todo',
+      archived: false,
+      blocked: false,
+      blockers: [],
+      superseded: false,
+      supersededBy: [],
+    },
   });
   return out;
 }

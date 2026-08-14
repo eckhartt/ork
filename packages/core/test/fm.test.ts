@@ -53,6 +53,19 @@ describe('serializeNodeFile', () => {
     expect(text).toBe(`---\nid: ${FM.id}\ntype: doc\ntitle: T\nstatus: idea\n---\n`);
   });
 
+  it('writes the archived flag beside status, and only when it is set', () => {
+    const open = serializeNodeFile({ id: FM.id, type: 'doc', title: 'T', status: 'filed' }, '');
+    expect(open).not.toContain('archived');
+    const away = serializeNodeFile(
+      { id: FM.id, type: 'doc', title: 'T', status: 'filed', archived: true },
+      '',
+    );
+    expect(away).toBe(
+      `---\nid: ${FM.id}\ntype: doc\ntitle: T\nstatus: filed\narchived: true\n---\n`,
+    );
+    expect(parseNodeFile(away).fm.archived).toBe(true);
+  });
+
   it('keeps exactly one trailing newline on the body', () => {
     const text = serializeNodeFile(FM, 'x\n\n\n');
     expect(text.endsWith('x\n')).toBe(true);

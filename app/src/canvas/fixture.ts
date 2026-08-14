@@ -1,4 +1,10 @@
-import type { EdgeSpec, GraphSnapshot, NodeSnapshot, NodeStatus } from '@ork/core/types';
+import {
+  statusCategory,
+  type EdgeSpec,
+  type GraphSnapshot,
+  type NodeSnapshot,
+  type NodeStatus,
+} from '@ork/core/types';
 import { absolutePositionsOf, sizesOf, type OrkFlowNode } from './compose.js';
 
 /** Fixtures and shared checks for the canvas tests. Nothing imports this at runtime. */
@@ -14,18 +20,22 @@ export function node(
     /** The open blockers by id, for a test that cares how many there are. */
     blockers?: string[];
     meta?: Record<string, unknown>;
+    archived?: boolean;
   } = {},
 ): NodeSnapshot {
   // Both come off the same walk in the daemon, so `blocked` is never true over
   // an empty blocker list. A fixture that let them disagree is exactly how a
   // card ends up drawing "blocked by 0".
   const blockers = options.blockers ?? (options.blocked ? ['blocker'] : []);
+  const type = options.type ?? 'feature';
+  const status = options.status ?? 'idea';
   return {
     fm: {
       id,
-      type: options.type ?? 'feature',
+      type,
       title: options.title ?? id,
-      status: options.status ?? 'idea',
+      status,
+      ...(options.archived ? { archived: true as const } : {}),
       ...(options.parent ? { parent: options.parent } : {}),
       ...(options.edges ? { edges: options.edges } : {}),
       ...(options.meta ? { meta: options.meta } : {}),
@@ -33,6 +43,12 @@ export function node(
     body: '',
     file: `nodes/${id}.md`,
     derived: {
+      // Derived the way the daemon derives it rather than passed in, so a
+      // fixture cannot state a category its status does not have. With no
+      // config this reads the legacy vocabulary, which is what these fixtures
+      // still speak.
+      category: statusCategory(type, status),
+      archived: options.archived ?? status === 'archived',
       blocked: blockers.length > 0,
       blockers,
       superseded: false,

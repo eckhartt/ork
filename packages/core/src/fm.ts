@@ -42,6 +42,10 @@ const KEY_ORDER: (keyof NodeFrontmatter)[] = [
   'type',
   'title',
   'status',
+  // Beside status: the other half of the same sentence about where a node
+  // stands. It writes itself out only when true, which falls out of the key
+  // being undefined on every node that is not archived.
+  'archived',
   'parent',
   'edges',
   'bindings',
