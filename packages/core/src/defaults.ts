@@ -27,7 +27,7 @@ export const MANIFEST_FORMAT = 2;
  * restamps it — so a format-1 branch stays openable by an old binary until it
  * is actually migrated.
  */
-export const MIN_MANIFEST_FORMAT = 1;
+export const MIN_MANIFEST_FORMAT = 2;
 
 export const DEFAULT_CONFIG_YML = `# ork taxonomy v0 — behavioral contracts per node type.
 #

@@ -134,23 +134,26 @@ describe('the data format gate', () => {
     }
   });
 
-  it('opens an unmigrated branch, and no ordinary write restamps it', async () => {
-    // TRANSITIONAL: ork's own data branch is format 1 until the cutover, so a
-    // build that refused it would take the graph away from everyone the day
-    // this landed. The floor rises to 2 with the migration.
-    expect(MIN_MANIFEST_FORMAT).toBe(1);
+  it('refuses an unmigrated branch, and no ordinary write touches the stamp', async () => {
+    // The transitional era ended at the cutover: ork's own branch is migrated,
+    // the floor is up, and format-1 data gets the migrate-first refusal.
+    expect(MIN_MANIFEST_FORMAT).toBe(2);
     await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
     await git(store.dataDir, 'add', '-A');
     await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 1');
+    await expect(OrkStore.open(repo)).rejects.toThrow(
+      'data branch format is 1, this build expects 2 — migrate first',
+    );
 
-    const old = await OrkStore.open(repo);
-    expect(old.format).toBe(1);
-    // The stamp is the migration's to write. If an ordinary edit bumped it,
-    // the first person to run the new binary would lock everyone else out of a
-    // branch nobody had migrated.
-    await old.createNode({ type: 'doc', title: 'written by the new build' });
-    const manifest = JSON.parse(await readFile(join(old.dataDir, 'manifest.json'), 'utf8'));
-    expect(manifest.format).toBe(1);
+    // The stamp is still the migration's alone. On a current-format branch an
+    // ordinary edit leaves manifest.json byte-identical.
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+    await git(store.dataDir, 'add', '-A');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 2');
+    const reopened = await OrkStore.open(repo);
+    const before = await readFile(join(reopened.dataDir, 'manifest.json'), 'utf8');
+    await reopened.createNode({ type: 'doc', title: 'written after the cutover' });
+    expect(await readFile(join(reopened.dataDir, 'manifest.json'), 'utf8')).toBe(before);
   });
 
   it('refuses a branch whose manifest is missing or unreadable', async () => {
