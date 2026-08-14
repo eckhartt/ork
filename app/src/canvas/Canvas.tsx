@@ -637,6 +637,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
       statuses: next.statuses,
       types: next.types,
       needsMe: next.needsMe,
+      frontier: next.frontier,
+      hideArchived: next.hideArchived,
       text: next.text,
       root: ROOT,
     });

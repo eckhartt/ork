@@ -252,6 +252,110 @@ describe('the needs-you facet through the pipeline', () => {
   });
 });
 
+describe('the frontier toggle through the pipeline', () => {
+  /**
+   *   camp ─ take    feature, todo, unblocked   ← the only takeable node
+   *        ├ stuck   feature, todo, blocked by `wall`
+   *        └ landed  feature, done
+   *   wall           blocks `stuck`
+   */
+  const camp: GraphSnapshot = graph(
+    node('camp', { type: 'group', title: 'the camp' }),
+    node('take', { parent: 'camp', type: 'feature', status: 'todo', title: 'takeable' }),
+    node('stuck', {
+      parent: 'camp',
+      type: 'feature',
+      status: 'todo',
+      blockers: ['wall'],
+      title: 'walled off',
+    }),
+    node('landed', { parent: 'camp', type: 'feature', status: 'done', title: 'already landed' }),
+    node('wall', { type: 'feature', status: 'active', edges: [{ to: 'stuck', type: 'blocks' }] }),
+  );
+
+  it('keeps the takeable node and the group holding it up, with honest counts', async () => {
+    const { nodes, projection } = await render(filter({ frontier: true }), new Set(), camp);
+    expect(idsOf(nodes)).toEqual(['camp', 'take']);
+    expect([...projection.matched]).toEqual(['take']);
+    expect([...projection.contextOnly]).toEqual(['camp']);
+    // The group really holds three; this view of it holds one. The badge says
+    // what expanding reveals and the count beside it says what was taken.
+    expect(find(nodes, 'camp')?.data.hiddenDescendants).toBe(2);
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('draws an empty canvas, not an error, when the frontier is empty', async () => {
+    const spent = graph(
+      node('camp', { type: 'group' }),
+      node('landed', { parent: 'camp', type: 'feature', status: 'done' }),
+    );
+    const { nodes } = await render(filter({ frontier: true }), new Set(), spent);
+    expect(nodes).toEqual([]);
+  });
+
+  it('intersects with the facets and the search rather than widening them', async () => {
+    // Composed, not special-cased: a status the takeable node does not have
+    // answers with nothing, and a text it does have answers with it alone.
+    const wrongStatus = await render(
+      filter({ frontier: true, statuses: new Set(['done']) }),
+      new Set(),
+      camp,
+    );
+    expect(wrongStatus.nodes).toEqual([]);
+    const withText = await render(filter({ frontier: true, text: 'takeable' }), new Set(), camp);
+    expect(idsOf(withText.nodes)).toEqual(['camp', 'take']);
+    const wrongType = await render(
+      filter({ frontier: true, types: new Set(['group']) }),
+      new Set(),
+      camp,
+    );
+    expect(wrongType.nodes).toEqual([]);
+  });
+});
+
+describe('the hide-archived toggle through the pipeline', () => {
+  /**
+   *   shelf ─ live    feature, active
+   *         ├ boxed   feature, done, archived
+   *         └ kept    feature, done
+   */
+  const shelf: GraphSnapshot = graph(
+    node('shelf', { type: 'group', title: 'the shelf' }),
+    node('live', { parent: 'shelf', type: 'feature', status: 'active', title: 'still going' }),
+    node('boxed', {
+      parent: 'shelf',
+      type: 'feature',
+      status: 'done',
+      archived: true,
+      title: 'put away',
+    }),
+    node('kept', { parent: 'shelf', type: 'feature', status: 'done', title: 'done, not boxed' }),
+  );
+
+  it('leaves archived on screen when it is off, which is the untouched default', async () => {
+    const { nodes } = await render(NO_FILTER, new Set(), shelf);
+    expect(idsOf(nodes)).toEqual(['boxed', 'kept', 'live', 'shelf']);
+  });
+
+  it('takes archived off the canvas when engaged, and counts what it took', async () => {
+    const { nodes } = await render(filter({ hideArchived: true }), new Set(), shelf);
+    expect(idsOf(nodes)).toEqual(['kept', 'live', 'shelf']);
+    expect(find(nodes, 'shelf')?.data.hiddenDescendants).toBe(1);
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('composes with status: done-but-not-archived is the difference it draws', async () => {
+    const { nodes, projection } = await render(
+      filter({ hideArchived: true, statuses: new Set(['done']) }),
+      new Set(),
+      shelf,
+    );
+    expect(idsOf(nodes)).toEqual(['kept', 'shelf']);
+    expect([...projection.matched]).toEqual(['kept']);
+    expect([...projection.contextOnly]).toEqual(['shelf']);
+  });
+});
+
 describe('counts stay honest under a filter', () => {
   it('badges what expanding will actually reveal, and says what it is holding back', async () => {
     const { nodes } = await render(filter({ statuses: new Set(['active']) }), new Set(['a']));

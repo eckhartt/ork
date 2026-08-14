@@ -289,12 +289,34 @@ export function FilterBar({
           the same kind of thing as the two above and in the same intersection:
           turned on beside a status facet you get the needs-you tickets *of that
           status*, not the union of the two. */}
+      {/* The wider one first: frontier is everything takeable, needs-you is the
+          takeable work that is also flagged for a person. Both select on the
+          facet the accent is painted from, so the filter and the glow can never
+          disagree about what is takeable. */}
+      <ToolbarButton
+        onClick={() => onChange({ ...state, frontier: !state.frontier })}
+        active={state.frontier}
+        title="only takeable work — unblocked, unclaimed, unarchived, ready to start"
+      >
+        frontier
+      </ToolbarButton>
       <ToolbarButton
         onClick={() => onChange({ ...state, needsMe: !state.needsMe })}
         active={state.needsMe}
         title="only what is flagged for a person and has nothing blocking it"
       >
         needs you
+      </ToolbarButton>
+      {/* The other axis: archived is a flag beside the statuses, not one of
+          them. Off, archived stays on screen dimmed — the default this toggle
+          leaves alone; on, it comes off the canvas the way the CLI leaves it
+          out, and the counts say what went. */}
+      <ToolbarButton
+        onClick={() => onChange({ ...state, hideArchived: !state.hideArchived })}
+        active={state.hideArchived}
+        title="take archived nodes off the canvas instead of dimming them"
+      >
+        hide archived
       </ToolbarButton>
       {focusTitle !== null && (
         <span
