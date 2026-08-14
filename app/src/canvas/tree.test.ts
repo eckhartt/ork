@@ -97,7 +97,7 @@ describe('resolveVisibility', () => {
 });
 
 describe('descendantStatusCounts', () => {
-  it('counts every depth, split by status', () => {
+  it('counts every depth, split by category', () => {
     const tree = buildTree(
       graph(
         node('a'),
@@ -109,13 +109,65 @@ describe('descendantStatusCounts', () => {
     const counts = descendantStatusCounts(tree);
     expect(counts.get('a')).toEqual({
       total: 3,
-      byStatus: { idea: 0, active: 1, done: 2, archived: 0 },
+      byCategory: { todo: 0, active: 1, done: 2, dropped: 0 },
+      archived: 0,
     });
     expect(counts.get('a1')).toEqual({
       total: 1,
-      byStatus: { idea: 0, active: 0, done: 1, archived: 0 },
+      byCategory: { todo: 0, active: 0, done: 1, dropped: 0 },
+      archived: 0,
     });
     expect(counts.get('a1x')?.total).toBe(0);
+  });
+
+  it('counts one node under one category however its type spells it', () => {
+    // The reason the buckets are categories: a doc that is `filed`, a decision
+    // that is `ruled` and a feature that is `done` are one state in three
+    // words, and a badge with a swatch for each would be saying three things.
+    const tree = buildTree(
+      graph(
+        node('a'),
+        node('a1', { parent: 'a', type: 'doc', status: 'filed' }),
+        node('a2', { parent: 'a', type: 'decision', status: 'ruled' }),
+        node('a3', { parent: 'a', type: 'feature', status: 'done' }),
+      ),
+    );
+    expect(descendantStatusCounts(tree).get('a')).toEqual({
+      total: 3,
+      byCategory: { todo: 0, active: 0, done: 3, dropped: 0 },
+      archived: 0,
+    });
+  });
+
+  it('counts an archived node in its own bucket and in its outcome', () => {
+    // Two axes, two counts, and deliberately not a partition: archiving stopped
+    // overwriting the outcome, so a dropped node that was put away is still
+    // dropped. A badge that moved it out of `dropped` would be hiding exactly
+    // the fact the split exists to keep.
+    const tree = buildTree(
+      graph(
+        node('a'),
+        node('a1', { parent: 'a', status: 'dropped', archived: true }),
+        node('a2', { parent: 'a', status: 'done' }),
+      ),
+    );
+    expect(descendantStatusCounts(tree).get('a')).toEqual({
+      total: 2,
+      byCategory: { todo: 0, active: 0, done: 1, dropped: 1 },
+      archived: 1,
+    });
+  });
+
+  it('counts a status no type declares in the total alone', () => {
+    // A problem the graph has already reported. It has no category to go in,
+    // and leaving it out of the total would make the badge disagree with what
+    // expanding the group shows.
+    const tree = buildTree(graph(node('a'), node('a1', { parent: 'a', status: 'somebodys-typo' })));
+    expect(descendantStatusCounts(tree).get('a')).toEqual({
+      total: 1,
+      byCategory: { todo: 0, active: 0, done: 0, dropped: 0 },
+      archived: 0,
+    });
   });
 });
 

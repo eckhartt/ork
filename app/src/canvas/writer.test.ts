@@ -26,7 +26,7 @@ const config: OrkConfig = {
     feature: {},
     group: {},
     session: { humanAuthored: false },
-    decision: { freezeAtDone: true },
+    decision: { freezeAtTerminal: true },
   },
 };
 

@@ -1,4 +1,10 @@
-import type { GraphSnapshot, NodeSnapshot, OrkConfig } from '@ork/core/types';
+import {
+  isClaimed,
+  isTakeable,
+  type GraphSnapshot,
+  type NodeSnapshot,
+  type OrkConfig,
+} from '@ork/core/types';
 
 /**
  * The planning states the canvas draws and the graph never stores.
@@ -15,15 +21,6 @@ import type { GraphSnapshot, NodeSnapshot, OrkConfig } from '@ork/core/types';
  * invented edge kind and requiring the same result as `blocks`. Reading the
  * kind here, to decide what a card looks like, is the other thing entirely.
  */
-
-/**
- * The wayfinder ticket type: one open question, resolved in one session, frozen
- * at done. Frontier is a statement about tickets specifically — a `feature`
- * with nothing blocking it is not a question anybody can answer — so the type
- * is named here, once, rather than inferred from a config field that happens to
- * correlate today.
- */
-export const TICKET_TYPE = 'decision';
 
 /**
  * The `meta:` flag for a ticket only a person can resolve — a taste call, an
@@ -51,16 +48,18 @@ function flagged(value: unknown): boolean {
 
 export interface NodeFacets {
   /**
-   * An open question nothing is holding up: the work that could start now.
-   * A ticket that is claimed has moved to `active` and left the frontier, so
-   * "unclaimed" needs no separate test.
+   * Takeable work: what an agent asking for the frontier would actually be
+   * handed. Core's `isTakeable` decides it — an actionable type at a
+   * todo-category status, unblocked, unclaimed, unarchived — so the accent on
+   * screen and `ork frontier` cannot mean two different things.
    */
   frontier: boolean;
   /**
    * How many still-open blockers point at this node — the count the card shows.
-   * Zero is "not blocked". Blockers that reached done or archived have stopped
-   * blocking and are already out of `derived.blockers`, which is computed
-   * server-side so that no client re-derives it and disagrees.
+   * Zero is "not blocked". A blocker that reached a terminal category or was
+   * archived has stopped blocking and is already out of `derived.blockers`,
+   * which is computed server-side so that no client re-derives it and
+   * disagrees.
    */
   blockedBy: number;
   /**
@@ -72,15 +71,74 @@ export interface NodeFacets {
   needsMe: boolean;
 }
 
-export function facetsOf(snap: NodeSnapshot): NodeFacets {
+/**
+ * The facets of one node, against the repo's live config.
+ *
+ * The frontier test is core's, imported rather than restated. It used to be a
+ * local sentence — decision type, `idea` status, nothing blocking — which was
+ * the same question answered differently on the two sides of the wire: the
+ * canvas offered claimed and archived work, because it tested neither. Calling
+ * the shared predicate widens the accent from decisions to every actionable
+ * type (feature, bug, spike, decision) and narrows it by the two tests it was
+ * missing. Both are the ruled definition, not a change of mind about it.
+ *
+ * Without a config — before the daemon's hello — nothing is takeable, because
+ * which types are actionable and which names are `todo` are facts only the
+ * config carries. The accent appears with the first broadcast.
+ */
+export function facetsOf(snap: NodeSnapshot, config: OrkConfig | null): NodeFacets {
   const frontier =
-    snap.fm.type === TICKET_TYPE && snap.fm.status === 'idea' && !snap.derived.blocked;
+    config !== null &&
+    isTakeable(
+      {
+        type: snap.fm.type,
+        status: snap.fm.status,
+        // The snapshot's own answer on either data format — the flag on
+        // migrated nodes, the legacy status on nodes that predate it — so the
+        // canvas never re-derives the axis it is filtering on.
+        archived: snap.derived.archived,
+        blocked: snap.derived.blocked,
+        claimed: isClaimed(snap.fm.meta),
+      },
+      config,
+    );
   return {
     frontier,
     blockedBy: snap.derived.blockers.length,
     needsMe: frontier && flagged(snap.fm.meta?.[HITL_KEY]),
   };
 }
+
+/**
+ * Every card's facets, in one pass over the snapshot.
+ *
+ * Computed once per broadcast and handed to everything that needs them, for the
+ * reason `chipsBySnapshot` exists: the size estimate reserves a row for the
+ * "needs you" chip before anything is drawn, and the card then draws it. Two
+ * consumers deriving the same answer from two copies of the config is how they
+ * come to disagree, and a card that draws one more chip than its box was
+ * measured for hangs out through the bottom of its group.
+ *
+ * Dense rather than sparse: every node has facets, and a missing entry would
+ * silently read as "not on the frontier".
+ */
+export function facetsBySnapshot(
+  snapshot: GraphSnapshot,
+  config: OrkConfig | null,
+): Map<string, NodeFacets> {
+  const out = new Map<string, NodeFacets>();
+  for (const snap of snapshot.nodes) out.set(snap.fm.id, facetsOf(snap, config));
+  return out;
+}
+
+/** What a node's facets are when nobody has computed them: nothing is on the
+ *  frontier, and the blocked count still comes off the snapshot. */
+export function noFacets(snap: NodeSnapshot): NodeFacets {
+  return { frontier: false, blockedBy: snap.derived.blockers.length, needsMe: false };
+}
+
+/** Nothing computed. Shared so an unresolved composition is not an allocation. */
+export const NO_FACETS: ReadonlyMap<string, NodeFacets> = new Map();
 
 // ── config-driven meta chips ─────────────────────────────────────────────
 

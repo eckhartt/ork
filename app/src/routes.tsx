@@ -34,11 +34,16 @@ function Shell() {
           <span
             className="inline-block h-2 w-2 rounded-full"
             style={{
+              // The socket, not a node: the green is the one this app draws
+              // anything live in, and waiting is plain ink. It used to borrow
+              // the `idea` status colour, which stopped existing when statuses
+              // became per-type vocabulary — a token this dot had no business
+              // depending on in the first place.
               background:
                 status === 'online'
                   ? 'var(--color-status-active)'
                   : status === 'connecting'
-                    ? 'var(--color-status-idea)'
+                    ? 'var(--color-ink-400)'
                     : 'var(--color-danger)',
             }}
           />

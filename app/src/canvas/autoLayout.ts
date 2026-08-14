@@ -10,7 +10,7 @@ import {
 import type { ComposedEdge } from './compose.js';
 import { quotientDependencies } from './quotient.js';
 import type { GraphTree } from './tree.js';
-import type { MetaChip } from './wayfinder.js';
+import type { MetaChip, NodeFacets } from './wayfinder.js';
 
 /**
  * The padding ELK is told about must be the padding we actually draw. If the
@@ -124,6 +124,12 @@ export interface ElkGraphInput {
    * in the repo's config, so this cannot be read off the snapshot here either.
    */
   chips?: ReadonlyMap<string, readonly MetaChip[]>;
+  /**
+   * Planning facets per node. Only the "needs you" chip costs room, and whether
+   * a card draws it is a function of the repo's config now — so, like the two
+   * above, it is handed in rather than worked out here.
+   */
+  facets?: ReadonlyMap<string, NodeFacets>;
   /** Benchmark seam. Production always takes the defaults. */
   tuning?: Partial<LayoutTuning>;
 }
@@ -191,7 +197,7 @@ function depths(tree: GraphTree): Map<string, number> {
  * happen to sort today, and neither knows that layout stability now rests on it.
  */
 export function buildElkGraph(input: ElkGraphInput): ElkNode {
-  const { tree, visible, collapsed, edges, hiddenRelations, chips } = input;
+  const { tree, visible, collapsed, edges, hiddenRelations, chips, facets } = input;
   const tuning = { ...DEFAULT_TUNING, ...input.tuning };
   const options = layoutOptions(tuning);
   const depthOf = tuning.hierarchical ? depths(tree) : null;
@@ -233,6 +239,7 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
         ? cardSize(snap, {
             hiddenRelations: hiddenRelations?.get(id),
             metaChips: chips?.get(id)?.length,
+            needsMe: facets?.get(id)?.needsMe,
           })
         : { width: 240, height: 96 };
       node.width = size.width;
@@ -250,6 +257,7 @@ export function buildElkGraph(input: ElkGraphInput): ElkNode {
       const strip = chipCount(snap, {
         hiddenRelations: hiddenRelations?.get(id),
         metaChips: chips?.get(id)?.length,
+        needsMe: facets?.get(id)?.needsMe,
       });
       node.layoutOptions = {
         ...options,

@@ -55,8 +55,10 @@ export interface CreateDraft {
 
 /**
  * A create is only worth sending once it has a type and a title. Status is left
- * off deliberately: the store defaults it to `idea`, and repeating the default
- * here would be a second place to change when it moves.
+ * off deliberately: the store starts a node at its type's first declared
+ * status, and a default repeated here would be a second place to change — and
+ * one that could not be right for every type anyway, now that each declares its
+ * own words.
  */
 export function createMutation(draft: CreateDraft): Mutation | null {
   const title = draft.title.trim();

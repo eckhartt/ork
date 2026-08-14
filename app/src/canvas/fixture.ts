@@ -3,16 +3,68 @@ import {
   type EdgeSpec,
   type GraphSnapshot,
   type NodeSnapshot,
-  type NodeStatus,
+  type OrkConfig,
+  type StatusDecl,
 } from '@ork/core/types';
 import { absolutePositionsOf, sizesOf, type OrkFlowNode } from './compose.js';
 
 /** Fixtures and shared checks for the canvas tests. Nothing imports this at runtime. */
+
+/** The plain category words, which most types use as their names. */
+const WORK: StatusDecl[] = [
+  { name: 'todo', category: 'todo' },
+  { name: 'active', category: 'active' },
+  { name: 'done', category: 'done' },
+  { name: 'dropped', category: 'dropped' },
+];
+
+/**
+ * The seed taxonomy, as the daemon would send it on hello.
+ *
+ * A copy rather than an import: `defaults.ts` lives behind core's root entry
+ * with the store and its `node:` dependencies, which this app may not reach
+ * even from a test. What keeps it honest is that every interesting property is
+ * a *shape* the tests assert against — the decision's ruling words, the doc's
+ * two done-category names, the four actionable types — rather than the exact
+ * seed file, and a test that cared about the seed's own contents would belong
+ * in core.
+ */
+export const TEST_CONFIG: OrkConfig = {
+  edgeTypes: ['relates', 'blocks', 'supersedes', 'implements'],
+  types: {
+    feature: { statuses: WORK, actionable: true },
+    bug: { statuses: WORK, actionable: true },
+    spike: { statuses: WORK, actionable: true },
+    doc: {
+      statuses: [
+        { name: 'planned', category: 'todo' },
+        { name: 'draft', category: 'active' },
+        { name: 'living', category: 'done' },
+        { name: 'filed', category: 'done' },
+        { name: 'retired', category: 'dropped' },
+      ],
+    },
+    research: { statuses: WORK },
+    session: { statuses: [{ name: 'closed', category: 'done' }], humanAuthored: false },
+    group: { statuses: WORK },
+    decision: {
+      statuses: [
+        { name: 'proposed', category: 'todo' },
+        { name: 'deciding', category: 'active' },
+        { name: 'ruled', category: 'done' },
+        { name: 'moot', category: 'dropped' },
+      ],
+      actionable: true,
+      freezeAtTerminal: true,
+    },
+  },
+};
+
 export function node(
   id: string,
   options: {
     parent?: string;
-    status?: NodeStatus;
+    status?: string;
     type?: string;
     title?: string;
     edges?: EdgeSpec[];
@@ -21,6 +73,8 @@ export function node(
     blockers?: string[];
     meta?: Record<string, unknown>;
     archived?: boolean;
+    /** The taxonomy this node's status is read against. */
+    config?: OrkConfig;
   } = {},
 ): NodeSnapshot {
   // Both come off the same walk in the daemon, so `blocked` is never true over
@@ -28,7 +82,8 @@ export function node(
   // card ends up drawing "blocked by 0".
   const blockers = options.blockers ?? (options.blocked ? ['blocker'] : []);
   const type = options.type ?? 'feature';
-  const status = options.status ?? 'idea';
+  const config = options.config ?? TEST_CONFIG;
+  const status = options.status ?? 'todo';
   return {
     fm: {
       id,
@@ -44,11 +99,14 @@ export function node(
     file: `nodes/${id}.md`,
     derived: {
       // Derived the way the daemon derives it rather than passed in, so a
-      // fixture cannot state a category its status does not have. With no
-      // config this reads the legacy vocabulary, which is what these fixtures
-      // still speak.
-      category: statusCategory(type, status),
-      archived: options.archived ?? status === 'archived',
+      // fixture cannot state a category its status does not have — including
+      // the undefined a name no type declares gets, which is a case the cards
+      // and the badges have to survive.
+      category: statusCategory(type, status, config),
+      // The flag alone. `archived` stopped being a status: a fixture that kept
+      // reading the word would be testing the canvas against data the daemon
+      // can no longer produce.
+      archived: options.archived ?? false,
       blocked: blockers.length > 0,
       blockers,
       superseded: false,

@@ -1,30 +1,23 @@
 import type { ReactNode } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
-import type { NodeStatus } from '@ork/core/types';
 import { useCanvasActions, useConnectingFrom, useDropTarget, useSpotlight } from './actions.js';
 import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
 import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
 import { SPOTLIGHT_DIM } from './overlay.js';
+import { ARCHIVED_COLOR, CATEGORY_COLOR, CATEGORY_ORDER, categoryColor } from './palette.js';
 import type { StatusCounts } from './tree.js';
-import { facetsOf, type MetaChip } from './wayfinder.js';
+import type { MetaChip, NodeFacets } from './wayfinder.js';
 
 const TYPE_COLOR: Record<string, string> = {
   feature: 'var(--color-type-feature)',
+  bug: 'var(--color-type-bug)',
+  spike: 'var(--color-type-spike)',
   doc: 'var(--color-type-doc)',
   research: 'var(--color-type-research)',
   session: 'var(--color-type-session)',
   group: 'var(--color-type-group)',
   decision: 'var(--color-type-decision)',
 };
-
-const STATUS_COLOR: Record<string, string> = {
-  idea: 'var(--color-status-idea)',
-  active: 'var(--color-status-active)',
-  done: 'var(--color-status-done)',
-  archived: 'var(--color-status-archived)',
-};
-
-const STATUS_ORDER: NodeStatus[] = ['active', 'idea', 'done', 'archived'];
 
 /**
  * A card the filter kept only because something under it matched. It is on
@@ -99,6 +92,14 @@ function DropTarget({ id }: { id: string }) {
  * card reveals — and when a filter is holding some of them back, the real total
  * follows it in a quieter colour. A badge that kept saying 12 while expanding
  * showed 3 would be the one thing a filter must not do.
+ *
+ * Swatches are per **category**, because there is no longer one status list to
+ * have four of: each type declares its own names, so a badge over a mixed group
+ * would otherwise carry a swatch for `done` beside one for `filed` beside one
+ * for `ruled` — three colours for one fact. Archived comes last and is counted
+ * on its own axis: a node put away still carries the outcome it reached, so it
+ * is in both its category's count and this one, and the swatches deliberately
+ * do not sum to the total.
  */
 function StatusBadge({ counts, hidden }: { counts: StatusCounts; hidden: number }) {
   return (
@@ -109,15 +110,27 @@ function StatusBadge({ counts, hidden }: { counts: StatusCounts; hidden: number 
           /{counts.total + hidden}
         </span>
       )}
-      {STATUS_ORDER.filter((status) => counts.byStatus[status] > 0).map((status) => (
-        <span key={status} className="flex items-center gap-0.5" title={`${status}`}>
+      {CATEGORY_ORDER.filter((category) => counts.byCategory[category] > 0).map((category) => (
+        <span key={category} className="flex items-center gap-0.5" title={category}>
           <span
             className="inline-block h-1.5 w-1.5 rounded-full"
-            style={{ background: STATUS_COLOR[status] }}
+            style={{ background: CATEGORY_COLOR[category] }}
           />
-          <span className="text-ink-400">{counts.byStatus[status]}</span>
+          <span className="text-ink-400">{counts.byCategory[category]}</span>
         </span>
       ))}
+      {counts.archived > 0 && (
+        <span
+          className="flex items-center gap-0.5"
+          title={`${counts.archived} archived — counted again in its own state above`}
+        >
+          <span
+            className="inline-block h-1.5 w-1.5 rounded-full"
+            style={{ background: ARCHIVED_COLOR }}
+          />
+          <span className="text-ink-400">{counts.archived}</span>
+        </span>
+      )}
     </span>
   );
 }
@@ -222,7 +235,7 @@ function MoreChip({ count }: { count: number }) {
  */
 function stripChipsOf(data: {
   snap: OrkNodeData['snap'];
-  facets: ReturnType<typeof facetsOf>;
+  facets: NodeFacets;
   chips: readonly MetaChip[];
   hiddenRelations: number;
 }): ReactNode[] {
@@ -361,17 +374,28 @@ function BlockedChip({ count }: { count: number }) {
  * drowns WKWebView; relation kinds and states are colors and glyphs.
  */
 export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
-  const { snap, counts, collapsed, container, context, hiddenDescendants, hiddenRelations, chips } =
-    data;
+  const {
+    snap,
+    counts,
+    collapsed,
+    container,
+    context,
+    hiddenDescendants,
+    hiddenRelations,
+    chips,
+    facets,
+  } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
-  const archived = snap.fm.status === 'archived';
+  // The flag, not the status. Archiving stopped overwriting the outcome, so a
+  // dropped node that was put away is dimmed *and* still says `dropped` —
+  // reading the word here again would dim nothing on migrated data.
+  const archived = snap.derived.archived;
   const receiving = useDropTarget() === id;
   // Tree mode's spotlight. Null at rest and in nested mode, so this whole line
   // is false everywhere the overlay is not running.
   const spotlight = useSpotlight();
   const shadowed = spotlight !== null && !spotlight.has(id);
-  const facets = facetsOf(snap);
   // Suppressed on a context card for the same reason its type and title are
   // muted there: it is on screen to hold a child up, not as an answer, and a
   // ready ring around it would have the filter overstating its own result.
@@ -420,11 +444,18 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       <DropTarget id={id} />
       <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
         <span style={{ color: typeColor }}>{snap.fm.type}</span>
+        {/* The word is the type's own — `ruled`, `filed`, `done` — and the
+            colour is its category, so two types saying the same thing in two
+            words still look like one state. */}
         <span
           className="inline-block h-1.5 w-1.5 rounded-full"
-          style={{ background: STATUS_COLOR[snap.fm.status] }}
+          style={{ background: categoryColor(snap.derived.category) }}
         />
         <span>{snap.fm.status}</span>
+        {/* Archived is the other axis and dimming alone cannot say which axis
+            faded the card — blocked dims it too. One glyph, and the status
+            beside it still reads as whatever the node actually reached. */}
+        {archived && <span title="archived">📦</span>}
         {/* A card with children under it, whether or not they are on screen.
             Collapsed, that is any card in either mode. Expanded, it is a
             parent in tree mode — nested mode draws those as `GroupCard` and
@@ -483,13 +514,12 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
  * grew a row would be a header taller than the padding reserved for it.
  */
 export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
-  const { snap, counts, context, hiddenDescendants, hiddenRelations, chips } = data;
+  // A ticket with something filed under it is still a ticket, so it draws the
+  // same facets — the container is just where it happens to be drawn today.
+  const { snap, counts, context, hiddenDescendants, hiddenRelations, chips, facets } = data;
   const { toggleCollapse } = useCanvasActions();
   const typeColor = context ? CONTEXT_COLOR : (TYPE_COLOR[snap.fm.type] ?? 'var(--color-ink-400)');
   const receiving = useDropTarget() === id;
-  // A ticket with something filed under it is still a ticket, so it reads the
-  // same facets — the container is just where it happens to be drawn today.
-  const facets = facetsOf(snap);
   // Built before the header, because how tall the header is depends on how many
   // rows this needs — the same number ELK was handed for this container.
   const strip = stripChipsOf({ snap, facets, chips, hiddenRelations });
@@ -551,8 +581,9 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           </span>
           <span
             className="inline-block h-1.5 w-1.5 rounded-full"
-            style={{ background: STATUS_COLOR[snap.fm.status] }}
+            style={{ background: categoryColor(snap.derived.category) }}
           />
+          {snap.derived.archived && <span title="archived">📦</span>}
           <StatusBadge counts={counts} hidden={hiddenDescendants} />
         </div>
         {/* `line-clamp-2` and `containerTitleLines` are the same cap said to

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { NODE_STATUSES, type NodeStatus } from '@ork/core/types';
+import type { StatusFacetGroup } from '../data/taxonomy.js';
 import {
   NO_FILTER,
   facetSummary,
@@ -7,6 +7,7 @@ import {
   toggleFacet,
   type FilterState,
 } from './filter.js';
+import { CATEGORY_COLOR } from './palette.js';
 
 /**
  * The canvas toolbar: what is collapsed, what is filtered, and what is focused.
@@ -22,6 +23,12 @@ export interface FilterBarProps {
   onChange: (next: FilterState) => void;
   /** Node types from the live taxonomy. Empty until the daemon has answered. */
   types: readonly string[];
+  /**
+   * Status names from the live taxonomy, grouped by category. Empty until the
+   * daemon has answered, exactly like the types above — this bar has no status
+   * vocabulary of its own to fall back on.
+   */
+  statuses: readonly StatusFacetGroup[];
   /** The focused node's title, or null when the whole graph is on screen. */
   focusTitle: string | null;
   onUnfocus: () => void;
@@ -69,18 +76,23 @@ export function ToolbarButton({
  * picking one leaves it open, because the whole point of a facet is choosing
  * more than one thing.
  */
+interface FacetGroup {
+  /** A heading over this run of options; null for a facet with one flat run. */
+  label: string | null;
+  /** The swatch every option under this heading takes, where there is one. */
+  color?: string;
+  options: readonly string[];
+}
+
 function FacetSelect({
   name,
-  options,
+  groups,
   selected,
-  colors,
   onToggle,
 }: {
   name: string;
-  options: readonly string[];
+  groups: readonly FacetGroup[];
   selected: ReadonlySet<string>;
-  /** Swatch per option, where the value has a colour the cards already use. */
-  colors?: Record<string, string>;
   onToggle: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -105,6 +117,9 @@ function FacetSelect({
     };
   }, [open]);
 
+  // The taxonomy's own order, flattened: what the trigger lists when it fits,
+  // and the order it counts in when it does not.
+  const options = groups.flatMap((group) => group.options);
   const summary = facetSummary(options, selected);
   const narrowed = selected.size > 0;
 
@@ -131,38 +146,57 @@ function FacetSelect({
         <div className="absolute left-0 top-full z-20 mt-1 min-w-40 rounded-md border border-ink-700 bg-ink-900 p-1 shadow-lg">
           {options.length === 0 ? (
             <div className="px-1.5 py-1 text-[11px] text-ink-400">
-              Waiting for the daemon’s node types.
+              Waiting for the daemon’s taxonomy.
             </div>
           ) : (
-            options.map((option) => {
-              const on = selected.has(option);
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  onClick={() => onToggle(option)}
-                  className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-ink-200 hover:bg-ink-800 hover:text-ink-50"
-                >
-                  <span
-                    className="flex h-3 w-3 shrink-0 items-center justify-center rounded-[3px] border text-[9px] leading-none"
-                    style={{
-                      borderColor: on ? 'var(--color-ink-500)' : 'var(--color-ink-700)',
-                      background: on ? 'var(--color-ink-700)' : 'transparent',
-                      color: 'var(--color-ink-50)',
-                    }}
-                  >
-                    {on ? '✓' : ''}
-                  </span>
-                  {colors?.[option] && (
-                    <span
-                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{ background: colors[option] }}
-                    />
-                  )}
-                  <span className="truncate">{option}</span>
-                </button>
-              );
-            })
+            groups.map((group) => (
+              <div key={group.label ?? ''}>
+                {/* The heading is the thing a list of names cannot say: that a
+                    doc's `filed` and a feature's `done` are one state under two
+                    words. It is a label, not a control — ticking is by name,
+                    which is what the checkbox beside each name means. */}
+                {group.label && (
+                  <div className="flex items-center gap-1.5 px-1.5 pt-1.5 pb-0.5 text-[10px] uppercase tracking-wide text-ink-600">
+                    {group.color && (
+                      <span
+                        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: group.color }}
+                      />
+                    )}
+                    <span>{group.label}</span>
+                  </div>
+                )}
+                {group.options.map((option) => {
+                  const on = selected.has(option);
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      onClick={() => onToggle(option)}
+                      className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-ink-200 hover:bg-ink-800 hover:text-ink-50"
+                    >
+                      <span
+                        className="flex h-3 w-3 shrink-0 items-center justify-center rounded-[3px] border text-[9px] leading-none"
+                        style={{
+                          borderColor: on ? 'var(--color-ink-500)' : 'var(--color-ink-700)',
+                          background: on ? 'var(--color-ink-700)' : 'transparent',
+                          color: 'var(--color-ink-50)',
+                        }}
+                      >
+                        {on ? '✓' : ''}
+                      </span>
+                      {group.color && (
+                        <span
+                          className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{ background: group.color }}
+                        />
+                      )}
+                      <span className="truncate">{option}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
       )}
@@ -170,27 +204,11 @@ function FacetSelect({
   );
 }
 
-/**
- * The colour the cards draw each status in — the one part of a status this
- * side of the wire actually knows.
- *
- * Still a *total* map over `NodeStatus` rather than a loose lookup: a status
- * added to the taxonomy breaks this build instead of quietly drawing a
- * colourless chip. The set and its order now come from `NODE_STATUSES`, so
- * the row cannot disagree with core about what statuses exist or which comes
- * first either.
- */
-const STATUS_COLOR: Record<NodeStatus, string> = {
-  idea: 'var(--color-status-idea)',
-  active: 'var(--color-status-active)',
-  done: 'var(--color-status-done)',
-  archived: 'var(--color-status-archived)',
-};
-
 export function FilterBar({
   state,
   onChange,
   types,
+  statuses,
   focusTitle,
   onUnfocus,
   showing,
@@ -247,20 +265,23 @@ export function FilterBar({
           }}
         className="w-44 rounded border border-ink-800 bg-ink-900 px-1.5 py-1 text-ink-50 placeholder:text-ink-600"
       />
-      {/* Statuses are a closed set in the core types; types are whatever this
-          repo's config declares. Same control, two different sources. */}
+      {/* Both facets are the repo's config read back to it — the status names
+          are per type now, so this bar knows no more about the vocabulary than
+          it does about the types. The grouping and the swatch are the one thing
+          it does know: which category each name belongs to. */}
       <FacetSelect
         name="status"
-        options={NODE_STATUSES}
+        groups={statuses.map((group) => ({
+          label: group.category,
+          color: CATEGORY_COLOR[group.category],
+          options: group.names,
+        }))}
         selected={state.statuses}
-        colors={STATUS_COLOR}
-        onToggle={(status) =>
-          onChange({ ...state, statuses: toggleFacet(state.statuses, status as NodeStatus) })
-        }
+        onToggle={(status) => onChange({ ...state, statuses: toggleFacet(state.statuses, status) })}
       />
       <FacetSelect
         name="type"
-        options={types}
+        groups={[{ label: null, options: types }]}
         selected={state.types}
         onToggle={(type) => onChange({ ...state, types: toggleFacet(state.types, type) })}
       />

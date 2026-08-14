@@ -11,9 +11,10 @@ import {
   projectTree,
   type FilterState,
 } from './filter.js';
-import { containmentBreaks, graph, node } from './fixture.js';
+import { TEST_CONFIG, containmentBreaks, graph, node } from './fixture.js';
 import { CONTAINER_PADDING } from './geometry.js';
 import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js';
+import { facetsBySnapshot } from './wayfinder.js';
 
 /**
  * The filter through the whole pipeline, engine included.
@@ -33,8 +34,8 @@ import { buildTree, descendantStatusCounts, resolveVisibility } from './tree.js'
  *   c ─ c1
  */
 const snapshot: GraphSnapshot = graph(
-  node('a', { type: 'group', status: 'idea', title: 'alpha' }),
-  node('a1', { parent: 'a', type: 'group', status: 'idea', title: 'alpha one' }),
+  node('a', { type: 'group', status: 'todo', title: 'alpha' }),
+  node('a1', { parent: 'a', type: 'group', status: 'todo', title: 'alpha one' }),
   node('a1x', {
     parent: 'a1',
     type: 'feature',
@@ -49,10 +50,10 @@ const snapshot: GraphSnapshot = graph(
     title: 'alpha two',
     edges: [{ to: 'b1', type: 'relates' }],
   }),
-  node('b', { type: 'group', status: 'idea', title: 'beta' }),
+  node('b', { type: 'group', status: 'todo', title: 'beta' }),
   node('b1', { parent: 'b', type: 'feature', status: 'active', title: 'beta one' }),
-  node('c', { type: 'group', status: 'idea', title: 'gamma' }),
-  node('c1', { parent: 'c', type: 'feature', status: 'idea', title: 'gamma one' }),
+  node('c', { type: 'group', status: 'todo', title: 'gamma' }),
+  node('c1', { parent: 'c', type: 'feature', status: 'todo', title: 'gamma one' }),
 );
 
 const tree = buildTree(snapshot);
@@ -74,13 +75,16 @@ async function render(
 ) {
   const world = source === snapshot ? tree : buildTree(source);
   const worldCounts = source === snapshot ? fullCounts : descendantStatusCounts(world);
-  const projection = projectTree(world, state);
+  // Resolved once and handed to the filter, the engine and the composition —
+  // the canvas's own arrangement, so this pins that too.
+  const facets = facetsBySnapshot(source, TEST_CONFIG);
+  const projection = projectTree(world, state, facets);
   const viewTree = projection.tree;
   const { visible, representative } = resolveVisibility(viewTree, collapsed);
   const edges = composeEdges(source, representative);
   const counts = descendantStatusCounts(viewTree);
   const laid = await new ELK().layout(
-    structuredClone(buildElkGraph({ tree: viewTree, visible, collapsed, edges })),
+    structuredClone(buildElkGraph({ tree: viewTree, visible, collapsed, edges, facets })),
   );
   const nodes = composeNodes({
     tree: viewTree,
@@ -92,6 +96,7 @@ async function render(
     contextOnly: projection.contextOnly,
     hiddenDescendants: hiddenDescendantCounts(worldCounts, counts),
     hiddenRelations: hiddenRelationCounts(source, world, new Set(viewTree.byId.keys())),
+    facets,
   });
   return { nodes, edges, projection };
 }
@@ -171,7 +176,7 @@ describe('a match brings its ancestors, and they are drawn as context', () => {
       filter({ text: 'one' }),
       filter({ text: 'alpha' }),
       filter({ statuses: new Set(['active']) }),
-      filter({ statuses: new Set(['idea', 'done']) }),
+      filter({ statuses: new Set(['todo', 'done']) }),
       filter({ types: new Set(['feature']) }),
       filter({ types: new Set(['group']) }),
       filter({ root: 'a', types: new Set(['feature']) }),
@@ -200,15 +205,22 @@ describe('the needs-you facet through the pipeline', () => {
    */
   const waiting: GraphSnapshot = graph(
     node('map', { type: 'group', title: 'the map' }),
-    node('ready', { parent: 'map', type: 'decision', meta: { hitl: 'yes' }, title: 'palette' }),
+    node('ready', {
+      parent: 'map',
+      type: 'decision',
+      status: 'proposed',
+      meta: { hitl: 'yes' },
+      title: 'palette',
+    }),
     node('stuck', {
       parent: 'map',
       type: 'decision',
+      status: 'proposed',
       meta: { hitl: 'yes' },
       blockers: ['wall'],
       title: 'schema',
     }),
-    node('quiet', { parent: 'map', type: 'decision', title: 'naming' }),
+    node('quiet', { parent: 'map', type: 'decision', status: 'proposed', title: 'naming' }),
     node('wall', { type: 'feature', status: 'active', edges: [{ to: 'stuck', type: 'blocks' }] }),
   );
 

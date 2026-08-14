@@ -64,7 +64,8 @@ export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
   // reads the status, the panel renders it.
   const { revision } = useDraftStatus(nodeId);
 
-  // A node that turns read-only mid-edit (a freezeAtDone type reaching done)
+  // A node that turns read-only mid-edit (a freezing type reaching a terminal
+  // status — `done` or `dropped` in whatever words its type uses)
   // must not have its pending text pushed into the freeze: hold the draft
   // instead, and resume it if the node becomes writable again.
   useEffect(() => {

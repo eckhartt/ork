@@ -1,5 +1,4 @@
 import type { NodeSnapshot } from '@ork/core/types';
-import { facetsOf } from './wayfinder.js';
 
 export interface XY {
   x: number;
@@ -242,7 +241,7 @@ export function chipLayout(count: number): ChipLayout {
  */
 export function chipCount(snap: NodeSnapshot, chrome: CardChrome = {}): number {
   return (
-    (facetsOf(snap).needsMe ? 1 : 0) +
+    (chrome.needsMe ? 1 : 0) +
     (snap.derived.blocked ? 1 : 0) +
     (snap.derived.superseded ? 1 : 0) +
     (snap.fm.bindings?.pr ? 1 : 0) +
@@ -267,6 +266,15 @@ export interface CardChrome {
    * here can work it out on its own.
    */
   metaChips?: number;
+  /**
+   * Whether this card draws the "needs you" chip. Handed in since takeability
+   * became a function of the config: which types are actionable and which
+   * status names mean `todo` are declared in `config.yml`, so this file cannot
+   * derive it from a snapshot any more — and a caller that forgets it sizes the
+   * card one row short. `compose.ts` reads it off the composed facets, which is
+   * the same object the card draws from.
+   */
+  needsMe?: boolean;
 }
 
 /**

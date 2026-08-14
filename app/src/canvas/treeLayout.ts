@@ -2,7 +2,7 @@ import type { ElkNode } from 'elkjs/lib/elk-api.js';
 import { ROOT } from '../data/graph.js';
 import { cardSize } from './geometry.js';
 import type { GraphTree } from './tree.js';
-import type { MetaChip } from './wayfinder.js';
+import type { MetaChip, NodeFacets } from './wayfinder.js';
 import type { TreeDirection } from './viewMode.js';
 
 /**
@@ -127,6 +127,10 @@ export interface TreeGraphInput {
   hiddenRelations?: ReadonlyMap<string, number>;
   /** The repo's configured `meta:` chips, per node — same reason. */
   chips?: ReadonlyMap<string, readonly MetaChip[]>;
+  /** Planning facets, per node: the "needs you" chip is another row to leave
+   *  room for, and takeability is the config's answer rather than one this
+   *  file could work out. */
+  facets?: ReadonlyMap<string, NodeFacets>;
   /** Benchmark seam. Production always takes the defaults. */
   tuning?: Partial<TreeTuning>;
 }
@@ -143,7 +147,7 @@ export interface TreeGraphInput {
  * Emission is sorted at both levels for the reason the options above give.
  */
 export function buildTreeElkGraph(input: TreeGraphInput): ElkNode {
-  const { tree, visible, direction, hiddenRelations, chips } = input;
+  const { tree, visible, direction, hiddenRelations, chips, facets } = input;
   const tuning = { ...DEFAULT_TREE_TUNING, ...input.tuning };
   const options = layoutOptions(direction, tuning);
 
@@ -152,6 +156,7 @@ export function buildTreeElkGraph(input: TreeGraphInput): ElkNode {
     const size = cardSize(tree.byId.get(id)!, {
       hiddenRelations: hiddenRelations?.get(id),
       metaChips: chips?.get(id)?.length,
+      needsMe: facets?.get(id)?.needsMe,
     });
     return { id, width: size.width, height: size.height, layoutOptions: options };
   });

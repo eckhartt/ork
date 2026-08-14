@@ -11,8 +11,8 @@ import {
   type Size,
   type XY,
 } from './geometry.js';
-import type { GraphTree, StatusCounts } from './tree.js';
-import { NO_CHIPS, type MetaChip } from './wayfinder.js';
+import { emptyCounts, type GraphTree, type StatusCounts } from './tree.js';
+import { NO_CHIPS, NO_FACETS, noFacets, type MetaChip, type NodeFacets } from './wayfinder.js';
 
 export interface OrkNodeData extends Record<string, unknown> {
   snap: NodeSnapshot;
@@ -45,6 +45,14 @@ export interface OrkNodeData extends Record<string, unknown> {
    * chips the box was sized for are the chips the card draws.
    */
   chips: readonly MetaChip[];
+  /**
+   * The planning states this card draws: the frontier accent, the needs-you
+   * chip, the blocked count. Carried for the same reason as the chips above —
+   * takeability is a function of the repo's config now, so a card that worked
+   * it out for itself would be reading a different answer from the one the box
+   * was measured against.
+   */
+  facets: NodeFacets;
 }
 
 export type OrkCardNode = Node<OrkNodeData, 'ork'>;
@@ -100,6 +108,12 @@ export interface ComposeInput {
    * before the field existed.
    */
   chips?: ReadonlyMap<string, readonly MetaChip[]>;
+  /**
+   * Planning facets, per node, resolved against the config once per broadcast.
+   * Absent is "the daemon has not said hello yet": every card composes with
+   * nothing on the frontier, which is the truth until the config arrives.
+   */
+  facets?: ReadonlyMap<string, NodeFacets>;
 }
 
 const NONE: ReadonlySet<string> = new Set();
@@ -128,6 +142,7 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
   const hiddenDescendants = input.hiddenDescendants ?? NO_COUNTS;
   const hiddenRelations = input.hiddenRelations ?? NO_COUNTS;
   const chips = input.chips ?? NO_CHIP_MAP;
+  const facets = input.facets ?? NO_FACETS;
   const out: OrkFlowNode[] = [];
   /** Emitted so far. `tree.ordered` is parents-first, so a parent is decided
    *  before any of its children are considered. */
@@ -153,13 +168,14 @@ export function composeNodes(input: ComposeInput): OrkFlowNode[] {
       !collapsed.has(id) && (tree.childrenOf.get(id) ?? []).some((c) => visible.has(c.fm.id));
     const data: OrkNodeData = {
       snap,
-      counts: counts.get(id) ?? { total: 0, byStatus: { idea: 0, active: 0, done: 0, archived: 0 } },
+      counts: counts.get(id) ?? emptyCounts(),
       collapsed: collapsed.has(id),
       container: hasVisibleChildren,
       context: contextOnly.has(id),
       hiddenDescendants: hiddenDescendants.get(id) ?? 0,
       hiddenRelations: hiddenRelations.get(id) ?? 0,
       chips: chips.get(id) ?? NO_CHIPS,
+      facets: facets.get(id) ?? noFacets(snap),
     };
     const node = {
       id,
@@ -193,7 +209,11 @@ function styleSize(node: OrkFlowNode): Size | null {
  * cannot disagree about what is on it.
  */
 function chromeOf(node: OrkFlowNode): CardChrome {
-  return { hiddenRelations: node.data.hiddenRelations, metaChips: node.data.chips.length };
+  return {
+    hiddenRelations: node.data.hiddenRelations,
+    metaChips: node.data.chips.length,
+    needsMe: node.data.facets.needsMe,
+  };
 }
 
 /** Each node's box, whether it came from the card estimate or a derived container. */
