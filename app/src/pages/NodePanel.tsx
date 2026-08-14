@@ -57,8 +57,11 @@ export function NodePanel({
     rpc(op, args).catch((err: Error) => setActionError(err.message));
   };
 
+  // Sized by the page's split region, not by itself: the panel fills whatever
+  // the divider says is the right-hand region. The divider is also the
+  // boundary line, so there is no border-l here to double it.
   return (
-    <aside className="flex w-[26rem] flex-col border-l border-ink-800 bg-ink-900">
+    <aside className="flex min-w-0 flex-1 flex-col bg-ink-900">
       <div className="flex items-start gap-2 border-b border-ink-800 px-3 py-2">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
