@@ -38,6 +38,28 @@ export function categoryColor(category: StatusCategory | undefined): string {
 }
 
 /**
+ * The type axis. Shared by the canvas cards and the node panel's header so the
+ * two never disagree about what colour a `spike` is. Types are open (config
+ * can declare new ones), so unlike the category map this one is not total —
+ * `typeColor` falls back to the neutral ink a card already used for a type it
+ * had never heard of.
+ */
+export const TYPE_COLOR: Record<string, string> = {
+  feature: 'var(--color-type-feature)',
+  bug: 'var(--color-type-bug)',
+  spike: 'var(--color-type-spike)',
+  doc: 'var(--color-type-doc)',
+  research: 'var(--color-type-research)',
+  session: 'var(--color-type-session)',
+  group: 'var(--color-type-group)',
+  decision: 'var(--color-type-decision)',
+};
+
+export function typeColor(type: string): string {
+  return TYPE_COLOR[type] ?? 'var(--color-ink-400)';
+}
+
+/**
  * The order categories are drawn in, which is not the order core declares them
  * in: a count badge reads left to right in the order a person scans for, so
  * what is moving comes first and what has stopped comes last. Core's own order

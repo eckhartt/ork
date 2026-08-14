@@ -18,16 +18,19 @@ import { minimalSetup } from 'codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { languages } from '@codemirror/language-data';
 
+// The design's raw-source treatment: mono 12.5/1.7 in ink-200, inset 14px.
+// The border, radius and ink-900 fill live on the panel's host element.
 const theme = EditorView.theme(
   {
-    '&': { backgroundColor: 'transparent', fontSize: '12px', height: '100%' },
+    '&': { backgroundColor: 'transparent', fontSize: '12.5px', height: '100%' },
     '.cm-content': {
-      fontFamily: 'ui-sans-serif, system-ui, sans-serif',
-      lineHeight: '1.6',
+      fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+      lineHeight: '1.7',
+      color: 'var(--color-ink-200)',
       caretColor: 'var(--color-ink-50)',
-      padding: '8px 0',
+      padding: '14px 0',
     },
-    '.cm-line': { padding: '0 12px' },
+    '.cm-line': { padding: '0 14px' },
     '&.cm-focused': { outline: 'none' },
     '.cm-cursor': { borderLeftColor: 'var(--color-ink-50)' },
     '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
@@ -42,6 +45,8 @@ export interface BodyEditorProps {
   nodeId: string;
   body: string;
   readOnly: boolean;
+  /** Focus on mount, caret at the start — the mode toggle's entry into edit. */
+  autoFocus?: boolean;
 }
 
 /**
@@ -55,11 +60,15 @@ export interface BodyEditorProps {
  * view can be destroyed at any moment — node switch, panel close, freeze — and
  * nothing typed is lost, because the buffer was never only in the view.
  */
-export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
+export function BodyEditor({ nodeId, body, readOnly, autoFocus = false }: BodyEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const latestRef = useRef({ nodeId, body, readOnly });
   latestRef.current = { nodeId, body, readOnly };
+  // Mount-time only, deliberately not reactive: refocusing because a prop
+  // changed identity would steal the caret mid-thought.
+  const autoFocusRef = useRef(autoFocus);
+  autoFocusRef.current = autoFocus;
   // Discarding a draft re-seeds the doc from the node body; nothing else here
   // reads the status, the panel renders it.
   const { revision } = useDraftStatus(nodeId);
@@ -103,6 +112,9 @@ export function BodyEditor({ nodeId, body, readOnly }: BodyEditorProps) {
     });
     const view = new EditorView({ state, parent: hostRef.current! });
     viewRef.current = view;
+    // Entering edit mode puts the caret at the start of the document — the
+    // default selection of a fresh EditorState — ready to type.
+    if (autoFocusRef.current && !readOnly) view.focus();
     return () => {
       // Take the text before letting the document go, so a closed panel
       // leaves a string behind rather than a retained CodeMirror doc.

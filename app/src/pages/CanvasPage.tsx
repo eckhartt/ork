@@ -111,7 +111,15 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
                 maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH}px)`,
               }}
             >
-              <NodePanel node={selected} onClose={() => go(focusId)} onOpen={(id) => go(id)} />
+              {/* A relation link selects its target — the panel swaps to that
+                  node, the canvas keeps its focus and camera. Ids the graph
+                  does not know (a stale ULID quoted in a body) are inert
+                  rather than a route to an empty page. */}
+              <NodePanel
+                node={selected}
+                onClose={() => go(focusId)}
+                onOpen={(id) => byId.has(id) && go(focusId, id)}
+              />
             </div>
           </>
         )}
