@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Editor pane redesign — v2</title><link rel="stylesheet" href="styles.css">
+<style>*{box-sizing:border-box}body{margin:0;background:oklch(0.16 0.01 260);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}a{color:oklch(0.72 0.16 250);text-decoration:none}a:hover{color:oklch(0.82 0.13 250)}.pane{width:420px;height:880px;overflow:hidden;border:1px solid oklch(0.28 0.016 260);border-radius:8px;background:oklch(0.16 0.01 260);display:flex;flex-direction:column}.lbl{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:oklch(0.55 0.019 260)}.body{flex:1;overflow:hidden;padding:2px 22px 0;font-size:13.5px;line-height:1.68;color:oklch(0.82 0.015 260)}.h{margin:16px 0 8px;font-size:12px;font-weight:600;letter-spacing:0.1em;text-transform:uppercase;color:oklch(0.62 0.02 260)}.h:first-child{margin-top:0}.p{margin:0 0 12px;text-wrap:pretty}.ul{margin:0 0 16px;padding-left:18px;display:flex;flex-direction:column;gap:7px}.cl{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px}.cl li{display:flex;gap:9px}.box{flex:none;width:13px;height:13px;margin-top:4px;border:1px solid oklch(0.47 0.019 260);border-radius:3px}.hd{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid oklch(0.24 0.014 260)}.type{display:inline-flex;align-items:center;gap:6px;font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:0.1em}.dot{width:6px;height:6px;border-radius:999px}.status{display:inline-flex;align-items:center;justify-content:space-between;gap:6px;height:22px;background:oklch(0.24 0.014 260);border:1px solid oklch(0.35 0.018 260);border-radius:5px;padding:0 6px 0 8px;font-size:11.5px;color:oklch(0.95 0.005 260)}.caret{color:oklch(0.55 0.019 260);font-size:8px;line-height:1}.kebab{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2.5px;width:22px;height:22px;border-radius:5px}.kebab i{width:3px;height:3px;border-radius:999px;background:oklch(0.62 0.02 260)}.x{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:5px;color:oklch(0.55 0.019 260);font-size:13px}.seg{margin-left:auto;display:inline-flex;align-items:center;height:22px;background:oklch(0.2 0.012 260);border:1px solid oklch(0.28 0.016 260);border-radius:5px;padding:2px}.seg span{display:inline-flex;align-items:center;height:100%;padding:0 9px;border-radius:3px;font-size:11px;color:oklch(0.55 0.019 260)}.seg .on{background:oklch(0.28 0.016 260);color:oklch(0.95 0.005 260)}.ttl{margin:0;font-size:20px;line-height:1.28;font-weight:600;letter-spacing:-0.01em;color:oklch(0.95 0.005 260);text-wrap:pretty}.meta{display:flex;align-items:center;gap:8px;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:oklch(0.55 0.019 260)}.meta .sep{color:oklch(0.35 0.018 260)}.disc{border-bottom:1px dotted oklch(0.47 0.019 260)}.grid{background:oklch(0.2 0.012 260);border:1px solid oklch(0.24 0.014 260);border-radius:6px;padding:12px 14px;display:grid;grid-template-columns:64px 1fr;gap:10px 14px;align-items:baseline}.k{font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:oklch(0.47 0.019 260)}.v{font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.5;color:oklch(0.82 0.015 260);word-break:break-all}.ft{border-top:1px solid oklch(0.24 0.014 260);padding:11px 22px;display:flex;align-items:center;justify-content:space-between}.ft span:first-child{font-size:12px;color:oklch(0.47 0.019 260)}.ft span:last-child{font-family:ui-monospace,Menlo,monospace;font-size:10px;color:oklch(0.35 0.018 260)}.rule{border-bottom:1px solid oklch(0.28 0.016 260);padding-bottom:12px;font-family:ui-monospace,Menlo,monospace;font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:oklch(0.62 0.02 260)}</style></head>
+<body>
+<div style="min-height:100vh;padding:48px;color:oklch(0.95 0.005 260)">
+<div style="max-width:1560px;margin:0 auto;display:flex;flex-direction:column;gap:56px">
+
+<div class="rule">Read mode · segmented header · 13.5/1.68</div>
+<div style="display:flex;gap:40px;flex-wrap:wrap">
+
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">meta collapsed</figcaption>
+<div class="pane">
+<div class="hd"><span class="type" style="color:oklch(0.72 0.16 250)"><span class="dot" style="background:oklch(0.72 0.16 250)"></span>FEATURE</span><span class="seg"><span class="on">Read</span><span>Edit</span></span><span style="display:inline-flex;align-items:center;gap:2px;margin-left:2px"><span class="kebab"><i></i><i></i><i></i></span><span class="x">✕</span></span></div>
+<div style="padding:20px 22px 14px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div class="meta" style="gap:10px"><span class="status">todo<span class="caret">▾</span></span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZH05…S26H<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>1 relation</span><span class="sep">·</span><span class="disc">details ▾</span></div></div>
+<div class="body">
+<div class="h">What to build</div>
+<p class="p">The node pane becomes a reading surface first and an editor second. Owner's request, 14 Aug 2026, verbatim intent:</p>
+<ul class="ul"><li style="text-wrap:pretty">The primary state of the pane is a markdown RENDERER: full read-only mode, very readable, looks great — not raw text.</li><li style="text-wrap:pretty">A toggle switches into edit mode when wanted; reading is the dominant use.</li><li style="text-wrap:pretty">The meta content is cramped and hard to see today — rework its presentation to be legible.</li></ul>
+<div class="h">Acceptance sketch (refine at claim time)</div>
+<ul class="cl"><li><span class="box"></span><span style="text-wrap:pretty">Opening a node shows the body rendered as styled markdown, read-only — headings, lists, tables, code blocks all typeset for reading</span></li><li><span class="box"></span><span style="text-wrap:pretty">One visible toggle enters edit mode; leaving edit mode (toggle, node switch, or close) flushes the draft through the existing save path</span></li><li><span class="box"></span><span style="text-wrap:pretty">Frozen and app-authored nodes simply have no edit toggle — read mode IS their whole pane, no disabled-editor styling needed</span></li></ul>
+</div>
+<div class="ft"><span></span><span>saved</span></div>
+</div></figure>
+
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">meta expanded</figcaption>
+<div class="pane">
+<div class="hd"><span class="type" style="color:oklch(0.72 0.16 250)"><span class="dot" style="background:oklch(0.72 0.16 250)"></span>FEATURE</span><span class="seg"><span class="on">Read</span><span>Edit</span></span><span style="display:inline-flex;align-items:center;gap:2px;margin-left:2px"><span class="kebab"><i></i><i></i><i></i></span><span class="x">✕</span></span></div>
+<div style="padding:20px 22px 14px;display:flex;flex-direction:column;gap:12px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div class="meta" style="gap:10px"><span class="status">todo<span class="caret">▾</span></span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZH05…S26H<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>1 relation</span><span class="sep">·</span><span class="disc" style="color:oklch(0.82 0.015 260);border-color:oklch(0.62 0.02 260)">details ▴</span></div>
+<div class="grid"><span class="k">id</span><span class="v">01KZZH05M92DGYQDKQT0M7S26H</span><span class="k">file</span><span class="v">nodes/01KZZH05M92DGYQDKQT0M7S26H–editor–pane–rework.md</span><span class="k">relates</span><span class="v" style="color:oklch(0.72 0.16 250)">01kzzgv80b…</span></div></div>
+<div class="body">
+<div class="h">What to build</div>
+<p class="p">The node pane becomes a reading surface first and an editor second. Owner's request, 14 Aug 2026, verbatim intent:</p>
+<ul class="ul"><li style="text-wrap:pretty">The primary state of the pane is a markdown RENDERER: full read-only mode, very readable, looks great — not raw text.</li><li style="text-wrap:pretty">A toggle switches into edit mode when wanted; reading is the dominant use.</li><li style="text-wrap:pretty">The meta content is cramped and hard to see today — rework its presentation to be legible.</li></ul>
+<div class="h">Acceptance sketch (refine at claim time)</div>
+<ul class="cl"><li><span class="box"></span><span style="text-wrap:pretty">Opening a node shows the body rendered as styled markdown, read-only — headings, lists, tables, code blocks all typeset for reading</span></li><li><span class="box"></span><span style="text-wrap:pretty">One visible toggle enters edit mode; leaving edit mode (toggle, node switch, or close) flushes the draft through the existing save path</span></li></ul>
+</div>
+<div class="ft"><span></span><span>saved</span></div>
+</div></figure>
+
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">edit mode</figcaption>
+<div class="pane">
+<div class="hd"><span class="type" style="color:oklch(0.72 0.16 250)"><span class="dot" style="background:oklch(0.72 0.16 250)"></span>FEATURE</span><span class="seg"><span>Read</span><span class="on">Edit</span></span><span style="display:inline-flex;align-items:center;gap:2px;margin-left:2px"><span class="kebab"><i></i><i></i><i></i></span><span class="x">✕</span></span></div>
+<div style="padding:20px 22px 14px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div class="meta" style="gap:10px"><span class="status">todo<span class="caret">▾</span></span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZH05…S26H<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>1 relation</span><span class="sep">·</span><span class="disc">details ▾</span></div></div>
+<div style="flex:1;overflow:hidden;margin:0 14px 14px;border:1px solid oklch(0.28 0.016 260);border-radius:6px;background:oklch(0.2 0.012 260);padding:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.7;color:oklch(0.82 0.015 260);white-space:pre-wrap">## What to build
+
+The node pane becomes a reading surface first and an editor second. Owner's request, 14 Aug 2026, verbatim intent:
+
+- The primary state of the pane is a markdown RENDERER: full read-only mode, very readable, looks great — not raw text.
+- A toggle switches into edit mode when wanted; reading is the dominant use.
+- The meta content is cramped and hard to see today — rework its presentation to be legible.
+
+## Acceptance sketch (refine at claim time)
+
+- [ ] Opening a node shows the body rendered as styled markdown, read-only — headings, lists, tables, code blocks all typeset for reading</div>
+<div class="ft"><span></span><span style="color:oklch(0.62 0.02 260)">editing · draft held</span></div>
+</div></figure>
+
+<figure style="margin:0;display:flex;flex-direction:column;gap:10px"><figcaption class="lbl">frozen · no toggle</figcaption>
+<div class="pane">
+<div class="hd"><span class="type" style="color:oklch(0.75 0.1 160)"><span class="dot" style="background:oklch(0.75 0.1 160)"></span>DOC</span><span style="margin-left:auto;font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:0.08em;text-transform:uppercase;color:oklch(0.47 0.019 260)">frozen</span><span style="display:inline-flex;align-items:center;gap:2px;margin-left:2px"><span class="kebab"><i></i><i></i><i></i></span><span class="x">✕</span></span></div>
+<div style="padding:20px 22px 14px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">close-out: v1.1 draft flush cluster</h3><div class="meta" style="gap:10px"><span class="status" style="color:oklch(0.62 0.02 260);border-color:oklch(0.28 0.016 260);background:oklch(0.2 0.012 260)">archived</span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZGV80B…4QF1<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>3 relations</span><span class="sep">·</span><span class="disc">details ▾</span></div></div>
+<div class="body">
+<div class="h">Findings</div>
+<p class="p">Unmount-flush and close-flush were the worst cluster of the era. Three defects shared one root: the view owned the buffer.</p>
+<ul class="ul"><li style="text-wrap:pretty">Draft store now holds the buffer; the view is disposable.</li><li style="text-wrap:pretty">Cmd-Q flush runs through the same path as node switch.</li><li style="text-wrap:pretty">Node-switch relabeling no longer races the debounce.</li></ul>
+<div class="h">Constraint</div>
+<p class="p">Renderer must be static and fast at large bodies under WKWebView. Close-out documents run long.</p>
+</div>
+<div class="ft"><span></span><span>read only</span></div>
+</div></figure>
+
+</div>
+
+<div class="rule">Meta · collapsed line, three shapes</div>
+<div style="display:flex;gap:32px;flex-wrap:wrap">
+<div style="width:420px;border:1px solid oklch(0.28 0.016 260);border-radius:8px;padding:18px 22px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div class="meta" style="gap:10px"><span class="status">todo<span class="caret">▾</span></span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZH05…S26H<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>1 relation</span><span class="sep">·</span><span class="disc">details ▾</span></div></div>
+<div style="width:420px;border:1px solid oklch(0.28 0.016 260);border-radius:8px;padding:18px 22px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div class="meta"><span class="disc">details ▾</span><span class="sep">·</span><span>rework.md</span><span class="sep">·</span><span>1 relation</span></div></div>
+<div style="width:420px;border:1px solid oklch(0.28 0.016 260);border-radius:8px;padding:18px 22px;display:flex;flex-direction:column;gap:10px"><h3 class="ttl">editor pane rework: rendered markdown first, edit on toggle, legible meta</h3><div style="display:flex;align-items:center;justify-content:space-between"><div class="meta" style="gap:10px"><span class="status">todo<span class="caret">▾</span></span><span class="sep">·</span><a href="#" style="display:inline-flex;align-items:center;gap:5px;color:oklch(0.62 0.02 260);border-bottom:1px dotted oklch(0.47 0.019 260)">01KZZH05…S26H<span style="font-size:10px">⧉</span></a><span class="sep">·</span><span>1 relation</span></div><span class="meta disc">details ▾</span></div></div>
+</div>
+
+<div class="rule">Body · 13.5/1.68 across element types</div>
+<div style="display:flex;gap:32px;flex-wrap:wrap">
+<div style="width:420px;border:1px solid oklch(0.28 0.016 260);border-radius:8px;padding:20px 22px" class="body">
+<div class="h">Notes</div>
+<p class="p">The editor save path has history: unmount-flush and close-flush bugs were the v1.1 era's worst cluster (draft store, Cmd-Q flush, node-switch relabeling).</p>
+<blockquote style="margin:0 0 12px;padding:2px 0 2px 14px;border-left:2px solid oklch(0.35 0.018 260);color:oklch(0.62 0.02 260);text-wrap:pretty">Read the old findings before touching it.</blockquote>
+<p class="p">Renderer must respect the WKWebView constraint — <code style="font-family:ui-monospace,Menlo,monospace;font-size:12px;background:oklch(0.24 0.014 260);border-radius:4px;padding:1px 5px">static</code> and fast at length.</p>
+<pre style="margin:0;background:oklch(0.2 0.012 260);border:1px solid oklch(0.24 0.014 260);border-radius:6px;padding:12px 14px;font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.6;color:oklch(0.82 0.015 260);overflow:hidden">flushDraft(nodeId)
+  .then(commit)
+  .catch(retryLater)</pre>
+</div>
+<div style="width:420px;border:1px solid oklch(0.28 0.016 260);border-radius:8px;padding:20px 22px" class="body">
+<div class="h">Bindings</div>
+<table style="width:100%;border-collapse:collapse;margin-bottom:14px"><tbody>
+<tr><td style="padding:6px 8px 6px 0;border-bottom:1px solid oklch(0.24 0.014 260);color:oklch(0.62 0.02 260)">renderer</td><td style="padding:6px 0;border-bottom:1px solid oklch(0.24 0.014 260);font-family:ui-monospace,Menlo,monospace;font-size:12px">static</td></tr>
+<tr><td style="padding:6px 8px 6px 0;border-bottom:1px solid oklch(0.24 0.014 260);color:oklch(0.62 0.02 260)">save path</td><td style="padding:6px 0;border-bottom:1px solid oklch(0.24 0.014 260);font-family:ui-monospace,Menlo,monospace;font-size:12px">drafts/</td></tr>
+<tr><td style="padding:6px 8px 6px 0;color:oklch(0.62 0.02 260)">relates</td><td style="padding:6px 0;font-family:ui-monospace,Menlo,monospace;font-size:12px;color:oklch(0.72 0.16 250)">01kzzgv80b…</td></tr>
+</tbody></table>
+<ol style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:7px"><li style="text-wrap:pretty">Render read mode.</li><li style="text-wrap:pretty">Wire the toggle to the existing flush.</li><li style="text-wrap:pretty">Rework meta presentation.</li></ol>
+</div>
+</div>
+
+</div>
+</div>
+</body></html>
