@@ -68,7 +68,7 @@ import {
   type GraphTree,
 } from './tree.js';
 import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
-import { useCanvasPrefs } from './useCanvasView.js';
+import type { CanvasPrefs } from './useCanvasView.js';
 import { ViewBar } from './ViewBar.js';
 import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
 import { deviationsFrom, hiddenTypesFor, hideArchivedFor, restingFilter } from './visibility.js';
@@ -118,6 +118,22 @@ export interface CanvasProps {
   selectedId: string | null;
   onSelect: (id: string | null) => void;
   onDrillIn: (id: string) => void;
+  /**
+   * The persisted canvas preferences, owned by the page. A prop rather than a
+   * hook call here because `useCanvasPrefs` is the single writer of the whole
+   * `layout/` document — the page needs the split width from the same
+   * document, and a second hook instance would carry its own stale copy of
+   * "the rest of the file" and clobber this one's keys a save at a time.
+   */
+  prefs: CanvasPrefs;
+  /**
+   * Changes when the canvas's region changes shape — the split divider was
+   * released, or the panel opened or closed. The camera re-frames what it was
+   * already framing, inside the new region. A value to compare, not a size:
+   * the region's actual geometry belongs to the DOM and xyflow's own resize
+   * handling, and the camera only needs to know "now".
+   */
+  refit: number;
 }
 
 /**
@@ -163,7 +179,7 @@ export function Canvas(props: CanvasProps) {
  * op and comes back as a broadcast; nothing is applied locally, so a refused
  * write leaves the canvas exactly as it was, with the reason on screen.
  */
-function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
+function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
   const { fitBounds, screenToFlowPosition } = useReactFlow();
 
@@ -187,7 +203,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * map. Deviations only — an untouched canvas stores nothing, so a config
    * change to what hides by default wins here without a migration.
    */
-  const { view: canvasView, setView: setCanvasView, visibility, setVisibility } = useCanvasPrefs();
+  const { view: canvasView, setView: setCanvasView, visibility, setVisibility } = prefs;
   /**
    * The last layout, and the view it was computed for.
    *
@@ -360,6 +376,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   const settledRef = useRef(false);
   /** The focus the camera is currently framing; cleared to ask for a re-frame. */
   const cameraRef = useRef<string | null>(null);
+  /** Bumped once a region resize has landed, to run the framing effect again. */
+  const [regionTick, setRegionTick] = useState(0);
 
   const relayout = useCallback(function run(): void {
     // One layout in flight at a time. A change that arrives mid-run marks the
@@ -579,6 +597,23 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     setHovered(null);
   }, [laid.view]);
 
+  /**
+   * The canvas's region changed shape — the divider was released, or the panel
+   * opened or closed — and the camera was framing the old region. Deferred a
+   * frame rather than cleared inline: xyflow measures its container with a
+   * ResizeObserver, which fires around the paint this same commit causes, so a
+   * re-frame taken now could still be against the old width. The next frame is
+   * after both, and the tick is what runs the framing effect below again —
+   * clearing the ref alone re-runs nothing.
+   */
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      cameraRef.current = null;
+      setRegionTick((tick) => tick + 1);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [refit]);
+
   useEffect(() => {
     if (nodes.length === 0 || cameraRef.current === focusId) return;
     if (focusId !== ROOT && !visible.has(focusId)) return;
@@ -625,7 +660,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
     fitBounds(expandTo({ ...at, ...size }, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), {
       duration: 0,
     });
-  }, [focusId, nodes, nodesFrom, visible, positions, fitBounds]);
+    // `regionTick` re-runs this after the canvas's region has changed shape;
+    // the cleared latch above is what makes the run re-frame.
+  }, [focusId, nodes, nodesFrom, visible, positions, regionTick, fitBounds]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
 

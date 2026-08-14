@@ -15,6 +15,7 @@ import {
   writeVisibility,
   type VisibilityDeviations,
 } from './visibility.js';
+import { DEFAULT_PANEL_WIDTH, readPanelWidth, writePanelWidth } from './splitPane.js';
 
 /**
  * A toggle is deliberate and rare, and every save here is a commit on the data
@@ -34,11 +35,15 @@ export interface CanvasPrefs {
    */
   visibility: VisibilityDeviations;
   setVisibility: (next: VisibilityDeviations) => void;
+  /** Where the canvas/panel divider sits — the panel's width in px. */
+  panelWidth: number;
+  setPanelWidth: (next: number) => void;
 }
 
 /**
- * The canvas's persisted preferences — view mode and visibility deviations —
- * read from and written back to one `layout/` document.
+ * The canvas's persisted preferences — view mode, visibility deviations and
+ * the split-pane divider — read from and written back to one `layout/`
+ * document.
  *
  * One hook rather than one per key, because the write path is the whole
  * document: two writers each carrying their own copy of "the rest of the file"
@@ -56,6 +61,7 @@ export function useCanvasPrefs(): CanvasPrefs {
   const { rpc, status } = useOrk();
   const [view, setView] = useState<CanvasView>(DEFAULT_VIEW);
   const [visibility, setVisibility] = useState<VisibilityDeviations>(NO_DEVIATIONS);
+  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   /** The whole layout document as last read or written. */
   const stored = useRef<unknown>(null);
   const loaded = useRef(false);
@@ -79,6 +85,7 @@ export function useCanvasPrefs(): CanvasPrefs {
         loaded.current = true;
         setView(readView(data));
         setVisibility(readVisibility(data));
+        setPanelWidth(readPanelWidth(data));
       })
       .catch((err: unknown) => {
         // A canvas that cannot read its own preferences still opens, in the
@@ -95,12 +102,16 @@ export function useCanvasPrefs(): CanvasPrefs {
     if (
       !loaded.current ||
       (sameView(view, readView(stored.current)) &&
-        sameVisibility(visibility, readVisibility(stored.current)))
+        sameVisibility(visibility, readVisibility(stored.current)) &&
+        panelWidth === readPanelWidth(stored.current))
     ) {
       return;
     }
     const timer = setTimeout(() => {
-      const next = writeVisibility(writeView(stored.current, view), visibility);
+      const next = writePanelWidth(
+        writeVisibility(writeView(stored.current, view), visibility),
+        panelWidth,
+      );
       stored.current = next;
       void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
         // Not on the error banner: that is for writes a gesture asked for and
@@ -109,7 +120,7 @@ export function useCanvasPrefs(): CanvasPrefs {
       });
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [view, visibility]);
+  }, [view, visibility, panelWidth]);
 
   return {
     view,
@@ -123,5 +134,7 @@ export function useCanvasPrefs(): CanvasPrefs {
         setVisibility((previous) => (sameVisibility(previous, next) ? previous : next)),
       [],
     ),
+    panelWidth,
+    setPanelWidth: useCallback((next: number) => setPanelWidth(next), []),
   };
 }
