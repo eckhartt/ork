@@ -11,6 +11,7 @@ import {
   isNarrowed,
   matchNodes,
   projectTree,
+  sameFilter,
   toggleFacet,
   type FilterState,
 } from './filter.js';
@@ -242,6 +243,55 @@ describe('matchNodes', () => {
     });
   });
 
+  describe('hidden types', () => {
+    /** A session record beside the plan it annotates, so the axis has an edge. */
+    const recordsGraph = graph(
+      node('plan', { type: 'feature', status: 'active', title: 'the plan' }),
+      node('rec', { type: 'session', title: 'close-out record' }),
+      node('note', { type: 'doc', status: 'planned', title: 'a note' }),
+    );
+    const records = buildTree(recordsGraph);
+
+    it('drops the hidden types and nothing else', () => {
+      expect(ids(matchNodes(records, filter({ hiddenTypes: new Set(['session']) })))).toEqual([
+        'note',
+        'plan',
+      ]);
+    });
+
+    it('drops nothing when empty, which is what a config that hides nothing engages', () => {
+      expect(NO_FILTER.hiddenTypes.size).toBe(0);
+      expect(ids(matchNodes(records, NO_FILTER))).toEqual(['note', 'plan', 'rec']);
+    });
+
+    it('excludes even a type the include facet asks for — an intersection, honestly', () => {
+      // Contradictory asks select nothing rather than either answer; the
+      // reveal toggle, not the facet, is the way to see a hidden type.
+      const state = filter({ hiddenTypes: new Set(['session']), types: new Set(['session']) });
+      expect(ids(matchNodes(records, state))).toEqual([]);
+    });
+
+    it('intersects with the other facets rather than widening them', () => {
+      expect(
+        ids(matchNodes(records, filter({ hiddenTypes: new Set(['session']), text: 'record' }))),
+      ).toEqual([]);
+      expect(
+        ids(
+          matchNodes(
+            records,
+            filter({ hiddenTypes: new Set(['session']), statuses: statuses('active') }),
+          ),
+        ),
+      ).toEqual(['plan']);
+    });
+
+    it('hides several types at once', () => {
+      expect(
+        ids(matchNodes(records, filter({ hiddenTypes: new Set(['session', 'doc']) }))),
+      ).toEqual(['plan']);
+    });
+  });
+
   describe('hide archived', () => {
     /** Archived beside its unarchived twin, so the toggle's edge is visible. */
     const shelfGraph = graph(
@@ -370,10 +420,37 @@ describe('hasPredicates and isNarrowed', () => {
     expect(isNarrowed(filter({ hideArchived: true }))).toBe(true);
   });
 
+  it('counts an engaged hidden type, which is how the honest counts survive the default', () => {
+    // The pre-engaged state IS narrowed: sessions off screen must show in the
+    // "N of M" line even though nobody clicked anything.
+    expect(hasPredicates(filter({ hiddenTypes: new Set(['session']) }))).toBe(true);
+    expect(isNarrowed(filter({ hiddenTypes: new Set(['session']) }))).toBe(true);
+  });
+
   it('counts a focus root as narrowed, but not as a predicate', () => {
     const focused = filter({ root: 'a' });
     expect(hasPredicates(focused)).toBe(false);
     expect(isNarrowed(focused)).toBe(true);
+  });
+});
+
+describe('sameFilter', () => {
+  // What the clear button decides on, now that the resting state is not
+  // NO_FILTER: pre-engaged toggles are the default look, so "did you narrow
+  // this yourself?" is a comparison against the resting state.
+  it('compares by value, sets included', () => {
+    const resting = filter({ hiddenTypes: new Set(['session']), hideArchived: true });
+    expect(sameFilter(resting, filter({ hiddenTypes: new Set(['session']), hideArchived: true }))).toBe(
+      true,
+    );
+    expect(sameFilter(resting, filter({ hideArchived: true }))).toBe(false);
+    expect(sameFilter(resting, filter({ hiddenTypes: new Set(['session']) }))).toBe(false);
+    expect(sameFilter(resting, { ...resting, text: 'x' })).toBe(false);
+    expect(sameFilter(resting, { ...resting, root: 'a' })).toBe(false);
+  });
+
+  it('ignores whitespace-only search text, which narrows nothing', () => {
+    expect(sameFilter(NO_FILTER, filter({ text: '   ' }))).toBe(true);
   });
 });
 

@@ -31,6 +31,19 @@ export interface FilterState {
   /** Node types to keep. Empty keeps every type. */
   types: ReadonlySet<string>;
   /**
+   * Node types to drop — the config's `hiddenByDefault` axis, as filter state.
+   *
+   * An exclusion beside an inclusion rather than a mode on the `types` facet,
+   * because the two answer different questions: the facet is "show me only
+   * these", chosen by hand and empty at rest; this is "start without those",
+   * engaged *by the config* before anyone touches anything. Still one clause
+   * in the same conjunction — a hidden-by-default type is a filter that starts
+   * engaged, not a second visibility system — so honest counts and one-click
+   * reveal fall out of the projection like every other predicate. Empty drops
+   * nothing, which is the resting state of a config that hides nothing.
+   */
+  hiddenTypes: ReadonlySet<string>;
+  /**
    * Keep only what is waiting on a person and could start today. Off is the
    * resting state and keeps everything, like an empty facet above — a boolean
    * rather than a set because the predicate is derived rather than chosen from
@@ -45,12 +58,13 @@ export interface FilterState {
    */
   frontier: boolean;
   /**
-   * Take archived nodes off the canvas instead of dimming them. Off is the
-   * resting state and the canvas's default look — archived stays on screen,
-   * faded — which this toggle deliberately does not change; what the default
-   * *should* be is an open decision, and this is a toggle, not a ruling. The
-   * test is the snapshot's own `derived.archived`, the same answer the card
-   * dims on.
+   * Take archived nodes off the canvas instead of dimming them. The canvas
+   * *starts* with this engaged — `DEFAULT_HIDE_ARCHIVED` in `visibility.ts` is
+   * the per-surface default for the flag axis, decided beside the toggle — but
+   * `NO_FILTER` still holds false, because this file knows predicates, not
+   * defaults; the resting state is assembled where the config is. Revealed
+   * archived nodes still render dimmed: the test is the snapshot's own
+   * `derived.archived`, the same answer the card dims on.
    */
   hideArchived: boolean;
   /** Case-insensitive substring over title and body. Blank searches nothing. */
@@ -66,6 +80,7 @@ export interface FilterState {
 export const NO_FILTER: FilterState = {
   statuses: new Set(),
   types: new Set(),
+  hiddenTypes: new Set(),
   needsMe: false,
   frontier: false,
   hideArchived: false,
@@ -78,10 +93,32 @@ export function hasPredicates(state: FilterState): boolean {
   return (
     state.statuses.size > 0 ||
     state.types.size > 0 ||
+    state.hiddenTypes.size > 0 ||
     state.needsMe ||
     state.frontier ||
     state.hideArchived ||
     state.text.trim().length > 0
+  );
+}
+
+/**
+ * Whether two filters would keep the same nodes. What the clear button decides
+ * on: the resting state is no longer `NO_FILTER` — pre-engaged toggles are the
+ * default look, not a narrowing anyone asked for — so "is anything filtered"
+ * became a comparison rather than a predicate check.
+ */
+export function sameFilter(a: FilterState, b: FilterState): boolean {
+  const sameSet = (x: ReadonlySet<string>, y: ReadonlySet<string>) =>
+    x.size === y.size && [...x].every((value) => y.has(value));
+  return (
+    sameSet(a.statuses, b.statuses) &&
+    sameSet(a.types, b.types) &&
+    sameSet(a.hiddenTypes, b.hiddenTypes) &&
+    a.needsMe === b.needsMe &&
+    a.frontier === b.frontier &&
+    a.hideArchived === b.hideArchived &&
+    a.text.trim() === b.text.trim() &&
+    a.root === b.root
   );
 }
 
@@ -133,6 +170,11 @@ function matches(
 ): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
+  // The hidden-by-default axis: an exclusion, intersected like everything
+  // else. Deliberately not reconciled with the include facet above — a type
+  // both included and hidden selects nothing, which is what an intersection
+  // of contradictory asks honestly is; the reveal toggle is the way out.
+  if (state.hiddenTypes.has(snap.fm.type)) return false;
   // One more clause in the same conjunction rather than a pathway of its own:
   // it composes with the facets above by construction, and the projection below
   // goes on being the only thing that decides what stays on screen.

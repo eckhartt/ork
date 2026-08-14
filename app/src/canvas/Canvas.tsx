@@ -14,7 +14,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { defaultStatus, type NodeSnapshot } from '@ork/core/types';
+import { defaultStatus, hiddenByDefaultTypes, type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
 import { statusFacetGroups } from '../data/taxonomy.js';
@@ -68,9 +68,10 @@ import {
   type GraphTree,
 } from './tree.js';
 import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
-import { useCanvasView } from './useCanvasView.js';
+import { useCanvasPrefs } from './useCanvasView.js';
 import { ViewBar } from './ViewBar.js';
 import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
+import { deviationsFrom, hiddenTypesFor, hideArchivedFor, restingFilter } from './visibility.js';
 import {
   boxesOf,
   connectMutation,
@@ -180,11 +181,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    */
   const [subtree, setSubtree] = useState(false);
   /**
-   * How this canvas is drawn. The one piece of canvas state that is not
-   * workspace state: it lives in `layout/` on the data branch, because how you
-   * like to look at a map is a fact about the map.
+   * The canvas state that is not workspace state: the view mode, and how this
+   * canvas deviates from default visibility. Both live in `layout/` on the
+   * data branch, because how you like to look at a map is a fact about the
+   * map. Deviations only — an untouched canvas stores nothing, so a config
+   * change to what hides by default wins here without a migration.
    */
-  const [canvasView, setCanvasView] = useCanvasView();
+  const { view: canvasView, setView: setCanvasView, visibility, setVisibility } = useCanvasPrefs();
   /**
    * The last layout, and the view it was computed for.
    *
@@ -232,13 +235,33 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
   );
 
   /**
+   * The types the live config hides by default — the toggles the bar draws
+   * pre-engaged, and the state the ordinary filter machinery starts from.
+   * Empty until the daemon's hello, like every other reading of the config.
+   */
+  const hiddenDefaults = useMemo(() => hiddenByDefaultTypes(info?.config ?? null), [info]);
+  /** Every filter off except the pre-engaged ones — what the clear button restores. */
+  const resting = useMemo(() => restingFilter(hiddenDefaults), [hiddenDefaults]);
+
+  /**
    * The filter, assembled rather than stored: the focus root is `focusId` when
    * subtree mode is on, so navigating the breadcrumb while focused re-roots to
    * wherever you navigated instead of leaving a second, stale idea of "here".
+   *
+   * The two visibility axes are assembled the same way, from (config default,
+   * stored deviation) rather than from `predicates` — whose copies of these
+   * fields are dead weight here. That is what makes a config change win on
+   * every canvas the owner never touched: nothing absolute is ever stored, so
+   * there is nothing stale to overrule the new default.
    */
   const filter = useMemo<FilterState>(
-    () => ({ ...predicates, root: subtree ? focusId : ROOT }),
-    [predicates, subtree, focusId],
+    () => ({
+      ...predicates,
+      hiddenTypes: hiddenTypesFor(hiddenDefaults, visibility),
+      hideArchived: hideArchivedFor(visibility),
+      root: subtree ? focusId : ROOT,
+    }),
+    [predicates, hiddenDefaults, visibility, subtree, focusId],
   );
 
   /**
@@ -628,22 +651,34 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
    * Filter and focus are workspace state too — same rules as the collapse set
    * above, and the same reason: none of it is a fact about the graph.
    *
-   * The bar hands back one whole `FilterState`; the root in it is not stored,
-   * it is turned back into "is subtree mode on", because where you are is
-   * already `focusId`'s job.
+   * The bar hands back one whole `FilterState`, which is taken apart three
+   * ways. The root is not stored, it is turned back into "is subtree mode on",
+   * because where you are is already `focusId`'s job. The two visibility axes
+   * are turned back into deviations from the config's defaults and persisted —
+   * they are the one part of the bar that survives a reload, because a default
+   * you deliberately overrode is a fact about how you look at this map. The
+   * rest is workspace state, gone on reload.
    */
-  const applyFilter = useCallback((next: FilterState) => {
-    setPredicates({
-      statuses: next.statuses,
-      types: next.types,
-      needsMe: next.needsMe,
-      frontier: next.frontier,
-      hideArchived: next.hideArchived,
-      text: next.text,
-      root: ROOT,
-    });
-    setSubtree(next.root !== ROOT);
-  }, []);
+  const applyFilter = useCallback(
+    (next: FilterState) => {
+      setPredicates({
+        statuses: next.statuses,
+        types: next.types,
+        // Dead fields here — the live values are assembled from config and
+        // deviations in the `filter` memo — kept empty so `predicates` never
+        // grows a second copy of an axis that could drift.
+        hiddenTypes: new Set<string>(),
+        needsMe: next.needsMe,
+        frontier: next.frontier,
+        hideArchived: false,
+        text: next.text,
+        root: ROOT,
+      });
+      setSubtree(next.root !== ROOT);
+      setVisibility(deviationsFrom(hiddenDefaults, next.hiddenTypes, next.hideArchived));
+    },
+    [hiddenDefaults, setVisibility],
+  );
 
   // ── writing ──────────────────────────────────────────────────────────
 
@@ -934,6 +969,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                   onChange={applyFilter}
                   types={filterTypes}
                   statuses={filterStatuses}
+                  hiddenDefaults={hiddenDefaults}
+                  resting={resting}
                   focusTitle={
                     projection.root === ROOT ? null : titleOf(tree, projection.root)
                   }
@@ -944,8 +981,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn }: CanvasProps) {
                 />
               </Panel>
               {/* Opposite corner from the filters, because it is a different
-                  kind of control: these two are remembered on the data branch,
-                  everything in the filter bar dies with the reload. */}
+                  kind of control: view mode and visibility deviations are
+                  remembered on the data branch, and the rest of the filter
+                  bar dies with the reload. */}
               <Panel position="top-right">
                 <ViewBar view={canvasView} onChange={setCanvasView} />
               </Panel>

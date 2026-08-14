@@ -356,6 +356,45 @@ describe('the hide-archived toggle through the pipeline', () => {
   });
 });
 
+describe('the hidden-by-default types through the pipeline', () => {
+  /**
+   *   map ─ work    feature, active
+   *       ├ rec     session, hidden by default
+   *       └ note    doc
+   */
+  const mapped: GraphSnapshot = graph(
+    node('map', { type: 'group', title: 'the map' }),
+    node('work', { parent: 'map', type: 'feature', status: 'active', title: 'the work' }),
+    node('rec', { parent: 'map', type: 'session', title: 'close-out record' }),
+    node('note', { parent: 'map', type: 'doc', status: 'planned', title: 'a note' }),
+  );
+
+  it('starts without the hidden type, and counts what the default took', async () => {
+    // The pre-engaged state the canvas assembles from config: the session is
+    // absent, and the badge on the map says one descendant is held back — the
+    // honest count the ruling requires, from the ordinary projection.
+    const { nodes } = await render(filter({ hiddenTypes: new Set(['session']) }), new Set(), mapped);
+    expect(idsOf(nodes)).toEqual(['map', 'note', 'work']);
+    expect(find(nodes, 'map')?.data.hiddenDescendants).toBe(1);
+    expect(containmentBreaks(nodes)).toEqual([]);
+  });
+
+  it('one click reveals: disengaging the filter is the whole mechanism', async () => {
+    const { nodes } = await render(filter(), new Set(), mapped);
+    expect(idsOf(nodes)).toEqual(['map', 'note', 'rec', 'work']);
+    expect(find(nodes, 'map')?.data.hiddenDescendants).toBe(0);
+  });
+
+  it('composes with the other predicates rather than special-casing', async () => {
+    const { nodes } = await render(
+      filter({ hiddenTypes: new Set(['session']), statuses: new Set(['active']) }),
+      new Set(),
+      mapped,
+    );
+    expect(idsOf(nodes)).toEqual(['map', 'work']);
+  });
+});
+
 describe('counts stay honest under a filter', () => {
   it('badges what expanding will actually reveal, and says what it is holding back', async () => {
     const { nodes } = await render(filter({ statuses: new Set(['active']) }), new Set(['a']));

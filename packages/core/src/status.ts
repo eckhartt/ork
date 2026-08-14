@@ -92,6 +92,23 @@ export function isTerminalCategory(category: StatusCategory | undefined): boolea
   return category !== undefined && TERMINAL_CATEGORIES.includes(category);
 }
 
+/**
+ * The types the config hides from default listings, in declaration order.
+ *
+ * The other visibility axis beside `archived`: a `hiddenByDefault` type is a
+ * filter that starts engaged — on the canvas as a pre-engaged toggle, in the
+ * CLI as a listing gate a reveal flag opens. Resolved here, once, for the same
+ * reason takeability is: the CLI and the canvas disagreeing about which types
+ * are hidden would be the same bug the shared predicates exist to close.
+ * Tolerates null so both callers can ask before their config has arrived.
+ */
+export function hiddenByDefaultTypes(config?: OrkConfig | null): string[] {
+  if (!config) return [];
+  return Object.entries(config.types)
+    .filter(([, rule]) => rule?.hiddenByDefault === true)
+    .map(([name]) => name);
+}
+
 /** The status facts every derivation below is a function of. */
 export interface NodeStatusFacts {
   type: string;
