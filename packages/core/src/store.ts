@@ -3,12 +3,13 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-import { git, gitOk, HISTORY_FORMAT } from './git.js';
+import { ACTIVITY_FORMAT, git, gitOk, HISTORY_FORMAT, parseActivityLog } from './git.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { parseConfig, type OrkConfig } from './config.js';
+import type { ActivityCommit } from './protocol.js';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
@@ -83,6 +84,14 @@ export function assertFormatSupported(
 }
 
 const CANVAS_ID_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
+
+/**
+ * Ceiling on one `activityLog` read. The feed draws the last 50 commits after
+ * exclusions; a client asks for a few times that to ride out `layout:` runs.
+ * Anything past this is not a feed, it is an export, and exports go through
+ * git itself.
+ */
+export const ACTIVITY_LOG_MAX = 500;
 
 /** `nodes/<ULID>-<slug>.md` → `<slug>`; the ULID is optional for hand-named files. */
 const SLUG_RE = /^nodes\/(?:[0-9A-Z]{26}-)?(.+)\.md$/;
@@ -872,6 +881,24 @@ export class OrkStore {
   async nodeHistory(id: string): Promise<string> {
     const node = await this.getNode(id);
     return git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
+  }
+
+  /**
+   * The data branch's recent commits, newest first — the activity feed's one
+   * read. Raw and unfiltered: dropping `layout:` noise and coalescing bursts
+   * are the feed's derivation, which stays in the client so its rules live in
+   * one place. Read-only; nothing here touches the worktree.
+   */
+  async activityLog(count: number): Promise<ActivityCommit[]> {
+    if (!Number.isInteger(count) || count < 1 || count > ACTIVITY_LOG_MAX) {
+      throw new OrkError(
+        `activity log count must be an integer between 1 and ${ACTIVITY_LOG_MAX}`,
+        'ORK_VALIDATION',
+      );
+    }
+    return parseActivityLog(
+      await git(this.dataDir, 'log', '-n', String(count), `--format=${ACTIVITY_FORMAT}`),
+    );
   }
 
   async idle(): Promise<void> {

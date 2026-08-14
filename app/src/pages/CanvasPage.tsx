@@ -17,6 +17,7 @@ import {
 import { useOrk } from '../data/connection.js';
 import { lineage, nodesById, ROOT } from '../data/graph.js';
 import { statusFacetGroups } from '../data/taxonomy.js';
+import { ActivityDrawer } from '../canvas/ActivityDrawer.js';
 import { Canvas } from '../canvas/Canvas.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
 import { NO_FILTER, projectTree, type FilterState } from '../canvas/filter.js';
@@ -263,6 +264,8 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
         onViewChange={prefs.setView}
         onCollapseAll={collapseAll}
         onExpandAll={expandAll}
+        activityOpen={prefs.activityOpen}
+        onToggleActivity={() => prefs.setActivityOpen(!prefs.activityOpen)}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center gap-1 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
@@ -324,10 +327,11 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
               setCollapsed={setCollapsed}
               prefs={prefs}
               // The canvas's region changes shape exactly when the panel opens
-              // or closes, the committed split moves, or the rail collapses to
-              // its strip — selecting a *different* node changes none of those,
-              // and the camera stays put.
-              refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}`}
+              // or closes, the committed split moves, the rail collapses to
+              // its strip, or the activity drawer opens along the bottom —
+              // selecting a *different* node changes none of those, and the
+              // camera stays put.
+              refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}`}
             />
           </div>
           {selected && (
@@ -364,6 +368,21 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
             </>
           )}
         </div>
+        {/* The activity drawer: up from the bottom edge of this region — under
+            the canvas+panel split, right of the filter rail. No slide, no
+            fade: WKWebView, so it appears at its full height instantly and
+            the refit string above re-frames the shrunken canvas. */}
+        {prefs.activityOpen && (
+          <ActivityDrawer
+            snapshot={snapshot}
+            config={info?.config ?? null}
+            selectedId={selectedId}
+            // Select on the canvas — the app's ?sel= — never a camera move,
+            // never a focus change. Ids the graph does not know are inert.
+            onSelect={(id) => byId.has(id) && go(focusId, id)}
+            onClose={() => prefs.setActivityOpen(false)}
+          />
+        )}
       </div>
     </div>
   );
