@@ -60,6 +60,17 @@ export interface TypeRule {
   /** Accepted decisions in lineage are near-obligatory context. */
   mandatoryContext?: boolean;
   /**
+   * This type leaves default listings — the canvas starts with its filter
+   * engaged, `ork ls` omits it until a reveal flag asks. A presentation fact
+   * owned by the data branch, beside `chips` and `contextWeight`, so every
+   * surface answers "should you be seeing this?" from one place. It is a
+   * pre-engaged filter, not a second visibility system: honest counts and
+   * one-click reveal come from the ordinary filter machinery starting in the
+   * engaged position. (Archived is deliberately NOT this key — that axis is a
+   * per-node flag with per-surface defaults beside its toggles.)
+   */
+  hiddenByDefault?: boolean;
+  /**
    * `meta:` keys the canvas draws on this type's cards, in this order.
    *
    * `meta:` is the one open surface in the schema, which has always meant that
@@ -84,6 +95,7 @@ const BOOLEAN_FIELDS = [
   'freezeAtDone',
   'humanAuthored',
   'mandatoryContext',
+  'hiddenByDefault',
 ] as const;
 const STRING_LIST_FIELDS = ['skills', 'allowedTools', 'disallowedTools'] as const;
 const PERMISSION_MODES = ['default', 'acceptEdits', 'readOnly'] as const;

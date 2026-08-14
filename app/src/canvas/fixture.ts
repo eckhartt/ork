@@ -45,7 +45,11 @@ export const TEST_CONFIG: OrkConfig = {
       ],
     },
     research: { statuses: WORK },
-    session: { statuses: [{ name: 'closed', category: 'done' }], humanAuthored: false },
+    session: {
+      statuses: [{ name: 'closed', category: 'done' }],
+      humanAuthored: false,
+      hiddenByDefault: true,
+    },
     group: { statuses: WORK },
     decision: {
       statuses: [

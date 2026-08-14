@@ -7,12 +7,14 @@ import {
   MIGRATION_RECORD_FILE,
   OrkStore,
   STATUS_CATEGORIES,
+  hiddenByDefaultTypes,
   migrateBranch,
   parseConfig,
   parseNodeHistory,
   readOverrides,
   statusNames,
   statusesOf,
+  type GraphSnapshot,
   type MigrationResult,
   type NodeSnapshot,
   type NodeStatus,
@@ -95,16 +97,27 @@ async function bodyFromFlags(opts: {
 interface Filters {
   all?: boolean;
   archived?: boolean;
+  hidden?: boolean;
   type?: string;
   status?: string;
   category?: string;
 }
 
 /**
- * Shared listing filters. Archived is its own axis now: hidden by default,
- * included by `--all`, and asked for on its own by `--archived` — which opens
- * the gate it filters on, because returning nothing to a caller who named the
- * axis is a trap, not a semantic.
+ * Shared listing filters, over the two default-visibility axes and the three
+ * chosen ones.
+ *
+ * Archived is its own axis: hidden by default, included by `--all`, and asked
+ * for on its own by `--archived` — which opens the gate it filters on, because
+ * returning nothing to a caller who named the axis is a trap, not a semantic.
+ *
+ * Hidden-by-default types (`hiddenByDefault` in config — session records, out
+ * of the box) are the other axis: out of default listings, back with
+ * `--hidden` or `--all`. Naming a type opens this gate too, for the same
+ * reason `--archived` opens its own — `--type session` asking for sessions
+ * and being answered with nothing would be the same trap with a newer key.
+ * The caller passes the hidden set resolved from config; a listing that
+ * consults no config hides no types.
  *
  * `--status` matches the name the node carries and `--category` the category
  * that name maps to, so a cross-type question ("everything unfinished") is
@@ -112,12 +125,18 @@ interface Filters {
  * `derived.category` is resolved server-side against the config, so the CLI
  * never maps a name itself.
  */
-function visible(nodes: NodeSnapshot[], opts: Filters): NodeSnapshot[] {
+function visible(
+  nodes: NodeSnapshot[],
+  opts: Filters,
+  hiddenTypes: ReadonlySet<string> = new Set(),
+): NodeSnapshot[] {
   const wantsArchived = !!opts.all || !!opts.archived;
+  const wantsHidden = !!opts.all || !!opts.hidden || !!opts.type;
   return nodes.filter(
     (node) =>
       (wantsArchived || !node.derived.archived) &&
       (!opts.archived || node.derived.archived) &&
+      (wantsHidden || !hiddenTypes.has(node.fm.type)) &&
       (!opts.type || node.fm.type === opts.type) &&
       (!opts.status || node.fm.status === opts.status) &&
       (!opts.category || node.derived.category === opts.category),
@@ -283,20 +302,57 @@ program
 
 // ── reading ───────────────────────────────────────────────────────────
 
+/**
+ * What a listing's default visibility kept off it, within the same walk.
+ *
+ * The canvas's honesty rule, kept on this surface too: a default that hides
+ * must say what it hid, or the listing quietly stops being the graph. Counted
+ * by running the identical walk with the default gates open — explicit
+ * filters still applied, so `--type doc` never reports docs as "hidden" — and
+ * diffing against what was shown. Grouped by why: the archived flag, or the
+ * node's hidden-by-default type.
+ */
+function hiddenFromListing(
+  snapshot: GraphSnapshot,
+  shown: Set<string>,
+  rootId: string | null,
+  maxDepth: number,
+  opts: Filters,
+  hiddenTypes: ReadonlySet<string>,
+): { count: number; reasons: Map<string, number> } {
+  const open = { ...snapshot, nodes: visible(snapshot.nodes, { ...opts, all: true }, hiddenTypes) };
+  const reasons = new Map<string, number>();
+  let count = 0;
+  for (const entry of walkTree(open, rootId, maxDepth)) {
+    if (shown.has(entry.node.fm.id)) continue;
+    count += 1;
+    // A node can be both archived and of a hidden type; the archived axis
+    // claims it, because it would be hidden even if the type were not.
+    const reason = entry.node.derived.archived ? 'archived' : entry.node.fm.type;
+    reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  }
+  return { count, reasons };
+}
+
 program
   .command('ls [ref]')
   .description('list children of a node (roots when omitted)')
   .option('--tree', 'recurse into the subtree')
-  .option('--all', 'include archived nodes')
+  .option('--all', 'include archived and hidden-by-default nodes')
   .option('--archived', 'only archived nodes')
-  .option('--type <type>', 'filter by node type')
+  .option('--hidden', 'include hidden-by-default types (config hiddenByDefault, e.g. sessions)')
+  .option('--type <type>', 'filter by node type (naming a hidden type reveals it)')
   .option('--status <status>', 'filter by status name (per type; see ork info)')
   .option('--category <category>', `filter by status category (${STATUS_CATEGORIES.join('|')})`)
   .option('--json', 'machine-readable output')
   .action(async (ref: string | undefined, opts: Record<string, unknown>) => {
     validated(!!opts.json, () => checkFilters(opts as Filters));
     return withClient(!!opts.json, async ({ client, json }) => {
-      const snapshot = await client.snapshot();
+      // The config joins the snapshot because default visibility is its call:
+      // which types leave default listings is a data-branch fact, resolved by
+      // the same shared helper the canvas engages its toggles from.
+      const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
+      const hiddenTypes = new Set(hiddenByDefaultTypes(info.config));
       let rootId: string | null = null;
       if (ref) rootId = (await client.resolve(ref)).fm.id;
       // The listing root frames the question; it is never one of the answers,
@@ -305,22 +361,38 @@ program
       // root's children would re-parent onto the top level and the walk from
       // the root would find an empty bucket. `ls <map> --category todo` — the
       // obvious use — asks about children whose map is rarely todo itself.
-      const root = snapshot.nodes.find((node) => node.fm.id === rootId);
-      snapshot.nodes = visible(snapshot.nodes, opts as Filters);
+      const everyone = snapshot.nodes;
+      const root = everyone.find((node) => node.fm.id === rootId);
+      snapshot.nodes = visible(everyone, opts as Filters, hiddenTypes);
       if (root && !snapshot.nodes.includes(root)) snapshot.nodes.push(root);
       // Both output modes enumerate the same walk, so --tree means the same
       // thing to a script as it does on a terminal.
       const maxDepth = opts.tree ? Infinity : 0;
+      const listed = walkTree(snapshot, rootId, maxDepth);
+      const hidden = hiddenFromListing(
+        { ...snapshot, nodes: everyone },
+        new Set(listed.map((entry) => entry.node.fm.id)),
+        rootId,
+        maxDepth,
+        opts as Filters,
+        hiddenTypes,
+      );
       if (json) {
-        const listed = walkTree(snapshot, rootId, maxDepth);
         printJson({
           nodes: listed.map((entry) => nodeJson(entry.node)),
+          // The honest count, additively: what default visibility kept out of
+          // this very walk. A script that wants the nodes asks with the flags.
+          hidden: hidden.count,
           problems: snapshot.problems,
         });
         return;
       }
       const lines = renderTree(snapshot, rootId, 0, maxDepth);
       process.stdout.write(lines.length ? lines.join('\n') + '\n' : '(empty)\n');
+      if (hidden.count > 0) {
+        const parts = [...hidden.reasons].map(([reason, n]) => `${n} ${reason}`).join(', ');
+        process.stdout.write(`(${hidden.count} hidden — ${parts}; --all shows everything)\n`);
+      }
       for (const problem of snapshot.problems) {
         process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
       }
@@ -386,6 +458,13 @@ program
     return withClient(!!opts.json, async ({ client, json }) => {
       if (query.trim() === '') throw new Error('search needs a non-empty query');
       const snapshot = await client.snapshot();
+      // No hidden-type set is passed: search stays full-visibility on that
+      // axis. An explicit query is not a default listing — someone searching
+      // for the word a session record holds asked for that record, and a
+      // search that could not find it would be a search people stop using.
+      // (Archived keeps its own flags here: that axis predates this one and
+      // filters matches, not questions.) Backlinks answer everything for the
+      // same reason, and `ork show <ref>` always resolves.
       snapshot.nodes = visible(snapshot.nodes, opts);
       const hits = searchNodes(snapshot, query);
       if (json) {

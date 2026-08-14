@@ -926,6 +926,107 @@ describe('archived visibility', () => {
   });
 });
 
+describe('hidden-by-default visibility', () => {
+  /** A feature with one session record under it — the seed taxonomy's one
+   *  hiddenByDefault type, produced the only way it can be. */
+  async function closedFeature(title: string, marker: string) {
+    const feature = await orkJson(['create', 'feature', title, '--status', 'active']);
+    const summary = `## What changed\n- built the ${marker} slice end to end\n## Decisions made\n- kept it simple\n## Open questions\n- none\n## Links\n- Commits: abc123\n`;
+    const record = await orkJson(['session', 'close', '--node', feature.id, '--stdin'], {
+      input: summary,
+    });
+    expect(record.type).toBe('session');
+    return { feature, record };
+  }
+
+  it('ls leaves hidden types out by default, and says honestly what it hid', async () => {
+    const { feature, record } = await closedFeature('Hidden listing target', 'quorvexal');
+
+    // The default listing: the record is out, and the count says so — the
+    // canvas's honesty rule on this surface. hiddenByDefault comes from the
+    // live config, never a type list the CLI carries.
+    const listed = await orkJson(['ls', feature.id]);
+    expect(listed.nodes.map((n: any) => n.id)).not.toContain(record.id);
+    expect(listed.hidden).toBe(1);
+    const human = await ork(['ls', feature.id]);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toMatch(/\(1 hidden — 1 session; --all shows everything\)/);
+
+    // The reveal flag brings it back, and the count goes honest the other way.
+    const revealed = await orkJson(['ls', feature.id, '--hidden']);
+    expect(revealed.nodes.map((n: any) => n.id)).toContain(record.id);
+    expect(revealed.hidden).toBe(0);
+    expect((await ork(['ls', feature.id, '--hidden'])).stdout).not.toMatch(/hidden —/);
+
+    // --all is the whole graph on both axes.
+    expect((await orkJson(['ls', feature.id, '--all'])).nodes.map((n: any) => n.id)).toContain(
+      record.id,
+    );
+
+    // Naming the type opens the gate it would filter on: `--type session`
+    // answering nothing would be the --archived trap with a newer key.
+    const typed = await orkJson(['ls', feature.id, '--type', 'session']);
+    expect(typed.nodes.map((n: any) => n.id)).toEqual([record.id]);
+    expect(typed.hidden).toBe(0);
+  });
+
+  it('applies to tree walks the same as direct children', async () => {
+    const scope = await orkJson(['create', 'group', 'Hidden tree scope']);
+    const feature = await orkJson([
+      'create',
+      'feature',
+      'Hidden tree feature',
+      '--parent',
+      scope.id,
+      '--status',
+      'active',
+    ]);
+    const summary =
+      '## What changed\n- walked the hidden tree\n## Decisions made\n- none\n## Open questions\n- none\n## Links\n- Commits: def456\n';
+    const record = await orkJson(['session', 'close', '--node', feature.id, '--stdin'], {
+      input: summary,
+    });
+
+    const walked = await orkJson(['ls', scope.id, '--tree']);
+    expect(walked.nodes.map((n: any) => n.id)).toEqual([feature.id]);
+    expect(walked.hidden).toBe(1);
+    const revealed = await orkJson(['ls', scope.id, '--tree', '--hidden']);
+    expect(revealed.nodes.map((n: any) => n.id)).toEqual([feature.id, record.id]);
+  });
+
+  it('always resolves a direct ref — hiding is a listing default, not a lock', async () => {
+    const { record } = await closedFeature('Hidden ref target', 'ziphrenol');
+    // By full id and by prefix, without any reveal flag anywhere.
+    expect((await orkJson(['show', record.id])).id).toBe(record.id);
+    expect((await orkJson(['show', record.id.slice(0, 12)])).id).toBe(record.id);
+    const human = await ork(['show', record.id]);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toContain('session');
+  });
+
+  it('search stays full-visibility: an explicit query is not a default listing', async () => {
+    const { record } = await closedFeature('Hidden search target', 'xylovantic');
+    const found = await orkJson(['search', 'xylovantic']);
+    expect(found.results.map((r: any) => r.id)).toContain(record.id);
+  });
+
+  it('attributes an archived hidden-type node to the archived axis', async () => {
+    const { feature, record } = await closedFeature('Hidden archive target', 'wubbleforth');
+    await orkJson(['archive', record.id]);
+    // Both axes hide it; archived claims the why, because it would be hidden
+    // even if the type were not. And --hidden alone no longer reveals it —
+    // the archived axis still holds until --all (or --archived) opens it.
+    const human = await ork(['ls', feature.id]);
+    expect(human.stdout).toMatch(/\(1 hidden — 1 archived; --all shows everything\)/);
+    expect(
+      (await orkJson(['ls', feature.id, '--hidden'])).nodes.map((n: any) => n.id),
+    ).not.toContain(record.id);
+    expect((await orkJson(['ls', feature.id, '--all'])).nodes.map((n: any) => n.id)).toContain(
+      record.id,
+    );
+  });
+});
+
 describe('ork write-skill', () => {
   it('renders the taxonomy from live config, not a hardcoded copy', async () => {
     const fresh = await mkdtemp(join(tmpdir(), 'ork-skill-'));

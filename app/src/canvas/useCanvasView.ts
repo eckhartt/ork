@@ -8,6 +8,13 @@ import {
   writeView,
   type CanvasView,
 } from './viewMode.js';
+import {
+  NO_DEVIATIONS,
+  readVisibility,
+  sameVisibility,
+  writeVisibility,
+  type VisibilityDeviations,
+} from './visibility.js';
 
 /**
  * A toggle is deliberate and rare, and every save here is a commit on the data
@@ -16,22 +23,39 @@ import {
  */
 const SAVE_DEBOUNCE_MS = 600;
 
+export interface CanvasPrefs {
+  /** How this canvas is drawn. */
+  view: CanvasView;
+  setView: (next: CanvasView) => void;
+  /**
+   * How this canvas deviates from default visibility. `NO_DEVIATIONS` until
+   * the stored layout has been read — which is also what an untouched canvas
+   * stores, so the moments before the read land on the config's defaults.
+   */
+  visibility: VisibilityDeviations;
+  setVisibility: (next: VisibilityDeviations) => void;
+}
+
 /**
- * The canvas's view mode, read from and written back to `layout/`.
+ * The canvas's persisted preferences — view mode and visibility deviations —
+ * read from and written back to one `layout/` document.
+ *
+ * One hook rather than one per key, because the write path is the whole
+ * document: two writers each carrying their own copy of "the rest of the file"
+ * would take turns restoring the other's stale key, one save at a time and
+ * with a commit each. Here there is a single stored ref, and every save writes
+ * both keys out of it.
  *
  * Reading waits for the daemon rather than firing on mount: `rpc` throws until
  * the socket is up, and the canvas mounts first. Writing waits for the read,
- * which is the part that matters — a save that went out before the stored value
- * had arrived would write the default over whatever was in the file, and the
- * setting would be quietly impossible to keep.
- *
- * The rest of the layout document is carried along in a ref, so a canvas that
- * only ever touches the view mode still writes back everything else the file
- * holds. See `writeView`.
+ * which is the part that matters — a save that went out before the stored
+ * value had arrived would write the default over whatever was in the file, and
+ * the setting would be quietly impossible to keep.
  */
-export function useCanvasView(): [CanvasView, (next: CanvasView) => void] {
+export function useCanvasPrefs(): CanvasPrefs {
   const { rpc, status } = useOrk();
   const [view, setView] = useState<CanvasView>(DEFAULT_VIEW);
+  const [visibility, setVisibility] = useState<VisibilityDeviations>(NO_DEVIATIONS);
   /** The whole layout document as last read or written. */
   const stored = useRef<unknown>(null);
   const loaded = useRef(false);
@@ -54,10 +78,11 @@ export function useCanvasView(): [CanvasView, (next: CanvasView) => void] {
         stored.current = data;
         loaded.current = true;
         setView(readView(data));
+        setVisibility(readVisibility(data));
       })
       .catch((err: unknown) => {
         // A canvas that cannot read its own preferences still opens, in the
-        // mode that is right when nothing is known.
+        // state that is right when nothing is known: the defaults.
         console.warn('ork: could not read the canvas layout', err);
         if (!cancelled) loaded.current = true;
       });
@@ -67,18 +92,36 @@ export function useCanvasView(): [CanvasView, (next: CanvasView) => void] {
   }, [status]);
 
   useEffect(() => {
-    if (!loaded.current || sameView(view, readView(stored.current))) return;
+    if (
+      !loaded.current ||
+      (sameView(view, readView(stored.current)) &&
+        sameVisibility(visibility, readVisibility(stored.current)))
+    ) {
+      return;
+    }
     const timer = setTimeout(() => {
-      const next = writeView(stored.current, view);
+      const next = writeVisibility(writeView(stored.current, view), visibility);
       stored.current = next;
       void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
         // Not on the error banner: that is for writes a gesture asked for and
-        // the daemon refused, and losing a view preference is not that.
+        // the daemon refused, and losing a preference is not that.
         console.warn('ork: could not save the canvas layout', err);
       });
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [view]);
+  }, [view, visibility]);
 
-  return [view, useCallback((next: CanvasView) => setView(next), [])];
+  return {
+    view,
+    setView: useCallback((next: CanvasView) => setView(next), []),
+    visibility,
+    // Identity is preserved when the value has not moved: the canvas re-derives
+    // its deviations on every bar change, most of which touch neither axis, and
+    // a fresh-but-equal object would re-run everything hanging off the filter.
+    setVisibility: useCallback(
+      (next: VisibilityDeviations) =>
+        setVisibility((previous) => (sameVisibility(previous, next) ? previous : next)),
+      [],
+    ),
+  };
 }

@@ -162,10 +162,14 @@ types:
   session:
     # App-generated close-out records; never human-authored. Born terminal: a
     # record of something that already happened has no earlier state to be in,
-    # so 'closed' is the only status it can hold.
+    # so 'closed' is the only status it can hold. Hidden from default listings
+    # everywhere — the canvas starts with the session filter engaged, ork ls
+    # leaves them out until asked — because a record accumulates one per
+    # session and drowns the plan it annotates. One click or one flag reveals.
     statuses:
       - { name: closed, category: done }
     humanAuthored: false
+    hiddenByDefault: true
     contextWeight: 0.4
 
   group:

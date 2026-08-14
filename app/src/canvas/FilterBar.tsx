@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { StatusFacetGroup } from '../data/taxonomy.js';
 import {
-  NO_FILTER,
   facetSummary,
   isNarrowed,
+  sameFilter,
   toggleFacet,
   type FilterState,
 } from './filter.js';
@@ -12,10 +12,12 @@ import { CATEGORY_COLOR } from './palette.js';
 /**
  * The canvas toolbar: what is collapsed, what is filtered, and what is focused.
  *
- * Every control here writes local workspace state and nothing else — no op
- * leaves for the daemon, nothing reaches the graph, and none of it survives a
- * reload. The canvas is a pure function of (graph, collapse set, filter), and
- * this is where the third argument is typed.
+ * Almost every control here writes local workspace state — no op leaves for
+ * the daemon, nothing reaches the graph, and none of it survives a reload.
+ * The exceptions are the pre-engaged visibility toggles (hide-archived and one
+ * per hidden-by-default type), whose deviations from the default the canvas
+ * persists to `layout/`. The canvas is a pure function of (graph, collapse
+ * set, filter), and this is where the third argument is typed.
  */
 
 export interface FilterBarProps {
@@ -29,6 +31,20 @@ export interface FilterBarProps {
    * vocabulary of its own to fall back on.
    */
   statuses: readonly StatusFacetGroup[];
+  /**
+   * Types the config hides by default — one pre-engaged toggle each, from the
+   * live taxonomy like everything else here. The toggle exists whether or not
+   * it is currently engaged: a revealed hidden-by-default type still shows its
+   * control, or there would be no way to hide it again.
+   */
+  hiddenDefaults: readonly string[];
+  /**
+   * The resting state: every filter off except the pre-engaged ones. What the
+   * clear button restores, and what "is anything filtered?" is measured
+   * against — the pre-engaged toggles are the default look, not a narrowing
+   * somebody asked for.
+   */
+  resting: FilterState;
   /** The focused node's title, or null when the whole graph is on screen. */
   focusTitle: string | null;
   onUnfocus: () => void;
@@ -209,6 +225,8 @@ export function FilterBar({
   onChange,
   types,
   statuses,
+  hiddenDefaults,
+  resting,
   focusTitle,
   onUnfocus,
   showing,
@@ -238,7 +256,12 @@ export function FilterBar({
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
+  // Two different questions since the toggles started pre-engaged. The counts
+  // answer "is anything off screen?" — which the default state honestly is,
+  // when the config hides something — and the clear button answers "did you
+  // narrow this yourself?", which compares against the resting state instead.
   const narrowed = isNarrowed(state);
+  const touched = !sameFilter(state, resting);
   const missing = narrowed && showing.shown === 0;
 
   // One row now: the two facets went behind dropdowns, which is the point of
@@ -308,16 +331,34 @@ export function FilterBar({
         needs you
       </ToolbarButton>
       {/* The other axis: archived is a flag beside the statuses, not one of
-          them. Off, archived stays on screen dimmed — the default this toggle
-          leaves alone; on, it comes off the canvas the way the CLI leaves it
-          out, and the counts say what went. */}
+          them. This toggle starts ENGAGED — hiding archived is the canvas's
+          default look, the same default the CLI listings keep — and one click
+          here reveals them, dimmed, with the counts saying what came back.
+          The deviation from the default is remembered per canvas. */}
       <ToolbarButton
         onClick={() => onChange({ ...state, hideArchived: !state.hideArchived })}
         active={state.hideArchived}
-        title="take archived nodes off the canvas instead of dimming them"
+        title="archived nodes are off the canvas by default — click to show them, dimmed"
       >
         hide archived
       </ToolbarButton>
+      {/* One pre-engaged toggle per type the config hides by default — the
+          same idiom as hide-archived, driven by the taxonomy rather than a
+          list this bar knows. Engaged is the config's resting state; a click
+          reveals, and the deviation is remembered per canvas. The toggle
+          stays visible while revealed, or there would be no way back. */}
+      {hiddenDefaults.map((type) => (
+        <ToolbarButton
+          key={type}
+          onClick={() =>
+            onChange({ ...state, hiddenTypes: toggleFacet(state.hiddenTypes, type) })
+          }
+          active={state.hiddenTypes.has(type)}
+          title={`${type} nodes are hidden by default — click to show them`}
+        >
+          hide {type}
+        </ToolbarButton>
+      ))}
       {focusTitle !== null && (
         <span
           className="flex items-center gap-1 rounded border border-ink-700 bg-ink-800 px-1.5 py-1 text-ink-50"
@@ -335,8 +376,11 @@ export function FilterBar({
           </button>
         </span>
       )}
-      {narrowed && (
-        <ToolbarButton onClick={() => onChange(NO_FILTER)} title="clear every filter and focus">
+      {touched && (
+        <ToolbarButton
+          onClick={() => onChange(resting)}
+          title="clear every filter and focus, back to the default visibility"
+        >
           clear
         </ToolbarButton>
       )}

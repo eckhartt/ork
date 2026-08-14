@@ -196,6 +196,51 @@ types:
     });
   });
 
+  describe('hiddenByDefault', () => {
+    it('reads the key as written, true or false', () => {
+      expect(
+        parseConfig(withFeature('    hiddenByDefault: true')).types.feature?.hiddenByDefault,
+      ).toBe(true);
+      expect(
+        parseConfig(withFeature('    hiddenByDefault: false')).types.feature?.hiddenByDefault,
+      ).toBe(false);
+    });
+
+    it('leaves the field off a type that never mentioned it', () => {
+      // Absent means visible, which is every existing config: nothing hides
+      // until a repo says so.
+      expect(parseConfig(withFeature('    actionable: true')).types.feature?.hiddenByDefault).toBe(
+        undefined,
+      );
+    });
+
+    it('rejects anything but a boolean', () => {
+      for (const value of ['1', 'hidden', '[true]', 'yes']) {
+        const err = errorOf(withFeature(`    hiddenByDefault: ${value}`));
+        expect(err.code, value).toBe('ORK_CONFIG');
+        expect(err.message, value).toContain('types.feature.hiddenByDefault');
+        expect(err.message, value).toContain('must be a boolean');
+      }
+      // The YAML 1.2 trap gets the message that names it: `hiddenByDefault: yes`
+      // is the truthy STRING 'yes', which cast blindly would hide the type.
+      expect(errorOf(withFeature('    hiddenByDefault: yes')).message).toMatch(
+        /YAML 1\.2 reads .* as a string/,
+      );
+    });
+
+    it('hides sessions in the seed taxonomy, and nothing else', () => {
+      // The ruling: session records leave default listings out of the box.
+      // Archived is deliberately NOT a hiddenByDefault key — it is a per-node
+      // flag whose defaults live beside each surface's toggle.
+      const config = parseConfig(DEFAULT_CONFIG_YML);
+      expect(config.types.session?.hiddenByDefault).toBe(true);
+      const hidden = Object.entries(config.types)
+        .filter(([, rule]) => rule?.hiddenByDefault === true)
+        .map(([name]) => name);
+      expect(hidden).toEqual(['session']);
+    });
+  });
+
   it('keeps freezeAtTerminal and its deprecated spelling in step', () => {
     // Transitional: the CLI and the app still read `freezeAtDone`, and configs
     // in the wild still write it. Either spelling sets both until they migrate.

@@ -4,6 +4,7 @@ import { DEFAULT_CONFIG_YML } from '../src/defaults.js';
 import {
   LEGACY_ARCHIVED_STATUS,
   defaultStatus,
+  hiddenByDefaultTypes,
   isClaimed,
   isInPlay,
   isTakeable,
@@ -60,6 +61,27 @@ describe('the per-type status vocabulary', () => {
     expect(defaultStatus('memo', legacy)).toBe('idea');
     expect(statusCategory('memo', 'idea', legacy)).toBe('todo');
     expect(statusCategory('memo', 'archived', legacy)).toBe('dropped');
+  });
+});
+
+describe('hiddenByDefaultTypes', () => {
+  it('lists exactly the types the config hides, in declaration order', () => {
+    expect(hiddenByDefaultTypes(config)).toEqual(['session']);
+    const two = parseConfig(
+      'edgeTypes: [relates]\ntypes:\n  memo:\n    hiddenByDefault: true\n  feature:\n  audit:\n    hiddenByDefault: true\n',
+    );
+    expect(hiddenByDefaultTypes(two)).toEqual(['memo', 'audit']);
+  });
+
+  it('hides nothing on an explicit false, an absent key, or no config at all', () => {
+    const off = parseConfig(
+      'edgeTypes: [relates]\ntypes:\n  memo:\n    hiddenByDefault: false\n  feature:\n',
+    );
+    expect(hiddenByDefaultTypes(off)).toEqual([]);
+    // Before the daemon's hello both callers ask with nothing in hand; the
+    // answer is "hide nothing" rather than a crash or a guess.
+    expect(hiddenByDefaultTypes(null)).toEqual([]);
+    expect(hiddenByDefaultTypes(undefined)).toEqual([]);
   });
 });
 
