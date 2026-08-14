@@ -4,12 +4,16 @@ import { Command } from 'commander';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
+  MIGRATION_RECORD_FILE,
   OrkStore,
   STATUS_CATEGORIES,
+  migrateBranch,
   parseConfig,
   parseNodeHistory,
+  readOverrides,
   statusNames,
   statusesOf,
+  type MigrationResult,
   type NodeSnapshot,
   type NodeStatus,
   type OrkClient,
@@ -726,6 +730,77 @@ program
       }
     }),
   );
+
+// ── migration ─────────────────────────────────────────────────────────
+
+/**
+ * The one-shot rewrite the format gate's "migrate first" names. It lives on the
+ * CLI rather than in a script beside it for exactly that reason: the error
+ * every old-format branch now prints tells the reader to migrate, and the thing
+ * it tells them to run has to be part of the binary that printed it.
+ *
+ * It bypasses the daemon and the format gate both — the daemon would refuse a
+ * branch this build cannot open, and that branch is the only kind worth
+ * migrating.
+ */
+function renderMigration(result: MigrationResult): void {
+  const out = process.stdout;
+  if (result.noop) {
+    out.write(`already migrated — format ${result.format.to}, nothing to do\n`);
+    return;
+  }
+  out.write(
+    `migrate: format ${JSON.stringify(result.format.from)} → ${result.format.to} on '${result.branch}'\n`,
+  );
+  const counts = { subject: 0, blob: 0, fallback: 0 };
+  for (const change of result.changes) if (change.recovery) counts[change.recovery] += 1;
+  const overrides = result.changes.filter((change) => change.reason === 'override').length;
+  const archived = result.changes.filter((change) => change.to.archived).length;
+  out.write(`  ${result.changes.length} nodes restated, ${archived} of them archived\n`);
+  out.write(`    ${counts.subject} recovered from commit subjects\n`);
+  out.write(`    ${counts.blob} recovered from an earlier version of the node file\n`);
+  out.write(`    ${counts.fallback} from the per-type fallback\n`);
+  out.write(`    ${overrides} set by the override table\n`);
+  if (result.configChanged) out.write('  config.yml flipped to the seed taxonomy\n');
+  if (result.addedPrompts.length) out.write(`  prompts added: ${result.addedPrompts.join(', ')}\n`);
+  // A dry run is where someone checks the recovered outcomes before they become
+  // the graph's official account of its own past, so it prints every one.
+  if (result.commit === null) {
+    for (const change of result.changes) {
+      const flag = change.to.archived ? ' 📦' : '';
+      out.write(
+        `  ${shortId(change.id)}  ${change.type.padEnd(8)} ${change.from.status} → ${change.to.status}` +
+          `  (${change.reason}${change.recovery ? ` via ${change.recovery}` : ''})${flag}\n`,
+      );
+    }
+  }
+  for (const warning of result.warnings) process.stderr.write(`warn: ${warning}\n`);
+  if (result.commit === null) out.write('dry run — nothing written\n');
+  else out.write(`committed ${result.commit.slice(0, 9)}  (record: ${MIGRATION_RECORD_FILE})\n`);
+}
+
+program
+  .command('migrate')
+  .description('rewrite this data branch to the current format, in one commit')
+  .option('--overrides <path>', 'per-node status exceptions (YAML or JSON: id → status)')
+  .option('--dry-run', 'compute and print the whole migration without writing it')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { overrides?: string; dryRun?: boolean; json?: boolean }) => {
+    try {
+      const overrides = opts.overrides ? await readOverrides(opts.overrides) : {};
+      // Not openClient: a daemon speaks the graph, and a branch that needs
+      // migrating is one this build declines to load as a graph at all.
+      const store = await OrkStore.openUnchecked(process.cwd());
+      const result = await migrateBranch(store.dataDir, store.branch, {
+        overrides,
+        ...(opts.dryRun ? { dryRun: true } : {}),
+      });
+      if (opts.json) printJson(result);
+      else renderMigration(result);
+    } catch (err) {
+      fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
 
 // ── sessions ──────────────────────────────────────────────────────────
 

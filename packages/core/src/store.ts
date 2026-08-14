@@ -165,6 +165,22 @@ export class OrkStore {
 
   /** Open an initialized store. Adopts origin/<branch> on a fresh clone. */
   static async open(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
+    const store = await OrkStore.openUnchecked(cwd, opts);
+    await store.checkManifest();
+    return store;
+  }
+
+  /**
+   * The same, without the format gate — the migration's door, and the only one
+   * there is.
+   *
+   * Once the floor rises past a branch's stamp, `open` refuses that branch by
+   * design; that is what the gate is for. But the tool whose whole job is to
+   * raise the stamp has to be able to get in, or the migrate-first error names
+   * a command that cannot run. Nothing else may use this: a reader that skips
+   * the gate is reading a format it does not claim to understand.
+   */
+  static async openUnchecked(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
     const repoRoot = await OrkStore.repoRootOf(cwd);
     if (!(await OrkStore.branchExists(repoRoot, branch))) {
@@ -175,7 +191,7 @@ export class OrkStore {
       }
     }
     const store = await OrkStore.attach(repoRoot, branch, opts, false);
-    await store.checkManifest();
+    await store.readStamp();
     return store;
   }
 
@@ -322,15 +338,24 @@ export class OrkStore {
    * binary out of a branch nobody had migrated yet.
    */
   private async checkManifest(): Promise<void> {
-    let manifest: unknown;
+    assertFormatSupported(await this.readStamp());
+  }
+
+  /**
+   * The stamp as the branch actually carries it, judged by nobody. Separate
+   * from the gate so that `openUnchecked` still reports the true format of a
+   * branch this build would refuse — the migration is about to change it, and
+   * it has to be able to say what it is changing it from.
+   */
+  private async readStamp(): Promise<unknown> {
     try {
-      manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
+      const manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
+      const found = (manifest as { format?: unknown })?.format;
+      if (typeof found === 'number') this.observedFormat = found;
+      return found;
     } catch {
-      throw new OrkFormatError(undefined, MANIFEST_FORMAT);
+      return undefined;
     }
-    const found = (manifest as { format?: unknown })?.format;
-    assertFormatSupported(found);
-    this.observedFormat = found as number;
   }
 
   // ── commits ─────────────────────────────────────────────────────────

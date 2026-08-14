@@ -12,3 +12,4 @@ export * from './protocol.js';
 export * from './git.js';
 export * from './queue.js';
 export * from './store.js';
+export * from './migrate.js';

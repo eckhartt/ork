@@ -1746,5 +1746,8 @@ describe('a fresh repo, in the new vocabulary end to end', () => {
     expect(dump.nodes.map((n: any) => n.status)).not.toContain('archived');
     expect(dump.nodes.every((n: any) => typeof n.archived === 'boolean')).toBe(true);
     expect(dump.nodes.every((n: any) => n.category !== null)).toBe(true);
-  });
+    // Twenty-odd spawns of the real binary at ~200ms each sit right on vitest's
+    // 5s default, so this one goes red on a loaded machine and nowhere else.
+    // The budget is the only thing raised; every assertion above is unchanged.
+  }, 20_000);
 });
