@@ -157,6 +157,130 @@ describe('matchNodes', () => {
     });
   });
 
+  describe('frontier', () => {
+    /**
+     * Two takeable nodes and every way to stop being takeable: blocked,
+     * claimed, archived, past the todo category, and a type with no frontier
+     * at all. The pairs that pass are what `ork frontier` would hand over.
+     */
+    const fieldGraph = graph(
+      node('open', { type: 'feature', status: 'todo', title: 'takeable feature' }),
+      node('ruled', {
+        type: 'decision',
+        status: 'proposed',
+        meta: { hitl: 'yes' },
+        title: 'takeable decision',
+      }),
+      node('stuck', { type: 'feature', status: 'todo', blocked: true }),
+      node('claimed', { type: 'feature', status: 'todo', meta: { claimed: 'opus-3' } }),
+      node('shelved', { type: 'feature', status: 'todo', archived: true }),
+      node('busy', { type: 'feature', status: 'active' }),
+      node('doc', { type: 'doc', status: 'planned' }),
+    );
+    const field = buildTree(fieldGraph);
+    /** The facets the accent is painted from, handed in rather than re-derived. */
+    const facets = facetsBySnapshot(fieldGraph, TEST_CONFIG);
+
+    it('keeps only what an agent could actually take', () => {
+      expect(ids(matchNodes(field, filter({ frontier: true }), facets))).toEqual([
+        'open',
+        'ruled',
+      ]);
+    });
+
+    it('selects exactly the accented set — the facet, not a re-derivation', () => {
+      // The one sentence the ticket exists for: the filter and the glow read
+      // the same answer, so they cannot come to disagree.
+      const accented = [...facets.entries()].filter(([, f]) => f.frontier).map(([id]) => id);
+      expect(ids(matchNodes(field, filter({ frontier: true }), facets))).toEqual(
+        accented.sort(),
+      );
+    });
+
+    it('keeps everything when it is off, which is the resting state', () => {
+      expect(NO_FILTER.frontier).toBe(false);
+      expect(ids(matchNodes(field, NO_FILTER, facets))).toEqual([
+        'busy',
+        'claimed',
+        'doc',
+        'open',
+        'ruled',
+        'shelved',
+        'stuck',
+      ]);
+    });
+
+    it('keeps nothing before the daemon has said hello', () => {
+      // No config, no takeability — the same emptiness the accent shows.
+      expect(ids(matchNodes(field, filter({ frontier: true })))).toEqual([]);
+    });
+
+    it('intersects with the other facets rather than widening them', () => {
+      expect(
+        ids(matchNodes(field, filter({ frontier: true, types: new Set(['feature']) }), facets)),
+      ).toEqual(['open']);
+      expect(
+        ids(matchNodes(field, filter({ frontier: true, statuses: statuses('proposed') }), facets)),
+      ).toEqual(['ruled']);
+      expect(
+        ids(matchNodes(field, filter({ frontier: true, statuses: statuses('active') }), facets)),
+      ).toEqual([]);
+      expect(ids(matchNodes(field, filter({ frontier: true, text: 'decision' }), facets))).toEqual([
+        'ruled',
+      ]);
+      // With needs-you: the narrower facet wins, because needs-you is
+      // frontier ∧ flagged — an intersection, not a second pathway.
+      expect(
+        ids(matchNodes(field, filter({ frontier: true, needsMe: true }), facets)),
+      ).toEqual(['ruled']);
+    });
+
+    it('changes nothing when hide-archived joins it: the frontier is never archived', () => {
+      expect(
+        ids(matchNodes(field, filter({ frontier: true, hideArchived: true }), facets)),
+      ).toEqual(['open', 'ruled']);
+    });
+  });
+
+  describe('hide archived', () => {
+    /** Archived beside its unarchived twin, so the toggle's edge is visible. */
+    const shelfGraph = graph(
+      node('live', { status: 'active', title: 'still going' }),
+      node('boxed', { status: 'done', archived: true, title: 'put away' }),
+      node('kept', { status: 'done', title: 'done but not boxed' }),
+    );
+    const shelf = buildTree(shelfGraph);
+
+    it('drops archived nodes and nothing else', () => {
+      expect(ids(matchNodes(shelf, filter({ hideArchived: true })))).toEqual(['kept', 'live']);
+    });
+
+    it('keeps them when it is off, which is the resting state and the default look', () => {
+      // Off means dimmed-on-screen, exactly as before this toggle existed —
+      // the default is an open decision this filter deliberately leaves alone.
+      expect(NO_FILTER.hideArchived).toBe(false);
+      expect(ids(matchNodes(shelf, NO_FILTER))).toEqual(['boxed', 'kept', 'live']);
+    });
+
+    it('needs no facet map: the flag is the snapshot’s own answer', () => {
+      // The daemon derives `archived`, the card dims on it, and this reads the
+      // same field — so it works before the config arrives, unlike the facets.
+      expect(ids(matchNodes(shelf, filter({ hideArchived: true }), NO_FACETS))).toEqual([
+        'kept',
+        'live',
+      ]);
+    });
+
+    it('intersects with the other facets rather than widening them', () => {
+      expect(
+        ids(matchNodes(shelf, filter({ hideArchived: true, statuses: statuses('done') }))),
+      ).toEqual(['kept']);
+      expect(ids(matchNodes(shelf, filter({ hideArchived: true, text: 'put away' })))).toEqual(
+        [],
+      );
+    });
+  });
+
   it('never looks outside the scope it was given', () => {
     expect(
       ids(matchNodes(tree, filter({ types: new Set(['feature']) }), NO_FACETS, new Set(['c']))),
@@ -237,6 +361,13 @@ describe('hasPredicates and isNarrowed', () => {
     // count in the corner would change.
     expect(hasPredicates(filter({ needsMe: true }))).toBe(true);
     expect(isNarrowed(filter({ needsMe: true }))).toBe(true);
+  });
+
+  it('counts the frontier and hide-archived toggles, for the same reason', () => {
+    expect(hasPredicates(filter({ frontier: true }))).toBe(true);
+    expect(isNarrowed(filter({ frontier: true }))).toBe(true);
+    expect(hasPredicates(filter({ hideArchived: true }))).toBe(true);
+    expect(isNarrowed(filter({ hideArchived: true }))).toBe(true);
   });
 
   it('counts a focus root as narrowed, but not as a predicate', () => {
@@ -336,6 +467,47 @@ describe('projectTree', () => {
       expect(projected.tree.byId.has('a2')).toBe(false);
       expect(projected.tree.byId.has('b')).toBe(false);
     });
+  });
+
+  describe('the frontier rides the same projection', () => {
+    /** A takeable leaf under a group that is not itself takeable. */
+    const campGraph = graph(
+      node('camp', { type: 'group', status: 'todo', title: 'the camp' }),
+      node('take', { parent: 'camp', type: 'feature', status: 'todo', title: 'ready' }),
+      node('busy', { parent: 'camp', type: 'feature', status: 'active', title: 'not yet' }),
+    );
+    const camp = buildTree(campGraph);
+    const facets = facetsBySnapshot(campGraph, TEST_CONFIG);
+
+    it('drags a takeable node’s ancestors on screen as context, not results', () => {
+      const projected = projectTree(camp, filter({ frontier: true }), facets);
+      expect(projected.tree.ordered.map((n) => n.fm.id)).toEqual(['camp', 'take']);
+      expect(ids(projected.matched)).toEqual(['take']);
+      expect(ids(projected.contextOnly)).toEqual(['camp']);
+    });
+
+    it('projects an empty frontier as an empty tree, not an error', () => {
+      // No facets — the state before the daemon's hello, and the shape of a
+      // graph with nothing takeable. Narrowed stays true so the bar still says
+      // "nothing matches" over its honest counts.
+      const projected = projectTree(camp, filter({ frontier: true }));
+      expect(projected.tree.ordered).toEqual([]);
+      expect(projected.tree.childrenOf.size).toBe(0);
+      expect(projected.narrowed).toBe(true);
+    });
+  });
+
+  it('projects hide-archived like any other predicate: ancestors stay, the box goes', () => {
+    const shelfGraph = graph(
+      node('shelf', { type: 'group', status: 'todo', title: 'the shelf' }),
+      node('boxed', { parent: 'shelf', status: 'done', archived: true }),
+      node('live', { parent: 'shelf', status: 'active' }),
+    );
+    const projected = projectTree(buildTree(shelfGraph), filter({ hideArchived: true }));
+    expect(projected.tree.ordered.map((n) => n.fm.id)).toEqual(['shelf', 'live']);
+    expect(projected.tree.byId.has('boxed')).toBe(false);
+    // The group matched on its own account — context is only for non-matches.
+    expect(ids(projected.contextOnly)).toEqual([]);
   });
 
   it('keeps one chain once when two matches share it', () => {

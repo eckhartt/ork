@@ -37,6 +37,22 @@ export interface FilterState {
    * a list of values.
    */
   needsMe: boolean;
+  /**
+   * Keep only takeable work — what `ork frontier` would hand an agent. The
+   * same shape as `needsMe` for the same reasons, and the same predicate the
+   * accent is drawn from: core's `isTakeable`, resolved into the facet map
+   * once per broadcast and never restated here. Off keeps everything.
+   */
+  frontier: boolean;
+  /**
+   * Take archived nodes off the canvas instead of dimming them. Off is the
+   * resting state and the canvas's default look — archived stays on screen,
+   * faded — which this toggle deliberately does not change; what the default
+   * *should* be is an open decision, and this is a toggle, not a ruling. The
+   * test is the snapshot's own `derived.archived`, the same answer the card
+   * dims on.
+   */
+  hideArchived: boolean;
   /** Case-insensitive substring over title and body. Blank searches nothing. */
   text: string;
   /**
@@ -51,6 +67,8 @@ export const NO_FILTER: FilterState = {
   statuses: new Set(),
   types: new Set(),
   needsMe: false,
+  frontier: false,
+  hideArchived: false,
   text: '',
   root: ROOT,
 };
@@ -61,6 +79,8 @@ export function hasPredicates(state: FilterState): boolean {
     state.statuses.size > 0 ||
     state.types.size > 0 ||
     state.needsMe ||
+    state.frontier ||
+    state.hideArchived ||
     state.text.trim().length > 0
   );
 }
@@ -122,6 +142,15 @@ function matches(
   // answer against the repo's config, and a filter that recomputed it would be
   // the third copy of a question that already had two disagreeing answers.
   if (state.needsMe && !facets.get(snap.fm.id)?.needsMe) return false;
+  // The frontier is the same facet the accent is painted from — one derivation
+  // per broadcast, so the cards lit up and the nodes kept can never be two
+  // different sets. Before the daemon's hello the map is empty and nothing is
+  // takeable, exactly as the accent behaves.
+  if (state.frontier && !facets.get(snap.fm.id)?.frontier) return false;
+  // Archived is the snapshot's own flag rather than a facet: the daemon derives
+  // it on either data format, and it is the very field the card reads to dim —
+  // so hiding and dimming cannot disagree about which nodes are archived.
+  if (state.hideArchived && snap.derived.archived) return false;
   if (needle.length === 0) return true;
   // Body as well as title: the snapshot already holds every body in memory, so
   // this is a scan over what we have rather than a fetch or an index, and a
