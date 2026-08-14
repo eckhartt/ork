@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { Graph, toSnapshot, type OrkConfig, type OrkNode } from '@ork/core/types';
+import { NO_FILTER, projectTree } from './filter.js';
 import { TEST_CONFIG, graph, node } from './fixture.js';
+import { buildTree } from './tree.js';
 import {
   chipsBySnapshot,
   facetsBySnapshot,
   facetsOf,
   HITL_KEY,
   metaChips,
+  needsMeCount,
 } from './wayfinder.js';
 
 /**
@@ -308,6 +311,76 @@ describe('facets across a snapshot', () => {
   it('lights nothing with no config', () => {
     const all = facetsBySnapshot(graph(node('a', { type: 'feature', status: 'todo' })), null);
     expect(all.get('a')).toEqual({ frontier: false, blockedBy: 0, needsMe: false });
+  });
+});
+
+describe('needs-me count', () => {
+  /** A takeable node with the flag: what the dock badge exists to count. */
+  const flagged = (id: string, over: Parameters<typeof node>[1] = {}) =>
+    node(id, { meta: { [HITL_KEY]: 'yes' }, ...over });
+
+  it('counts the flagged, takeable nodes and nothing else', () => {
+    const snapshot = graph(
+      flagged('a'),
+      flagged('b', { blocked: true }),
+      flagged('c', { meta: { [HITL_KEY]: 'yes', claimed: 'opus-3' } }),
+      node('d'),
+    );
+    // One: the blocked flag is not actionable today, the claimed one is
+    // somebody else's, and the frontier node never asked for anyone.
+    expect(needsMeCount(snapshot, TEST_CONFIG)).toBe(1);
+  });
+
+  it('does not count an archived flag — takeable already excludes it', () => {
+    expect(needsMeCount(graph(flagged('a', { archived: true })), TEST_CONFIG)).toBe(0);
+  });
+
+  it('counts a hidden-by-default type the canvas starts without', () => {
+    // The badge is the whole graph's answer. A repo may hide a type from the
+    // resting canvas and still flag its tickets for a person — the canvas not
+    // showing it is exactly why the dock has to.
+    const config: OrkConfig = {
+      ...TEST_CONFIG,
+      types: {
+        ...TEST_CONFIG.types,
+        chore: {
+          statuses: [{ name: 'todo', category: 'todo' }],
+          actionable: true,
+          hiddenByDefault: true,
+        },
+      },
+    };
+    const snapshot = graph(flagged('a', { type: 'chore', status: 'todo', config }));
+    expect(needsMeCount(snapshot, config)).toBe(1);
+  });
+
+  it('is the raw snapshot’s answer even when a filter empties the canvas', () => {
+    // The badge cannot take a filter — the signature has nowhere to put one —
+    // and this is that fact doing its job: a view narrowed to nothing while
+    // the dock still says two people-shaped tickets are waiting.
+    const snapshot = graph(flagged('a'), flagged('b'));
+    const facets = facetsBySnapshot(snapshot, TEST_CONFIG);
+    const view = projectTree(
+      buildTree(snapshot),
+      { ...NO_FILTER, statuses: new Set(['done']) },
+      facets,
+    );
+    expect(view.tree.byId.size).toBe(0);
+    expect(needsMeCount(snapshot, TEST_CONFIG)).toBe(2);
+  });
+
+  it('counts exactly the nodes the needs-you accent lights', () => {
+    // One derivation, stated as a test: whatever the fixtures, the dock's
+    // number and the amber cards may never disagree.
+    const snapshot = graph(flagged('a'), node('b'), flagged('c', { blocked: true }));
+    const lit = [...facetsBySnapshot(snapshot, TEST_CONFIG).values()].filter(
+      (f) => f.needsMe,
+    ).length;
+    expect(needsMeCount(snapshot, TEST_CONFIG)).toBe(lit);
+  });
+
+  it('is zero before the daemon has said hello', () => {
+    expect(needsMeCount(graph(flagged('a')), null)).toBe(0);
   });
 });
 

@@ -131,6 +131,29 @@ export function facetsBySnapshot(
   return out;
 }
 
+/**
+ * How many nodes on the whole graph need a person right now — the number the
+ * dock badge carries.
+ *
+ * Read straight off the snapshot, on purpose. The canvas's view of the same
+ * facet is narrowed by focus, filters and the hidden-by-default types, and a
+ * badge that followed the view would go quiet whenever the owner happened to
+ * be looking somewhere else — which is exactly when it is needed. The badge
+ * answers "does the graph want me", not "does the screen show it", so nothing
+ * about filter state can reach this function: it does not take any.
+ *
+ * The predicate is `facetsOf`'s, not a restatement — the count and the amber
+ * accents are one derivation, so the dock can never claim work the cards do
+ * not light. Archived and claimed nodes are already out, because takeability
+ * excludes them; before the daemon's hello nothing is takeable and the count
+ * is zero, exactly as the accents behave.
+ */
+export function needsMeCount(snapshot: GraphSnapshot, config: OrkConfig | null): number {
+  let count = 0;
+  for (const snap of snapshot.nodes) if (facetsOf(snap, config).needsMe) count += 1;
+  return count;
+}
+
 /** What a node's facets are when nobody has computed them: nothing is on the
  *  frontier, and the blocked count still comes off the snapshot. */
 export function noFacets(snap: NodeSnapshot): NodeFacets {
