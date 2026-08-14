@@ -190,19 +190,26 @@ export class Graph {
   }
 
   /**
-   * Superseded derives from an incoming `supersedes` edge from a decision that
-   * has actually been made — a done-category status, `ruled` in the shipped
-   * vocabulary. A proposal to supersede supersedes nothing.
+   * Superseded derives from an incoming `supersedes` edge whose source has
+   * actually succeeded — a done-category status, in whatever words the source's
+   * own type uses: `ruled` for a decision, `living` or `filed` for a doc, `done`
+   * for the rest.
+   *
+   * The source's type is not consulted. A spec replaces a spec and a doc
+   * replaces a doc at least as often as a decision replaces a decision, and the
+   * edge means the same thing every time. What the edge does not mean on its
+   * own is that the replacement has happened: it is wired when the successor is
+   * drafted, by design. So a draft successor supersedes nothing, and one that
+   * is dropped or ruled moot goes back to superseding nothing — with no edge
+   * removed to say so. Same liveness pattern as blockers, for the same reason:
+   * a fact this derivable should never need edge surgery.
    */
   supersededBy(id: string): OrkNode[] {
     return this.reverseEdges(id)
       .filter((e) => e.type === 'supersedes')
       .map((e) => this.nodes.get(e.from))
       .filter(
-        (n): n is OrkNode =>
-          !!n &&
-          n.fm.type === 'decision' &&
-          statusCategory(n.fm.type, n.fm.status, this.config) === 'done',
+        (n): n is OrkNode => !!n && statusCategory(n.fm.type, n.fm.status, this.config) === 'done',
       );
   }
 

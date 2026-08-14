@@ -57,7 +57,7 @@ describe('Graph', () => {
     expect(g.isBlocked(C)).toBe(false);
   });
 
-  it('derives superseded only from done decisions', () => {
+  it('derives superseded from a successor that is done', () => {
     const done = Graph.fromNodes([
       mk({ id: A, type: 'decision', status: 'done', edges: [{ to: C, type: 'supersedes' }] }),
       mk({ id: C, type: 'decision', status: 'done' }),
@@ -107,37 +107,49 @@ describe('Graph', () => {
       expect(blocker('archived').isBlocked(C)).toBe(false);
     });
 
-    it('derives superseded from a decision that was actually ruled', () => {
-      const ruled = Graph.fromNodes(
-        [
-          mk({
-            id: A,
-            type: 'decision',
-            status: 'ruled',
-            edges: [{ to: C, type: 'supersedes' }],
-          }),
-          mk({ id: C, type: 'decision', status: 'ruled' }),
-        ],
-        [],
-        config,
-      );
-      expect(ruled.isSuperseded(C)).toBe(true);
+    /**
+     * The successor's liveness, not its type, is what makes a replacement real.
+     * The edge is wired when the successor is drafted — that is the workflow the
+     * skills teach — so the edge alone can never be the whole answer.
+     */
+    describe('supersedes, read off the successor’s category', () => {
+      const successor = (type: string, status: string, target = 'doc') =>
+        Graph.fromNodes(
+          [
+            mk({ id: A, type, status, edges: [{ to: C, type: 'supersedes' }] }),
+            mk({ id: C, type: target, status: 'filed' }),
+          ],
+          [],
+          config,
+        );
 
-      // A proposal to supersede supersedes nothing.
-      const proposed = Graph.fromNodes(
-        [
-          mk({
-            id: A,
-            type: 'decision',
-            status: 'proposed',
-            edges: [{ to: C, type: 'supersedes' }],
-          }),
-          mk({ id: C, type: 'decision', status: 'ruled' }),
-        ],
-        [],
-        config,
-      );
-      expect(proposed.isSuperseded(C)).toBe(false);
+      it('counts a done-category successor of any type', () => {
+        expect(successor('decision', 'ruled', 'decision').isSuperseded(C)).toBe(true);
+        // The restriction that dropped: a spec replaces a spec and a doc
+        // replaces a doc as often as a decision replaces a decision.
+        expect(successor('doc', 'filed').isSuperseded(C)).toBe(true);
+        expect(successor('doc', 'living').isSuperseded(C)).toBe(true);
+        expect(successor('feature', 'done').isSuperseded(C)).toBe(true);
+        expect(successor('research', 'done').isSuperseded(C)).toBe(true);
+        expect(successor('session', 'closed').isSuperseded(C)).toBe(true);
+        expect(successor('doc', 'filed').supersededBy(C).map((n) => n.fm.id)).toEqual([A]);
+      });
+
+      it('ignores the same edge while the successor is todo, active or dropped', () => {
+        // A draft successor supersedes nothing — the edge records lineage, and
+        // lineage is not a replacement until the successor lands.
+        expect(successor('doc', 'planned').isSuperseded(C)).toBe(false);
+        expect(successor('doc', 'draft').isSuperseded(C)).toBe(false);
+        expect(successor('decision', 'proposed', 'decision').isSuperseded(C)).toBe(false);
+        expect(successor('decision', 'deciding', 'decision').isSuperseded(C)).toBe(false);
+        expect(successor('feature', 'active').isSuperseded(C)).toBe(false);
+        // And a successor that was abandoned stops superseding, with no edge
+        // removed to say so — the same liveness rule blockers follow.
+        expect(successor('doc', 'retired').isSuperseded(C)).toBe(false);
+        expect(successor('decision', 'moot', 'decision').isSuperseded(C)).toBe(false);
+        expect(successor('feature', 'dropped').isSuperseded(C)).toBe(false);
+        expect(successor('doc', 'draft').supersededBy(C)).toEqual([]);
+      });
     });
   });
 
