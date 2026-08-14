@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Main window: core defaults only. Tauri IPC is shell chrome — the data plane is the daemon's loopback API.","local":true,"windows":["main"],"permissions":["core:default"]}}
+{"default":{"identifier":"default","description":"Main window: core defaults, plus the dock badge the webview drives with the needs-me count. Tauri IPC is shell chrome — the data plane is the daemon's loopback API.","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-set-badge-count"]}}
