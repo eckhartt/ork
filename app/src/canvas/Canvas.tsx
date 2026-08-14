@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import {
   Background,
   MiniMap,
-  Panel,
   ReactFlow,
   ReactFlowProvider,
   applyNodeChanges,
@@ -14,10 +21,9 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { defaultStatus, hiddenByDefaultTypes, type NodeSnapshot } from '@ork/core/types';
+import { defaultStatus, type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
-import { statusFacetGroups } from '../data/taxonomy.js';
 import {
   CanvasActionsContext,
   ConnectingContext,
@@ -38,13 +44,11 @@ import {
 } from './compose.js';
 import { computeLayout } from './elkClient.js';
 import {
-  NO_FILTER,
   hiddenDescendantCounts,
   hiddenRelationCounts,
-  projectTree,
+  type FilterProjection,
   type FilterState,
 } from './filter.js';
-import { FilterBar } from './FilterBar.js';
 import { boundsOf, expandTo, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
@@ -59,19 +63,14 @@ import {
   type MenuItem,
 } from './Prompts.js';
 import {
-  ancestorsOf,
-  buildTree,
   descendantStatusCounts,
-  isContainer,
   resolveVisibility,
   subtreeIds,
   type GraphTree,
 } from './tree.js';
 import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
 import type { CanvasPrefs } from './useCanvasView.js';
-import { ViewBar } from './ViewBar.js';
 import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
-import { deviationsFrom, hiddenTypesFor, hideArchivedFor, restingFilter } from './visibility.js';
 import {
   boxesOf,
   connectMutation,
@@ -80,7 +79,6 @@ import {
   dropMutation,
   edgeKinds,
   edgeRemovalBlock,
-  filterableTypes,
   isDeliberateDrag,
   nodeAt,
   removeEdgeMutation,
@@ -88,7 +86,7 @@ import {
   type Mutation,
   type NodeBox,
 } from './writer.js';
-import { chipsBySnapshot, facetsBySnapshot } from './wayfinder.js';
+import { chipsBySnapshot, type NodeFacets } from './wayfinder.js';
 
 // Module scope: xyflow remounts every node if these object identities change.
 const nodeTypes: NodeTypes = { ork: NodeCard, orkGroup: GroupCard };
@@ -119,6 +117,30 @@ export interface CanvasProps {
   onSelect: (id: string | null) => void;
   onDrillIn: (id: string) => void;
   /**
+   * The context menu's strong form of drill-in: make this node the whole
+   * canvas. Subtree mode is the page's state now — it is one leg of the
+   * filter, which lives beside the rail — so the gesture reports up rather
+   * than setting anything here.
+   */
+  onFocusSubtree: (id: string) => void;
+  /**
+   * The full graph and the filtered projection of it, computed at the page —
+   * once, because the rail's counts and cluster read the very same objects.
+   * The canvas draws `projection.tree` and writes against `tree`, exactly as
+   * it did when it derived both itself.
+   */
+  tree: GraphTree;
+  filter: FilterState;
+  facets: ReadonlyMap<string, NodeFacets>;
+  projection: FilterProjection;
+  /**
+   * The collapse set, lifted to the page so the rail's collapse/expand-all
+   * can reach it. Still workspace state: never committed, never in the URL,
+   * gone on reload.
+   */
+  collapsed: ReadonlySet<string>;
+  setCollapsed: Dispatch<SetStateAction<ReadonlySet<string>>>;
+  /**
    * The persisted canvas preferences, owned by the page. A prop rather than a
    * hook call here because `useCanvasPrefs` is the single writer of the whole
    * `layout/` document — the page needs the split width from the same
@@ -128,12 +150,13 @@ export interface CanvasProps {
   prefs: CanvasPrefs;
   /**
    * Changes when the canvas's region changes shape — the split divider was
-   * released, or the panel opened or closed. The camera re-frames what it was
-   * already framing, inside the new region. A value to compare, not a size:
-   * the region's actual geometry belongs to the DOM and xyflow's own resize
-   * handling, and the camera only needs to know "now".
+   * released, the panel opened or closed, or the rail collapsed to its strip.
+   * The camera re-frames what it was already framing, inside the new region.
+   * A value to compare, not a size: the region's actual geometry belongs to
+   * the DOM and xyflow's own resize handling, and the camera only needs to
+   * know "now".
    */
-  refit: number;
+  refit: string;
 }
 
 /**
@@ -179,31 +202,26 @@ export function Canvas(props: CanvasProps) {
  * op and comes back as a broadcast; nothing is applied locally, so a refused
  * write leaves the canvas exactly as it was, with the reason on screen.
  */
-function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: CanvasProps) {
+function CanvasBody({
+  focusId,
+  selectedId,
+  onSelect,
+  onDrillIn,
+  onFocusSubtree,
+  tree,
+  filter,
+  facets,
+  projection,
+  collapsed,
+  setCollapsed,
+  prefs,
+  refit,
+}: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
   const { fitBounds, screenToFlowPosition } = useReactFlow();
 
-  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
-  /** Status, type and text. The focus root is not stored here — see below. */
-  const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
-  /**
-   * Whether the focused node is the whole canvas or just where the camera is
-   * pointed. This is the entire difference between drill-in and focus, and it
-   * is why there are two concepts here rather than three: `focusId` says where
-   * you are — it is the route, the breadcrumb and the camera target — and this
-   * says whether anything outside it exists. Isolate-by-dimming was the same
-   * idea done with opacity, which kept the noise on screen *and* in the layout;
-   * absence is what the ruling asks for and it reflows as well.
-   */
-  const [subtree, setSubtree] = useState(false);
-  /**
-   * The canvas state that is not workspace state: the view mode, and how this
-   * canvas deviates from default visibility. Both live in `layout/` on the
-   * data branch, because how you like to look at a map is a fact about the
-   * map. Deviations only — an untouched canvas stores nothing, so a config
-   * change to what hides by default wins here without a migration.
-   */
-  const { view: canvasView, setView: setCanvasView, visibility, setVisibility } = prefs;
+  /** How this canvas is drawn — the one preference the drawing itself reads. */
+  const { view: canvasView } = prefs;
   /**
    * The last layout, and the view it was computed for.
    *
@@ -245,63 +263,13 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
   const [writeError, setWriteError] = useState<string | null>(null);
   const frame = useRef<HTMLDivElement>(null);
 
-  const tree = useMemo<GraphTree>(
-    () => buildTree(snapshot ?? { nodes: [], problems: [] }),
-    [snapshot],
-  );
-
-  /**
-   * The types the live config hides by default — the toggles the bar draws
-   * pre-engaged, and the state the ordinary filter machinery starts from.
-   * Empty until the daemon's hello, like every other reading of the config.
-   */
-  const hiddenDefaults = useMemo(() => hiddenByDefaultTypes(info?.config ?? null), [info]);
-  /** Every filter off except the pre-engaged ones — what the clear button restores. */
-  const resting = useMemo(() => restingFilter(hiddenDefaults), [hiddenDefaults]);
-
-  /**
-   * The filter, assembled rather than stored: the focus root is `focusId` when
-   * subtree mode is on, so navigating the breadcrumb while focused re-roots to
-   * wherever you navigated instead of leaving a second, stale idea of "here".
-   *
-   * The two visibility axes are assembled the same way, from (config default,
-   * stored deviation) rather than from `predicates` — whose copies of these
-   * fields are dead weight here. That is what makes a config change win on
-   * every canvas the owner never touched: nothing absolute is ever stored, so
-   * there is nothing stale to overrule the new default.
-   */
-  const filter = useMemo<FilterState>(
-    () => ({
-      ...predicates,
-      hiddenTypes: hiddenTypesFor(hiddenDefaults, visibility),
-      hideArchived: hideArchivedFor(visibility),
-      root: subtree ? focusId : ROOT,
-    }),
-    [predicates, hiddenDefaults, visibility, subtree, focusId],
-  );
-
-  /**
-   * The planning facets — frontier, needs-you, blocked-by — for every node in
-   * the graph, resolved against the repo's live config once per broadcast.
-   *
-   * Takeability is core's answer to a question about the config, so nothing
-   * downstream may work it out for itself: the "needs you" filter selects on
-   * these, the layout engine reserves a chip row from them, and the cards draw
-   * them. One derivation, so the three cannot come to disagree — which is the
-   * fault the shared predicate exists to close, and the canvas had it.
-   */
-  const facets = useMemo(
-    () => facetsBySnapshot(snapshot ?? { nodes: [], problems: [] }, info?.config ?? null),
-    [snapshot, info],
-  );
-
   /**
    * The whole point of the projection: everything downstream — visibility,
    * composition, the ELK input — runs on a smaller *graph*, not on the real one
    * with things marked hidden. Filtering therefore changes what is laid out and
    * nothing about how, and the layout engine never learns filters exist.
+   * Computed at the page now, beside the rail that reads the same object.
    */
-  const projection = useMemo(() => projectTree(tree, filter, facets), [tree, filter, facets]);
   const viewTree = projection.tree;
 
   const { visible, representative } = useMemo(
@@ -553,27 +521,8 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
   }, []);
 
   // ── focus is a camera move ───────────────────────────────────────────
-
-  useEffect(() => {
-    // Focusing something inside a collapsed group opens the way to it.
-    if (focusId === ROOT || visible.has(focusId) || !tree.byId.has(focusId)) return;
-    const shut = ancestorsOf(tree, focusId).filter((id) => collapsed.has(id));
-    if (shut.length === 0) return;
-    setCollapsed((previous) => {
-      const next = new Set(previous);
-      for (const id of shut) next.delete(id);
-      return next;
-    });
-  }, [focusId, tree, visible, collapsed]);
-
-  /**
-   * Navigating home is leaving the subtree, so the mode goes with it. Without
-   * this it would sit armed and invisible — the chip has nothing to name at the
-   * root — and the next drill-in would re-root the canvas out of nowhere.
-   */
-  useEffect(() => {
-    if (subtree && focusId === ROOT) setSubtree(false);
-  }, [subtree, focusId]);
+  // (Opening the collapsed groups above a focused node moved to the page,
+  // which owns the collapse set now.)
 
   /**
    * A filter reflows the whole canvas, and the camera was framing the old one —
@@ -598,13 +547,14 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
   }, [laid.view]);
 
   /**
-   * The canvas's region changed shape — the divider was released, or the panel
-   * opened or closed — and the camera was framing the old region. Deferred a
-   * frame rather than cleared inline: xyflow measures its container with a
-   * ResizeObserver, which fires around the paint this same commit causes, so a
-   * re-frame taken now could still be against the old width. The next frame is
-   * after both, and the tick is what runs the framing effect below again —
-   * clearing the ref alone re-runs nothing.
+   * The canvas's region changed shape — the divider was released, the panel
+   * opened or closed, or the rail collapsed to its strip — and the camera was
+   * framing the old region. Deferred a frame rather than cleared inline:
+   * xyflow measures its container with a ResizeObserver, which fires around
+   * the paint this same commit causes, so a re-frame taken now could still be
+   * against the old width. The next frame is after both, and the tick is what
+   * runs the framing effect below again — clearing the ref alone re-runs
+   * nothing.
    */
   useEffect(() => {
     const id = requestAnimationFrame(() => {
@@ -675,46 +625,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
           return next;
         }),
     }),
-    [],
-  );
-
-  /** What is on screen, not what exists: the button sits beside the filter. */
-  const collapseAll = useCallback(() => {
-    const { viewTree: t } = view.current;
-    setCollapsed(new Set(t.ordered.map((n) => n.fm.id).filter((id) => isContainer(t, id))));
-  }, []);
-
-  /**
-   * Filter and focus are workspace state too — same rules as the collapse set
-   * above, and the same reason: none of it is a fact about the graph.
-   *
-   * The bar hands back one whole `FilterState`, which is taken apart three
-   * ways. The root is not stored, it is turned back into "is subtree mode on",
-   * because where you are is already `focusId`'s job. The two visibility axes
-   * are turned back into deviations from the config's defaults and persisted —
-   * they are the one part of the bar that survives a reload, because a default
-   * you deliberately overrode is a fact about how you look at this map. The
-   * rest is workspace state, gone on reload.
-   */
-  const applyFilter = useCallback(
-    (next: FilterState) => {
-      setPredicates({
-        statuses: next.statuses,
-        types: next.types,
-        // Dead fields here — the live values are assembled from config and
-        // deviations in the `filter` memo — kept empty so `predicates` never
-        // grows a second copy of an axis that could drift.
-        hiddenTypes: new Set<string>(),
-        needsMe: next.needsMe,
-        frontier: next.frontier,
-        hideArchived: false,
-        text: next.text,
-        root: ROOT,
-      });
-      setSubtree(next.root !== ROOT);
-      setVisibility(deviationsFrom(hiddenDefaults, next.hiddenTypes, next.hideArchived));
-    },
-    [hiddenDefaults, setVisibility],
+    [setCollapsed],
   );
 
   // ── writing ──────────────────────────────────────────────────────────
@@ -740,11 +651,6 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
   );
 
   const types = useMemo(() => (info ? creatableTypes(info.config) : []), [info]);
-  const filterTypes = useMemo(() => (info ? filterableTypes(info.config) : []), [info]);
-  // Every status name any type in this repo declares, grouped by category. Like
-  // the types above it is empty until the daemon has said hello: the app holds
-  // no status vocabulary of its own to show in the meantime.
-  const filterStatuses = useMemo(() => statusFacetGroups(info?.config ?? null), [info]);
   const kinds = useMemo<EdgeKind[]>(
     () =>
       (info ? edgeKinds(info.config) : []).map((name) => {
@@ -796,8 +702,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
           label: 'focus',
           onSelect: () => {
             setPrompt(null);
-            setSubtree(true);
-            onDrillIn(inside.fm.id);
+            onFocusSubtree(inside.fm.id);
           },
         });
       }
@@ -814,7 +719,7 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
       }
       setPrompt({ kind: 'menu', at, items });
     },
-    [commit, openCreate, onDrillIn],
+    [commit, openCreate, onFocusSubtree],
   );
 
   /**
@@ -1000,30 +905,9 @@ function CanvasBody({ focusId, selectedId, onSelect, onDrillIn, prefs, refit }: 
               proOptions={{ hideAttribution: false }}
               colorMode="dark"
             >
-              <Panel position="top-left">
-                <FilterBar
-                  state={filter}
-                  onChange={applyFilter}
-                  types={filterTypes}
-                  statuses={filterStatuses}
-                  hiddenDefaults={hiddenDefaults}
-                  resting={resting}
-                  focusTitle={
-                    projection.root === ROOT ? null : titleOf(tree, projection.root)
-                  }
-                  onUnfocus={() => setSubtree(false)}
-                  showing={{ shown: viewTree.ordered.length, total: tree.ordered.length }}
-                  onCollapseAll={collapseAll}
-                  onExpandAll={() => setCollapsed(new Set())}
-                />
-              </Panel>
-              {/* Opposite corner from the filters, because it is a different
-                  kind of control: view mode and visibility deviations are
-                  remembered on the data branch, and the rest of the filter
-                  bar dies with the reload. */}
-              <Panel position="top-right">
-                <ViewBar view={canvasView} onChange={setCanvasView} />
-              </Panel>
+              {/* No toolbar over the canvas any more: the filter rail owns
+                  every control that used to float here, and the canvas keeps
+                  the whole region for the drawing. */}
               <Background gap={24} size={1} color="oklch(0.28 0.012 260)" />
               <MiniMap pannable zoomable className="!bg-ink-900" nodeColor="#3a3f4d" maskColor="rgba(10,12,18,0.7)" />
             </ReactFlow>

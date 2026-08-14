@@ -56,6 +56,11 @@
      borrowing one and colliding with it at a glance. */
   --color-ready: oklch(0.82 0.15 195);
   --color-needs-me: oklch(0.83 0.17 70);
+
+  /* The one shadow in the app: popovers floating over the canvas. The rail and
+     every other surface stay flat, separated by 1px borders — which is why this
+     is a token rather than a utility scattered per popover. */
+  --shadow-pop: 0 14px 36px oklch(0.1 0.01 260 / 0.7);
 }
 
 html,
