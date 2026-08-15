@@ -1,0 +1,3 @@
+# Keeps the resources dir present on fresh clones: tauri-build validates
+# bundle.resources paths at compile time, and the built .mjs artifacts are
+# gitignored. Populate with: npm run bundle:resources
