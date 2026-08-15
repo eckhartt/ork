@@ -297,6 +297,28 @@ export async function flushAllDrafts(): Promise<void> {
   }
 }
 
+/** Why the chassis is asking for a flush: the app is quitting, or the repo is
+ *  about to be switched. Completion is reported back with the same purpose so
+ *  the chassis resolves the operation that asked — exit, or the switch's
+ *  continuation — never one for the other. */
+export type FlushPurpose = 'quit' | 'switch';
+
+/**
+ * One chassis flush ask, one step below the Tauri surface so a test can stand
+ * in for `invoke`: save everything, then report done for `purpose`. The report
+ * goes out even when a save failed — the text is kept either way (see
+ * flushDraft), and withholding the report would only spend the chassis's whole
+ * grace period without saving anything more.
+ */
+export function flushForChassis(
+  purpose: FlushPurpose,
+  invoke: (cmd: string, args: { purpose: FlushPurpose }) => Promise<unknown>,
+): Promise<void> {
+  return flushAllDrafts().finally(() => {
+    void invoke('drafts_flushed', { purpose }).catch(() => {});
+  });
+}
+
 /**
  * Suspend saving for a node while keeping its text. Used when a node turns
  * read-only mid-edit: pushing the draft would only earn an ORK_FROZEN, so the
@@ -467,8 +489,10 @@ export function useDraftTransport(): void {
  * Cmd-Q without dispatching beforeunload or pagehide, so the chassis holds
  * the close instead: it asks here, we save with ordinary RPC — the window is
  * still alive, so there is no beacon quota and we can wait for the daemon to
- * answer — and then tell it to proceed. The chassis caps the wait, so a slow
- * or dead daemon delays quit rather than preventing it.
+ * answer — and then tell it to proceed. The ask carries its purpose (quit, or
+ * a repo switch) and the report echoes it back, so the chassis knows which
+ * operation the saves have unblocked. The chassis caps the wait, so a slow or
+ * dead daemon delays quit rather than preventing it.
  */
 function useDraftFlushOnClose(): void {
   useEffect(() => {
@@ -481,10 +505,8 @@ function useDraftFlushOnClose(): void {
         import('@tauri-apps/api/event'),
         import('@tauri-apps/api/core'),
       ]);
-      const stop = await listen('ork:flush-drafts', () => {
-        void flushAllDrafts().finally(() => {
-          void invoke('drafts_flushed').catch(() => {});
-        });
+      const stop = await listen<FlushPurpose>('ork:flush-drafts', (event) => {
+        void flushForChassis(event.payload, invoke);
       });
       if (disposed) stop();
       else unlisten = stop;

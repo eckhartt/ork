@@ -11,7 +11,6 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
@@ -34,6 +33,36 @@ struct UiEndpoint {
     token: String,
 }
 
+/// Why a flush is being asked for. The purpose rides the event to the page,
+/// comes back on `drafts_flushed`, and decides what completion does: quit
+/// exits, switch resolves a chassis-side continuation.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FlushPurpose {
+    Quit,
+    Switch,
+}
+
+/// What a switch resolves into once the page's saves have landed. The repo
+/// switch ticket supplies "terminate the old daemon, spawn the new one";
+/// until then a switch completion is a no-op beyond clearing the operation.
+type Continuation = Box<dyn FnOnce(&AppHandle) + Send>;
+
+/// One flush ask in flight.
+struct FlushOp {
+    purpose: FlushPurpose,
+    /// Which ask this is, so a grace timer armed for an ask a quit has since
+    /// superseded stands down instead of resolving the wrong operation.
+    generation: u64,
+    continuation: Option<Continuation>,
+}
+
+#[derive(Default)]
+struct FlushState {
+    current: Option<FlushOp>,
+    generation: u64,
+}
+
 #[derive(serde::Deserialize)]
 struct DaemonHello {
     ui: Option<UiEndpoint>,
@@ -47,9 +76,10 @@ struct AppState {
     /// everything else here: drop it early and the daemon exits under us.
     daemon_stdin: Mutex<Option<ChildStdin>>,
     endpoint: Mutex<Option<UiEndpoint>>,
-    /// Set once the webview has been asked to save. Both close paths check it,
-    /// so the ask happens once and a second attempt is let straight through.
-    closing: AtomicBool,
+    /// The flush ask in flight, if any. Every close path checks it, so the
+    /// ask happens once per operation and a second quit attempt is let
+    /// straight through.
+    flush: Mutex<FlushState>,
 }
 
 /// GUI apps on macOS don't inherit the shell PATH; probe the usual homes.
@@ -131,12 +161,22 @@ fn daemon_endpoint(state: State<AppState>) -> Option<UiEndpoint> {
     state.endpoint.lock().unwrap().clone()
 }
 
-/// The webview reports it has finished saving; nothing is holding quit now.
+/// The webview reports it has finished saving for `purpose`. A report whose
+/// purpose does not match the ask in flight is from an operation a quit has
+/// since superseded: it resolves nothing, the live ask gets its own report.
 #[tauri::command]
-fn drafts_flushed(app: AppHandle) {
-    // Off this thread: exit() is dispatched through the event loop and must
-    // not be issued from a command running on it.
-    std::thread::spawn(move || app.exit(0));
+fn drafts_flushed(app: AppHandle, purpose: FlushPurpose) {
+    let state: State<AppState> = app.state();
+    let generation = {
+        let flush = state.flush.lock().unwrap();
+        match &flush.current {
+            Some(op) if op.purpose == purpose => op.generation,
+            _ => return,
+        }
+    };
+    // Off this thread: quit's exit() is dispatched through the event loop
+    // and must not be issued from a command running on it.
+    std::thread::spawn(move || finish_flush(&app, generation));
 }
 
 /// Ask the webview to save what it is holding, and answer whether the caller
@@ -149,20 +189,66 @@ fn drafts_flushed(app: AppHandle) {
 /// there is no beacon quota and it can wait for the daemon), and it calls
 /// `drafts_flushed` when it is done. The grace timer means a page that never
 /// answers costs two seconds, not a wedged quit.
-fn request_flush(app: &AppHandle) -> bool {
+///
+/// The ask names what it is for. Quit is the original path: completion exits.
+/// Switch runs the same save but resolves `continuation` instead, leaving the
+/// app up — the hook the repo switch will hang "terminate the old daemon,
+/// spawn the new one" on. One ask is in flight at a time: a repeat of the
+/// same purpose collapses into it, a switch never displaces a quit, and a
+/// quit over an in-flight switch supersedes it — quit is never blocked.
+fn request_flush(app: &AppHandle, purpose: FlushPurpose, continuation: Option<Continuation>) -> bool {
     let state: State<AppState> = app.state();
-    if state.closing.swap(true, Ordering::SeqCst) {
-        return false; // already asked — this attempt goes through
+    let mut flush = state.flush.lock().unwrap();
+    if let Some(op) = &flush.current {
+        if op.purpose == purpose || op.purpose == FlushPurpose::Quit {
+            return false; // already asked — this attempt goes through
+        }
     }
-    if app.emit(FLUSH_EVENT, ()).is_err() {
-        return false;
-    }
+    flush.generation += 1;
+    let generation = flush.generation;
+    flush.current = Some(FlushOp { purpose, generation, continuation });
+    drop(flush);
+    let asked = app.emit(FLUSH_EVENT, purpose).is_ok();
+    // The timer runs even when the emit failed: a page the ask cannot reach
+    // is a silent page, and silence costs the grace period, after which the
+    // operation resolves with its own purpose — never someone else's exit.
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(FLUSH_GRACE);
-        app.exit(0);
+        finish_flush(&app, generation);
     });
-    true
+    asked
+}
+
+/// Resolve the flush operation `generation`, if it is still the ask in
+/// flight — the completion report and the grace timer both land here, and
+/// whichever comes second finds the operation gone (or superseded by a quit)
+/// and stands down.
+///
+/// Quit exits without clearing the latch: exit() re-enters through
+/// ExitRequested, and that re-entry passing straight through the latch is
+/// what lets the app actually go. Switch clears the latch — a later ask, a
+/// real quit included, flushes again — and hands the app to the continuation.
+fn finish_flush(app: &AppHandle, generation: u64) {
+    let state: State<AppState> = app.state();
+    let mut flush = state.flush.lock().unwrap();
+    let purpose = match &flush.current {
+        Some(op) if op.generation == generation => op.purpose,
+        _ => return,
+    };
+    match purpose {
+        FlushPurpose::Quit => {
+            drop(flush);
+            app.exit(0);
+        }
+        FlushPurpose::Switch => {
+            let continuation = flush.current.take().and_then(|op| op.continuation);
+            drop(flush);
+            if let Some(run) = continuation {
+                run(app);
+            }
+        }
+    }
 }
 
 /// SIGTERM, wait, then SIGKILL.
@@ -198,7 +284,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![daemon_endpoint, drafts_flushed])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if request_flush(window.app_handle()) {
+                if request_flush(window.app_handle(), FlushPurpose::Quit, None) {
                     api.prevent_close();
                 }
             }
@@ -243,7 +329,7 @@ fn main() {
             Ok(())
         })
         .on_menu_event(|app, event| {
-            if event.id() == "ork-quit" && !request_flush(app) {
+            if event.id() == "ork-quit" && !request_flush(app, FlushPurpose::Quit, None) {
                 app.exit(0); // already mid-flush or emit failed: just go
             }
         })
@@ -253,7 +339,7 @@ fn main() {
             // Cmd-Q does not go through the window's close request, so the
             // same ask hangs off the app's exit as well.
             RunEvent::ExitRequested { api, .. } => {
-                if request_flush(app) {
+                if request_flush(app, FlushPurpose::Quit, None) {
                     api.prevent_exit();
                 }
             }
