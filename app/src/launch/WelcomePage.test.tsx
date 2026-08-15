@@ -43,7 +43,7 @@ describe('WelcomePage', () => {
     const out = html(failed({ code: 'ORK_NOT_INITIALIZED', path: '/work/fresh' }));
     expect(out).toContain('/work/fresh');
     expect(out).toContain('Create graph');
-    expect(out).toContain('disabled');
+    expect(out).toContain('Cancel');
     // The offer answers the failure; it does not also report it as an error.
     expect(out).not.toContain('ORK_NOT_INITIALIZED');
   });

@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod init;
 mod install;
 mod launch;
 mod recents;
@@ -22,6 +23,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use init::{classify_init, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
     advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
@@ -126,6 +128,24 @@ fn daemon_script(app: &AppHandle) -> PathBuf {
     }
     // Dev layout: monorepo sibling.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/daemon/dist/main.js")
+}
+
+/// The one-shot initializer, resolved exactly the way the daemon script is —
+/// override, packaged resource, dev tree — because it ships beside it and has
+/// to be findable wherever that one is.
+fn init_script(app: &AppHandle) -> PathBuf {
+    if let Ok(path) = std::env::var("ORK_INIT_JS") {
+        return path.into();
+    }
+    if let Ok(bundled) = app
+        .path()
+        .resolve("resources/daemon/init.mjs", tauri::path::BaseDirectory::Resource)
+    {
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/daemon/dist/init.js")
 }
 
 /// Wait, bounded, for the one stdout line the daemon contract promises. The
@@ -335,6 +355,66 @@ fn relaunch_daemon(app: AppHandle) -> Result<(), String> {
         LaunchState::NoRepo => return Err("no repo to relaunch".into()),
     };
     user_open(&app, path)
+}
+
+/// Run the initializer once for `repo` and answer what it reported. Blocks on
+/// the child, so it is called off the event loop only. `output()` drains both
+/// pipes, which is also what makes forwarding stderr safe: a chatty
+/// initializer cannot fill a pipe and wedge.
+fn run_init(app: &AppHandle, repo: &str) -> InitOutcome {
+    match Command::new(node_binary())
+        .arg(init_script(app))
+        .arg("--repo")
+        .arg(repo)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(done) => {
+            let stderr = String::from_utf8_lossy(&done.stderr);
+            eprint!("{stderr}");
+            classify_init(&String::from_utf8_lossy(&done.stdout), &stderr)
+        }
+        Err(err) => InitOutcome::Failed {
+            code: ORK_DAEMON.into(),
+            message: format!("spawning the initializer: {err}"),
+        },
+    }
+}
+
+/// Create the graph in `path`, then open it — the whole of "I have a repo and
+/// no graph" without a terminal.
+///
+/// The launch state is claimed before the initializer runs, which is what
+/// makes a second open busy for as long as this takes and what gives a failure
+/// somewhere to settle: a settle only lands on an `Opening`. Everything after
+/// the claim is off the event loop, because the initializer is a child process
+/// this waits on.
+#[tauri::command]
+fn init_repo(app: AppHandle, path: String) -> Result<(), String> {
+    let (previous, _) = apply_launch(&app, LaunchEvent::Open { path: path.clone() })
+        .map_err(|_| BUSY.to_string())?;
+    std::thread::spawn(move || match run_init(&app, &path) {
+        InitOutcome::Created => {
+            // From here it is an ordinary open, and `user_open` claims the
+            // state itself — so this command's claim is stood back down first,
+            // without emitting: the page is already showing the open, and the
+            // state in the gap is one it would only have to unsee. Whatever
+            // user_open then makes of it, the page hears about from user_open.
+            let state: State<AppState> = app.state();
+            *state.launch.lock().unwrap() = previous;
+            let _ = user_open(&app, path);
+        }
+        InitOutcome::Failed { code, message } => {
+            let _ = apply_launch(
+                &app,
+                LaunchEvent::Settled {
+                    outcome: HelloOutcome::Failure { code, message },
+                    source: LaunchSource::User,
+                },
+            );
+        }
+    });
+    Ok(())
 }
 
 /// The webview reports it has finished saving for `purpose`. A report whose
@@ -600,6 +680,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
             drafts_flushed,
+            init_repo,
             launch_state,
             open_repo,
             recent_repos,
