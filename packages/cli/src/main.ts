@@ -27,6 +27,7 @@ import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTr
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
 import {
   defaultSkillDirs,
+  renderImplementSkill,
   renderInterviewSkill,
   renderSkill,
   renderSpecSkill,
@@ -971,12 +972,18 @@ program
       // hold a branch and a PR. A taxonomy with nothing buildable in it can
       // still plan and still spec — it just has nowhere to put a build ticket.
       const tickets = renderTicketsSkill(config);
+      // The worker's own skill answers to the same gate, from the other end of
+      // it: what `ork-tickets` cuts is what `ork-implement` works, so a
+      // taxonomy with nothing buildable has neither a queue nor a session to
+      // take from one.
+      const implement = renderImplementSkill(config);
       const skills: Record<string, string> = {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
         ...(interview ? { 'ork-interview': interview } : {}),
         ...(spec ? { 'ork-spec': spec } : {}),
         ...(tickets ? { 'ork-tickets': tickets } : {}),
+        ...(implement ? { 'ork-implement': implement } : {}),
       };
       if (opts.print !== undefined) {
         const name = opts.print === true ? 'ork' : String(opts.print);
