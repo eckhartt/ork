@@ -19,6 +19,15 @@ tauri-plugin-macos-fps = "0.1"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The terminal pane's shell. The PTY lives in the chassis rather than the
+# webview because the webview is thrown away on every repo switch and on
+# window close, and a shell owned by the page would die of both.
+portable-pty = "0.9"
+# The byte pipe to the page. A terminal is bytes in both directions; Tauri's
+# JSON IPC would base64 every chunk through the channel that carries chrome.
+tungstenite = "0.30"
+# The bearer token that makes reaching the loopback listener useless.
+getrandom = "0.3"
 
 # SIGTERM: std's Child can only SIGKILL, and the daemon may be finishing the
 # webview's final save. Already in the tree via tauri's own dependencies.

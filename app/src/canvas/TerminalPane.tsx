@@ -1,0 +1,294 @@
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { WebglAddon } from '@xterm/addon-webgl';
+import '@xterm/xterm/css/xterm.css';
+import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
+
+/**
+ * A real shell, in the left region of the split.
+ *
+ * This component owns a VIEW of a shell, never the shell. The PTY lives in the
+ * chassis (`src-tauri/src/terminal/`) and is reached over a loopback WebSocket
+ * whose URL and token come from `terminal_endpoint`: unmounting closes the
+ * socket and leaves the shell running, mounting again replays the last
+ * screenful and asks whatever is in the foreground to redraw itself. Closing
+ * the pane is closing a window onto something that is still there.
+ *
+ * Two things here are load-bearing, and both are about feel rather than
+ * features:
+ *
+ *   * bytes, not IPC — binary frames carry raw PTY output straight into
+ *     `term.write`, so nothing on the path base64s or JSON-quotes a byte;
+ *   * acknowledged writes — every chunk is acked back to the chassis from
+ *     xterm's own parse callback, which is what lets the chassis stop reading
+ *     the PTY while this end is behind. A ctrl-c mid-flood then lands on a
+ *     backlog measured in kilobytes instead of megabytes. Removing the ack
+ *     costs nothing visible until somebody cats a log file.
+ */
+
+/**
+ * Chrome-matching only. The ANSI palette is xterm's own — a shell's colours
+ * are the shell's business, and re-inking them is how a terminal stops looking
+ * like the terminal the person already knows.
+ */
+const THEME = {
+  background: '#12141a',
+  foreground: '#e9eaee',
+  cursor: '#e9eaee',
+  selectionBackground: '#33384a',
+} as const;
+
+type Renderer = 'webgl' | 'dom';
+
+export interface TerminalPaneProps {
+  /** Close the pane. The shell keeps running; this is closing a window. */
+  onClose: () => void;
+  /**
+   * Where this pane publishes its "take the keyboard" handle, so the page's
+   * Ctrl+` can reach a terminal it does not otherwise hold a reference to.
+   * A ref rather than a callback prop because the target is an imperative
+   * thing inside an effect, and there is nothing to re-render when it changes.
+   */
+  focusRef: RefObject<(() => void) | null>;
+}
+
+export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [renderer, setRenderer] = useState<Renderer | null>(null);
+  const [trouble, setTrouble] = useState<string | null>(null);
+  /**
+   * The shell's parting words, or null while it is alive. This is the whole of
+   * the dead-pane state: the header swaps to a restart button, and the screen
+   * is left exactly as the shell left it — a dead terminal you cannot read is
+   * worse than a dead terminal.
+   */
+  const [gone, setGone] = useState<string | null>(null);
+  /** Kept so the header's buttons can reach the live socket and terminal. */
+  const termRef = useRef<Terminal | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+
+  const send = useCallback((payload: string | ArrayBufferView) => {
+    if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(payload);
+  }, []);
+
+  /**
+   * Ask the chassis for a fresh shell in the same session slot.
+   *
+   * A request, not a rebuild: the socket, the terminal and this component all
+   * survive it, and what comes back is a `respawned` frame that resets the
+   * screen. The alternative — tearing down the pane and remounting it — would
+   * reconnect to the same dead session and change nothing.
+   */
+  const restart = useCallback(() => {
+    send(JSON.stringify({ respawn: true }));
+    termRef.current?.focus();
+  }, [send]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const term = new Terminal({
+      fontSize: 12,
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+      lineHeight: 1.15,
+      cursorBlink: true,
+      scrollback: 5_000,
+      allowProposedApi: true,
+      theme: { ...THEME },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    termRef.current = term;
+    focusRef.current = () => term.focus();
+
+    // WebGL is what makes a flood cost nothing; xterm's built-in DOM renderer
+    // is the fallback. Which one is live stays on the header — a pane that has
+    // silently fallen back to the DOM renderer explains a lot of "it got slow"
+    // and nothing else reports it.
+    try {
+      const webgl = new WebglAddon();
+      webgl.onContextLoss(() => {
+        webgl.dispose();
+        setRenderer('dom');
+      });
+      term.loadAddon(webgl);
+      setRenderer('webgl');
+    } catch {
+      setRenderer('dom');
+    }
+
+    const refit = () => {
+      if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
+    };
+    refit();
+    // Opening the pane is asking for the shell, so the keyboard comes here
+    // without a second gesture. This is also what makes Ctrl+`'s open case
+    // work without the page reaching into a component that does not exist yet.
+    term.focus();
+
+    let closed = false;
+    /** Bytes parsed since the last acknowledgement went out. */
+    let acking = 0;
+    let ackQueued = false;
+    const encoder = new TextEncoder();
+
+    const flushAck = () => {
+      ackQueued = false;
+      if (acking === 0) return;
+      send(JSON.stringify({ ack: acking }));
+      acking = 0;
+    };
+    /**
+     * Coalesced to one ack per task: a flood delivers many chunks per frame,
+     * and one small frame back per chunk would spend the socket on
+     * bookkeeping. The threshold is the safety valve — a very large chunk must
+     * not wait for a timer to unblock the chassis.
+     */
+    const ack = (bytes: number) => {
+      acking += bytes;
+      if (acking >= ACK_CHUNK) {
+        flushAck();
+        return;
+      }
+      if (!ackQueued) {
+        ackQueued = true;
+        setTimeout(flushAck, 0);
+      }
+    };
+
+    const resize = () => send(JSON.stringify({ resize: { cols: term.cols, rows: term.rows } }));
+
+    const onData = term.onData((data) => send(encoder.encode(data)));
+    // Mouse reports and bracketed paste arrive as a binary-ish string of code
+    // units; each is one byte and has to go out as one byte.
+    const onBinary = term.onBinary((data) => {
+      const bytes = new Uint8Array(data.length);
+      for (let index = 0; index < data.length; index += 1) {
+        bytes[index] = data.charCodeAt(index) & 0xff;
+      }
+      send(bytes);
+    });
+    const onResize = term.onResize(() => resize());
+
+    // The divider drag resizes this element live, at no re-renders per pixel,
+    // so the grid follows from the element rather than from a prop.
+    const observer = new ResizeObserver(refit);
+    observer.observe(host);
+
+    void invoke<{ url: string }>('terminal_endpoint')
+      .then((endpoint) => {
+        if (closed) return;
+        const ws = new WebSocket(endpoint.url);
+        ws.binaryType = 'arraybuffer';
+        socketRef.current = ws;
+        ws.onopen = () => {
+          setTrouble(null);
+          // Always, rather than only on a change: the chassis opens the pty at
+          // 80×24 and the fit above has often already landed on that same size
+          // for a default-width pane, so `onResize` would never fire.
+          resize();
+          refit();
+          resize();
+          term.focus();
+        };
+        ws.onmessage = (event) => {
+          if (typeof event.data === 'string') {
+            const frame = readTerminalFrame(event.data);
+            if (frame.kind === 'exit') {
+              term.write(`\r\n\x1b[33m${frame.note}\x1b[0m\r\n`);
+              setGone(frame.note);
+            } else if (frame.kind === 'respawned') {
+              // A new shell in the same slot, and a new screen to match: the
+              // chassis has already cleared its replay ring, so anything left
+              // here would be the dead shell's, with a live prompt under it.
+              term.reset();
+              setGone(null);
+              resize();
+            }
+            return;
+          }
+          const bytes = new Uint8Array(event.data as ArrayBuffer);
+          term.write(bytes, () => ack(bytes.length));
+        };
+        ws.onerror = () => setTrouble('the terminal connection failed');
+        ws.onclose = () => {
+          if (!closed) setTrouble('the terminal connection dropped — reopen the pane to reattach');
+        };
+      })
+      .catch((err: unknown) => {
+        setTrouble(err instanceof Error ? err.message : String(err));
+      });
+
+    return () => {
+      closed = true;
+      observer.disconnect();
+      onData.dispose();
+      onBinary.dispose();
+      onResize.dispose();
+      // Closed, not killed: the shell is the chassis's and outlives this view.
+      socketRef.current?.close();
+      socketRef.current = null;
+      term.dispose();
+      termRef.current = null;
+      focusRef.current = null;
+    };
+  }, [focusRef, send]);
+
+  return (
+    <section className="flex min-w-0 flex-1 flex-col bg-ink-950">
+      <div className="flex shrink-0 items-center gap-2 border-b border-ink-850 px-3 py-2.5">
+        <span className="text-[12.5px] font-semibold text-ink-50">Terminal</span>
+        <span className="font-mono text-[10px] text-ink-600">
+          {renderer === null ? 'starting…' : `${renderer} renderer`}
+        </span>
+        {/* A shell that exited is not an error — `exit` is a thing people
+            type — so the note is ink rather than danger, and the restart
+            button beside it carries the whole affordance. A connection that
+            broke under us IS a fault, and says so. */}
+        {gone !== null ? (
+          <span className="truncate font-mono text-[10px] text-ink-400">{gone}</span>
+        ) : (
+          trouble !== null && (
+            <span className="truncate font-mono text-[10px] text-danger">{trouble}</span>
+          )
+        )}
+        <div className="min-w-0 flex-1" />
+        {gone !== null && (
+          <button
+            type="button"
+            onClick={restart}
+            title="start a new shell in this pane"
+            className="flex h-[22px] shrink-0 items-center rounded-[5px] border border-ink-700 px-2 text-[11px] text-ink-50 hover:border-ink-600"
+          >
+            restart shell
+          </button>
+        )}
+        <span className="shrink-0 font-mono text-[10px] text-ink-600">
+          the shell outlives this pane
+        </span>
+        <button
+          type="button"
+          onClick={onClose}
+          title="close the terminal — the shell keeps running"
+          className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] border border-ink-800 text-[11px] text-ink-400 hover:text-ink-50"
+        >
+          ✕
+        </button>
+      </div>
+      {/* Clicking anywhere in the body takes the keyboard: xterm's own hit
+          target is the rendered rows, and the margin around them is not it.
+          The padding is on the wrapper rather than the host, because the fit
+          addon measures the host and would size the grid past its own box. */}
+      <div
+        className="min-h-0 flex-1 overflow-hidden px-2 py-1"
+        onMouseDown={() => termRef.current?.focus()}
+      >
+        <div className="h-full w-full" ref={hostRef} />
+      </div>
+    </section>
+  );
+}

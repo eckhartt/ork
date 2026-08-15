@@ -17,6 +17,11 @@ import {
 } from './visibility.js';
 import { DEFAULT_PANEL_WIDTH, readPanelWidth, writePanelWidth } from './splitPane.js';
 import { DEFAULT_ACTIVITY_OPEN, readActivityOpen, writeActivityOpen } from './activityPrefs.js';
+import {
+  DEFAULT_TERMINAL_WIDTH,
+  readTerminalWidth,
+  writeTerminalWidth,
+} from './terminalSplit.js';
 
 /**
  * A toggle is deliberate and rare, and every save here is a commit on the data
@@ -42,6 +47,13 @@ export interface CanvasPrefs {
   /** Whether the activity drawer is open along the bottom of the canvas region. */
   activityOpen: boolean;
   setActivityOpen: (next: boolean) => void;
+  /**
+   * Where the canvas/terminal divider sits — the terminal pane's width in px.
+   * Remembered even while the pane is shut, so reopening it puts the shell
+   * back exactly where it was rather than at a default nobody chose.
+   */
+  terminalWidth: number;
+  setTerminalWidth: (next: number) => void;
 }
 
 /**
@@ -67,6 +79,7 @@ export function useCanvasPrefs(): CanvasPrefs {
   const [visibility, setVisibility] = useState<VisibilityDeviations>(NO_DEVIATIONS);
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   const [activityOpen, setActivityOpen] = useState(DEFAULT_ACTIVITY_OPEN);
+  const [terminalWidth, setTerminalWidth] = useState(DEFAULT_TERMINAL_WIDTH);
   /** The whole layout document as last read or written. */
   const stored = useRef<unknown>(null);
   const loaded = useRef(false);
@@ -92,6 +105,7 @@ export function useCanvasPrefs(): CanvasPrefs {
         setVisibility(readVisibility(data));
         setPanelWidth(readPanelWidth(data));
         setActivityOpen(readActivityOpen(data));
+        setTerminalWidth(readTerminalWidth(data));
       })
       .catch((err: unknown) => {
         // A canvas that cannot read its own preferences still opens, in the
@@ -110,14 +124,18 @@ export function useCanvasPrefs(): CanvasPrefs {
       (sameView(view, readView(stored.current)) &&
         sameVisibility(visibility, readVisibility(stored.current)) &&
         panelWidth === readPanelWidth(stored.current) &&
-        activityOpen === readActivityOpen(stored.current))
+        activityOpen === readActivityOpen(stored.current) &&
+        terminalWidth === readTerminalWidth(stored.current))
     ) {
       return;
     }
     const timer = setTimeout(() => {
-      const next = writeActivityOpen(
-        writePanelWidth(writeVisibility(writeView(stored.current, view), visibility), panelWidth),
-        activityOpen,
+      const next = writeTerminalWidth(
+        writeActivityOpen(
+          writePanelWidth(writeVisibility(writeView(stored.current, view), visibility), panelWidth),
+          activityOpen,
+        ),
+        terminalWidth,
       );
       stored.current = next;
       void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
@@ -127,7 +145,7 @@ export function useCanvasPrefs(): CanvasPrefs {
       });
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [view, visibility, panelWidth, activityOpen]);
+  }, [view, visibility, panelWidth, activityOpen, terminalWidth]);
 
   return {
     view,
@@ -145,5 +163,7 @@ export function useCanvasPrefs(): CanvasPrefs {
     setPanelWidth: useCallback((next: number) => setPanelWidth(next), []),
     activityOpen,
     setActivityOpen: useCallback((next: boolean) => setActivityOpen(next), []),
+    terminalWidth,
+    setTerminalWidth: useCallback((next: number) => setTerminalWidth(next), []),
   };
 }

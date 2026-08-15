@@ -34,6 +34,8 @@ const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   onExpandAll: () => {},
   activityOpen: false,
   onToggleActivity: () => {},
+  terminalOpen: false,
+  onToggleTerminal: () => {},
   cameraLocked: false,
   onToggleCameraLock: () => {},
   ...over,

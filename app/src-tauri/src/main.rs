@@ -13,6 +13,7 @@ mod install;
 mod launch;
 mod menu;
 mod recents;
+mod terminal;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -31,6 +32,7 @@ use launch::{
     LaunchState, UiEndpoint, ORK_DAEMON,
 };
 use recents::Recent;
+use terminal::Terminal;
 
 /// How long the webview gets to finish saving before the window goes anyway.
 /// The saves are local RPC to a daemon on this machine; anything slower than
@@ -365,6 +367,30 @@ fn daemon_endpoint(state: State<AppState>) -> Option<UiEndpoint> {
 #[tauri::command]
 fn launch_state(state: State<AppState>) -> LaunchState {
     state.launch.lock().unwrap().clone()
+}
+
+/// Where the page reaches the chassis-owned PTY: a loopback ws URL carrying a
+/// bearer token, exactly the bootstrap shape `daemon_endpoint` has — the
+/// command hands over an address and carries no data itself.
+///
+/// The shell starts on the first ask and outlives every reload after it, which
+/// is the whole reason it lives here rather than in the webview. It opens in
+/// the repo that is up, because a terminal for this tool is a terminal for the
+/// repo the tool has open — and it stays where its owner puts it after that.
+///
+/// The returned URL is a secret. It goes to the caller and nowhere else: not
+/// to stderr, not to a log. Anything on this machine can reach 127.0.0.1, and
+/// the token is the only reason reaching it is useless.
+#[tauri::command]
+fn terminal_endpoint(
+    state: State<AppState>,
+    terminal: State<Terminal>,
+) -> Result<terminal::Endpoint, String> {
+    let cwd = match &*state.launch.lock().unwrap() {
+        LaunchState::Running { path, .. } => Some(path.clone()),
+        _ => None,
+    };
+    terminal.endpoint(cwd)
 }
 
 #[tauri::command]
@@ -798,6 +824,7 @@ fn main() {
         .plugin(tauri_plugin_macos_fps::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .manage(Terminal::default())
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
             drafts_flushed,
@@ -807,7 +834,8 @@ fn main() {
             pick_repo,
             recent_repos,
             relaunch_daemon,
-            remove_recent
+            remove_recent,
+            terminal_endpoint
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

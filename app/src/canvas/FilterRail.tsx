@@ -30,6 +30,7 @@ import {
   LockIcon,
   NeedsYouIcon,
   SearchIcon,
+  TerminalIcon,
 } from './railIcons.js';
 import type { CanvasView, TreeDirection, ViewMode } from './viewMode.js';
 
@@ -80,6 +81,15 @@ export interface FilterRailProps {
   /** Whether the activity drawer is open — the toggle lives in the view group. */
   activityOpen: boolean;
   onToggleActivity: () => void;
+  /**
+   * Whether the terminal pane is open, beside the activity toggle. The two are
+   * independent: the feed owns the bottom of the canvas region and the
+   * terminal the left of it, so both can be open at once and neither closes
+   * the other. Reads back its state rather than owning it — Ctrl+` and the
+   * pane's own close button both move it.
+   */
+  terminalOpen: boolean;
+  onToggleTerminal: () => void;
   /**
    * Whether the camera is locked: on, nothing moves the view automatically —
    * no focus framing, no drill-in, no re-frame when the region changes — and
@@ -665,6 +675,8 @@ export function FilterRail({
   onExpandAll,
   activityOpen,
   onToggleActivity,
+  terminalOpen,
+  onToggleTerminal,
   cameraLocked,
   onToggleCameraLock,
 }: FilterRailProps) {
@@ -780,6 +792,30 @@ export function FilterRail({
   );
 
   /**
+   * The terminal pane's toggle, beside the activity one: a shell in this repo
+   * is a way of working here, and this is where the ways of working live.
+   * Ctrl+` does the same thing and also moves the keyboard; this button only
+   * opens and closes, because a button you clicked is a button you are still
+   * looking at.
+   */
+  const terminalToggle = (
+    <button
+      type="button"
+      onClick={onToggleTerminal}
+      title="terminal — a shell in this repo, living in the chassis (ctrl-`)"
+      className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
+      style={{
+        borderColor: terminalOpen ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: terminalOpen ? 'var(--color-ink-800)' : undefined,
+        color: terminalOpen ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+      }}
+    >
+      <TerminalIcon />
+      terminal
+    </button>
+  );
+
+  /**
    * The camera lock. Reads back its own state like the activity toggle, and
    * says what it will stop rather than what it is: "camera locked" is a
    * description, and the question someone with a canvas that stopped following
@@ -832,6 +868,7 @@ export function FilterRail({
         </RailButton>
       </div>
       {activityToggle}
+      {terminalToggle}
     </div>
   );
 
@@ -892,6 +929,17 @@ export function FilterRail({
             onClick={onToggleActivity}
           >
             <ActivityIcon />
+          </StripButton>
+          {/* On the strip too, not behind the popover: a shell you are
+              half-way through a command in is not something to go looking
+              for, and the strip is exactly when the window is too narrow to
+              have gone looking. */}
+          <StripButton
+            title="terminal — a shell in this repo, living in the chassis (ctrl-`)"
+            active={terminalOpen}
+            onClick={onToggleTerminal}
+          >
+            <TerminalIcon />
           </StripButton>
           {/* On the strip too, and not behind the popover: a locked camera is
               a mode, and a mode that only shows itself when you go looking for
@@ -1027,6 +1075,7 @@ export function FilterRail({
           </RailButton>
         </div>
         {activityToggle}
+        {terminalToggle}
         {cameraLockToggle}
       </div>
 

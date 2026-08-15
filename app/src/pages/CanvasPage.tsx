@@ -19,6 +19,7 @@ import { lineage, nodesById, ROOT } from '../data/graph.js';
 import { statusFacetGroups } from '../data/taxonomy.js';
 import { ActivityDrawer } from '../canvas/ActivityDrawer.js';
 import { Canvas } from '../canvas/Canvas.js';
+import { TerminalPane } from '../canvas/TerminalPane.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
 import { NO_FILTER, projectTree, type FilterState } from '../canvas/filter.js';
 import { facetCounts, railCollapsedNext } from '../canvas/rail.js';
@@ -29,6 +30,16 @@ import {
   MIN_PANEL_WIDTH,
   clampPanelWidth,
 } from '../canvas/splitPane.js';
+import {
+  DEFAULT_TERMINAL_WIDTH,
+  MIN_TERMINAL_WIDTH,
+  clampTerminalWidth,
+} from '../canvas/terminalSplit.js';
+import {
+  readTerminalOpen,
+  terminalShortcut,
+  writeTerminalOpen,
+} from '../canvas/terminalState.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
@@ -132,6 +143,14 @@ export function CanvasPage({
   const panelRef = useRef<HTMLDivElement | null>(null);
   /** The canvas region — the element whose width decides the rail's shape. */
   const regionRef = useRef<HTMLDivElement | null>(null);
+  /** The terminal region — the other pane the divider drag writes width onto. */
+  const terminalRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * The terminal's "take the keyboard" handle, published by the pane itself.
+   * The page holds a way to focus a terminal it otherwise knows nothing
+   * about, which is all Ctrl+` needs and less than a ref to the component.
+   */
+  const terminalFocus = useRef<(() => void) | null>(null);
 
   /** Status, type and text. The focus root is not stored here — see below. */
   const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
@@ -143,6 +162,24 @@ export function CanvasPage({
    * hysteresis: see `railCollapsedNext`.
    */
   const [railCollapsed, setRailCollapsed] = useState(false);
+  /**
+   * Whether the terminal pane is open along the left of the canvas.
+   *
+   * Session storage rather than the `layout/` document its WIDTH lives in.
+   * The shell is the chassis's and survives the reload the app does on every
+   * repo switch, so the pane has to come back with it — a surviving shell
+   * behind a pane you have to reopen by hand looks exactly like a lost one.
+   * Session storage survives that navigation and dies with the app, which is
+   * the right lifetime for "am I in the middle of something". Committing it
+   * would also make opening a terminal once a commit on the data branch.
+   */
+  const [terminalOpen, setTerminalOpen] = useState(() =>
+    readTerminalOpen(globalThis.sessionStorage),
+  );
+  const showTerminal = useCallback((open: boolean) => {
+    setTerminalOpen(open);
+    writeTerminalOpen(globalThis.sessionStorage, open);
+  }, []);
 
   const graph = snapshot ?? EMPTY_SNAPSHOT;
   const tree = useMemo(() => buildTree(graph), [graph]);
@@ -274,6 +311,46 @@ export function CanvasPage({
   }, [ready]);
 
   /**
+   * Ctrl+` — the terminal's key, and the one shortcut in this app that has to
+   * work while something else has the keyboard.
+   *
+   * Capture phase on the window, which is the earliest any handler runs. xterm
+   * listens on a hidden TEXTAREA, so a listener that waited for the bubble
+   * would never see the keystroke that means "give the canvas its keyboard
+   * back" — and the rail's own `/` and Cmd-F handler correctly skips textareas
+   * for exactly that reason, which is what makes typing `/` in a shell type a
+   * slash. This one must NOT skip them, so it goes in front instead.
+   *
+   * Stopping propagation is part of the contract: the keystroke is ours, and
+   * neither xterm nor xyflow should also see it.
+   */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const intent = terminalShortcut(event, {
+        open: terminalOpen,
+        focused: terminalRef.current?.contains(document.activeElement) === true,
+      });
+      if (intent === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (intent === 'release') {
+        // The pane stays open. Only the keyboard moves — closing the terminal
+        // to get back to the canvas would mean choosing between them, and the
+        // reason to have a shell beside a graph is to have both.
+        regionRef.current?.focus();
+      } else if (intent === 'focus') {
+        terminalFocus.current?.();
+      } else {
+        // Opening focuses too, but not from here: the pane is not mounted yet
+        // this tick, and it takes the keyboard itself once it is.
+        showTerminal(true);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [terminalOpen, showTerminal]);
+
+  /**
    * THE node menu, assembled once and handed to both of its mounts — the
    * canvas's right-click popover and the panel's kebab. It is here because
    * this is the only place that holds all four things its actions need: the
@@ -346,6 +423,8 @@ export function CanvasPage({
         onExpandAll={expandAll}
         activityOpen={prefs.activityOpen}
         onToggleActivity={() => prefs.setActivityOpen(!prefs.activityOpen)}
+        terminalOpen={terminalOpen}
+        onToggleTerminal={() => showTerminal(!terminalOpen)}
         cameraLocked={camera.locked}
         onToggleCameraLock={() => camera.setLocked(!camera.locked)}
       />
@@ -398,7 +477,47 @@ export function CanvasPage({
             Nothing sits on top of the canvas, and nothing animates — the panel
             appears at its remembered width, statically. */}
         <div className="flex min-h-0 flex-1">
-          <div ref={regionRef} className="min-w-0 flex-1">
+          {/* The terminal takes the left of the canvas the way the node panel
+              takes the right: a region of a divided window, not an overlay,
+              with a draggable divider and a remembered width. The row reads
+              rail | terminal | canvas | panel, and nothing in it animates. */}
+          {terminalOpen && (
+            <>
+              {/* The CSS bounds mirror `clampTerminalWidth` for the sizes no
+                  drag chooses, and they subtract the panel as the drag does:
+                  a stored width from a wider window still leaves the canvas
+                  its minimum beside an open panel. On a window too small for
+                  every minimum both panes keep their floors — min-width wins
+                  over max-width — and the canvas is the one that is squeezed. */}
+              <div
+                ref={terminalRef}
+                className="flex shrink-0"
+                style={{
+                  width: prefs.terminalWidth,
+                  minWidth: MIN_TERMINAL_WIDTH,
+                  maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (selected ? prefs.panelWidth : 0)}px)`,
+                }}
+              >
+                <TerminalPane
+                  onClose={() => showTerminal(false)}
+                  focusRef={terminalFocus}
+                />
+              </div>
+              <SplitDivider
+                pane={terminalRef}
+                other={panelRef}
+                side="left"
+                fallback={prefs.terminalWidth}
+                clamp={clampTerminalWidth}
+                onCommit={prefs.setTerminalWidth}
+                onReset={() => prefs.setTerminalWidth(DEFAULT_TERMINAL_WIDTH)}
+              />
+            </>
+          )}
+          {/* Focusable so Ctrl+` has somewhere to put the keyboard back:
+              `tabIndex={-1}` is programmatic focus only, so nothing about the
+              tab order changes and the focus ring never appears. */}
+          <div ref={regionRef} tabIndex={-1} className="min-w-0 flex-1 outline-none">
             <Canvas
               focusId={focusId}
               selectedId={selectedId}
@@ -412,33 +531,41 @@ export function CanvasPage({
               collapsed={collapsed}
               setCollapsed={setCollapsed}
               prefs={prefs}
-              // The canvas's region changes shape exactly when the panel opens
-              // or closes, the committed split moves, the rail collapses to
-              // its strip, or the activity drawer opens along the bottom —
-              // selecting a *different* node changes none of those, and the
-              // camera stays put.
-              refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}`}
+              // The canvas's region changes shape exactly when either pane
+              // opens or closes, either committed split moves, the rail
+              // collapses to its strip, or the activity drawer opens along the
+              // bottom — selecting a *different* node changes none of those,
+              // and the camera stays put. Both panes contribute their WIDTH
+              // rather than a flag, so a divider drag re-frames the canvas at
+              // the one moment it changes size: the release.
+              refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}|${terminalOpen ? prefs.terminalWidth : 0}`}
             />
           </div>
           {selected && (
             <>
               <SplitDivider
-                panel={panelRef}
+                pane={panelRef}
+                other={terminalRef}
+                side="right"
                 fallback={prefs.panelWidth}
+                clamp={clampPanelWidth}
                 onCommit={prefs.setPanelWidth}
                 onReset={() => prefs.setPanelWidth(DEFAULT_PANEL_WIDTH)}
               />
               {/* The CSS bounds mirror `clampPanelWidth`, for the sizes no drag
                   chooses: a stored width wider than this window still leaves the
                   canvas its minimum, and on a window too small for both minimums
-                  the panel keeps its floor (min-width wins over max-width). */}
+                  the panel keeps its floor (min-width wins over max-width). The
+                  terminal is subtracted for the same reason the drag subtracts
+                  it — three regions, and each divider only bargains with the
+                  canvas over what the other pane has left. */}
               <div
                 ref={panelRef}
                 className="flex shrink-0"
                 style={{
                   width: prefs.panelWidth,
                   minWidth: MIN_PANEL_WIDTH,
-                  maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH}px)`,
+                  maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (terminalOpen ? prefs.terminalWidth : 0)}px)`,
                 }}
               >
                 {/* A relation link selects its target AND frames it: following
@@ -496,24 +623,41 @@ export function CanvasPage({
 }
 
 /**
- * The draggable boundary between the two regions.
+ * The draggable boundary between a pane and the canvas.
+ *
+ * One component for both dividers, because the arithmetic is the same one
+ * subtraction and one sign apart, and two copies of it would be two places to
+ * get the three-region case wrong.
  *
  * The drag never goes through React: pointer capture on this element, a native
  * `pointermove` listener for the duration, and the clamped width written
- * straight onto the panel element's style — the canvas region is `flex-1`, so
+ * straight onto the pane element's style — the canvas region is `flex-1`, so
  * both sides resize live at zero re-renders per pixel. React hears about it
  * exactly once, at release, when the width is committed to the prefs (which
  * persist it) and the canvas re-frames its region. Nothing here animates:
  * WKWebView, and the drag *is* the motion.
  */
 function SplitDivider({
-  panel,
+  pane,
+  other,
+  side,
   fallback,
+  clamp,
   onCommit,
   onReset,
 }: {
-  panel: RefObject<HTMLDivElement | null>;
+  /** The region this divider resizes. */
+  pane: RefObject<HTMLDivElement | null>;
+  /**
+   * The pane on the far side of the canvas, when one is open — its width is
+   * not ours to spend. Null while it is closed, which React guarantees by
+   * clearing the ref when that element unmounts.
+   */
+  other: RefObject<HTMLDivElement | null>;
+  /** Which side of the divider the pane sits on, and so which way it grows. */
+  side: 'left' | 'right';
   fallback: number;
+  clamp: (desired: number, total: number) => number;
   onCommit: (width: number) => void;
   onReset: () => void;
 }) {
@@ -524,16 +668,21 @@ function SplitDivider({
     event.preventDefault();
     const divider = event.currentTarget;
     const startX = event.clientX;
-    const startWidth = panel.current?.offsetWidth ?? fallback;
-    // The whole row, measured at the grab. The cards under the drag do not
-    // move, so this stays true for as long as the drag lasts.
-    const total = divider.parentElement?.clientWidth ?? window.innerWidth;
+    const startWidth = pane.current?.offsetWidth ?? fallback;
+    // What this pane and the canvas have to share: the whole row less the
+    // other pane. Measured at the grab — neither the other pane nor the cards
+    // under the drag move, so this stays true for as long as the drag lasts.
+    const total =
+      (divider.parentElement?.clientWidth ?? window.innerWidth) -
+      (other.current?.offsetWidth ?? 0);
     let width = startWidth;
     divider.setPointerCapture(event.pointerId);
     const move = (ev: PointerEvent) => {
-      // The divider sits left of the panel: dragging left grows the panel.
-      width = clampPanelWidth(startWidth + (startX - ev.clientX), total);
-      if (panel.current) panel.current.style.width = `${width}px`;
+      // A pane right of its divider grows as the pointer goes left, and a
+      // pane left of it grows as the pointer goes right.
+      const travelled = side === 'right' ? startX - ev.clientX : ev.clientX - startX;
+      width = clamp(startWidth + travelled, total);
+      if (pane.current) pane.current.style.width = `${width}px`;
     };
     const done = () => {
       divider.removeEventListener('pointermove', move);
