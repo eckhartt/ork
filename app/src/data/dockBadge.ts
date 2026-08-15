@@ -48,6 +48,30 @@ export function createBadgeApplier(set: SetBadge): (state: BadgeState) => void {
 }
 
 /**
+ * What the badge shows once no graph is mounted: nothing. A count belongs to
+ * the repo it was derived from, and the gate takes the graph away the moment a
+ * switch fails — leaving the previous repo's queue drawn over a welcome page
+ * that knows nothing about it.
+ */
+const NO_GRAPH: BadgeState = 0;
+
+/**
+ * The badge one mounted graph holds, and the release that ends it.
+ *
+ * A function rather than the effect body it is called from, for the reason
+ * `openConnection` next door is one: what has to be pinned here is a disposal,
+ * and this app's tests render markup without a DOM — no unmount can be reached
+ * from one.
+ */
+export function releaseDockBadge(apply: (state: BadgeState) => void): () => void {
+  return () => apply(NO_GRAPH);
+}
+
+/** Whether there is a dock to badge at all — the same chassis probe as
+ *  connection.tsx's, because it is the same question. */
+const hasDock = (): boolean => '__TAURI_INTERNALS__' in window;
+
+/**
  * The real dock. The import is dynamic for the same reason connection.tsx's
  * is: `@tauri-apps/api` may be loaded only behind the `__TAURI_INTERNALS__`
  * guard, so browser dev mode never touches it.
@@ -82,9 +106,16 @@ export function useDockBadge(): void {
   useEffect(() => {
     // Browser dev mode has no dock. Not an error, not a log line — the same
     // silence as every other Tauri call outside the chassis.
-    if (!('__TAURI_INTERNALS__' in window)) return;
+    if (!hasDock()) return;
     applyToDock(state);
   }, [state]);
+  // Its own effect, on the mount rather than on the state: folded into the one
+  // above, the release would run between every two counts and flicker the
+  // badge through cleared on every broadcast.
+  useEffect(() => {
+    if (!hasDock()) return;
+    return releaseDockBadge(applyToDock);
+  }, []);
 }
 
 /** `useDockBadge`, as something main.tsx can mount. Draws nothing itself —
