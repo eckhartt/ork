@@ -22,25 +22,30 @@ import { buildTree } from './tree.js';
  * two agreed on the day the test was written.
  */
 
-const SELF = fileURLToPath(import.meta.url);
 const read = (path: string) => readFileSync(fileURLToPath(new URL(path, import.meta.url)), 'utf8');
 
-const CANVAS = read('./Canvas.tsx');
-const PANEL = read('../pages/NodePanel.tsx');
-const HOST = read('./useNodeMenu.ts');
-const PROMPTS = read('./Prompts.tsx');
+/**
+ * Every file that could plausibly grow a menu of its own: the two mounts, the
+ * host, and the module the rows are drawn in. A third caller appearing in one
+ * of these is what this is watching for.
+ */
+const SOURCES: readonly (readonly [string, string])[] = [
+  ['Canvas.tsx', read('./Canvas.tsx')],
+  ['NodePanel.tsx', read('../pages/NodePanel.tsx')],
+  ['useNodeMenu.ts', read('./useNodeMenu.ts')],
+  ['Prompts.tsx', read('./Prompts.tsx')],
+];
+
+const named = (name: string) => SOURCES.find(([file]) => file === name)![1];
+const matching = (pattern: RegExp) =>
+  SOURCES.filter(([, source]) => pattern.test(source)).map(([file]) => file);
+
+const CANVAS = named('Canvas.tsx');
+const PANEL = named('NodePanel.tsx');
 
 describe('one builder', () => {
   it('is called from exactly one place — the host both mounts share', () => {
-    // Every source file, so a third caller anywhere in the app fails this.
-    const sources = readFileSync(SELF, 'utf8') && [
-      ['Canvas.tsx', CANVAS],
-      ['NodePanel.tsx', PANEL],
-      ['useNodeMenu.ts', HOST],
-      ['Prompts.tsx', PROMPTS],
-    ];
-    const callers = sources.filter(([, source]) => /\bnodeMenuItems\(/.test(source));
-    expect(callers.map(([name]) => name)).toEqual(['useNodeMenu.ts']);
+    expect(matching(/\bnodeMenuItems\(/)).toEqual(['useNodeMenu.ts']);
   });
 
   it('reaches each mount as the host’s one method, never as items of its own', () => {
@@ -52,12 +57,7 @@ describe('one builder', () => {
 
 describe('two mounts', () => {
   it('are the canvas popover and the panel kebab, and nothing else', () => {
-    const mounts = [
-      ['Canvas.tsx', CANVAS],
-      ['NodePanel.tsx', PANEL],
-      ['useNodeMenu.ts', HOST],
-    ].filter(([, source]) => /<NodeMenuBody\b/.test(source));
-    expect(mounts.map(([name]) => name)).toEqual(['Canvas.tsx', 'NodePanel.tsx']);
+    expect(matching(/<NodeMenuBody\b/)).toEqual(['Canvas.tsx', 'NodePanel.tsx']);
   });
 
   it('hand the picked action to the host rather than acting on it', () => {
