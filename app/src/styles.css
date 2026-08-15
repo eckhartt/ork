@@ -107,3 +107,32 @@ body,
     animation: none;
   }
 }
+
+/* Every scrollbar in the app, themed — the native webkit chrome is a white
+   slab on an ink surface (the terminal pane's viewport made it unmissable).
+   Both vocabularies on purpose: this WKWebView honors the ::-webkit-* pseudos
+   today, and the standards properties take over on engines that ship them —
+   either path renders the same thin ink rail. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ink-700) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-ink-700);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ink-400);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
