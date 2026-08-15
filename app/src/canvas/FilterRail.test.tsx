@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -8,17 +10,17 @@ import { DEFAULT_VIEW } from './viewMode.js';
 import { restingFilter } from './visibility.js';
 
 /**
- * The camera lock, as a control.
+ * The rail's two shapes, as surfaces a reader has to be able to read.
  *
- * It is in the rail's *view* group rather than among the filters, and it is on
- * the collapsed strip rather than behind the strip's popover — a locked camera
- * is a mode, and a mode that only shows itself when you go looking for it is a
- * canvas that has silently stopped following you. Both placements are pinned
- * here because both are decisions somebody will otherwise "tidy up".
+ * Three rulings live here: where the camera lock sits, that the rail can be
+ * collapsed by hand and let back out from the strip it collapsed to, and that
+ * no icon-only button in either shape ships without a name.
  */
 
 const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   collapsed: false,
+  railMode: 'auto',
+  onToggleRailMode: () => {},
   state: NO_FILTER,
   onChange: () => {},
   types: ['feature'],
@@ -73,5 +75,189 @@ describe('the camera lock in the rail', () => {
     // The cluster is there to be checked — a narrowed filter always draws one.
     expect(cluster).toBeGreaterThan(0);
     expect(locked.slice(cluster)).not.toContain('camera');
+  });
+});
+
+// ── the manual collapse ──────────────────────────────────────────────────
+
+describe('the rail’s collapse toggle', () => {
+  it('is in BOTH shapes — the way out is on the strip it collapsed to', () => {
+    // A collapse the reader cannot undo from where it left them is a door that
+    // only opens one way, and the width that shut it may not be one they can
+    // change (a narrow window, an open panel, an open terminal).
+    for (const collapsed of [false, true]) {
+      expect(render({ collapsed })).toContain('collapse the rail');
+      expect(render({ collapsed, railMode: 'collapsed' })).toContain('let the rail expand');
+    }
+  });
+
+  it('reads the MODE back, not the shape it happens to be in', () => {
+    // A strip the window's width caused still offers to pin — pressing it is
+    // what makes the strip survive the window getting wider again.
+    const byWidth = render({ collapsed: true, railMode: 'auto' });
+    expect(byWidth).toContain('click to keep it collapsed');
+    const pinned = render({ collapsed: true, railMode: 'collapsed' });
+    expect(pinned).toContain('rail kept collapsed');
+    expect(pinned).toContain('click to let the canvas’s width decide');
+  });
+
+  it('offers no third mode: nothing in the rail asks to pin it OPEN', () => {
+    // A strip on a genuinely narrow region protects the canvas; a rail pinned
+    // open there would crush the thing the rail is a control for.
+    for (const collapsed of [false, true]) {
+      for (const railMode of ['auto', 'collapsed'] as const) {
+        expect(render({ collapsed, railMode })).not.toContain('keep it open');
+      }
+    }
+  });
+
+  it('is not a filter either: it never reaches the applied cluster', () => {
+    const pinned = render({ railMode: 'collapsed', state: { ...NO_FILTER, frontier: true } });
+    const cluster = pinned.indexOf('applied');
+    expect(cluster).toBeGreaterThan(0);
+    expect(pinned.slice(cluster)).not.toContain('rail');
+  });
+});
+
+// ── no icon-only button ships without a name ─────────────────────────────
+
+/**
+ * The sweep, and the whole point of it: a 14px hand-drawn glyph is not a
+ * label, and the rail is exactly where a reader goes when they do not already
+ * know what something does.
+ *
+ * Two mechanisms, deliberately, because neither one covers the whole rail.
+ *
+ * `FilterRail.tsx`'s button primitives — `RailButton`, `IconButton`,
+ * `StripButton` — and `Segmented`'s options take `title` as a REQUIRED prop, so
+ * an icon button written through them cannot compile untitled. That is the half
+ * that reaches inside the strip's popovers, which no static rendering can open.
+ *
+ * This is the runtime half, for the raw `<button>`s that come through neither:
+ * it walks every button in every rendering below and fails on any whose content
+ * carries no word — only glyphs, or only an svg.
+ */
+
+interface RenderedButton {
+  attrs: string;
+  inner: string;
+}
+
+const buttonsIn = (markup: string): RenderedButton[] =>
+  [...markup.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].map((match) => ({
+    attrs: match[1] ?? '',
+    inner: match[2] ?? '',
+  }));
+
+/** What a reader can actually read: tags out, so an svg contributes nothing. */
+const words = (inner: string): string => inner.replace(/<[^>]*>/g, '');
+
+/** No letter and no digit — an svg, a `✕`, a `▾`, a `→`. */
+const iconOnly = (button: RenderedButton): boolean => !/[\p{L}\p{N}]/u.test(words(button.inner));
+
+const named = (button: RenderedButton): boolean => /\stitle="[^"]+"/.test(button.attrs);
+
+/**
+ * Every state that draws a control the resting rail does not. Rendered in both
+ * shapes, so a control added to either one is swept without anybody coming
+ * back here to add it.
+ */
+const STATES: readonly (readonly [string, Partial<FilterRailProps>])[] = [
+  ['at rest', {}],
+  ['pinned collapsed', { railMode: 'collapsed' }],
+  // The tree direction switch (→ / ↓) draws only in tree mode, and it is the
+  // one control whose label is a glyph rather than a word.
+  ['tree mode', { view: { mode: 'tree', direction: 'RIGHT' } }],
+  ['camera locked', { cameraLocked: true }],
+  ['the panes open', { activityOpen: true, terminalOpen: true }],
+  // Chips, their dismiss buttons and the clear-all.
+  [
+    'filters applied',
+    {
+      state: { ...NO_FILTER, frontier: true, needsMe: true, text: 'elk' },
+      focusTitle: 'a focused node',
+      resting: restingFilter(['session']),
+    },
+  ],
+  ['nothing matches', { showing: { shown: 0, total: 9 }, state: { ...NO_FILTER, frontier: true } }],
+];
+
+describe('every icon-only button in the rail names itself', () => {
+  it('in both shapes, in every state that draws one', () => {
+    const untitled: string[] = [];
+    let swept = 0;
+    for (const collapsed of [false, true]) {
+      for (const [what, over] of STATES) {
+        for (const button of buttonsIn(render({ ...over, collapsed }))) {
+          if (!iconOnly(button)) continue;
+          swept += 1;
+          if (!named(button)) {
+            untitled.push(`${collapsed ? 'strip' : 'wide rail'} / ${what}: ${button.inner}`);
+          }
+        }
+      }
+    }
+    expect(untitled).toEqual([]);
+    // A sweep that quietly found nothing to check would pass forever.
+    expect(swept).toBeGreaterThan(20);
+  });
+
+  it('sweeps the strip’s icons, which is all the strip is', () => {
+    const strip = buttonsIn(render({ collapsed: true }));
+    expect(strip.filter(iconOnly).length).toBeGreaterThanOrEqual(8);
+    expect(strip.every(named)).toBe(true);
+  });
+
+  it('the rule itself catches an untitled icon button', () => {
+    // Otherwise the sweep above proves only that its regex found nothing.
+    const bare = buttonsIn('<button type="button"><svg aria-label="x"></svg></button>');
+    expect(bare.filter((b) => iconOnly(b) && !named(b))).toHaveLength(1);
+    const titled = buttonsIn('<button type="button" title="a name"><svg></svg></button>');
+    expect(titled.filter((b) => iconOnly(b) && !named(b))).toEqual([]);
+    // A button that says what it is in words needs no tooltip, and is not swept.
+    expect(buttonsIn('<button type="button">collapse</button>').filter(iconOnly)).toEqual([]);
+    // An empty title is not a name.
+    expect(buttonsIn('<button title=""><svg></svg></button>').filter(named)).toEqual([]);
+  });
+});
+
+// ── one shape, one path ──────────────────────────────────────────────────
+
+const PAGE = readFileSync(
+  fileURLToPath(new URL('../pages/CanvasPage.tsx', import.meta.url)),
+  'utf8',
+);
+
+/**
+ * That the manual pin re-frames the camera exactly as the automatic collapse
+ * does is a claim about the page's shape rather than about any one rendering:
+ * there is ONE value for "the rail is a strip", and the rail's prop, the
+ * applied cluster's move and the camera's refit string all read it. Driving the
+ * page to check it would need a daemon, a router and a canvas, to say something
+ * weaker — that the three agreed on the day the test was written.
+ */
+describe('the page drives one rail shape', () => {
+  it('composes the pin around the width’s answer, in one place', () => {
+    expect(PAGE).toContain('const railCollapsed = railIsStrip(prefs.railMode, railAutoCollapsed);');
+    // Exactly one definition — no second opinion for anything to read instead.
+    expect(PAGE.match(/\brailCollapsed\s*=(?!=)/g)).toHaveLength(1);
+  });
+
+  it('gives the camera’s refit string that same value', () => {
+    // The refit key changes when the region changes width; the rail changing
+    // shape by hand changes the region's width exactly as the window doing it
+    // does, so it must ride the same key.
+    expect(PAGE).toMatch(/refit=\{`[^`]*\$\{railCollapsed \? 'strip' : 'rail'\}/);
+  });
+
+  it('gives the rail and the applied cluster that same value too', () => {
+    expect(PAGE).toContain('collapsed={railCollapsed}');
+    expect(PAGE).toContain('{railCollapsed && (');
+  });
+
+  it('leaves the width’s own transition pure and unforked', () => {
+    // `railCollapsedNext` stays the single account of how width decides; the
+    // mode composes around it and never re-implements it.
+    expect(PAGE).toContain('railCollapsedNext(region.clientWidth, railCollapsed)');
   });
 });

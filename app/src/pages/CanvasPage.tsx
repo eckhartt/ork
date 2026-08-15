@@ -22,7 +22,8 @@ import { Canvas } from '../canvas/Canvas.js';
 import { TerminalPane } from '../canvas/TerminalPane.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
 import { NO_FILTER, projectTree, type FilterState } from '../canvas/filter.js';
-import { facetCounts, railCollapsedNext } from '../canvas/rail.js';
+import { facetCounts, railCollapsedNext, railIsStrip } from '../canvas/rail.js';
+import { toggleRailMode } from '../canvas/railPrefs.js';
 import { useCameraChannel } from '../canvas/useCamera.js';
 import {
   DEFAULT_PANEL_WIDTH,
@@ -169,11 +170,24 @@ export function CanvasPage({
   /** Collapse is workspace state: local, never committed, never in the URL. */
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   /**
-   * Whether the rail is its 52px strip — derived from the canvas region's
-   * width, never a user toggle. Kept as state because the honest answer has
-   * hysteresis: see `railCollapsedNext`.
+   * What the CANVAS REGION's width says the rail should be, with hysteresis —
+   * `railCollapsedNext`'s answer and nothing else. Kept as state because that
+   * answer depends on where it is coming from.
+   *
+   * This is half of the rail's shape. The other half is `prefs.railMode`: the
+   * reader can pin the strip by hand, and `railIsStrip` composes the two.
    */
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [railAutoCollapsed, setRailAutoCollapsed] = useState(false);
+  /**
+   * The rail's shape: ONE value, and every consumer of it reads this one.
+   *
+   * The prop the rail draws from, the applied cluster's move out of the rail,
+   * and the `refit` string that re-frames the camera when the region changes
+   * width — all three below. That is what makes a manual pin ride exactly the
+   * path the automatic collapse always did: there is no second answer for it to
+   * ride instead.
+   */
+  const railCollapsed = railIsStrip(prefs.railMode, railAutoCollapsed);
   /**
    * Whether the terminal pane is open along the left of the canvas.
    *
@@ -320,6 +334,13 @@ export function CanvasPage({
    * when the rail should get out of the way. Observed off the region element,
    * never `window.innerWidth`. Layout effect so the first paint of a narrow
    * window is already the strip.
+   *
+   * The transition is fed `railCollapsed` — the shape ACTUALLY ON SCREEN,
+   * pin included — rather than its own last answer, because that is what the
+   * measurement is of: `railCollapsedNext`'s second argument means "the rail
+   * this width was measured beside". Feeding it the pin's shape is what makes
+   * unpinning land on an answer that is already legal for the width in front of
+   * the reader, instead of expanding for one frame and collapsing again.
    */
   const ready = snapshot !== null;
   useLayoutEffect(() => {
@@ -327,12 +348,12 @@ export function CanvasPage({
     const region = regionRef.current;
     if (!region) return;
     const measure = () =>
-      setRailCollapsed((previous) => railCollapsedNext(region.clientWidth, previous));
+      setRailAutoCollapsed(railCollapsedNext(region.clientWidth, railCollapsed));
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(region);
     return () => observer.disconnect();
-  }, [ready]);
+  }, [ready, railCollapsed]);
 
   /**
    * Ctrl+` — the terminal's key, and the one shortcut in this app that has to
@@ -432,6 +453,8 @@ export function CanvasPage({
           breadcrumb, full height, per the design of record. */}
       <FilterRail
         collapsed={railCollapsed}
+        railMode={prefs.railMode}
+        onToggleRailMode={() => prefs.setRailMode(toggleRailMode(prefs.railMode))}
         state={filter}
         onChange={applyFilter}
         types={filterTypes}
@@ -561,8 +584,9 @@ export function CanvasPage({
               prefs={prefs}
               // The canvas's region changes shape exactly when either pane
               // opens or closes, either committed split moves, the rail
-              // collapses to its strip, or the activity drawer opens along the
-              // bottom — selecting a *different* node changes none of those,
+              // collapses to its strip — by width or by the reader's own hand,
+              // it is one value either way — or the activity drawer opens along
+              // the bottom. Selecting a *different* node changes none of those,
               // and the camera stays put. Both panes contribute their WIDTH
               // rather than a flag, so a divider drag re-frames the canvas at
               // the one moment it changes size: the release.

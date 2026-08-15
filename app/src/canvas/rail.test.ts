@@ -16,6 +16,7 @@ import {
   facetLabel,
   overflowChips,
   railCollapsedNext,
+  railIsStrip,
   toggleGroupAll,
 } from './rail.js';
 import { buildTree } from './tree.js';
@@ -182,6 +183,55 @@ describe('railCollapsedNext', () => {
         // Expanding took the difference back; it must stay expanded.
         expect(railCollapsedNext(width - reclaimed, false)).toBe(false);
       }
+    }
+  });
+});
+
+// ── the manual pin composes around the hysteresis ────────────────────────
+
+describe('railIsStrip', () => {
+  it('defers to the width, exactly, in auto', () => {
+    // Today's behaviour is not re-derived by the manual mode — it is passed
+    // through. `auto` must be the identity on the hysteresis's answer.
+    expect(railIsStrip('auto', false)).toBe(false);
+    expect(railIsStrip('auto', true)).toBe(true);
+  });
+
+  it('pins the strip whatever the width says', () => {
+    expect(railIsStrip('collapsed', false)).toBe(true);
+    expect(railIsStrip('collapsed', true)).toBe(true);
+  });
+
+  it('pinned, no width can expand the rail', () => {
+    // The pin survives every width the region can take, in either direction of
+    // the hysteresis — which is what "survives width changes" means.
+    for (let width = 0; width <= 2000; width += 1) {
+      for (const showing of [false, true]) {
+        expect(railIsStrip('collapsed', railCollapsedNext(width, showing))).toBe(true);
+      }
+    }
+  });
+
+  it('in auto, the whole hysteresis still holds — the pin forked nothing', () => {
+    for (let width = 0; width <= 2000; width += 1) {
+      for (const showing of [false, true]) {
+        expect(railIsStrip('auto', railCollapsedNext(width, showing))).toBe(
+          railCollapsedNext(width, showing),
+        );
+      }
+    }
+  });
+
+  it('unpinning lands on a shape the width already agrees with', () => {
+    // The page feeds the SHAPE ON SCREEN back into the transition, so while
+    // the pin is on, the auto answer is `railCollapsedNext(width, true)` — the
+    // strip's own reading. Letting go must not then flip: one settle, no flap.
+    for (let width = 0; width <= 2000; width += 1) {
+      const pinned = railCollapsedNext(width, true);
+      const released = railIsStrip('auto', pinned);
+      // Whatever it lands on, the next measurement beside that shape agrees.
+      const measuredWidth = released ? width : width - (RAIL_WIDTH - STRIP_WIDTH);
+      expect(railCollapsedNext(measuredWidth, released)).toBe(released);
     }
   });
 });

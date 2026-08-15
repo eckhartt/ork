@@ -29,9 +29,11 @@ import {
   LayoutIcon,
   LockIcon,
   NeedsYouIcon,
+  RailToggleIcon,
   SearchIcon,
   TerminalIcon,
 } from './railIcons.js';
+import type { RailMode } from './railPrefs.js';
 import type { CanvasView, TreeDirection, ViewMode } from './viewMode.js';
 
 /**
@@ -43,6 +45,16 @@ import type { CanvasView, TreeDirection, ViewMode } from './viewMode.js';
  * bottom. At narrow region widths the rail collapses to a 52px icon strip and
  * the applied cluster moves into a horizontal row above the canvas
  * (`AppliedStrip`), because active filters must never hide behind a popover.
+ * The reader can also ask for the strip by hand — the toggle beside the count,
+ * in both shapes — which is `railMode` and belongs to the page.
+ *
+ * Every icon-only control in either shape carries a `title` saying what it
+ * does — a 14px hand-drawn glyph is not a label, and the rail is where a reader
+ * goes when they do not already know what something does. Two mechanisms hold
+ * that: `Segmented` and the three button primitives below take `title` as a
+ * REQUIRED prop, so an untitled icon button written through them does not
+ * compile, and `FilterRail.test.tsx` sweeps the rendered markup of both shapes
+ * for the raw `<button>`s that do not come through them.
  *
  * Same contract as the old bar: almost everything here writes workspace state
  * that dies with the reload. The exceptions are the pre-engaged visibility
@@ -55,8 +67,21 @@ import type { CanvasView, TreeDirection, ViewMode } from './viewMode.js';
  */
 
 export interface FilterRailProps {
-  /** Strip or wide — derived from the canvas region's width by the page. */
+  /**
+   * Strip or wide. The page's answer, not a second opinion: the region's width
+   * with hysteresis, or `true` outright while the reader has pinned the rail
+   * collapsed. The rail draws what it is told and asks for changes through
+   * `onToggleRailMode`.
+   */
   collapsed: boolean;
+  /**
+   * Which of the two ways the shape above was arrived at — `auto` (the width
+   * decides) or `collapsed` (pinned). The toggle reads its own state back from
+   * this the way the camera lock and the activity toggle do, so the button says
+   * whether a strip is the window's doing or the reader's.
+   */
+  railMode: RailMode;
+  onToggleRailMode: () => void;
   state: FilterState;
   onChange: (next: FilterState) => void;
   /** Node types from the live taxonomy. Empty until the daemon has answered. */
@@ -121,6 +146,18 @@ const LOCK_TITLE = {
   off: 'camera lock — hold the view still: focus, drill-in, links and layout changes stop moving it',
   on: 'camera locked — the view stays where you put it; click to let focus and layout move it again',
 } as const;
+
+/**
+ * The collapse toggle, in both of its states. It is a PIN rather than a
+ * collapse/expand pair, and the wording says so in both shapes: on a strip the
+ * window narrowed into, `auto` still reads as an offer to keep it that way, and
+ * `collapsed` still reads as an offer to stop keeping it. There is no third
+ * line because there is no forced-expanded mode — see `railPrefs.ts`.
+ */
+const RAIL_MODE_TITLE: Record<RailMode, string> = {
+  auto: 'rail shape follows the canvas’s width — click to keep it collapsed to its icon strip',
+  collapsed: 'rail kept collapsed — click to let the canvas’s width decide its shape again',
+};
 
 /**
  * Close on Escape or a pointerdown outside `wrap`. Capture-phase pointerdown
@@ -291,13 +328,21 @@ function FacetTrigger({
   );
 }
 
+/**
+ * A segmented switch. `title` is required per option for the same reason it is
+ * on the button primitives below, and here it is not optional even though the
+ * options carry labels: the tree-direction switch's labels are `→` and `↓`,
+ * which are glyphs wearing a label's clothes. The one Segmented the rendered
+ * sweep cannot reach — the copy inside the strip's view popover — is covered by
+ * exactly this.
+ */
 function Segmented<T extends string>({
   value,
   options,
   onPick,
 }: {
   value: T;
-  options: readonly { value: T; label: string; title?: string }[];
+  options: readonly { value: T; label: string; title: string }[];
   onPick: (next: T) => void;
 }) {
   return (
@@ -322,13 +367,24 @@ function Segmented<T extends string>({
   );
 }
 
+/**
+ * `title` is REQUIRED on all three button primitives below, and that is the
+ * point of them.
+ *
+ * Every icon-only control in this rail — both shapes — has to name itself:
+ * a 14px hand-drawn glyph is not a label, and the rail is where the reader
+ * goes when they do not already know what something does. Making the prop
+ * non-optional means a future icon button cannot ship untitled without failing
+ * `tsc`; `FilterRail.test.tsx` sweeps the rendered markup for the same rule at
+ * runtime, for the raw `<button>`s that do not come through here.
+ */
 function RailButton({
   onClick,
   title,
   children,
 }: {
   onClick: () => void;
-  title?: string;
+  title: string;
   children: ReactNode;
 }) {
   return (
@@ -343,6 +399,35 @@ function RailButton({
   );
 }
 
+/** A small square icon button on the wide rail — the shape control's home. */
+function IconButton({
+  onClick,
+  title,
+  active,
+  children,
+}: {
+  onClick: () => void;
+  title: string;
+  active?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] border hover:text-ink-50"
+      style={{
+        borderColor: active ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: active ? 'var(--color-ink-800)' : undefined,
+        color: active ? 'var(--color-ink-50)' : 'var(--color-ink-500)',
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
 /** A 30px square button on the collapsed strip. */
 function StripButton({
   onClick,
@@ -351,7 +436,7 @@ function StripButton({
   children,
 }: {
   onClick: () => void;
-  title?: string;
+  title: string;
   active?: boolean;
   children: ReactNode;
 }) {
@@ -660,6 +745,8 @@ export function AppliedStrip({
 
 export function FilterRail({
   collapsed,
+  railMode,
+  onToggleRailMode,
   state,
   onChange,
   types,
@@ -880,14 +967,28 @@ export function FilterRail({
         ref={wrap}
         className="flex h-full w-[52px] shrink-0 flex-col items-center gap-3.5 border-r border-ink-850 px-2 py-3.5"
       >
-        <div
-          className="text-[18px] font-semibold leading-none"
-          title={`${anchor.shown} ${anchor.sub}`}
-          style={{
-            color: anchor.missing ? 'var(--color-danger)' : 'var(--color-ink-50)',
-          }}
-        >
-          {anchor.shown}
+        {/* The count and the shape control, together at the top of the strip
+            the way they sit together at the top of the wide rail. The way OUT
+            of the strip has to be on the strip: a collapse the reader cannot
+            undo from where it left them is a door that only opens one way, and
+            the width that shut it may not be one they can change. */}
+        <div className="flex flex-col items-center gap-2">
+          <div
+            className="text-[18px] font-semibold leading-none"
+            title={`${anchor.shown} ${anchor.sub}`}
+            style={{
+              color: anchor.missing ? 'var(--color-danger)' : 'var(--color-ink-50)',
+            }}
+          >
+            {anchor.shown}
+          </div>
+          <StripButton
+            title={RAIL_MODE_TITLE[railMode]}
+            active={railMode === 'collapsed'}
+            onClick={onToggleRailMode}
+          >
+            <RailToggleIcon collapsed={railMode === 'collapsed'} />
+          </StripButton>
         </div>
         <div className="relative">
           <StripButton
@@ -914,7 +1015,10 @@ export function FilterRail({
             <LayoutIcon />
           </StripButton>
           <div className="relative">
-            <StripButton title="collapse / expand" onClick={() => toggleMenu('view')}>
+            <StripButton
+              title="view — collapse and expand every group, and the ways of working beside them"
+              onClick={() => toggleMenu('view')}
+            >
               <CollapseIcon />
             </StripButton>
             {menu === 'view' && (
@@ -970,7 +1074,7 @@ export function FilterRail({
         </div>
         <div className="relative mt-auto">
           <StripButton
-            title="filters"
+            title="filters — the toggles, status and type; the badge counts what is applied"
             active={chips.length > 0}
             onClick={() => toggleMenu('applied')}
           >
@@ -1025,18 +1129,30 @@ export function FilterRail({
       className="flex h-full w-[216px] shrink-0 flex-col gap-4 border-r border-ink-850 px-3 py-3.5"
     >
       {/* The count anchor: the largest thing in the rail, replacing the
-          easily-missed `13 of 214`. Both lines always — equal numbers included. */}
-      <div className="flex flex-col items-start gap-0.5">
-        <span
-          className="text-[22px] font-semibold leading-none tracking-[-0.01em]"
-          title={anchor.missing ? 'nothing matches' : undefined}
-          style={{
-            color: anchor.missing ? 'var(--color-danger)' : 'var(--color-ink-50)',
-          }}
+          easily-missed `13 of 214`. Both lines always — equal numbers included.
+          The shape control sits opposite it, top-right, which is where a
+          sidebar's collapse lives everywhere else and so the one place a reader
+          looks for it without being told. */}
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex flex-col items-start gap-0.5">
+          <span
+            className="text-[22px] font-semibold leading-none tracking-[-0.01em]"
+            title={anchor.missing ? 'nothing matches' : undefined}
+            style={{
+              color: anchor.missing ? 'var(--color-danger)' : 'var(--color-ink-50)',
+            }}
+          >
+            {anchor.shown}
+          </span>
+          <span className="text-xs text-ink-500">{anchor.sub}</span>
+        </div>
+        <IconButton
+          title={RAIL_MODE_TITLE[railMode]}
+          active={railMode === 'collapsed'}
+          onClick={onToggleRailMode}
         >
-          {anchor.shown}
-        </span>
-        <span className="text-xs text-ink-500">{anchor.sub}</span>
+          <RailToggleIcon collapsed={railMode === 'collapsed'} />
+        </IconButton>
       </div>
 
       {searchInput(false)}

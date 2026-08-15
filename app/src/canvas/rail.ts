@@ -1,5 +1,6 @@
 import { ROOT } from '../data/graph.js';
 import { matchNodes, sameFilter, type FilterState } from './filter.js';
+import type { RailMode } from './railPrefs.js';
 import { subtreeIds, type GraphTree } from './tree.js';
 import type { NodeFacets } from './wayfinder.js';
 
@@ -42,6 +43,26 @@ export const EXPAND_ABOVE = 620;
  */
 export function railCollapsedNext(regionWidth: number, collapsed: boolean): boolean {
   return collapsed ? regionWidth < EXPAND_ABOVE : regionWidth < COLLAPSE_BELOW;
+}
+
+/**
+ * Whether the rail is its strip: the manual mode composed AROUND the
+ * hysteresis rather than instead of it.
+ *
+ * `collapsed` pins; `auto` defers to whatever the widths above worked out, to
+ * the letter — so today's behaviour is not re-derived here, it is passed
+ * through. That is the whole of the manual toggle's arithmetic, and keeping it
+ * one `||` is what lets `railCollapsedNext` stay the single, pure account of
+ * how width decides.
+ *
+ * The page feeds this answer back into `railCollapsedNext` as "what the rail
+ * currently is", which is the honest reading: the region really is measured
+ * beside whichever shape is on screen. That is also what keeps unpinning from
+ * flickering — the auto state always holds a legal transition from the shape
+ * the reader is actually looking at, so letting go of the pin lands on it.
+ */
+export function railIsStrip(mode: RailMode, autoCollapsed: boolean): boolean {
+  return mode === 'collapsed' || autoCollapsed;
 }
 
 // ── the count anchor ─────────────────────────────────────────────────────

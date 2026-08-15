@@ -61,6 +61,34 @@ export function CollapseIcon() {
   );
 }
 
+/**
+ * A pane with a chevron: the rail's own collapse toggle.
+ *
+ * Two silhouettes rather than one glyph in two ink states — the divider sits
+ * where the rail's edge will be and the chevron points the way it will travel,
+ * so the button says which of the two shapes clicking asks for even at 14px
+ * and even where the fill treatment is hard to read. Same reasoning as
+ * `LockIcon`: a pinned rail is a mode, and a mode has to be visible.
+ */
+export function RailToggleIcon({ collapsed }: { collapsed: boolean }) {
+  return (
+    <Svg label={collapsed ? 'let the rail expand' : 'collapse the rail'}>
+      <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+      {collapsed ? (
+        <>
+          <path d="M4.5 2.5 V13.5" />
+          <path d="M8.6 5.8 L10.8 8 L8.6 10.2" />
+        </>
+      ) : (
+        <>
+          <path d="M6.5 2.5 V13.5" />
+          <path d="M11.4 5.8 L9.2 8 L11.4 10.2" />
+        </>
+      )}
+    </Svg>
+  );
+}
+
 /** A diamond — the frontier accent's shape. */
 export function FrontierIcon() {
   return (
