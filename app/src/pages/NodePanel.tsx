@@ -1,9 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { NodeSnapshot } from '@ork/core/types';
+import { copyText } from '../data/clipboard.js';
 import { useOrk } from '../data/connection.js';
-import { isFrozen, statusOptionsFor } from '../data/taxonomy.js';
+import { isAppAuthored, isFrozen, statusOptionsFor } from '../data/taxonomy.js';
 import { typeColor } from '../canvas/palette.js';
-import { ConfirmBody, PromptButton } from '../canvas/Prompts.js';
+import type { NodeMenuAction } from '../canvas/nodeMenu.js';
+import type { NodeMenuHost } from '../canvas/useNodeMenu.js';
+import { ConfirmBody, CreateBody, NodeMenuBody } from '../canvas/Prompts.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { MarkdownView } from '../editor/MarkdownView.js';
 import {
@@ -18,7 +21,6 @@ import {
 import {
   COPY_RESET_MS,
   ENTRY_MODE,
-  copyText,
   flushForExit,
   metaRows,
   relationCount,
@@ -52,10 +54,18 @@ const TONE_COLOR = {
  */
 export function NodePanel({
   node,
+  menu,
   onClose,
   onOpen,
 }: {
   node: NodeSnapshot;
+  /**
+   * THE node menu, the same object the canvas has. The kebab used to hold two
+   * hand-written items of its own; it holds none now. What is below is the
+   * dropdown that stands under the button, and the two questions this surface
+   * asks in it — a create form, an archive confirmation — and nothing else.
+   */
+  menu: NodeMenuHost;
   onClose: () => void;
   onOpen: (id: string) => void;
 }) {
@@ -68,19 +78,19 @@ export function NodePanel({
   // Per pane, not per node: survives node switches, resets when the pane
   // closes (this component unmounts with it).
   const [metaExpanded, setMetaExpanded] = useState(false);
-  const [kebab, setKebab] = useState<'closed' | 'menu' | 'confirm-archive'>('closed');
+  /** What the kebab's dropdown is showing. The menu, or a question about it. */
+  const [kebab, setKebab] = useState<'closed' | 'menu' | 'confirm-archive' | 'create'>('closed');
   const [copied, setCopied] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(node.fm.title);
 
   const config = info?.config ?? null;
-  const rule = config?.types[node.fm.type];
   // Both from the live config, never from a status word written here: which
   // names this type offers, and whether it has stopped at one of them.
   const statuses = statusOptionsFor(node, config);
   const frozen = isFrozen(node, config);
-  const machineAuthored = rule?.humanAuthored === false;
+  const machineAuthored = isAppAuthored(node, config);
   const readOnly = frozen || machineAuthored;
   const archived = node.derived.archived;
   const mode = resolveMode(requestedMode, readOnly);
@@ -170,6 +180,32 @@ export function NodePanel({
     rpc(op, args).catch((err: Error) => setActionError(err.message));
   };
 
+  /**
+   * A picked node-menu item, on this mount.
+   *
+   * The two that need a second question get it in this dropdown — a create
+   * form, an archive confirmation — and the canvas's popover asks the very
+   * same two in its own. Everything else goes straight to the host, which is
+   * the only thing in the app that performs a menu action. A refusal keeps the
+   * menu where it is and puts the reason in the panel's error line.
+   */
+  const pick = async (action: NodeMenuAction) => {
+    setActionError(null);
+    if (action.kind === 'create-inside') {
+      setKebab('create');
+      return;
+    }
+    // Straight through once the question has been answered; the confirmation
+    // itself calls back in here with the same action.
+    if (action.kind === 'archive' && kebab !== 'confirm-archive') {
+      setKebab('confirm-archive');
+      return;
+    }
+    const error = await menu.run(node.fm.id, action);
+    setActionError(error);
+    if (!error) setKebab('closed');
+  };
+
   const switchMode = (next: PaneMode) => {
     if (readOnly || next === mode) return;
     // Leaving edit flushes through the existing save path before the editor
@@ -254,30 +290,35 @@ export function NodePanel({
             ✕
           </button>
           {kebab !== 'closed' && (
+            /* The same 240px box, the same border and ink as the canvas's
+               popover — different placement is the only thing this mount is
+               allowed to decide. */
             <div className="absolute right-0 top-full z-20 mt-1 w-60 rounded-md border border-ink-700 bg-ink-900 p-2 text-xs shadow-lg">
               {kebab === 'confirm-archive' ? (
                 <ConfirmBody
                   question={`Archive “${node.fm.title}”?`}
                   note="There is no delete; archive puts it away without changing what happened to it."
                   confirmLabel="archive"
-                  onCancel={() => setKebab('closed')}
-                  onConfirm={() => {
-                    act('archive', [node.fm.id]);
-                    setKebab('closed');
+                  onCancel={() => setKebab('menu')}
+                  onConfirm={() => void pick({ kind: 'archive' })}
+                />
+              ) : kebab === 'create' ? (
+                <CreateBody
+                  types={menu.createTypes}
+                  bornAt={menu.bornAt}
+                  onCancel={() => setKebab('menu')}
+                  onSubmit={(draft) => {
+                    void menu.create(node.fm.id, draft).then((error) => {
+                      setActionError(error);
+                      if (!error) setKebab('closed');
+                    });
                   }}
                 />
-              ) : archived ? (
-                <PromptButton
-                  title="Bring it back into view. Its status is whatever it already was."
-                  onClick={() => {
-                    act('restore', [node.fm.id]);
-                    setKebab('closed');
-                  }}
-                >
-                  restore node
-                </PromptButton>
               ) : (
-                <PromptButton onClick={() => setKebab('confirm-archive')}>archive node</PromptButton>
+                <NodeMenuBody
+                  items={menu.itemsFor(node.fm.id)}
+                  onPick={(action) => void pick(action)}
+                />
               )}
             </div>
           )}

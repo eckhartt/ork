@@ -41,6 +41,7 @@ const SAMPLE: Record<CameraEventKind, CameraEvent> = {
   'focus-change': { kind: 'focus-change', focusId: 'node-a' },
   'drill-in': { kind: 'drill-in', id: 'node-a' },
   'link-click': { kind: 'link-click', id: 'node-b' },
+  'menu-zoom': { kind: 'menu-zoom', id: 'node-d' },
   'view-mode-switch': { kind: 'view-mode-switch' },
   'region-refit': { kind: 'region-refit', showing: { kind: 'node', id: 'node-a' } },
   'user-select': { kind: 'user-select', id: 'node-c' },
@@ -82,6 +83,16 @@ describe('the event → intent table', () => {
     expect(intentFor({ kind: 'link-click', id: 'node-b' })).toEqual({
       kind: 'frame-node',
       id: 'node-b',
+    });
+  });
+
+  it('frames the node the menu was opened on when `zoom` is picked', () => {
+    // The node menu's one camera item, and the only row that moves the view
+    // without moving anything else — the focus stays put, the selection stays
+    // what it was. Same frame as a drill-in, minus the re-rooting.
+    expect(intentFor({ kind: 'menu-zoom', id: 'node-d' })).toEqual({
+      kind: 'frame-node',
+      id: 'node-d',
     });
   });
 

@@ -1,9 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import type { NodeSnapshot } from '@ork/core/types';
 import {
   COPY_RESET_MS,
   ENTRY_MODE,
-  copyText,
   flushForExit,
   metaRows,
   relationCount,
@@ -144,18 +143,8 @@ describe('footer label', () => {
 });
 
 describe('copy link', () => {
-  it('reports success only when the clipboard took the text', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    expect(await copyText('01K', { writeText })).toBe(true);
-    expect(writeText).toHaveBeenCalledExactlyOnceWith('01K');
-  });
-
-  it('reports refusal without throwing', async () => {
-    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
-    expect(await copyText('01K', { writeText })).toBe(false);
-    expect(await copyText('01K', undefined)).toBe(false);
-  });
-
+  // The copy itself moved to `data/clipboard.ts` — two callers now, and a
+  // WKWebView fallback worth testing on its own. See `clipboard.test.ts`.
   it('reverts the confirmation on the spec’s clock', () => {
     expect(COPY_RESET_MS).toBe(1200);
   });

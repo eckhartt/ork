@@ -148,20 +148,3 @@ export function saveLabel(state: SaveState, mode: PaneMode, readOnly: boolean): 
       return mode === 'edit' ? { text: 'editing', tone: 'active' } : { text: 'saved', tone: 'quiet' };
   }
 }
-
-/**
- * Copy an id to the clipboard, reporting whether the clipboard took it — the
- * inline `copied` confirmation must not claim success the platform refused.
- */
-export async function copyText(
-  text: string,
-  clipboard: { writeText(text: string): Promise<void> } | undefined = globalThis.navigator?.clipboard,
-): Promise<boolean> {
-  if (!clipboard) return false;
-  try {
-    await clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}

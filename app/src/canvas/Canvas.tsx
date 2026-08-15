@@ -21,9 +21,8 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { defaultStatus, type NodeSnapshot } from '@ork/core/types';
+import { type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
-import { ROOT } from '../data/graph.js';
 import {
   CanvasActionsContext,
   ConnectingContext,
@@ -60,11 +59,14 @@ import {
 import { boundsOf, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
+import type { NodeMenuAction } from './nodeMenu.js';
+import type { NodeMenuHost } from './useNodeMenu.js';
 import {
   ConfirmBody,
   CreateBody,
   EdgeKindBody,
   MenuBody,
+  NodeMenuBody,
   NoteBody,
   PromptShell,
   type EdgeKind,
@@ -83,15 +85,12 @@ import { DEFAULT_VIEW, sameView, type CanvasView } from './viewMode.js';
 import {
   boxesOf,
   connectMutation,
-  createMutation,
-  creatableTypes,
   dropMutation,
   edgeKinds,
   edgeRemovalBlock,
   isDeliberateDrag,
   nodeAt,
   removeEdgeMutation,
-  reparentMutation,
   type Mutation,
   type NodeBox,
 } from './writer.js';
@@ -125,13 +124,6 @@ export interface CanvasProps {
   onSelect: (id: string) => void;
   onDrillIn: (id: string) => void;
   /**
-   * The context menu's strong form of drill-in: make this node the whole
-   * canvas. Subtree mode is a search param on the route now — `?mode=subtree`,
-   * beside `?sel=` — so the gesture reports up and the page turns it into the
-   * one navigation that moves the focus and the mode together.
-   */
-  onFocusSubtree: (id: string) => void;
-  /**
    * The full graph and the filtered projection of it, computed at the page —
    * once, because the rail's counts and cluster read the very same objects.
    * The canvas draws `projection.tree` and writes against `tree`, exactly as
@@ -147,6 +139,13 @@ export interface CanvasProps {
    * channel, so there is one place that decides and one place that moves.
    */
   camera: CameraChannel;
+  /**
+   * The node menu — built at the page and handed to both of its mounts, this
+   * one and the panel's kebab. The canvas contributes the popover it is drawn
+   * in and the pointer it is drawn at, and nothing else: not the items, not
+   * their order, not what any of them does.
+   */
+  menu: NodeMenuHost;
   /**
    * The collapse set, lifted to the page so the rail's collapse/expand-all
    * can reach it. Still workspace state: never committed, never in the URL,
@@ -178,7 +177,15 @@ export interface CanvasProps {
  * every gesture that opens one replaces whatever was open.
  */
 type Prompt =
+  /** The pane's own menu — one item, and nothing to do with a node. */
   | { kind: 'menu'; at: XY; items: MenuItem[] }
+  /** THE node menu, built by `menu.itemsFor` and rendered by `NodeMenu`. */
+  | { kind: 'node-menu'; at: XY; id: string }
+  /**
+   * Archive, asked before it is done. The panel's kebab asks the same question
+   * in its own dropdown: the item is one item, the confirmation is chrome.
+   */
+  | { kind: 'confirm-archive'; at: XY; id: string }
   /** `parent` is the container the gesture happened in; null is top level. */
   | { kind: 'create'; at: XY; parent: string | null }
   /** A connection was dragged from one card to another; the relation is missing. */
@@ -221,11 +228,11 @@ function CanvasBody({
   selectedId,
   onSelect,
   onDrillIn,
-  onFocusSubtree,
   tree,
   facets,
   projection,
   camera,
+  menu,
   collapsed,
   setCollapsed,
   prefs,
@@ -717,7 +724,6 @@ function CanvasBody({
     [rpc],
   );
 
-  const types = useMemo(() => (info ? creatableTypes(info.config) : []), [info]);
   const kinds = useMemo<EdgeKind[]>(
     () =>
       (info ? edgeKinds(info.config) : []).map((name) => {
@@ -739,54 +745,60 @@ function CanvasBody({
 
   /**
    * Right-click is the one gesture the canvas had spare: single-click selects,
-   * double-click drills in, and both are spoken for. What was right-clicked is
-   * what a new node goes inside — the pane means top level.
+   * double-click drills in, and both are spoken for.
+   *
+   * On a card this is the node menu — the whole of it comes from
+   * `menu.itemsFor`, and this callback's only remaining job is to say which
+   * node and where the pointer was. On the pane there is no node, so there is
+   * no node menu: what is left is the one thing open canvas can offer, and it
+   * keeps the plain popover it always had.
    */
   const openMenu = useCallback(
     (event: { clientX: number; clientY: number; preventDefault: () => void }, target: string | null) => {
       event.preventDefault();
       setWriteError(null);
       const at = { x: event.clientX, y: event.clientY };
-      const tree = view.current.tree;
-      const inside = target ? tree.byId.get(target) : null;
-      // Actions only, no target in the label. The menu opens on what was
-      // right-clicked, so naming it again says nothing the gesture has not
-      // already said — and a node title is a sentence, which turns a menu of
-      // verbs into a menu of paragraphs to read past. The create popover still
-      // names it, where it is confirmation rather than a choice.
+      if (target && view.current.tree.byId.has(target)) {
+        setPrompt({ kind: 'node-menu', at, id: target });
+        return;
+      }
+      // Actions only, no target in the label — the same rule the node menu
+      // follows, for the same reason: the menu opens where the gesture landed.
       const items: MenuItem[] = [
-        {
-          label: inside ? 'new node inside' : 'new node here',
-          onSelect: () => openCreate(at, inside?.fm.id ?? null),
-        },
+        { label: 'new node here', onSelect: () => openCreate(at, null) },
       ];
-      // Focus makes this node the whole canvas: it becomes the root, its
-      // descendants are the graph, and everything else stops existing rather
-      // than fading. It is the strong form of the drill-in that double-click
-      // already does, so it moves the same `focusId` — one idea of "here".
-      if (inside) {
-        items.push({
-          label: 'focus',
-          onSelect: () => {
-            setPrompt(null);
-            onFocusSubtree(inside.fm.id);
-          },
-        });
-      }
-      // The only way out of a group. A drag onto open canvas deliberately does
-      // nothing, so detaching has to be chosen by name.
-      if (inside && (tree.parentOf.get(inside.fm.id) ?? ROOT) !== ROOT) {
-        items.push({
-          label: 'move out to the top level',
-          onSelect: () => {
-            setPrompt(null);
-            void commit(reparentMutation(inside.fm.id, null, tree));
-          },
-        });
-      }
       setPrompt({ kind: 'menu', at, items });
     },
-    [commit, openCreate, onFocusSubtree],
+    [openCreate],
+  );
+
+  /**
+   * A picked node-menu item, on this mount.
+   *
+   * The two that need a second question are answered here, in this surface's
+   * own chrome; everything else goes straight to the host, which is the only
+   * thing in the app that performs a menu action. A refusal keeps the popover
+   * open with the reason on it — there is nothing to unwind, because nothing
+   * was applied locally.
+   */
+  const onMenuPick = useCallback(
+    (id: string, at: XY, action: NodeMenuAction) => {
+      if (action.kind === 'create-inside') {
+        openCreate(at, id);
+        return;
+      }
+      if (action.kind === 'archive') {
+        setWriteError(null);
+        setPrompt({ kind: 'confirm-archive', at, id });
+        return;
+      }
+      setWriteError(null);
+      void menu.run(id, action).then((error) => {
+        if (error) setWriteError(error);
+        else setPrompt(null);
+      });
+    },
+    [menu, openCreate],
   );
 
   /**
@@ -994,6 +1006,43 @@ function CanvasBody({
                 <MenuBody items={prompt.items} />
               </PromptShell>
             )}
+            {/* The node menu, mount one of two. The items are the host's and
+                the rows are `NodeMenu`'s; what belongs to the canvas is the
+                popover, standing where the right-click landed. */}
+            {prompt?.kind === 'node-menu' && (
+              <PromptShell
+                at={prompt.at}
+                heading={short(titleOf(tree, prompt.id))}
+                error={writeError}
+                onDismiss={closePrompt}
+              >
+                <NodeMenuBody
+                  items={menu.itemsFor(prompt.id)}
+                  onPick={(action) => onMenuPick(prompt.id, prompt.at, action)}
+                />
+              </PromptShell>
+            )}
+            {prompt?.kind === 'confirm-archive' && (
+              <PromptShell
+                at={prompt.at}
+                heading="archive"
+                error={writeError}
+                onDismiss={closePrompt}
+              >
+                <ConfirmBody
+                  question={`Archive “${short(titleOf(tree, prompt.id))}”?`}
+                  note="There is no delete; archive puts it away without changing what happened to it."
+                  confirmLabel="archive"
+                  onCancel={closePrompt}
+                  onConfirm={() => {
+                    void menu.run(prompt.id, { kind: 'archive' }).then((error) => {
+                      if (error) setWriteError(error);
+                      else closePrompt();
+                    });
+                  }}
+                />
+              </PromptShell>
+            )}
             {prompt?.kind === 'create' && (
               <PromptShell
                 at={prompt.at}
@@ -1005,19 +1054,19 @@ function CanvasBody({
                 error={writeError}
                 onDismiss={closePrompt}
               >
+                {/* Through the host, like the panel's create form: one create
+                    path, so a node made from the kebab and one made here land
+                    the same way. No camera intent — the app is selecting this,
+                    not the person, and the card was just laid out where they
+                    were already looking. */}
                 <CreateBody
-                  types={types}
-                  bornAt={(type) => defaultStatus(type, info?.config)}
+                  types={menu.createTypes}
+                  bornAt={menu.bornAt}
                   onCancel={closePrompt}
                   onSubmit={(draft) => {
-                    void commit(createMutation({ ...draft, parent: prompt.parent })).then((made) => {
-                      if (!made) return;
-                      closePrompt();
-                      // Type and title is all this asked for; the panel is where the
-                      // rest of a new node gets written. No camera intent: the app
-                      // is selecting this, not the person, and the card was just
-                      // laid out where they were already looking.
-                      onSelect(made.fm.id);
+                    void menu.create(prompt.parent, draft).then((error) => {
+                      if (error) setWriteError(error);
+                      else closePrompt();
                     });
                   }}
                 />
