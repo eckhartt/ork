@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createBadgeApplier } from './dockBadge.js';
+import { createBadgeApplier, releaseDockBadge } from './dockBadge.js';
 
 /**
  * The applier between the count and the dock, driven without Tauri. What is
@@ -129,5 +129,32 @@ describe('createBadgeApplier', () => {
     apply(5);
     await settle();
     expect(calls).toEqual([2, 5]);
+  });
+});
+
+describe('releaseDockBadge', () => {
+  it('clears the badge when the graph goes', async () => {
+    // The gate unmounts the graph on a failed switch, and a count derived
+    // from the repo that just went away must not stand over a welcome page.
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    const release = releaseDockBadge(apply);
+    apply(3);
+    release();
+    await settle();
+    expect(dock.calls).toEqual([3, undefined]);
+  });
+
+  it('leaves the next graph free to draw the same count again', async () => {
+    // The applier's dedupe remembers what it last asked for across mounts, so
+    // a release that did not go through it would swallow the count that
+    // follows and leave the dock blank for a repo that needs the owner.
+    const dock = dockRecorder();
+    const apply = createBadgeApplier(dock.set);
+    apply(3);
+    releaseDockBadge(apply)();
+    apply(3);
+    await settle();
+    expect(dock.calls).toEqual([3, undefined, 3]);
   });
 });

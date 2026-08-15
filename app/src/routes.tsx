@@ -10,6 +10,7 @@ import { useOrk } from './data/connection.js';
 import { CanvasPage } from './pages/CanvasPage.js';
 import { useDraftTransport } from './editor/drafts.js';
 import { UnsavedDrafts } from './editor/UnsavedDrafts.js';
+import { OfflineBanner } from './launch/OfflineBanner.js';
 import { ROOT } from './data/graph.js';
 
 /**
@@ -20,7 +21,7 @@ import { ROOT } from './data/graph.js';
  */
 
 function Shell() {
-  const { status, info } = useOrk();
+  const { status, error, info } = useOrk();
   // The shell outlives every page and panel, which is exactly what unsaved
   // body text needs: saves, retries and the unload flush must keep working
   // after the editor that produced the text is gone.
@@ -50,6 +51,9 @@ function Shell() {
           {status}
         </span>
       </header>
+      {/* Under the header, over the page: the dot says the socket is down, and
+          this says what can be done about it. */}
+      {status === 'offline' && <OfflineBanner error={error} />}
       <UnsavedDrafts />
       <main className="min-h-0 flex-1">
         <Outlet />
