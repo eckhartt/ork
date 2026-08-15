@@ -1,4 +1,5 @@
 import { InitOffer } from './InitOffer.js';
+import { chassisInvoke, chooseRepo, openRepo } from './open.js';
 import { RecentsList, RemoveFromRecents, useRecents } from './Recents.js';
 import { failureZone, type LaunchFailure } from './launchState.js';
 
@@ -11,9 +12,10 @@ import { failureZone, type LaunchFailure } from './launchState.js';
  * nothing has no daemon to ask, and a page that reached for one anyway would
  * spend the whole welcome retrying a socket that was never going to be there.
  *
- * The picker behind `Choose…` arrives with its own change. The init offer is
- * live: a repo one `ork init` away from working is the one failure this page
- * can answer rather than report.
+ * `Choose…` is the chassis's own folder picker — the same dialog File > Open
+ * Repo… opens, because a repo comes from the filesystem and only the chassis
+ * can ask macOS for one. The init offer is live too: a repo one `ork init`
+ * away from working is the one failure this page can answer rather than report.
  */
 export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
   const zone = failure === null ? null : failureZone(failure);
@@ -35,9 +37,8 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
             </span>
             <button
               type="button"
-              disabled
-              title="not wired up yet — the repo picker arrives with its own change"
-              className="ml-auto rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200 disabled:opacity-40"
+              onClick={() => void chooseRepo(chassisInvoke)}
+              className="ml-auto rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200"
             >
               Choose…
             </button>
@@ -73,7 +74,19 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
             <pre className="mt-1.5 overflow-x-auto rounded border border-ink-800 bg-ink-950 px-2 py-1.5 font-mono text-[11px] whitespace-pre-wrap text-ink-200 select-text">
               {zone.message}
             </pre>
-            <RemoveFromRecents repos={recents.repos} path={zone.path} onRemove={recents.remove} />
+            {/* The two things left to do with a repo that would not open: ask
+                for it again, since the message above may name something the
+                user has just gone and fixed, or stop being offered it. */}
+            <div className="mt-2.5 flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void openRepo(zone.path, chassisInvoke)}
+                className="rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200"
+              >
+                Try again
+              </button>
+              <RemoveFromRecents repos={recents.repos} path={zone.path} onRemove={recents.remove} />
+            </div>
           </section>
         )}
       </div>

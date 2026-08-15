@@ -24,13 +24,12 @@ const failed = (over: Partial<LaunchFailure>): LaunchFailure => ({
 });
 
 describe('WelcomePage', () => {
-  it('offers recents that are empty for now, and a picker that is not wired up', () => {
+  it('offers recents that are empty for now, and a live picker', () => {
     const out = html();
     expect(out).toContain('recent repos');
     expect(out).toContain('No repos here yet');
     expect(out).toContain('Choose…');
-    expect(out).toContain('disabled');
-    expect(out).toContain('title="not wired up yet');
+    expect(out).not.toContain('disabled');
   });
 
   it('says nothing about failure when there is none', () => {
@@ -56,6 +55,11 @@ describe('WelcomePage', () => {
     expect(out).toContain('data branch format is 3, this build expects 2');
     expect(out).toContain('/work/ork');
     expect(out).not.toContain('Create graph');
+  });
+
+  it('offers to ask again for a repo whose open failed', () => {
+    const out = html(failed({ code: 'ORK_FORMAT' }));
+    expect(out).toContain('Try again');
   });
 
   it('words the lead-in for a boot failure and a user open differently', () => {

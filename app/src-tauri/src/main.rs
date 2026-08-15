@@ -11,6 +11,7 @@
 mod init;
 mod install;
 mod launch;
+mod menu;
 mod recents;
 
 use std::io::{BufRead, BufReader};
@@ -19,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri::menu::{IsMenuItem, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use init::{classify_init, InitOutcome};
@@ -656,6 +657,9 @@ fn note_opened(app: &AppHandle, path: &str) {
     let name = recents::repo_name(&path);
     let entry = Recent { path, name, last_opened: recents::iso8601(seconds) };
     write_recents(app, &recents::upsert(read_recents(app), entry));
+    // A bar that could not be rebuilt is a stale Open Recent, never a failed
+    // open: the list on disk is what the page and the next rebuild read.
+    let _ = install_menu(app);
 }
 
 #[tauri::command]
@@ -669,7 +673,88 @@ fn recent_repos(app: AppHandle) -> Vec<recents::Entry> {
 fn remove_recent(app: AppHandle, path: String) -> Vec<recents::Entry> {
     let repos = recents::remove(read_recents(&app), &path);
     write_recents(&app, &repos);
+    let _ = install_menu(&app);
     recents::flag(&repos, |path| Path::new(path).exists())
+}
+
+/// The native folder picker, shown and waited on, answering the chosen path or
+/// None for a cancel. Blocking, so it is called from a spawned thread and never
+/// from the event loop — that is the thread that has to run the dialog.
+fn pick_folder(app: &AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title("Open Repo")
+        .blocking_pick_folder()
+        .and_then(|picked| picked.into_path().ok())
+        .map(|path| path.display().to_string())
+}
+
+/// The folder picker for the welcome page's own Choose…. The page opens what
+/// comes back through `open_repo`, so a cancel is a no-op it never hears about.
+///
+/// `async` because the picker blocks: an async command runs off the event loop,
+/// which is the thread the dialog needs.
+#[tauri::command]
+async fn pick_repo(app: AppHandle) -> Option<String> {
+    pick_folder(&app)
+}
+
+/// The whole menu bar, built from the recents list as it stands.
+///
+/// Rebuilt rather than edited: a Tauri menu is fixed once it is set, so Open
+/// Recent can only follow the list by way of a new bar. Every write to the list
+/// calls this, which is what keeps the submenu and the file one story.
+///
+/// Quit is ours rather than the predefined item because the predefined one
+/// terminates the NSApplication directly — the event loop never sees
+/// ExitRequested and the flush ask never fires — and ours routes Cmd-Q through
+/// the same latch as the window close. Edit and Window are predefined items
+/// rebuilt here, because set_menu replaces the whole bar and losing the Edit
+/// menu kills copy/paste in the webview.
+fn install_menu(app: &AppHandle) -> tauri::Result<()> {
+    let install = MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
+        .build(app)?;
+    let quit =
+        MenuItemBuilder::with_id("ork-quit", "Quit ork").accelerator("CmdOrCtrl+Q").build(app)?;
+    let app_menu = SubmenuBuilder::new(app, "ork")
+        .item(&install)
+        .separator()
+        .hide()
+        .hide_others()
+        .separator()
+        .item(&quit)
+        .build()?;
+
+    let open = MenuItemBuilder::with_id("ork-open-repo", "Open Repo…")
+        .accelerator("CmdOrCtrl+O")
+        .build(app)?;
+    let entries: Vec<MenuItem<Wry>> = menu::recent_items(&read_recents(app))
+        .into_iter()
+        .map(|entry| MenuItemBuilder::with_id(entry.id, entry.label).build(app))
+        .collect::<tauri::Result<_>>()?;
+    let listed: Vec<&dyn IsMenuItem<Wry>> =
+        entries.iter().map(|entry| entry as &dyn IsMenuItem<Wry>).collect();
+    // Nothing opened yet leaves the submenu there and greyed: that is what a
+    // mac menu says for "nothing to reopen", where one that opens on nothing
+    // reads as a bug.
+    let recent = SubmenuBuilder::new(app, "Open Recent")
+        .enabled(!listed.is_empty())
+        .items(&listed)
+        .build()?;
+    let file = SubmenuBuilder::new(app, "File").item(&open).item(&recent).build()?;
+
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let window = SubmenuBuilder::new(app, "Window").minimize().close_window().build()?;
+    app.set_menu(MenuBuilder::new(app).items(&[&app_menu, &file, &edit, &window]).build()?)?;
+    Ok(())
 }
 
 fn main() {
@@ -683,6 +768,7 @@ fn main() {
             init_repo,
             launch_state,
             open_repo,
+            pick_repo,
             recent_repos,
             relaunch_daemon,
             remove_recent
@@ -695,41 +781,7 @@ fn main() {
             }
         })
         .setup(|app| {
-            // Custom menu, originally for one item: the default menu's Quit is
-            // the predefined item, which terminates the NSApplication directly
-            // — the event loop never sees ExitRequested and the flush ask below
-            // never fires. Our Quit routes Cmd-Q through the same latch as
-            // the window close. Everything else is rebuilt predefined items,
-            // because set_menu replaces the whole bar and losing the Edit
-            // menu kills copy/paste in the webview.
-            let install =
-                MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
-                    .build(app)?;
-            let quit = MenuItemBuilder::with_id("ork-quit", "Quit ork")
-                .accelerator("CmdOrCtrl+Q")
-                .build(app)?;
-            let app_menu = SubmenuBuilder::new(app, "ork")
-                .item(&install)
-                .separator()
-                .hide()
-                .hide_others()
-                .separator()
-                .item(&quit)
-                .build()?;
-            let edit = SubmenuBuilder::new(app, "Edit")
-                .undo()
-                .redo()
-                .separator()
-                .cut()
-                .copy()
-                .paste()
-                .select_all()
-                .build()?;
-            let window = SubmenuBuilder::new(app, "Window")
-                .minimize()
-                .close_window()
-                .build()?;
-            app.set_menu(MenuBuilder::new(app).items(&[&app_menu, &edit, &window]).build()?)?;
+            install_menu(app.handle())?;
 
             // Boot resolution: ORK_REPO, else cwd — unless cwd is "/", the
             // Finder/Dock signature, which is NoRepo without a spawn. The
@@ -757,30 +809,51 @@ fn main() {
             }
             Ok(())
         })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "ork-quit" => {
-                if !request_flush(app, FlushPurpose::Quit, None) {
-                    app.exit(0); // already mid-flush or emit failed: just go
+        .on_menu_event(|app, event| {
+            // An Open Recent item carries its repo in its id, so it is matched
+            // by prefix rather than by name — the ids are the list, and the
+            // list is whatever was opened.
+            if let Some(path) = menu::recent_path(event.id().as_ref()) {
+                // A refused open is another in flight, which the launch state
+                // is already telling the page about.
+                let _ = user_open(app, path.to_string());
+                return;
+            }
+            match event.id().as_ref() {
+                "ork-quit" => {
+                    if !request_flush(app, FlushPurpose::Quit, None) {
+                        app.exit(0); // already mid-flush or emit failed: just go
+                    }
                 }
+                // Off the event loop, because the picker blocks on the thread
+                // that would have to run the dialog. A cancel opens nothing.
+                "ork-open-repo" => {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        if let Some(path) = pick_folder(&app) {
+                            let _ = user_open(&app, path);
+                        }
+                    });
+                }
+                // Off the event loop for the same reason: blocking_show blocks
+                // on the thread that would have to run the dialog.
+                "ork-install-cli" => {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let outcome = install_cli(&app);
+                        app.dialog()
+                            .message(outcome.body())
+                            .title(outcome.title())
+                            .kind(if outcome.installed() {
+                                MessageDialogKind::Info
+                            } else {
+                                MessageDialogKind::Error
+                            })
+                            .blocking_show();
+                    });
+                }
+                _ => {}
             }
-            // Off the event loop, because blocking_show blocks on the thread
-            // that would have to run the dialog.
-            "ork-install-cli" => {
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    let outcome = install_cli(&app);
-                    app.dialog()
-                        .message(outcome.body())
-                        .title(outcome.title())
-                        .kind(if outcome.installed() {
-                            MessageDialogKind::Info
-                        } else {
-                            MessageDialogKind::Error
-                        })
-                        .blocking_show();
-                });
-            }
-            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building ork")
