@@ -480,8 +480,6 @@ export function useDraftTransport(): void {
       window.removeEventListener('pagehide', onUnload);
     };
   }, [rpcOnUnload]);
-
-  useDraftFlushOnClose();
 }
 
 /**
@@ -493,6 +491,12 @@ export function useDraftTransport(): void {
  * a repo switch) and the report echoes it back, so the chassis knows which
  * operation the saves have unblocked. The chassis caps the wait, so a slow or
  * dead daemon delays quit rather than preventing it.
+ *
+ * Mounted above the launch gate rather than beside the transport, because the
+ * ask goes out whatever is on screen: the welcome page holds no drafts, and a
+ * page that never answers costs every quit from it the chassis's full grace
+ * period. What there is to save lives in this module, not in the connection,
+ * so answering has never needed one.
  */
 function useDraftFlushOnClose(): void {
   useEffect(() => {
@@ -517,4 +521,10 @@ function useDraftFlushOnClose(): void {
       unlisten?.();
     };
   }, []);
+}
+
+/** `useDraftFlushOnClose`, as something main.tsx can mount. Draws nothing. */
+export function DraftFlush(): null {
+  useDraftFlushOnClose();
+  return null;
 }
