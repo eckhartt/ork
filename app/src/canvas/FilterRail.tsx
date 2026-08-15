@@ -27,6 +27,7 @@ import {
   FilterIcon,
   FrontierIcon,
   LayoutIcon,
+  LockIcon,
   NeedsYouIcon,
   SearchIcon,
 } from './railIcons.js';
@@ -79,6 +80,16 @@ export interface FilterRailProps {
   /** Whether the activity drawer is open — the toggle lives in the view group. */
   activityOpen: boolean;
   onToggleActivity: () => void;
+  /**
+   * Whether the camera is locked: on, nothing moves the view automatically —
+   * no focus framing, no drill-in, no re-frame when the region changes — and
+   * hand pan and zoom are untouched. It sits in the view group because it is
+   * about how you look at the graph rather than about which of it is on
+   * screen, and it never appears in the applied cluster: it is not a filter,
+   * and a chip that cleared with "clear all filters" would be a lie.
+   */
+  cameraLocked: boolean;
+  onToggleCameraLock: () => void;
 }
 
 /** Which popover is open. One at a time — opening any closes the rest. */
@@ -95,6 +106,11 @@ const DIRECTION_TITLE: Record<TreeDirection, string> = {
   RIGHT: 'grow left to right — siblings stack down the screen',
   DOWN: 'grow top to bottom — siblings spread across it',
 };
+
+const LOCK_TITLE = {
+  off: 'camera lock — hold the view still: focus, drill-in, links and layout changes stop moving it',
+  on: 'camera locked — the view stays where you put it; click to let focus and layout move it again',
+} as const;
 
 /**
  * Close on Escape or a pointerdown outside `wrap`. Capture-phase pointerdown
@@ -649,6 +665,8 @@ export function FilterRail({
   onExpandAll,
   activityOpen,
   onToggleActivity,
+  cameraLocked,
+  onToggleCameraLock,
 }: FilterRailProps) {
   const [menu, setMenu] = useState<RailMenu>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -761,6 +779,29 @@ export function FilterRail({
     </button>
   );
 
+  /**
+   * The camera lock. Reads back its own state like the activity toggle, and
+   * says what it will stop rather than what it is: "camera locked" is a
+   * description, and the question someone with a canvas that stopped following
+   * them is asking is why.
+   */
+  const cameraLockToggle = (
+    <button
+      type="button"
+      onClick={onToggleCameraLock}
+      title={cameraLocked ? LOCK_TITLE.on : LOCK_TITLE.off}
+      className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
+      style={{
+        borderColor: cameraLocked ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: cameraLocked ? 'var(--color-ink-800)' : undefined,
+        color: cameraLocked ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+      }}
+    >
+      <LockIcon locked={cameraLocked} />
+      {cameraLocked ? 'camera locked' : 'camera lock'}
+    </button>
+  );
+
   const viewBody = (
     <div className="flex flex-col gap-[7px] p-1">
       <span className={GROUP_LABEL}>view</span>
@@ -851,6 +892,16 @@ export function FilterRail({
             onClick={onToggleActivity}
           >
             <ActivityIcon />
+          </StripButton>
+          {/* On the strip too, and not behind the popover: a locked camera is
+              a mode, and a mode that only shows itself when you go looking for
+              it is a canvas that has silently stopped following you. */}
+          <StripButton
+            title={cameraLocked ? LOCK_TITLE.on : LOCK_TITLE.off}
+            active={cameraLocked}
+            onClick={onToggleCameraLock}
+          >
+            <LockIcon locked={cameraLocked} />
           </StripButton>
         </div>
         <div className="flex flex-col gap-1.5">
@@ -976,6 +1027,7 @@ export function FilterRail({
           </RailButton>
         </div>
         {activityToggle}
+        {cameraLockToggle}
       </div>
 
       <div className="flex flex-col gap-[7px]">

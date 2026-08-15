@@ -34,6 +34,15 @@ import {
 import { EDGE_STYLE, flowEdgesOf, spotlightOf } from './overlay.js';
 import { buildElkGraph } from './autoLayout.js';
 import {
+  BRING_INTO_VIEW_MARGIN,
+  FRAME_ALL_FIT,
+  FRAME_NODE_FIT,
+  PAN_OPTIONS,
+  bringIntoView,
+  frameRectOf,
+  type CameraTarget,
+} from './camera.js';
+import {
   absolutePositionsOf,
   composeEdges,
   composeNodes,
@@ -47,9 +56,8 @@ import {
   hiddenDescendantCounts,
   hiddenRelationCounts,
   type FilterProjection,
-  type FilterState,
 } from './filter.js';
-import { boundsOf, expandTo, type XY } from './geometry.js';
+import { boundsOf, type XY } from './geometry.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
 import {
@@ -69,8 +77,9 @@ import {
   type GraphTree,
 } from './tree.js';
 import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
+import type { CameraChannel } from './useCamera.js';
 import type { CanvasPrefs } from './useCanvasView.js';
-import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
+import { DEFAULT_VIEW, sameView, type CanvasView } from './viewMode.js';
 import {
   boxesOf,
   connectMutation,
@@ -102,9 +111,6 @@ const NO_TREE_EDGES: readonly TreeEdge[] = [];
  */
 const RELAYOUT_DEBOUNCE_MS = 120;
 
-/** How much canvas a focus move keeps in shot around a small target. */
-const FOCUS_MIN_VIEW = { width: 900, height: 620 };
-
 function onFlowError(code: string, message: string): void {
   const root = document.querySelector('.react-flow') as HTMLElement | null;
   const box = root ? `${root.offsetWidth}x${root.offsetHeight}` : 'no container';
@@ -118,9 +124,9 @@ export interface CanvasProps {
   onDrillIn: (id: string) => void;
   /**
    * The context menu's strong form of drill-in: make this node the whole
-   * canvas. Subtree mode is the page's state now — it is one leg of the
-   * filter, which lives beside the rail — so the gesture reports up rather
-   * than setting anything here.
+   * canvas. Subtree mode is a search param on the route now — `?mode=subtree`,
+   * beside `?sel=` — so the gesture reports up and the page turns it into the
+   * one navigation that moves the focus and the mode together.
    */
   onFocusSubtree: (id: string) => void;
   /**
@@ -130,9 +136,15 @@ export interface CanvasProps {
    * it did when it derived both itself.
    */
   tree: GraphTree;
-  filter: FilterState;
   facets: ReadonlyMap<string, NodeFacets>;
   projection: FilterProjection;
+  /**
+   * The camera. Every move the canvas makes goes through it, and every gesture
+   * in here that means something to the camera raises an intent on it — the
+   * page raises the rest (focus, link clicks, drawer entries) on the same
+   * channel, so there is one place that decides and one place that moves.
+   */
+  camera: CameraChannel;
   /**
    * The collapse set, lifted to the page so the rail's collapse/expand-all
    * can reach it. Still workspace state: never committed, never in the URL,
@@ -151,10 +163,10 @@ export interface CanvasProps {
   /**
    * Changes when the canvas's region changes shape — the split divider was
    * released, the panel opened or closed, or the rail collapsed to its strip.
-   * The camera re-frames what it was already framing, inside the new region.
-   * A value to compare, not a size: the region's actual geometry belongs to
-   * the DOM and xyflow's own resize handling, and the camera only needs to
-   * know "now".
+   * It raises the camera's `region-refit`, which puts back whatever the camera
+   * was showing, in the region that exists now. A value to compare, not a
+   * size: the region's actual geometry belongs to the DOM and xyflow's own
+   * resize handling, and the camera only needs to know "now".
    */
   refit: string;
 }
@@ -209,16 +221,16 @@ function CanvasBody({
   onDrillIn,
   onFocusSubtree,
   tree,
-  filter,
   facets,
   projection,
+  camera,
   collapsed,
   setCollapsed,
   prefs,
   refit,
 }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
-  const { fitBounds, screenToFlowPosition } = useReactFlow();
+  const { fitBounds, getViewport, setViewport, screenToFlowPosition } = useReactFlow();
 
   /** How this canvas is drawn — the one preference the drawing itself reads. */
   const { view: canvasView } = prefs;
@@ -341,11 +353,6 @@ function CanvasBody({
 
   const runningRef = useRef(false);
   const staleRef = useRef(false);
-  const settledRef = useRef(false);
-  /** The focus the camera is currently framing; cleared to ask for a re-frame. */
-  const cameraRef = useRef<string | null>(null);
-  /** Bumped once a region resize has landed, to run the framing effect again. */
-  const [regionTick, setRegionTick] = useState(0);
 
   const relayout = useCallback(function run(): void {
     // One layout in flight at a time. A change that arrives mid-run marks the
@@ -395,12 +402,10 @@ function CanvasBody({
           }),
     )
       .then((placed) => {
+        // The opening shot needs nothing special any more: the focus change
+        // raised on mount stays a pending request until a layout it can be
+        // measured against arrives, which is this one.
         setLaid({ view: w, positions: placed });
-        if (!settledRef.current) {
-          // The opening shot was framed before anything had been laid out.
-          settledRef.current = true;
-          cameraRef.current = null;
-        }
       })
       .catch((err: unknown) => console.warn('ork: layout failed', err))
       .finally(() => {
@@ -520,99 +525,159 @@ function CanvasBody({
     });
   }, []);
 
-  // ── focus is a camera move ───────────────────────────────────────────
-  // (Opening the collapsed groups above a focused node moved to the page,
-  // which owns the collapse set now.)
+  // ── the camera ───────────────────────────────────────────────────────
+  // Every move the viewport makes is below, and every one of them is an intent
+  // raised somewhere and applied here. There is no other camera code in this
+  // file, and no other file moves this canvas.
+  //
+  // What is NOT here is as deliberate as what is: nothing watches the filter,
+  // the snapshot, or `selectedId`. Those are the table's `hold` rows, and a
+  // hold is implemented by not looking.
+
+  const { request: cameraRequest, raise, settle } = camera;
+
+  /** What the camera is showing, and how — what a region change puts back. */
+  const showingRef = useRef<CameraTarget | null>(null);
 
   /**
-   * A filter reflows the whole canvas, and the camera was framing the old one —
-   * narrow to three nodes and they can easily be off screen entirely. Clearing
-   * the latch asks the effect below for a fresh frame once the layout lands.
+   * Focus is a camera move: that is the whole of what focus means here. The
+   * one raiser that is an effect rather than a gesture, because the focus can
+   * arrive without a gesture at all — a reload, a deep link, the back button —
+   * and every one of those wants the same frame. Where it came from does not
+   * change the answer, so watching the route is not the mistake it would be
+   * for a selection.
+   *
+   * It covers the double-click drill-in too, which reaches the camera as the
+   * focus change it causes; the table's `drill-in` row is the same frame.
    */
   useEffect(() => {
-    cameraRef.current = null;
-  }, [filter]);
+    raise({ kind: 'focus-change', focusId });
+  }, [focusId, raise]);
 
   /**
-   * A mode switch redraws the whole canvas at a different scale and shape, and
-   * the camera was framing the old one — a tree of the same graph is several
-   * times wider than the nested drawing of it, so the old viewport can easily
-   * be looking at empty space. Latched on the view the *positions* were
-   * computed for, not the one that was asked for, so the re-frame happens once
-   * the new picture is actually there.
+   * The drawing changed shape: nested ⇄ tree, or the tree's direction. Keyed
+   * on the view the *positions* were computed for rather than the one that was
+   * asked for, so the frame is taken of the new picture and not of the old one
+   * a beat before it is replaced.
+   *
+   * The first drawing is not a switch — the mount's focus change already has a
+   * frame pending for it — hence the remembered previous view rather than a
+   * bare dependency.
    */
+  const drawnView = laid.view;
+  const drawnRef = useRef<CanvasView | null>(null);
   useEffect(() => {
-    cameraRef.current = null;
+    const previous = drawnRef.current;
+    drawnRef.current = drawnView;
+    if (previous === null || sameView(previous, drawnView)) return;
     setHovered(null);
-  }, [laid.view]);
+    raise({ kind: 'view-mode-switch' });
+  }, [drawnView, raise]);
 
   /**
    * The canvas's region changed shape — the divider was released, the panel
-   * opened or closed, or the rail collapsed to its strip — and the camera was
-   * framing the old region. Deferred a frame rather than cleared inline:
-   * xyflow measures its container with a ResizeObserver, which fires around
-   * the paint this same commit causes, so a re-frame taken now could still be
-   * against the old width. The next frame is after both, and the tick is what
-   * runs the framing effect below again — clearing the ref alone re-runs
-   * nothing.
+   * opened or closed, the rail collapsed to its strip, the drawer appeared.
+   * Deferred a frame rather than raised inline: xyflow measures its container
+   * with a ResizeObserver, which fires around the paint this same commit
+   * causes, so a frame taken now could still be against the old width.
    */
   useEffect(() => {
-    const id = requestAnimationFrame(() => {
-      cameraRef.current = null;
-      setRegionTick((tick) => tick + 1);
-    });
+    const id = requestAnimationFrame(() =>
+      raise({ kind: 'region-refit', showing: showingRef.current }),
+    );
     return () => cancelAnimationFrame(id);
-  }, [refit]);
+  }, [refit, raise]);
 
+  /**
+   * Applying the pending intent — the one place this app moves the viewport.
+   *
+   * Frames come from the canvas's own geometry rather than from `fitView` or
+   * from xyflow's node measurements. `fitView` frames what xyflow has
+   * *measured*, and that is a subset of the drawing for two compounding
+   * reasons: `onlyRenderVisibleElements` means an off-screen card is never in
+   * the DOM to be measured, and these node objects are rebuilt from scratch on
+   * every layout, so on the commit that installs them nothing carries a
+   * measurement at all. It showed up as switching to tree mode zooming to the
+   * limit on one corner of the new drawing. The positions below are the ones
+   * ELK returned and the sizes are the ones the cards are drawn to, so this
+   * frames the whole picture without waiting for a paint.
+   *
+   * It runs again on every commit until it succeeds, which is what the three
+   * early returns are for: the layout runs a beat behind the graph — what is
+   * visible changes on the spot, the positions for it arrive after the
+   * debounce and a round trip to the worker — and `nodes` runs a commit behind
+   * the layout, because it is composed in an effect. A frame taken of either
+   * stale picture parks the viewport over wherever the last drawing happened
+   * to be.
+   */
   useEffect(() => {
-    if (nodes.length === 0 || cameraRef.current === focusId) return;
-    if (focusId !== ROOT && !visible.has(focusId)) return;
-    // Two ways the drawing can be behind the graph, and the camera must not
-    // frame either of them: it latches once it has moved, so a frame taken of
-    // a stale picture is the last frame there is.
-    //
-    // The layout runs a beat behind a filter — what is visible changes on the
-    // spot, the positions for it arrive after the debounce and a round trip to
-    // the worker — and `nodes` runs a commit behind the layout, because it is
-    // composed in an effect. Together they are why clearing a filter used to
-    // leave the viewport parked over the corner the filtered view occupied.
+    if (!cameraRequest) return;
+    const { seq, intent } = cameraRequest;
+    if (nodes.length === 0) return;
     if (nodesFrom !== positions) return;
     for (const id of visible) if (!positions.has(id)) return;
+    // Past here the drawing is current, so a target with no geometry in it is
+    // not a target that is late — it is one that is not on this canvas at all
+    // (filtered out, or inside a collapsed group). That intent is dropped
+    // rather than retried, so it cannot fire minutes later when a filter is
+    // cleared and the node reappears.
     const absolute = absolutePositionsOf(nodes);
     const sizes = sizesOf(nodes);
-    if (focusId === ROOT) {
-      // Framed from the canvas's own geometry rather than with `fitView`.
-      //
-      // `fitView` frames what xyflow has *measured*, and that is a subset of
-      // the drawing for two compounding reasons: `onlyRenderVisibleElements`
-      // means an off-screen card is never in the DOM to be measured, and these
-      // node objects are rebuilt from scratch on every layout, so on the commit
-      // that installs them nothing carries a measurement at all. It showed up
-      // as switching to tree mode zooming to the limit on one corner of the new
-      // drawing — nested mode hid it, because a container node carries its size
-      // in `style` and needs no measuring.
-      //
-      // The estimate below is the same one ELK laid these cards out to and is
-      // never smaller than what is drawn, so this frames the whole picture
-      // without waiting for a paint.
+
+    if (intent.kind === 'frame-all') {
       const whole = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
-      if (!whole) return;
-      cameraRef.current = focusId;
-      fitBounds(whole, { padding: 0.12, duration: 0 });
+      if (whole) {
+        fitBounds(whole, FRAME_ALL_FIT);
+        showingRef.current = { kind: 'all' };
+      }
+      settle(seq);
       return;
     }
-    const at = absolute.get(focusId);
-    const size = sizes.get(focusId);
-    // Only mark the camera done once it has actually moved, so a frame where
-    // the node is not measurable yet is retried rather than skipped.
-    if (!at || !size) return;
-    cameraRef.current = focusId;
-    fitBounds(expandTo({ ...at, ...size }, FOCUS_MIN_VIEW.width, FOCUS_MIN_VIEW.height), {
-      duration: 0,
+
+    const at = absolute.get(intent.id);
+    const size = sizes.get(intent.id);
+    if (!at || !size) {
+      settle(seq);
+      return;
+    }
+    const rect = { ...at, ...size };
+
+    if (intent.kind === 'frame-node') {
+      fitBounds(frameRectOf(rect), FRAME_NODE_FIT);
+      showingRef.current = { kind: 'node', id: intent.id };
+      settle(seq);
+      return;
+    }
+
+    // bring-into-view: the region is measured off the frame this canvas fills,
+    // which is the same box xyflow projects the viewport into.
+    const region = frame.current?.getBoundingClientRect();
+    if (!region || region.width === 0 || region.height === 0) return;
+    const next = bringIntoView({
+      viewport: getViewport(),
+      region,
+      node: rect,
+      margin: BRING_INTO_VIEW_MARGIN,
     });
-    // `regionTick` re-runs this after the canvas's region has changed shape;
-    // the cleared latch above is what makes the run re-frame.
-  }, [focusId, nodes, nodesFrom, visible, positions, regionTick, fitBounds]);
+    // A pan that moved nothing leaves the subject alone: the camera never left
+    // the framing it was holding, so that is still what a region change puts
+    // back. One that did move becomes the subject — see `CameraTarget`.
+    if (next) {
+      setViewport(next, PAN_OPTIONS);
+      showingRef.current = { kind: 'in-view', id: intent.id };
+    }
+    settle(seq);
+  }, [
+    cameraRequest,
+    nodes,
+    nodesFrom,
+    positions,
+    visible,
+    fitBounds,
+    getViewport,
+    setViewport,
+    settle,
+  ]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
 
@@ -851,7 +916,15 @@ function CanvasBody({
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               onNodesChange={onNodesChange}
-              onNodeClick={(_, node) => onSelect(node.id)}
+              // A person picked this card: the camera brings it fully into
+              // view and does nothing else. Raised here, at the gesture, and
+              // not from a `selectedId` effect — that is what tells this apart
+              // from the app selecting something (a node just created, a
+              // restored `?sel=`), which moves nothing.
+              onNodeClick={(_, node) => {
+                raise({ kind: 'user-select', id: node.id });
+                onSelect(node.id);
+              }}
               onNodeDoubleClick={(_, node) => onDrillIn(node.id)}
               // Only in tree mode, where it drives the relation overlay.
               // Nested mode has nothing to do with the answer, and a state
@@ -937,7 +1010,9 @@ function CanvasBody({
                       if (!made) return;
                       closePrompt();
                       // Type and title is all this asked for; the panel is where the
-                      // rest of a new node gets written.
+                      // rest of a new node gets written. No camera intent: the app
+                      // is selecting this, not the person, and the card was just
+                      // laid out where they were already looking.
                       onSelect(made.fm.id);
                     });
                   }}

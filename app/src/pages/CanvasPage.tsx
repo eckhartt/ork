@@ -22,6 +22,7 @@ import { Canvas } from '../canvas/Canvas.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
 import { NO_FILTER, projectTree, type FilterState } from '../canvas/filter.js';
 import { facetCounts, railCollapsedNext } from '../canvas/rail.js';
+import { useCameraChannel } from '../canvas/useCamera.js';
 import {
   DEFAULT_PANEL_WIDTH,
   MIN_CANVAS_WIDTH,
@@ -38,6 +39,7 @@ import {
 } from '../canvas/visibility.js';
 import { facetsBySnapshot } from '../canvas/wayfinder.js';
 import { filterableTypes } from '../canvas/writer.js';
+import { canvasNavigation, type CanvasNavigation } from './canvasSearch.js';
 import { NodePanel } from './NodePanel.js';
 
 /** Shared fallback, module-scope so the memos below keep their identity. */
@@ -49,9 +51,47 @@ const EMPTY_SNAPSHOT: GraphSnapshot = { nodes: [], problems: [] };
  * above both. The canvas stays a pure function of (graph, collapse set,
  * filter) — it just receives the arguments instead of assembling them.
  */
-export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedId: string | null }) {
+export function CanvasPage({
+  focusId,
+  selectedId,
+  subtree,
+}: {
+  focusId: string;
+  selectedId: string | null;
+  /**
+   * Whether the focused node is the whole canvas or just where the camera is
+   * pointed — `?mode=subtree`, off the route rather than state here. This is
+   * the entire difference between drill-in and focus: `focusId` says where you
+   * are, and this says whether anything outside it exists.
+   *
+   * It is in the URL because it used to be state beside a `focusId` that was
+   * not, and focusing from the root set the state and then navigated. For the
+   * commits in between, subtree mode was on at the root — which is the one
+   * combination that cannot be — and the effect that guarded the invariant
+   * dutifully turned the mode back off mid-transition. The node got framed and
+   * never rooted. One navigation carries both now, so the gap does not exist,
+   * and the invariant holds structurally: the links that go home carry no mode.
+   */
+  subtree: boolean;
+}) {
   const { snapshot, status, error, info } = useOrk();
   const navigate = useNavigate();
+  /**
+   * The camera — created here so the rail's lock and the surfaces that raise
+   * intents (the panel's relation links, the activity drawer) can reach the
+   * same channel the canvas applies from.
+   */
+  const camera = useCameraChannel();
+  /**
+   * Every canvas navigation, through one call. `canvasNavigation` builds the
+   * whole descriptor — node, selection and mode together — which is what makes
+   * "focus and mode change in one navigation" a property of the type rather
+   * than a rule to remember.
+   */
+  const goTo = useCallback(
+    (nav: CanvasNavigation) => void navigate({ to: nav.to, params: nav.params, search: nav.search }),
+    [navigate],
+  );
   /**
    * The single writer of the `layout/` document lives at the page, not in
    * the canvas: the split width is a layout key too, and a second hook
@@ -68,13 +108,6 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
 
   /** Status, type and text. The focus root is not stored here — see below. */
   const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
-  /**
-   * Whether the focused node is the whole canvas or just where the camera is
-   * pointed. This is the entire difference between drill-in and focus:
-   * `focusId` says where you are — the route, the breadcrumb, the camera
-   * target — and this says whether anything outside it exists.
-   */
-  const [subtree, setSubtree] = useState(false);
   /** Collapse is workspace state: local, never committed, never in the URL. */
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   /**
@@ -141,14 +174,22 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
 
   /**
    * The rail hands back one whole `FilterState`, which is taken apart three
-   * ways. The root is turned back into "is subtree mode on", because where
-   * you are is already `focusId`'s job. The two visibility axes are turned
-   * back into deviations from the config's defaults and persisted — the one
-   * part of the rail that survives a reload. The rest is workspace state,
-   * gone on reload.
+   * ways. The root is turned back into "is subtree mode on" — where you are is
+   * already `focusId`'s job — and that answer is now a navigation, because the
+   * mode lives in the URL. The two visibility axes are turned back into
+   * deviations from the config's defaults and persisted — the one part of the
+   * rail that survives a reload. The rest is workspace state, gone on reload.
    */
   const applyFilter = useCallback(
     (next: FilterState) => {
+      // Dismissing the focus chip is the only way the rail reaches this leg:
+      // it asks for the whole graph back, keeping the focus and the selection
+      // exactly where they are. Only navigate when the answer actually
+      // changed, so an unrelated filter edit does not push a history entry.
+      const wants = next.root !== ROOT;
+      if (wants !== subtree) {
+        goTo(canvasNavigation(focusId, { sel: selectedId, mode: wants ? 'subtree' : null }));
+      }
       setPredicates({
         statuses: next.statuses,
         types: next.types,
@@ -162,20 +203,10 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
         text: next.text,
         root: ROOT,
       });
-      setSubtree(next.root !== ROOT);
       setVisibility(deviationsFrom(hiddenDefaults, next.hiddenTypes, next.hideArchived));
     },
-    [hiddenDefaults, setVisibility],
+    [hiddenDefaults, setVisibility, goTo, focusId, selectedId, subtree],
   );
-
-  /**
-   * Navigating home is leaving the subtree, so the mode goes with it. Without
-   * this it would sit armed and invisible — the chip has nothing to name at
-   * the root — and the next drill-in would re-root the canvas out of nowhere.
-   */
-  useEffect(() => {
-    if (subtree && focusId === ROOT) setSubtree(false);
-  }, [subtree, focusId]);
 
   /**
    * Focusing something inside a collapsed group opens the way to it. Moved up
@@ -235,8 +266,21 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
   const crumbs = lineage(snapshot, focusId);
   const selected: NodeSnapshot | null = selectedId ? (byId.get(selectedId) ?? null) : null;
 
-  const go = (id: string, sel: string | null = null) =>
-    void navigate({ to: '/n/$nodeId', params: { nodeId: id }, search: sel ? { sel } : {} });
+  /**
+   * Move within the canvas, carrying the mode. Everything inside the subtree —
+   * selecting, drilling in, closing the panel — stays inside it, so the mode
+   * rides along by default and only the two places that mean to change it say
+   * so: `onFocusSubtree` turns it on, and the home link (which carries no
+   * search at all) is what turns it off.
+   */
+  const go = (
+    id: string,
+    sel: string | null = null,
+    mode: 'subtree' | null = subtree ? 'subtree' : null,
+  ) => goTo(canvasNavigation(id, { sel, mode }));
+
+  /** The mode, as the search half of a breadcrumb `Link`. */
+  const crumbSearch = subtree ? { mode: 'subtree' as const } : {};
 
   const focusTitle =
     projection.root === ROOT
@@ -266,19 +310,27 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
         onExpandAll={expandAll}
         activityOpen={prefs.activityOpen}
         onToggleActivity={() => prefs.setActivityOpen(!prefs.activityOpen)}
+        cameraLocked={camera.locked}
+        onToggleCameraLock={() => camera.setLocked(!camera.locked)}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center gap-1 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
+          {/* Home carries no search: going to the root is leaving the subtree,
+              and dropping the mode here is what makes "no subtree mode at the
+              root" structural instead of an effect that has to notice. */}
           <Link to="/n/$nodeId" params={{ nodeId: ROOT }} search={{}} className="text-ink-400 hover:text-ink-50">
             ⌂
           </Link>
           {crumbs.map((node) => (
             <span key={node.fm.id} className="flex items-center gap-1">
               <span className="text-ink-700">/</span>
+              {/* A crumb keeps the mode: climbing to an ancestor while focused
+                  re-roots the subtree there, which is what the filter memo has
+                  always done with `focusId`. */}
               <Link
                 to="/n/$nodeId"
                 params={{ nodeId: node.fm.id }}
-                search={{}}
+                search={crumbSearch}
                 className={
                   node.fm.id === focusId ? 'text-ink-50' : 'text-ink-400 hover:text-ink-50'
                 }
@@ -315,14 +367,15 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
               selectedId={selectedId}
               onSelect={(id) => go(focusId, id)}
               onDrillIn={(id) => go(id)}
-              onFocusSubtree={(id) => {
-                setSubtree(true);
-                go(id);
-              }}
+              // ONE navigation: the focus and the mode together. The old pair
+              // — `setSubtree(true)` then `go(id)` — is the whole of the
+              // framed-but-not-rooted bug, and there is no longer a way to
+              // write it.
+              onFocusSubtree={(id) => go(id, null, 'subtree')}
               tree={tree}
-              filter={filter}
               facets={facets}
               projection={projection}
+              camera={camera}
               collapsed={collapsed}
               setCollapsed={setCollapsed}
               prefs={prefs}
@@ -355,14 +408,23 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
                   maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH}px)`,
                 }}
               >
-                {/* A relation link selects its target — the panel swaps to that
-                    node, the canvas keeps its focus and camera. Ids the graph
+                {/* A relation link selects its target AND frames it: following
+                    a relation is a request to go and look at the other end,
+                    and a selection the reader cannot see is no answer. The
+                    focus does not move — the canvas is still where it was, the
+                    camera has gone to the far end of the edge. Ids the graph
                     does not know (a stale ULID quoted in a body) are inert
-                    rather than a route to an empty page. */}
+                    rather than a route to an empty page; a target that is on
+                    the graph but not on this canvas selects without a move,
+                    which the camera works out for itself. */}
                 <NodePanel
                   node={selected}
                   onClose={() => go(focusId)}
-                  onOpen={(id) => byId.has(id) && go(focusId, id)}
+                  onOpen={(id) => {
+                    if (!byId.has(id)) return;
+                    camera.raise({ kind: 'link-click', id });
+                    go(focusId, id);
+                  }}
                 />
               </div>
             </>
@@ -377,9 +439,16 @@ export function CanvasPage({ focusId, selectedId }: { focusId: string; selectedI
             snapshot={snapshot}
             config={info?.config ?? null}
             selectedId={selectedId}
-            // Select on the canvas — the app's ?sel= — never a camera move,
-            // never a focus change. Ids the graph does not know are inert.
-            onSelect={(id) => byId.has(id) && go(focusId, id)}
+            // A person picking an entry is a person picking a node, so the
+            // camera brings it into view: the smallest pan that shows it, no
+            // zoom change, and nothing at all when it is already on screen.
+            // The focus does not move — the drawer selects, it does not
+            // navigate. Ids the graph does not know are inert.
+            onSelect={(id) => {
+              if (!byId.has(id)) return;
+              camera.raise({ kind: 'user-select', id });
+              go(focusId, id);
+            }}
             onClose={() => prefs.setActivityOpen(false)}
           />
         )}

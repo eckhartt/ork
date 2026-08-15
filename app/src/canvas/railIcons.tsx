@@ -89,6 +89,24 @@ export function FilterIcon() {
   );
 }
 
+/**
+ * A padlock: the camera lock. The shackle is drawn open when the lock is off,
+ * so the button says which way it is even where the ink states are hard to
+ * read — a suppressed camera is a mode, and a mode has to be visible.
+ */
+export function LockIcon({ locked }: { locked: boolean }) {
+  return (
+    <Svg label={locked ? 'camera locked' : 'camera unlocked'}>
+      <rect x="3" y="7" width="10" height="7" rx="1.5" />
+      {locked ? (
+        <path d="M5.5 7 V4.6 A2.5 2.5 0 0 1 10.5 4.6 V7" />
+      ) : (
+        <path d="M5.5 7 V4.6 A2.5 2.5 0 0 1 10.5 4.6" />
+      )}
+    </Svg>
+  );
+}
+
 /** A pulse trace: the activity feed toggle. */
 export function ActivityIcon() {
   return (
