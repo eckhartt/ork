@@ -74,6 +74,20 @@ export function isFrozen(node: NodeSnapshot, config: OrkConfig | null): boolean 
   );
 }
 
+/**
+ * A record the app writes for itself — a session, today — rather than one a
+ * person authored. The store refuses every hand-written change to one, so
+ * anything that offers such a change is offering a write that comes back an
+ * error: the panel's edit mode, and the node menu's status submenu.
+ *
+ * `humanAuthored: false` in config is the marker, and reading it here rather
+ * than naming the type is the whole point — the app knows about the property,
+ * never about which types happen to have it.
+ */
+export function isAppAuthored(node: NodeSnapshot, config: OrkConfig | null): boolean {
+  return config?.types[node.fm.type]?.humanAuthored === false;
+}
+
 /** The status facet's options for one category. */
 export interface StatusFacetGroup {
   category: StatusCategory;

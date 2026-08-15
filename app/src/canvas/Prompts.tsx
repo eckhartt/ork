@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { XY } from './geometry.js';
+import type { NodeMenuAction, NodeMenuItem } from './nodeMenu.js';
 
 /**
  * The canvas asks its questions where the gesture happened — which type, which
@@ -120,6 +121,84 @@ export function MenuBody({ items }: { items: readonly MenuItem[] }) {
         <PromptButton key={item.label} onClick={item.onSelect} danger={item.danger}>
           {item.label}
         </PromptButton>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * THE node menu's rows — the second half of "identical by construction".
+ *
+ * `nodeMenuItems` makes both mounts agree on which items exist; this makes
+ * them agree on what an item looks like, where the separators fall, and how
+ * the submenu opens. The canvas's popover and the panel's kebab supply their
+ * own chrome — one is placed at the pointer, the other hangs off a header
+ * button — and then hand the whole list to this. There is no third place a
+ * node-menu row is drawn.
+ *
+ * The submenu is an inline section rather than a flyout. A flyout needs
+ * placement logic that knows about the surface it is on, and the two surfaces
+ * here are a popover clamped to the canvas frame and a dropdown pinned to a
+ * panel edge: one flyout, two placement rules, and the exact divergence this
+ * component exists to prevent. Expanding in place needs none — both chromes
+ * are already a box that grows downward.
+ */
+export function NodeMenuBody({
+  items,
+  onPick,
+}: {
+  items: readonly NodeMenuItem[];
+  onPick: (action: NodeMenuAction) => void;
+}) {
+  /** The open submenu, by item key. One at a time; nothing is open at rest. */
+  const [open, setOpen] = useState<string | null>(null);
+
+  return (
+    <div className="flex flex-col">
+      {items.map((item, index) => (
+        <Fragment key={item.key}>
+          {/* The ruled grouping, drawn wherever the band changes. Read off the
+              items rather than counted out here, so a reordering in the
+              builder moves the lines with it. */}
+          {index > 0 && items[index - 1]!.group !== item.group && (
+            <div className="my-1 border-t border-ink-800" />
+          )}
+          {item.submenu ? (
+            <>
+              <PromptButton
+                onClick={() => setOpen((current) => (current === item.key ? null : item.key))}
+              >
+                <span className="flex items-center justify-between gap-2">
+                  <span>{item.label}</span>
+                  <span aria-hidden className="text-[10px] text-ink-500">
+                    {open === item.key ? '▾' : '→'}
+                  </span>
+                </span>
+              </PromptButton>
+              {open === item.key && (
+                <div className="ml-1.5 border-l border-ink-800 pl-1">
+                  {item.submenu.map((entry) => (
+                    <PromptButton key={entry.key} onClick={() => onPick(entry.action)}>
+                      <span className="flex items-center justify-between gap-2">
+                        <span>{entry.label}</span>
+                        {/* Which one it already is. Picking it again is a write
+                            the store simply accepts, so this is orientation
+                            rather than a disabled state. */}
+                        {entry.selected && (
+                          <span aria-hidden className="text-[10px] text-ink-500">
+                            ✓
+                          </span>
+                        )}
+                      </span>
+                    </PromptButton>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <PromptButton onClick={() => onPick(item.action)}>{item.label}</PromptButton>
+          )}
+        </Fragment>
       ))}
     </div>
   );

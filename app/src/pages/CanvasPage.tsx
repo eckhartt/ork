@@ -31,6 +31,7 @@ import {
 } from '../canvas/splitPane.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
+import { useNodeMenu } from '../canvas/useNodeMenu.js';
 import {
   deviationsFrom,
   hiddenTypesFor,
@@ -74,7 +75,7 @@ export function CanvasPage({
    */
   subtree: boolean;
 }) {
-  const { snapshot, status, error, info } = useOrk();
+  const { snapshot, status, error, info, rpc } = useOrk();
   const navigate = useNavigate();
   /**
    * The camera — created here so the rail's lock and the surfaces that raise
@@ -92,6 +93,32 @@ export function CanvasPage({
     (nav: CanvasNavigation) => void navigate({ to: nav.to, params: nav.params, search: nav.search }),
     [navigate],
   );
+  /**
+   * Move within the canvas, carrying the mode AND the selection. The mode
+   * rides along so everything inside the subtree stays inside it; the
+   * selection rides along because the panel closes only from its own close
+   * button — a drill-in, a crumb, a focus, a menu action must never take it.
+   * The places that mean to change either say so: `focusSubtree` turns the
+   * mode on, the home link (which carries no mode) turns it off, and the
+   * panel's close is the one navigation that passes `sel: null`.
+   */
+  const go = useCallback(
+    (
+      id: string,
+      sel: string | null = selectedId,
+      mode: 'subtree' | null = subtree ? 'subtree' : null,
+    ) => goTo(canvasNavigation(id, { sel, mode })),
+    [goTo, selectedId, subtree],
+  );
+  /**
+   * The context menu's strong form of drill-in: make this node the whole
+   * canvas. ONE navigation — the focus and the mode together. The old pair,
+   * `setSubtree(true)` then a navigate, is the whole of the framed-but-not-
+   * rooted bug, and there is no longer a way to write it.
+   */
+  const focusSubtree = useCallback((id: string) => go(id, selectedId, 'subtree'), [go, selectedId]);
+  /** A node was just created, anywhere: select it without moving the focus. */
+  const selectNode = useCallback((id: string) => go(focusId, id), [go, focusId]);
   /**
    * The single writer of the `layout/` document lives at the page, not in
    * the canvas: the split width is a layout key too, and a second hook
@@ -246,6 +273,28 @@ export function CanvasPage({
     return () => observer.disconnect();
   }, [ready]);
 
+  /**
+   * THE node menu, assembled once and handed to both of its mounts — the
+   * canvas's right-click popover and the panel's kebab. It is here because
+   * this is the only place that holds all four things its actions need: the
+   * collapse set, the camera channel, the navigation, and the rpc. Neither
+   * mount could build it, which is exactly why neither mount is allowed to.
+   *
+   * The full `tree`, not `projection.tree`: the panel's node can be filtered
+   * off the canvas and still have a menu, and every question the builder asks
+   * is about the graph rather than about what happens to be drawn.
+   */
+  const menu = useNodeMenu({
+    tree,
+    collapsed,
+    setCollapsed,
+    config: info?.config ?? null,
+    camera,
+    onFocus: focusSubtree,
+    onCreated: selectNode,
+    rpc,
+  });
+
   /** What is on screen, not what exists: the buttons sit beside the filter. */
   const collapseAll = useCallback(() => {
     const t = projection.tree;
@@ -265,21 +314,6 @@ export function CanvasPage({
   const focus = focusId === ROOT ? null : byId.get(focusId);
   const crumbs = lineage(snapshot, focusId);
   const selected: NodeSnapshot | null = selectedId ? (byId.get(selectedId) ?? null) : null;
-
-  /**
-   * Move within the canvas, carrying the mode AND the selection. The mode
-   * rides along so everything inside the subtree stays inside it; the
-   * selection rides along because the panel closes only from its own close
-   * button — a drill-in, a crumb, a focus must never take it. The places that
-   * mean to change either say so: `onFocusSubtree` turns the mode on, the
-   * home link (which carries no mode) turns it off, and the panel's close is
-   * the one navigation that passes `sel: null`.
-   */
-  const go = (
-    id: string,
-    sel: string | null = selectedId,
-    mode: 'subtree' | null = subtree ? 'subtree' : null,
-  ) => goTo(canvasNavigation(id, { sel, mode }));
 
   /** Crumb links: the mode and the selection both survive the climb. */
   const crumbSearch = canvasSearch(selectedId, subtree ? 'subtree' : null);
@@ -370,15 +404,11 @@ export function CanvasPage({
               selectedId={selectedId}
               onSelect={(id) => go(focusId, id)}
               onDrillIn={(id) => go(id)}
-              // ONE navigation: the focus and the mode together. The old pair
-              // — `setSubtree(true)` then `go(id)` — is the whole of the
-              // framed-but-not-rooted bug, and there is no longer a way to
-              // write it.
-              onFocusSubtree={(id) => go(id, selectedId, 'subtree')}
               tree={tree}
               facets={facets}
               projection={projection}
               camera={camera}
+              menu={menu}
               collapsed={collapsed}
               setCollapsed={setCollapsed}
               prefs={prefs}
@@ -422,6 +452,9 @@ export function CanvasPage({
                     which the camera works out for itself. */}
                 <NodePanel
                   node={selected}
+                  // Mount two of the node menu. The same object the canvas
+                  // has, so the kebab cannot come to offer a different list.
+                  menu={menu}
                   // The one navigation that clears the selection. Everything
                   // else carries it: the panel closes here and nowhere else.
                   onClose={() => go(focusId, null)}

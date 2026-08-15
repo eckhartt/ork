@@ -100,6 +100,18 @@ export type CameraEvent =
   | { kind: 'drill-in'; id: string }
   /** A relation link in the node panel. Changes the selection, not the focus. */
   | { kind: 'link-click'; id: string }
+  /**
+   * `zoom` on the node menu — the canvas popover or the panel's kebab, which
+   * are one menu served twice. The only item in it that is a camera move, and
+   * it is a move and nothing else: the focus stays where it is and the
+   * selection stays what it was, so this is a row of its own rather than a
+   * second raiser on `drill-in`, which moves the focus with it.
+   *
+   * It is an intent like any other, which is what makes the camera lock cover
+   * it for free: a locked camera refuses a zoom asked for by name, the same
+   * way it refuses one asked for by a focus change.
+   */
+  | { kind: 'menu-zoom'; id: string }
   /** The drawing changed shape: nested ⇄ tree, or the tree's direction. */
   | { kind: 'view-mode-switch' }
   /**
@@ -131,6 +143,7 @@ export const CAMERA_EVENT_KINDS = [
   'focus-change',
   'drill-in',
   'link-click',
+  'menu-zoom',
   'view-mode-switch',
   'region-refit',
   'user-select',
@@ -159,6 +172,11 @@ export function intentFor(event: CameraEvent): CameraIntent {
     // "bring into view". The link row wins: following a relation is a request
     // to go and look at the other end, not to keep the view you had.
     case 'link-click':
+      return { kind: 'frame-node', id: event.id };
+    // Asked for by name, so there is nothing to infer: `zoom` on the node menu
+    // means frame this node. The same frame a drill-in gets, without the focus
+    // change — the menu is how you look at something without going there.
+    case 'menu-zoom':
       return { kind: 'frame-node', id: event.id };
     // A tree of the same graph is several times wider than the nested drawing
     // of it, so the old viewport can easily be looking at empty space. The new
