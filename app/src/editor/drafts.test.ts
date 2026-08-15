@@ -19,6 +19,7 @@ import {
   flushAllDrafts,
   flushDraft,
   flushDraftsOnUnload,
+  flushForChassis,
   holdDraft,
   noteEdit,
   observeBody,
@@ -236,5 +237,31 @@ describe('draft store', () => {
       ['p', 'one'],
       ['p', 'one and more'],
     ]);
+  });
+
+  // The chassis's ask names what it is for — quit, or a repo switch — and the
+  // report must echo that purpose back, so the chassis resolves the operation
+  // that asked instead of exiting under a switch.
+  it('reports flush completion with the purpose of the ask', async () => {
+    const saver = echo();
+    setDraftSaver(saver);
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    noteEdit('r', () => 'switching repos');
+    await flushForChassis('switch', invoke);
+    expect(saver).toHaveBeenCalledExactlyOnceWith('r', 'switching repos');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'switch' });
+    noteEdit('s', () => 'now quitting');
+    await flushForChassis('quit', invoke);
+    expect(saver).toHaveBeenNthCalledWith(2, 's', 'now quitting');
+    expect(invoke).toHaveBeenNthCalledWith(2, 'drafts_flushed', { purpose: 'quit' });
+  });
+
+  it('reports even when a save fails or the report itself is refused', async () => {
+    setDraftSaver(rejecting('ORK_UNREACHABLE', 'daemon down'));
+    const invoke = vi.fn().mockRejectedValue(new Error('webview going away'));
+    noteEdit('t', () => 'kept for the retry');
+    await flushForChassis('quit', invoke);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'quit' });
+    expect(draftText('t')).toBe('kept for the retry'); // the text survives
   });
 });
