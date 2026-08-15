@@ -41,6 +41,19 @@ import {
   terminalShortcut,
   writeTerminalOpen,
 } from '../canvas/terminalState.js';
+import {
+  HIDDEN_PANE,
+  PANE_STYLE,
+  closingPane,
+  effectiveMaximized,
+  maximizeToken,
+  paneLayout,
+  restoresOnEscape,
+  takesTyping,
+  toggleMaximize,
+  type Maximized,
+  type MaximizePane,
+} from '../canvas/maximize.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
@@ -202,13 +215,67 @@ export function CanvasPage({
   const [terminalOpen, setTerminalOpen] = useState(() =>
     readTerminalOpen(globalThis.sessionStorage),
   );
+  /**
+   * Which region has the whole workspace, if any — the split row and the
+   * activity drawer's strip of it together.
+   *
+   * Plain workspace state, deliberately. Not `layout/`: a maximize is a way of
+   * looking at one thing for the next few minutes, and one that came back on a
+   * different machine tomorrow would be a workspace that opened wrong. Not
+   * session storage either, which is what the terminal's OPEN state uses and
+   * for a reason that does not apply here — the shell survives the reload the
+   * app does on every repo switch, so a pane that came back shut would look
+   * like a lost session. Nothing survives a reload behind a maximize; it is
+   * pure framing, and the resting arrangement is the honest thing to come back
+   * to.
+   *
+   * The request rather than the answer: `effectiveMaximized` below is what the
+   * page actually draws, because a maximize can name a pane that has since
+   * closed.
+   */
+  const [maximizeRequest, setMaximizeRequest] = useState<Maximized>(null);
+  /** Any of the four buttons. Swaps directly when another pane holds it. */
+  const toggleMaximized = useCallback(
+    (pane: MaximizePane) => setMaximizeRequest((was) => toggleMaximize(was, pane)),
+    [],
+  );
+  /** Closing a pane restores first — never into a maximize of something shut. */
   const showTerminal = useCallback((open: boolean) => {
+    if (!open) setMaximizeRequest((was) => closingPane(was, 'terminal'));
     setTerminalOpen(open);
     writeTerminalOpen(globalThis.sessionStorage, open);
   }, []);
+  const { setActivityOpen } = prefs;
+  const showActivity = useCallback(
+    (open: boolean) => {
+      if (!open) setMaximizeRequest((was) => closingPane(was, 'activity'));
+      setActivityOpen(open);
+    },
+    [setActivityOpen],
+  );
 
   const graph = snapshot ?? EMPTY_SNAPSHOT;
   const tree = useMemo(() => buildTree(graph), [graph]);
+  /**
+   * The graph by id, and the node the panel is showing. Both derived up here
+   * rather than beside the markup, because whether the panel is OPEN is one of
+   * the three facts the effective maximize is composed from, and that has to
+   * be known before the hooks below run.
+   */
+  const byId = useMemo(() => nodesById(graph), [graph]);
+  const selected: NodeSnapshot | null = selectedId ? (byId.get(selectedId) ?? null) : null;
+  /**
+   * The maximize actually in force. A pane that is not on screen cannot have
+   * the workspace — the selected node can leave the graph under a maximized
+   * panel — so the answer is derived from what is open rather than reacted to.
+   */
+  const maximized = effectiveMaximized(maximizeRequest, {
+    terminal: terminalOpen,
+    panel: selected !== null,
+    activity: prefs.activityOpen,
+  });
+  /** Whether the canvas region has a box: it is either resting or maximized. */
+  const canvasShown = maximized === null || maximized === 'canvas';
 
   /**
    * The types the live config hides by default — the pre-engaged toggles, and
@@ -341,10 +408,16 @@ export function CanvasPage({
    * this width was measured beside". Feeding it the pin's shape is what makes
    * unpinning land on an answer that is already legal for the width in front of
    * the reader, instead of expanding for one frame and collapsing again.
+   *
+   * While another pane is maximized this region has no box at all, and a
+   * measurement of zero would collapse the rail to its strip and expand it
+   * again on restore — a maximize of the terminal reshaping a rail that never
+   * moved. So the observer is only attached while the canvas is on screen, and
+   * the rail keeps the shape it had until the region comes back.
    */
   const ready = snapshot !== null;
   useLayoutEffect(() => {
-    if (!ready) return;
+    if (!ready || !canvasShown) return;
     const region = regionRef.current;
     if (!region) return;
     const measure = () =>
@@ -353,7 +426,7 @@ export function CanvasPage({
     const observer = new ResizeObserver(measure);
     observer.observe(region);
     return () => observer.disconnect();
-  }, [ready, railCollapsed]);
+  }, [ready, railCollapsed, canvasShown]);
 
   /**
    * Ctrl+` — the terminal's key, and the one shortcut in this app that has to
@@ -382,7 +455,19 @@ export function CanvasPage({
         // The pane stays open. Only the keyboard moves — closing the terminal
         // to get back to the canvas would mean choosing between them, and the
         // reason to have a shell beside a graph is to have both.
-        regionRef.current?.focus();
+        //
+        // Unless the terminal is MAXIMIZED, where there is no canvas on screen
+        // to put the keyboard into: an element with no box cannot take focus,
+        // and this key would quietly do nothing. Asking for the canvas back is
+        // asking to see it, so the layout restores — the pane still does not
+        // close — and the focus goes in on the next frame, once the region has
+        // a box to receive it.
+        if (maximized === 'terminal') {
+          setMaximizeRequest(null);
+          requestAnimationFrame(() => regionRef.current?.focus());
+        } else {
+          regionRef.current?.focus();
+        }
       } else if (intent === 'focus') {
         terminalFocus.current?.();
       } else {
@@ -393,7 +478,37 @@ export function CanvasPage({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [terminalOpen, showTerminal]);
+  }, [terminalOpen, showTerminal, maximized]);
+
+  /**
+   * Escape restores the arrangement — the mirror image of the shortcut above,
+   * and placed exactly opposite it.
+   *
+   * On the window in the BUBBLE phase, which is the LAST thing any keydown
+   * reaches: every menu and prompt in this app closes on Escape from a
+   * document listener, and each of them now calls `preventDefault` when it
+   * does. So a keystroke that has already been answered arrives here marked,
+   * and one Escape can never both close a popover and dismantle the layout
+   * behind it. `restoresOnEscape` is the whole of the rule — including the two
+   * exclusions that matter: a maximized TERMINAL is never restored this way
+   * (xterm listens on a textarea, and Escape in a shell is the shell's), and
+   * neither is an Escape typed into any other field.
+   */
+  useEffect(() => {
+    if (maximized === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      const chord = {
+        key: event.key,
+        defaultPrevented: event.defaultPrevented,
+        typing: takesTyping(event.target as HTMLElement | null),
+      };
+      if (!restoresOnEscape(chord, maximized)) return;
+      event.preventDefault();
+      setMaximizeRequest(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [maximized]);
 
   /**
    * THE node menu, assembled once and handed to both of its mounts — the
@@ -432,10 +547,20 @@ export function CanvasPage({
     );
   }
 
-  const byId = nodesById(snapshot);
   const focus = focusId === ROOT ? null : byId.get(focusId);
   const crumbs = lineage(snapshot, focusId);
-  const selected: NodeSnapshot | null = selectedId ? (byId.get(selectedId) ?? null) : null;
+
+  /**
+   * What each of the four regions is doing in this arrangement — one call per
+   * region, all four from the same rule, and none of them a mount decision.
+   * `resting` is every region's own width and height, untouched: maximizing
+   * writes no geometry anywhere, which is the whole of why restoring puts back
+   * the exact arrangement the reader had.
+   */
+  const terminalLayout = paneLayout('terminal', maximized);
+  const canvasLayout = paneLayout('canvas', maximized);
+  const panelLayout = paneLayout('panel', maximized);
+  const activityLayout = paneLayout('activity', maximized);
 
   /** Crumb links: the mode and the selection both survive the climb. */
   const crumbSearch = canvasSearch(selectedId, subtree ? 'subtree' : null);
@@ -469,11 +594,16 @@ export function CanvasPage({
         onCollapseAll={collapseAll}
         onExpandAll={expandAll}
         activityOpen={prefs.activityOpen}
-        onToggleActivity={() => prefs.setActivityOpen(!prefs.activityOpen)}
+        onToggleActivity={() => showActivity(!prefs.activityOpen)}
         terminalOpen={terminalOpen}
         onToggleTerminal={() => showTerminal(!terminalOpen)}
         cameraLocked={camera.locked}
         onToggleCameraLock={() => camera.setLocked(!camera.locked)}
+        // The canvas's maximize, in the view group: it is the one of the four
+        // regions with no header of its own to carry it, and the rail is the
+        // one surface that stays put while anything is maximized.
+        canvasMaximized={maximized === 'canvas'}
+        onToggleCanvasMaximize={() => toggleMaximized('canvas')}
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center gap-1 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
@@ -519,156 +649,226 @@ export function CanvasPage({
             focusTitle={focusTitle}
           />
         )}
-        {/* A split, not an overlay: the canvas owns the left region entirely and
-            the focused node the right, with a draggable divider between them.
-            Nothing sits on top of the canvas, and nothing animates — the panel
-            appears at its remembered width, statically. */}
-        <div className="flex min-h-0 flex-1">
-          {/* The terminal takes the left of the canvas the way the node panel
-              takes the right: a region of a divided window, not an overlay,
-              with a draggable divider and a remembered width. The row reads
-              rail | terminal | canvas | panel, and nothing in it animates. */}
-          {terminalOpen && (
-            <>
-              {/* The CSS bounds mirror `clampTerminalWidth` for the sizes no
-                  drag chooses, and they subtract the panel as the drag does:
-                  a stored width from a wider window still leaves the canvas
-                  its minimum beside an open panel. On a window too small for
-                  every minimum both panes keep their floors — min-width wins
-                  over max-width — and the canvas is the one that is squeezed. */}
-              <div
-                ref={terminalRef}
-                className="flex shrink-0"
-                style={{
-                  width: prefs.terminalWidth,
-                  minWidth: MIN_TERMINAL_WIDTH,
-                  maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (selected ? prefs.panelWidth : 0)}px)`,
-                }}
-              >
-                <TerminalPane
-                  onClose={() => showTerminal(false)}
-                  focusRef={terminalFocus}
+        {/* The maximize area: the split row and the activity drawer together.
+            This is what a maximized pane swallows, and the whole of it — the
+            rail and the breadcrumb above are outside, and stay. */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          {/* A split, not an overlay: the canvas owns the left region entirely and
+              the focused node the right, with a draggable divider between them.
+              Nothing sits on top of the canvas, and nothing animates — the panel
+              appears at its remembered width, statically.
+
+              The row steps aside whole when the activity feed is maximized: its
+              three regions are already boxless by then, but a `flex-1` row with
+              nothing in it would still hold the height the drawer is asking for. */}
+          <div
+            className="flex min-h-0 flex-1"
+            style={activityLayout === 'fills' ? HIDDEN_PANE : undefined}
+          >
+            {/* The terminal takes the left of the canvas the way the node panel
+                takes the right: a region of a divided window, not an overlay,
+                with a draggable divider and a remembered width. The row reads
+                rail | terminal | canvas | panel, and nothing in it animates. */}
+            {terminalOpen && (
+              <>
+                {/* The CSS bounds mirror `clampTerminalWidth` for the sizes no
+                    drag chooses, and they subtract the panel as the drag does:
+                    a stored width from a wider window still leaves the canvas
+                    its minimum beside an open panel. On a window too small for
+                    every minimum both panes keep their floors — min-width wins
+                    over max-width — and the canvas is the one that is squeezed.
+
+                    Maximized, those bounds lift and the region takes the row;
+                    hidden, it has no box at all. Both are styles on the SAME
+                    element in the SAME place in the tree — the shell, its socket
+                    and xterm's scrollback all live in a subtree that is never
+                    unmounted, and xterm follows the new box through the
+                    ResizeObserver its fit already hangs on. */}
+                <div
+                  ref={terminalRef}
+                  className="flex shrink-0"
+                  style={
+                    terminalLayout === 'resting'
+                      ? {
+                          width: prefs.terminalWidth,
+                          minWidth: MIN_TERMINAL_WIDTH,
+                          maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (selected ? prefs.panelWidth : 0)}px)`,
+                        }
+                      : PANE_STYLE[terminalLayout]
+                  }
+                >
+                  <TerminalPane
+                    onClose={() => showTerminal(false)}
+                    maximized={maximized}
+                    onToggleMaximize={() => toggleMaximized('terminal')}
+                    focusRef={terminalFocus}
+                  />
+                </div>
+                {/* No divider while anything is maximized: there is no split for
+                    it to move, and a drag would write a width into a pane the
+                    reader cannot see. */}
+                <SplitDivider
+                  pane={terminalRef}
+                  other={panelRef}
+                  side="left"
+                  hidden={maximized !== null}
+                  fallback={prefs.terminalWidth}
+                  clamp={clampTerminalWidth}
+                  onCommit={prefs.setTerminalWidth}
+                  onReset={() => prefs.setTerminalWidth(DEFAULT_TERMINAL_WIDTH)}
                 />
-              </div>
-              <SplitDivider
-                pane={terminalRef}
-                other={panelRef}
-                side="left"
-                fallback={prefs.terminalWidth}
-                clamp={clampTerminalWidth}
-                onCommit={prefs.setTerminalWidth}
-                onReset={() => prefs.setTerminalWidth(DEFAULT_TERMINAL_WIDTH)}
+              </>
+            )}
+            {/* Focusable so Ctrl+` has somewhere to put the keyboard back:
+                `tabIndex={-1}` is programmatic focus only, so nothing about the
+                tab order changes and the focus ring never appears.
+
+                Maximized it needs no style of its own — `flex-1` already takes
+                whatever the other regions have vacated. Hidden, it keeps the
+                provider, the camera's latch and everything xyflow has measured:
+                the canvas is never unmounted, only boxless. */}
+            <div
+              ref={regionRef}
+              tabIndex={-1}
+              className="min-w-0 flex-1 outline-none"
+              style={canvasLayout === 'hidden' ? HIDDEN_PANE : undefined}
+            >
+              <Canvas
+                focusId={focusId}
+                selectedId={selectedId}
+                onSelect={(id) => go(focusId, id)}
+                onDrillIn={(id) => go(id)}
+                tree={tree}
+                facets={facets}
+                projection={projection}
+                // The rail's gesture, as a serial the canvas can tell apart from
+                // the reflow a broadcast causes: one re-frames, the other is
+                // ambient and moves nothing.
+                filterEdit={filterEdit}
+                camera={camera}
+                menu={menu}
+                collapsed={collapsed}
+                setCollapsed={setCollapsed}
+                prefs={prefs}
+                // The canvas's region changes shape exactly when either pane
+                // opens or closes, either committed split moves, the rail
+                // collapses to its strip — by width or by the reader's own hand,
+                // it is one value either way — or the activity drawer opens along
+                // the bottom. Selecting a *different* node changes none of those,
+                // and the camera stays put. Both panes contribute their WIDTH
+                // rather than a flag, so a divider drag re-frames the canvas at
+                // the one moment it changes size: the release.
+                //
+                // The maximize token is the fifth part, and it changes on every
+                // transition — into a maximize, out of one, and between two — so
+                // the canvas re-frames what it was showing in the region that
+                // exists now. Restoring is therefore a re-frame like any other,
+                // rather than a special case somebody has to remember.
+                refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}|${terminalOpen ? prefs.terminalWidth : 0}|${maximizeToken(maximized)}`}
               />
-            </>
-          )}
-          {/* Focusable so Ctrl+` has somewhere to put the keyboard back:
-              `tabIndex={-1}` is programmatic focus only, so nothing about the
-              tab order changes and the focus ring never appears. */}
-          <div ref={regionRef} tabIndex={-1} className="min-w-0 flex-1 outline-none">
-            <Canvas
-              focusId={focusId}
-              selectedId={selectedId}
-              onSelect={(id) => go(focusId, id)}
-              onDrillIn={(id) => go(id)}
-              tree={tree}
-              facets={facets}
-              projection={projection}
-              // The rail's gesture, as a serial the canvas can tell apart from
-              // the reflow a broadcast causes: one re-frames, the other is
-              // ambient and moves nothing.
-              filterEdit={filterEdit}
-              camera={camera}
-              menu={menu}
-              collapsed={collapsed}
-              setCollapsed={setCollapsed}
-              prefs={prefs}
-              // The canvas's region changes shape exactly when either pane
-              // opens or closes, either committed split moves, the rail
-              // collapses to its strip — by width or by the reader's own hand,
-              // it is one value either way — or the activity drawer opens along
-              // the bottom. Selecting a *different* node changes none of those,
-              // and the camera stays put. Both panes contribute their WIDTH
-              // rather than a flag, so a divider drag re-frames the canvas at
-              // the one moment it changes size: the release.
-              refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}|${terminalOpen ? prefs.terminalWidth : 0}`}
-            />
+            </div>
+            {selected && (
+              <>
+                <SplitDivider
+                  pane={panelRef}
+                  other={terminalRef}
+                  side="right"
+                  hidden={maximized !== null}
+                  fallback={prefs.panelWidth}
+                  clamp={clampPanelWidth}
+                  onCommit={prefs.setPanelWidth}
+                  onReset={() => prefs.setPanelWidth(DEFAULT_PANEL_WIDTH)}
+                />
+                {/* The CSS bounds mirror `clampPanelWidth`, for the sizes no drag
+                    chooses: a stored width wider than this window still leaves the
+                    canvas its minimum, and on a window too small for both minimums
+                    the panel keeps its floor (min-width wins over max-width). The
+                    terminal is subtracted for the same reason the drag subtracts
+                    it — three regions, and each divider only bargains with the
+                    canvas over what the other pane has left.
+
+                    Maximized they lift and the panel takes the row; hidden it
+                    has no box. Never unmounted, either way: leaving edit mode
+                    flushes the draft, and an unmount is one of the ways out of
+                    it — so a maximize that tore this pane down would turn a
+                    change of framing into a save. */}
+                <div
+                  ref={panelRef}
+                  className="flex shrink-0"
+                  style={
+                    panelLayout === 'resting'
+                      ? {
+                          width: prefs.panelWidth,
+                          minWidth: MIN_PANEL_WIDTH,
+                          maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (terminalOpen ? prefs.terminalWidth : 0)}px)`,
+                        }
+                      : PANE_STYLE[panelLayout]
+                  }
+                >
+                  {/* A relation link selects its target AND frames it: following
+                      a relation is a request to go and look at the other end,
+                      and a selection the reader cannot see is no answer. The
+                      focus does not move — the canvas is still where it was, the
+                      camera has gone to the far end of the edge. Ids the graph
+                      does not know (a stale ULID quoted in a body) are inert
+                      rather than a route to an empty page; a target that is on
+                      the graph but not on this canvas selects without a move,
+                      which the camera works out for itself. */}
+                  <NodePanel
+                    node={selected}
+                    // Mount two of the node menu. The same object the canvas
+                    // has, so the kebab cannot come to offer a different list.
+                    menu={menu}
+                    // The one navigation that clears the selection. Everything
+                    // else carries it: the panel closes here and nowhere else —
+                    // and closing restores first, so the row is never given to a
+                    // panel that has just gone.
+                    onClose={() => {
+                      setMaximizeRequest((was) => closingPane(was, 'panel'));
+                      go(focusId, null);
+                    }}
+                    maximized={maximized}
+                    onToggleMaximize={() => toggleMaximized('panel')}
+                    onOpen={(id) => {
+                      if (!byId.has(id)) return;
+                      camera.raise({ kind: 'link-click', id });
+                      go(focusId, id);
+                    }}
+                  />
+                </div>
+              </>
+            )}
           </div>
-          {selected && (
-            <>
-              <SplitDivider
-                pane={panelRef}
-                other={terminalRef}
-                side="right"
-                fallback={prefs.panelWidth}
-                clamp={clampPanelWidth}
-                onCommit={prefs.setPanelWidth}
-                onReset={() => prefs.setPanelWidth(DEFAULT_PANEL_WIDTH)}
-              />
-              {/* The CSS bounds mirror `clampPanelWidth`, for the sizes no drag
-                  chooses: a stored width wider than this window still leaves the
-                  canvas its minimum, and on a window too small for both minimums
-                  the panel keeps its floor (min-width wins over max-width). The
-                  terminal is subtracted for the same reason the drag subtracts
-                  it — three regions, and each divider only bargains with the
-                  canvas over what the other pane has left. */}
-              <div
-                ref={panelRef}
-                className="flex shrink-0"
-                style={{
-                  width: prefs.panelWidth,
-                  minWidth: MIN_PANEL_WIDTH,
-                  maxWidth: `calc(100% - ${MIN_CANVAS_WIDTH + (terminalOpen ? prefs.terminalWidth : 0)}px)`,
-                }}
-              >
-                {/* A relation link selects its target AND frames it: following
-                    a relation is a request to go and look at the other end,
-                    and a selection the reader cannot see is no answer. The
-                    focus does not move — the canvas is still where it was, the
-                    camera has gone to the far end of the edge. Ids the graph
-                    does not know (a stale ULID quoted in a body) are inert
-                    rather than a route to an empty page; a target that is on
-                    the graph but not on this canvas selects without a move,
-                    which the camera works out for itself. */}
-                <NodePanel
-                  node={selected}
-                  // Mount two of the node menu. The same object the canvas
-                  // has, so the kebab cannot come to offer a different list.
-                  menu={menu}
-                  // The one navigation that clears the selection. Everything
-                  // else carries it: the panel closes here and nowhere else.
-                  onClose={() => go(focusId, null)}
-                  onOpen={(id) => {
-                    if (!byId.has(id)) return;
-                    camera.raise({ kind: 'link-click', id });
-                    go(focusId, id);
-                  }}
-                />
-              </div>
-            </>
+          {/* The activity drawer: up from the bottom edge of this region — under
+              the canvas+panel split, right of the filter rail. No slide, no
+              fade: WKWebView, so it appears at its full height instantly and
+              the refit string above re-frames the shrunken canvas.
+
+              Its own maximize takes the split row's height as well as its own;
+              another pane's leaves it boxless but mounted, log and subscription
+              intact. */}
+          {prefs.activityOpen && (
+            <ActivityDrawer
+              snapshot={snapshot}
+              config={info?.config ?? null}
+              selectedId={selectedId}
+              layout={activityLayout}
+              maximized={maximized}
+              onToggleMaximize={() => toggleMaximized('activity')}
+              // A person picking an entry is a person picking a node, so the
+              // camera brings it into view: the smallest pan that shows it, no
+              // zoom change, and nothing at all when it is already on screen.
+              // The focus does not move — the drawer selects, it does not
+              // navigate. Ids the graph does not know are inert.
+              onSelect={(id) => {
+                if (!byId.has(id)) return;
+                camera.raise({ kind: 'user-select', id });
+                go(focusId, id);
+              }}
+              onClose={() => showActivity(false)}
+            />
           )}
         </div>
-        {/* The activity drawer: up from the bottom edge of this region — under
-            the canvas+panel split, right of the filter rail. No slide, no
-            fade: WKWebView, so it appears at its full height instantly and
-            the refit string above re-frames the shrunken canvas. */}
-        {prefs.activityOpen && (
-          <ActivityDrawer
-            snapshot={snapshot}
-            config={info?.config ?? null}
-            selectedId={selectedId}
-            // A person picking an entry is a person picking a node, so the
-            // camera brings it into view: the smallest pan that shows it, no
-            // zoom change, and nothing at all when it is already on screen.
-            // The focus does not move — the drawer selects, it does not
-            // navigate. Ids the graph does not know are inert.
-            onSelect={(id) => {
-              if (!byId.has(id)) return;
-              camera.raise({ kind: 'user-select', id });
-              go(focusId, id);
-            }}
-            onClose={() => prefs.setActivityOpen(false)}
-          />
-        )}
       </div>
     </div>
   );
@@ -693,6 +893,7 @@ function SplitDivider({
   pane,
   other,
   side,
+  hidden,
   fallback,
   clamp,
   onCommit,
@@ -708,6 +909,12 @@ function SplitDivider({
   other: RefObject<HTMLDivElement | null>;
   /** Which side of the divider the pane sits on, and so which way it grows. */
   side: 'left' | 'right';
+  /**
+   * Whether something is maximized. There is no split to move then, and a
+   * drag would write a width onto a pane nobody can see — so the divider takes
+   * no box, exactly like the regions it is between.
+   */
+  hidden: boolean;
   fallback: number;
   clamp: (desired: number, total: number) => number;
   onCommit: (width: number) => void;
@@ -752,6 +959,7 @@ function SplitDivider({
       role="separator"
       aria-orientation="vertical"
       title="drag to resize · double-click to reset"
+      style={hidden ? HIDDEN_PANE : undefined}
       onPointerDown={onPointerDown}
       onDoubleClick={onReset}
       className="w-1.5 shrink-0 cursor-col-resize touch-none bg-ink-800 hover:bg-ink-600 active:bg-ink-600"

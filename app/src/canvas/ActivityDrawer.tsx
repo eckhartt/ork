@@ -13,6 +13,8 @@ import {
   type SystemEntry,
 } from './activity.js';
 import { typeColor } from './palette.js';
+import { MaximizeButton } from './MaximizeButton.js';
+import { HIDDEN_PANE, type Maximized, type PaneLayout } from './maximize.js';
 
 /**
  * The activity drawer: what changed since you last looked.
@@ -50,6 +52,18 @@ export interface ActivityDrawerProps {
    */
   onSelect: (id: string) => void;
   onClose: () => void;
+  /**
+   * How the page has sized this drawer: its own fixed height, the whole
+   * workspace, or no box at all while another pane is maximized.
+   *
+   * `hidden` is a style and never an unmount — the log this drawer fetched, and
+   * the subscription that keeps it fresh, belong to a drawer the reader is
+   * coming back to.
+   */
+  layout: PaneLayout;
+  /** Which pane has the workspace — the header's button reads it back. */
+  maximized: Maximized;
+  onToggleMaximize: () => void;
 }
 
 export function ActivityDrawer({
@@ -58,6 +72,9 @@ export function ActivityDrawer({
   selectedId,
   onSelect,
   onClose,
+  layout,
+  maximized,
+  onToggleMaximize,
 }: ActivityDrawerProps) {
   const { rpc, subscribe, status } = useOrk();
   const [commits, setCommits] = useState<ActivityCommit[] | null>(null);
@@ -121,8 +138,14 @@ export function ActivityDrawer({
 
   return (
     <div
-      className="flex shrink-0 flex-col overflow-hidden border-t border-ink-850 bg-ink-950"
-      style={{ height: DRAWER_HEIGHT }}
+      className={`flex flex-col overflow-hidden border-t border-ink-850 bg-ink-950 ${
+        // Maximized it is the column; otherwise it is the fixed drawer it has
+        // always been, and the fixed height is what makes restoring exact.
+        layout === 'fills' ? 'min-h-0 flex-1' : 'shrink-0'
+      }`}
+      style={
+        layout === 'hidden' ? HIDDEN_PANE : { height: layout === 'fills' ? undefined : DRAWER_HEIGHT }
+      }
     >
       <div className="flex shrink-0 items-center gap-2 border-b border-ink-850 px-3.5 py-[7px]">
         <span className="text-[12.5px] font-semibold text-ink-50">Activity</span>
@@ -134,6 +157,7 @@ export function ActivityDrawer({
               ? 'loading…'
               : `synced ${relativeTime(syncedAt, now)}${relativeTime(syncedAt, now) === 'now' ? '' : ' ago'}`}
         </span>
+        <MaximizeButton pane="activity" maximized={maximized} onToggle={onToggleMaximize} />
         <button
           type="button"
           onClick={onClose}

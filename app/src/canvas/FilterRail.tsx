@@ -21,6 +21,7 @@ import {
   type AppliedChip,
   type FacetCounts,
 } from './rail.js';
+import { maximizeTitle } from './maximize.js';
 import {
   ActivityIcon,
   CollapseIcon,
@@ -28,6 +29,7 @@ import {
   FrontierIcon,
   LayoutIcon,
   LockIcon,
+  MaximizeIcon,
   NeedsYouIcon,
   RailToggleIcon,
   SearchIcon,
@@ -125,6 +127,18 @@ export interface FilterRailProps {
    */
   cameraLocked: boolean;
   onToggleCameraLock: () => void;
+  /**
+   * Whether the canvas has the whole workspace — the terminal, the node panel
+   * and the activity feed stepped aside.
+   *
+   * The canvas is the one of the four maximizable regions with no header chrome
+   * of its own, so its toggle lives here, in the view group, beside the other
+   * controls about how you are looking at the graph rather than at what. It
+   * reads its state back like the camera lock and for the same reason: a
+   * maximized canvas is a mode, and the way out of a mode has to be on screen.
+   */
+  canvasMaximized: boolean;
+  onToggleCanvasMaximize: () => void;
 }
 
 /** Which popover is open. One at a time — opening any closes the rest. */
@@ -164,12 +178,20 @@ const RAIL_MODE_TITLE: Record<RailMode, string> = {
  * for the reason PromptShell gives: a pointerdown on the pane belongs to
  * xyflow, which would pan the canvas out from under an open menu before this
  * ever heard about it.
+ *
+ * The Escape is CONSUMED — `preventDefault`, and the page's maximize restore
+ * (which listens on the window, after every document handler) refuses a
+ * keystroke somebody has already answered. Without it, one Escape over an open
+ * popover would close the popover and un-maximize the pane behind it, which is
+ * one gesture doing two things nobody asked for together.
  */
 function useDismiss(open: boolean, close: () => void, wrap: RefObject<HTMLElement | null>) {
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      close();
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!wrap.current?.contains(event.target as Node)) close();
@@ -766,6 +788,8 @@ export function FilterRail({
   onToggleTerminal,
   cameraLocked,
   onToggleCameraLock,
+  canvasMaximized,
+  onToggleCanvasMaximize,
 }: FilterRailProps) {
   const [menu, setMenu] = useState<RailMenu>(null);
   const wrap = useRef<HTMLDivElement>(null);
@@ -925,6 +949,30 @@ export function FilterRail({
     </button>
   );
 
+  /**
+   * The canvas's maximize, the fourth of a set of four. The other three sit in
+   * their panes' own headers; the canvas has no header, so it sits here — and
+   * the title comes from the same table theirs do, so the four cannot come to
+   * describe the same gesture differently.
+   */
+  const canvasMaximizeTitle = maximizeTitle('canvas', canvasMaximized ? 'canvas' : null);
+  const canvasMaximizeToggle = (
+    <button
+      type="button"
+      onClick={onToggleCanvasMaximize}
+      title={canvasMaximizeTitle}
+      className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
+      style={{
+        borderColor: canvasMaximized ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: canvasMaximized ? 'var(--color-ink-800)' : undefined,
+        color: canvasMaximized ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+      }}
+    >
+      <MaximizeIcon maximized={canvasMaximized} />
+      {canvasMaximized ? 'restore panes' : 'maximize canvas'}
+    </button>
+  );
+
   const viewBody = (
     <div className="flex flex-col gap-[7px] p-1">
       <span className={GROUP_LABEL}>view</span>
@@ -1054,6 +1102,16 @@ export function FilterRail({
             onClick={onToggleCameraLock}
           >
             <LockIcon locked={cameraLocked} />
+          </StripButton>
+          {/* And on the strip too, for the strongest form of that reason: a
+              maximized canvas has swallowed the panes, and this button is the
+              only way back to them. */}
+          <StripButton
+            title={canvasMaximizeTitle}
+            active={canvasMaximized}
+            onClick={onToggleCanvasMaximize}
+          >
+            <MaximizeIcon maximized={canvasMaximized} />
           </StripButton>
         </div>
         <div className="flex flex-col gap-1.5">
@@ -1193,6 +1251,7 @@ export function FilterRail({
         {activityToggle}
         {terminalToggle}
         {cameraLockToggle}
+        {canvasMaximizeToggle}
       </div>
 
       <div className="flex flex-col gap-[7px]">
