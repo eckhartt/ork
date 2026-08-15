@@ -103,12 +103,22 @@ fn node_binary() -> String {
     "node".to_string()
 }
 
-fn daemon_script() -> PathBuf {
+fn daemon_script(app: &AppHandle) -> PathBuf {
     if let Ok(path) = std::env::var("ORK_DAEMON_JS") {
         return path.into();
     }
-    // Dev layout: monorepo sibling. Packaged resource resolution is deferred
-    // with bundling itself (bundle.active = false).
+    // Packaged layout: the single-file bundle (scripts/bundle-resources.mjs).
+    // Chosen by probing for the file, never cfg(debug_assertions), so the
+    // binary behaves the same wherever the resource actually is.
+    if let Ok(bundled) = app
+        .path()
+        .resolve("resources/daemon/main.mjs", tauri::path::BaseDirectory::Resource)
+    {
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    // Dev layout: monorepo sibling.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/daemon/dist/main.js")
 }
 
@@ -156,10 +166,10 @@ fn await_hello(stdout: ChildStdout, deadline: Duration) -> HelloOutcome {
 /// life of the app: however we die, that pipe closes, and the daemon takes the
 /// EOF as notice to go. Without it the daemon survives as an orphan still
 /// holding the socket, and the next launch cannot start.
-fn spawn_daemon(state: &AppState, repo: &str) -> HelloOutcome {
+fn spawn_daemon(app: &AppHandle, state: &AppState, repo: &str) -> HelloOutcome {
     let failure = |message: String| HelloOutcome::Failure { code: ORK_DAEMON.into(), message };
     let mut child = match Command::new(node_binary())
-        .arg(daemon_script())
+        .arg(daemon_script(app))
         .arg("--repo")
         .arg(repo)
         .arg("--supervised")
@@ -253,7 +263,7 @@ fn swap_daemon(app: &AppHandle, path: &str) {
     if let Some(mut child) = old {
         terminate(&mut child, DAEMON_GRACE);
     }
-    let outcome = spawn_daemon(&state, path);
+    let outcome = spawn_daemon(app, &state, path);
     let _ = apply_launch(app, LaunchEvent::Settled { outcome, source: LaunchSource::User });
     reload_root(app);
 }
@@ -493,7 +503,7 @@ fn main() {
                 let handle = app.handle();
                 let _ = apply_launch(handle, LaunchEvent::Open { path: repo.clone() });
                 let state: State<AppState> = app.state();
-                let outcome = spawn_daemon(&state, &repo);
+                let outcome = spawn_daemon(handle, &state, &repo);
                 if let HelloOutcome::Failure { code, message } = &outcome {
                     eprintln!("ork: daemon failed to start: {code}: {message}");
                     eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");
