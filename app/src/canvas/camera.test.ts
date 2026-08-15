@@ -46,7 +46,7 @@ const SAMPLE: Record<CameraEventKind, CameraEvent> = {
   'region-refit': { kind: 'region-refit', showing: { kind: 'node', id: 'node-a' } },
   'user-select': { kind: 'user-select', id: 'node-c' },
   'graph-change': { kind: 'graph-change' },
-  'filter-change': { kind: 'filter-change' },
+  'filter-set-change': { kind: 'filter-set-change' },
   'programmatic-select': { kind: 'programmatic-select' },
   'window-resize': { kind: 'window-resize' },
 };
@@ -128,11 +128,31 @@ describe('the event → intent table', () => {
     });
   });
 
+  it('frames what is left when a filter edit changed the drawn set', () => {
+    // 01m023hm25, superseding the hold this row used to be: a filter edit is
+    // the reader's own gesture about what is visible, so the camera answers it
+    // with the frame the whole drawing gets everywhere else.
+    expect(intentFor({ kind: 'filter-set-change' })).toEqual({ kind: 'frame-all' });
+  });
+
+  it('answers the filter unconditionally, because the condition is the event', () => {
+    // The row cannot ask whether anything changed — it has no drawing. The
+    // event itself carries that: `reframe.ts` raises it only when the drawn
+    // ids came out different, and a no-op toggle raises nothing at all. So
+    // there is exactly one intent here and no hedge, which is what keeps this
+    // a table. `reframe.test.ts` is where the no-op is pinned.
+    expect(intentFor({ kind: 'filter-set-change' })).toEqual(
+      intentFor({ kind: 'view-mode-switch' }),
+    );
+  });
+
   it('holds for everything that happened to the reader rather than by them', () => {
-    // A sync pull can rewrite half the graph; a filter reflows the whole
-    // canvas; the app restores a selection from the URL; the window is
-    // resized. None of them are an instruction to look somewhere else.
-    for (const kind of ['graph-change', 'filter-change', 'programmatic-select', 'window-resize'] as const) {
+    // A sync pull can rewrite half the graph; the app restores a selection
+    // from the URL; the window is resized. None of them are an instruction to
+    // look somewhere else. The filter used to be in this list and is not any
+    // more — it was the one member nobody had asked for, which is the whole of
+    // 01m023hm25.
+    for (const kind of ['graph-change', 'programmatic-select', 'window-resize'] as const) {
       expect(intentFor(SAMPLE[kind])).toEqual({ kind: 'hold' });
     }
   });
@@ -163,6 +183,14 @@ describe('the camera lock', () => {
     for (const kind of CAMERA_EVENT_KINDS) {
       expect(isMove(cameraIntent(SAMPLE[kind], true))).toBe(false);
     }
+  });
+
+  it('suppresses the filter re-frame like anything else that asks', () => {
+    // The lock is a mode, not a list: the newest moving row is covered by the
+    // same one check every other row goes through, and the raiser does not
+    // pre-check it — it raises, and the lock refuses.
+    expect(cameraIntent({ kind: 'filter-set-change' }, true)).toEqual({ kind: 'hold' });
+    expect(cameraIntent({ kind: 'filter-set-change' }, false)).toEqual({ kind: 'frame-all' });
   });
 
   it('leaves the table alone when it is off', () => {
