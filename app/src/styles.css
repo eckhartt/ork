@@ -82,3 +82,28 @@ body,
 .react-flow__attribution {
   color: var(--color-ink-700);
 }
+
+/* The selection pulse — one ring per selected card, opacity/transform only.
+   The no-animation rulings cover the camera and xyflow edges (paint work at
+   canvas scale); this is a single composited layer fading in place, which a
+   WKWebView blends for free. Honest to reduced-motion: the ring stays, the
+   pulse stops. */
+@keyframes ork-selected-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.25;
+    transform: scale(1.02);
+  }
+}
+.ork-selected-ring {
+  animation: ork-selected-pulse 1.1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ork-selected-ring {
+    animation: none;
+  }
+}

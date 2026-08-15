@@ -402,7 +402,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
       : (accent ?? 'var(--color-ink-700)');
   return (
     <div
-      className="group w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
+      className="group relative w-60 rounded-lg border bg-ink-900 px-3 py-2 shadow-md"
       // Longhands throughout. Mixing `borderColor` with `borderLeftColor` leaves
       // the accent stripe's colour depending on which React applies last, and
       // React warns about that conflict on every rerender.
@@ -429,6 +429,19 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
               : 1,
       }}
     >
+      {/* The selection, made unmissable: a pulsing type-coloured ring just
+          outside the card. Fully outside — `-inset-1` past a 3px border — so
+          it overlaps no content, and pointer-blind so it steals no click. */}
+      {selected && !context && (
+        <div
+          aria-hidden
+          className="ork-selected-ring pointer-events-none absolute -inset-1 rounded-[12px] border-2"
+          style={{
+            borderColor: typeColor,
+            boxShadow: `0 0 14px 2px color-mix(in oklch, ${typeColor} 60%, transparent)`,
+          }}
+        />
+      )}
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
       <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
@@ -534,6 +547,17 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           : 'color-mix(in oklch, var(--color-ink-900) 45%, transparent)',
       }}
     >
+      {/* Same unmissable selection as the leaf card, sized to the container. */}
+      {selected && !context && (
+        <div
+          aria-hidden
+          className="ork-selected-ring pointer-events-none absolute -inset-1 rounded-[16px] border-2"
+          style={{
+            borderColor: typeColor,
+            boxShadow: `0 0 14px 2px color-mix(in oklch, ${typeColor} 60%, transparent)`,
+          }}
+        />
+      )}
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
       <div
