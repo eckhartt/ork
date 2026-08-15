@@ -40,8 +40,13 @@ export function PromptShell({ at, heading, error, onDismiss, children }: PromptS
   }, [at.x, at.y, error]);
 
   useEffect(() => {
+    // Consumed, not merely observed: the page's maximize restore listens on the
+    // window — after every document handler — and refuses a keystroke that has
+    // already been answered. An open prompt owns Escape.
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onDismiss();
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onDismiss();
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!ref.current?.contains(event.target as Node)) onDismiss();

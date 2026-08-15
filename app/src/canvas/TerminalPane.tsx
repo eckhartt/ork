@@ -5,6 +5,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
+import { MaximizeButton } from './MaximizeButton.js';
+import type { Maximized } from './maximize.js';
 
 /**
  * A real shell, in the left region of the split.
@@ -44,6 +46,19 @@ export interface TerminalPaneProps {
   /** Close the pane. The shell keeps running; this is closing a window. */
   onClose: () => void;
   /**
+   * Which pane has the workspace, if any — the whole state rather than a
+   * boolean, because the header's button reads it back to say what it will do.
+   *
+   * Maximizing and restoring must never remount this component: the shell is
+   * the chassis's, but the socket, the xterm instance and its scrollback are
+   * this view's, and they are all created in one effect that runs on mount. So
+   * the page changes this element's STYLE and nothing else — same tree
+   * position, same key, no conditional around it — and xterm follows the new
+   * box through the ResizeObserver the fit already hangs on.
+   */
+  maximized: Maximized;
+  onToggleMaximize: () => void;
+  /**
    * Where this pane publishes its "take the keyboard" handle, so the page's
    * Ctrl+` can reach a terminal it does not otherwise hold a reference to.
    * A ref rather than a callback prop because the target is an imperative
@@ -52,7 +67,12 @@ export interface TerminalPaneProps {
   focusRef: RefObject<(() => void) | null>;
 }
 
-export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
+export function TerminalPane({
+  onClose,
+  maximized,
+  onToggleMaximize,
+  focusRef,
+}: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [trouble, setTrouble] = useState<string | null>(null);
   /**
@@ -255,6 +275,9 @@ export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
             restart shell
           </button>
         )}
+        {/* Beside the close, because the two are the same kind of thing: what
+            this window onto the shell is doing with the space it has. */}
+        <MaximizeButton pane="terminal" maximized={maximized} onToggle={onToggleMaximize} />
         <button
           type="button"
           onClick={onClose}

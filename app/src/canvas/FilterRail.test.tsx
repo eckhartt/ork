@@ -12,9 +12,10 @@ import { restingFilter } from './visibility.js';
 /**
  * The rail's two shapes, as surfaces a reader has to be able to read.
  *
- * Three rulings live here: where the camera lock sits, that the rail can be
- * collapsed by hand and let back out from the strip it collapsed to, and that
- * no icon-only button in either shape ships without a name.
+ * Four rulings live here: where the camera lock sits, that the rail can be
+ * collapsed by hand and let back out from the strip it collapsed to, that the
+ * canvas's maximize lives in the view group and is reachable in both shapes,
+ * and that no icon-only button in either shape ships without a name.
  */
 
 const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
@@ -40,6 +41,8 @@ const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   onToggleTerminal: () => {},
   cameraLocked: false,
   onToggleCameraLock: () => {},
+  canvasMaximized: false,
+  onToggleCanvasMaximize: () => {},
   ...over,
 });
 
@@ -119,6 +122,42 @@ describe('the rail’s collapse toggle', () => {
   });
 });
 
+// ── the canvas's maximize ────────────────────────────────────────────────
+
+describe('the canvas’s maximize toggle', () => {
+  it('is in the view group of the wide rail, reading its own state back', () => {
+    expect(render()).toContain('maximize canvas');
+    expect(render({ canvasMaximized: true })).toContain('restore panes');
+  });
+
+  it('is on the collapsed strip too — the only way back to the panes', () => {
+    // A canvas maximized from the strip has swallowed the three panes and
+    // their headers with them. If this button were behind the view popover the
+    // reader would have to go looking for the way out of a mode they can see.
+    const strip = buttonsIn(render({ collapsed: true }));
+    const maximize = strip.filter((button) => /title="maximize the canvas/.test(button.attrs));
+    expect(maximize).toHaveLength(1);
+    expect(buttonsIn(render({ collapsed: true, canvasMaximized: true })).filter((button) =>
+      /title="restore the panes/.test(button.attrs),
+    )).toHaveLength(1);
+  });
+
+  it('says which panes step aside, in both shapes', () => {
+    for (const collapsed of [false, true]) {
+      expect(render({ collapsed })).toContain('the activity feed step aside');
+      expect(render({ collapsed, canvasMaximized: true })).toContain('at the widths you had them');
+    }
+  });
+
+  it('is not a filter: it never appears in the applied cluster', () => {
+    // `clear all filters` must not silently restore the panes.
+    const maxed = render({ canvasMaximized: true, state: { ...NO_FILTER, frontier: true } });
+    const cluster = maxed.indexOf('applied');
+    expect(cluster).toBeGreaterThan(0);
+    expect(maxed.slice(cluster)).not.toContain('maximize');
+  });
+});
+
 // ── no icon-only button ships without a name ─────────────────────────────
 
 /**
@@ -169,6 +208,7 @@ const STATES: readonly (readonly [string, Partial<FilterRailProps>])[] = [
   // one control whose label is a glyph rather than a word.
   ['tree mode', { view: { mode: 'tree', direction: 'RIGHT' } }],
   ['camera locked', { cameraLocked: true }],
+  ['the canvas maximized', { canvasMaximized: true }],
   ['the panes open', { activityOpen: true, terminalOpen: true }],
   // Chips, their dismiss buttons and the clear-all.
   [

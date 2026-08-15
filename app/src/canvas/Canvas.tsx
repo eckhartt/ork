@@ -118,6 +118,10 @@ const RELAYOUT_DEBOUNCE_MS = 120;
 
 function onFlowError(code: string, message: string): void {
   const root = document.querySelector('.react-flow') as HTMLElement | null;
+  // A canvas with no box at all is a canvas another pane has been maximized
+  // over — the state the page asked for, not a fault, and xyflow says so on
+  // every commit for as long as it lasts. Everything else still warns.
+  if (root && root.offsetWidth === 0 && root.offsetHeight === 0) return;
   const box = root ? `${root.offsetWidth}x${root.offsetHeight}` : 'no container';
   console.warn(`ork: reactflow ${code} — ${message} (container ${box})`);
 }
@@ -723,6 +727,16 @@ function CanvasBody({
     const { seq, intent } = cameraRequest;
     if (nodes.length === 0) return;
     if (!drawingCurrent) return;
+    // The third way of being early, and the only one that is not about the
+    // drawing: this region can have no box at all, because another pane is
+    // maximized over it. Every frame below is computed against the region's
+    // size, so one taken now would park the viewport at the minimum zoom over
+    // nothing — and the reader would see it the moment the region came back.
+    // The request is held rather than settled, and `refit` (which carries the
+    // maximize state) brings this effect back the moment there is a region to
+    // frame in.
+    const region = frame.current?.getBoundingClientRect();
+    if (!region || region.width === 0 || region.height === 0) return;
     // Past here the drawing is current, so a target with no geometry in it is
     // not a target that is late — it is one that is not on this canvas at all
     // (filtered out, or inside a collapsed group). That intent is dropped
@@ -756,10 +770,8 @@ function CanvasBody({
       return;
     }
 
-    // bring-into-view: the region is measured off the frame this canvas fills,
-    // which is the same box xyflow projects the viewport into.
-    const region = frame.current?.getBoundingClientRect();
-    if (!region || region.width === 0 || region.height === 0) return;
+    // bring-into-view: `region` above is measured off the frame this canvas
+    // fills, which is the same box xyflow projects the viewport into.
     const next = bringIntoView({
       viewport: getViewport(),
       region,
@@ -774,7 +786,11 @@ function CanvasBody({
       showingRef.current = { kind: 'in-view', id: intent.id };
     }
     settle(seq);
-  }, [cameraRequest, nodes, drawingCurrent, fitBounds, getViewport, setViewport, settle]);
+    // `refit` is in here for the region guard above and for nothing else: a
+    // frame that could not be taken because this canvas had no box is early,
+    // not unanswerable, and the region changing shape is exactly when it can
+    // be taken. Everything the body reads is otherwise a dependency already.
+  }, [cameraRequest, nodes, drawingCurrent, refit, fitBounds, getViewport, setViewport, settle]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
 

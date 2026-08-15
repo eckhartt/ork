@@ -7,6 +7,8 @@ import { typeColor } from '../canvas/palette.js';
 import type { NodeMenuAction } from '../canvas/nodeMenu.js';
 import type { NodeMenuHost } from '../canvas/useNodeMenu.js';
 import { ConfirmBody, CreateBody, NodeMenuBody } from '../canvas/Prompts.js';
+import { MaximizeButton } from '../canvas/MaximizeButton.js';
+import type { Maximized } from '../canvas/maximize.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { MarkdownView } from '../editor/MarkdownView.js';
 import { RelationshipsSection } from './RelationshipsSection.js';
@@ -59,6 +61,8 @@ export function NodePanel({
   menu,
   onClose,
   onOpen,
+  maximized,
+  onToggleMaximize,
 }: {
   node: NodeSnapshot;
   /**
@@ -70,6 +74,17 @@ export function NodePanel({
   menu: NodeMenuHost;
   onClose: () => void;
   onOpen: (id: string) => void;
+  /**
+   * Which pane has the workspace — the whole state rather than a boolean, so
+   * the header's button can read it back.
+   *
+   * Maximizing never remounts this panel: every exit from edit mode flushes
+   * the draft, and an unmount is one of them, so a maximize that tore the pane
+   * down and rebuilt it would turn a change of framing into a save. The page
+   * restyles the region instead.
+   */
+  maximized: Maximized;
+  onToggleMaximize: () => void;
 }) {
   const { rpc, info, snapshot } = useOrk();
   // Keyed by node id, so the footer always describes the node in the header —
@@ -147,11 +162,15 @@ export function NodePanel({
     }
   }, [node.fm.id, readOnly]);
 
-  // The kebab menu closes on outside click, Escape, and action selection.
+  // The kebab menu closes on outside click, Escape, and action selection. The
+  // Escape is consumed — see `PromptShell`: an open menu owns the key, and the
+  // page's maximize restore refuses a keystroke that has been answered.
   useEffect(() => {
     if (kebab === 'closed') return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setKebab('closed');
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      setKebab('closed');
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!kebabRef.current?.contains(event.target as Node)) setKebab('closed');
@@ -281,7 +300,18 @@ export function NodePanel({
             ))}
           </div>
         )}
-        <div ref={kebabRef} className="relative ml-0.5 flex items-center gap-0.5">
+        {/* Borderless, like the kebab and close beside it: this header's
+            controls are ink on the pane, not outlined buttons. OUTSIDE the
+            kebab's wrapper, though — it is a control about the pane rather
+            than about the node, and a click on it has to read as the outside
+            click that dismisses an open menu. */}
+        <MaximizeButton
+          pane="panel"
+          maximized={maximized}
+          onToggle={onToggleMaximize}
+          bordered={false}
+        />
+        <div ref={kebabRef} className="relative flex items-center gap-0.5">
           <button
             type="button"
             aria-label="node actions"

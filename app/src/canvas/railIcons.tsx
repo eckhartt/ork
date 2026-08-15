@@ -144,6 +144,37 @@ export function ActivityIcon() {
   );
 }
 
+/**
+ * Four corner brackets: the maximize toggle, on all four panes.
+ *
+ * Two silhouettes rather than one glyph in two ink states — the corners point
+ * out to say "this fills the workspace" and in to say "this goes back" — for
+ * the reason `LockIcon` and `RailToggleIcon` give: a maximized pane is a mode,
+ * and the way out of a mode has to be legible at 14px even where the fill
+ * treatment is hard to read.
+ */
+export function MaximizeIcon({ maximized }: { maximized: boolean }) {
+  return (
+    <Svg label={maximized ? 'restore this pane' : 'maximize this pane'}>
+      {maximized ? (
+        <>
+          <path d="M6.5 2 V6.5 H2" />
+          <path d="M14 6.5 H9.5 V2" />
+          <path d="M9.5 14 V9.5 H14" />
+          <path d="M2 9.5 H6.5 V14" />
+        </>
+      ) : (
+        <>
+          <path d="M2 6 V2 H6" />
+          <path d="M10 2 H14 V6" />
+          <path d="M14 10 V14 H10" />
+          <path d="M6 14 H2 V10" />
+        </>
+      )}
+    </Svg>
+  );
+}
+
 /** A prompt and a cursor rule: the terminal pane's toggle. */
 export function TerminalIcon() {
   return (
