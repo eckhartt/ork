@@ -109,10 +109,11 @@ export function useRecents(): Recents {
 }
 
 /**
- * The error zone's way out of a repo that will not open. Drawn only for a path
- * the list is actually holding: the failure the welcome page is reporting may
- * be a repo opened from anywhere, and offering to remove one that was never on
- * the list would be an offer that does nothing.
+ * The error zone's way out of a repo that will not open, beside the Try again
+ * that asks for it once more. Drawn only for a path the list is actually
+ * holding: the failure the welcome page is reporting may be a repo opened from
+ * anywhere, and offering to remove one that was never on the list would be an
+ * offer that does nothing.
  */
 export function RemoveFromRecents({
   repos,
@@ -128,7 +129,7 @@ export function RemoveFromRecents({
     <button
       type="button"
       onClick={() => onRemove(path)}
-      className="mt-2.5 rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200"
+      className="rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200"
     >
       Remove from recents
     </button>
