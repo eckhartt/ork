@@ -99,6 +99,10 @@ struct AppState {
     flush: Mutex<FlushState>,
 }
 
+/// The bin directories a Dock launch never hears about: Homebrew's prefixes,
+/// Apple Silicon's first, in the same order the CLI gets linked in.
+const CHILD_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
 /// GUI apps on macOS don't inherit the shell PATH; probe the usual homes.
 fn node_binary() -> String {
     if let Ok(node) = std::env::var("ORK_NODE") {
@@ -110,6 +114,28 @@ fn node_binary() -> String {
         }
     }
     "node".to_string()
+}
+
+/// Resolving `node` ourselves only gets the children started: both of them
+/// then run `git` from their own PATH, and a Dock launch hands them the
+/// LaunchServices default, where that is Apple's git 2.39 — too old for the
+/// `worktree add --orphan` a repo with no commits needs, so creating a graph
+/// in one dies on `invalid reference: HEAD`.
+///
+/// Prepended to what we inherited, never replacing it: a terminal launch keeps
+/// everything it came with, and a directory already on the PATH loses nothing
+/// by also winning earlier.
+fn extended_path(inherited: Option<String>) -> String {
+    let ours = CHILD_BIN_DIRS.join(":");
+    match inherited.filter(|path| !path.is_empty()) {
+        Some(inherited) => format!("{ours}:{inherited}"),
+        None => ours,
+    }
+}
+
+/// What every child is spawned with.
+fn child_path() -> String {
+    extended_path(std::env::var("PATH").ok())
 }
 
 fn daemon_script(app: &AppHandle) -> PathBuf {
@@ -200,6 +226,7 @@ fn spawn_daemon(app: &AppHandle, state: &AppState, repo: &str) -> HelloOutcome {
         .arg("--repo")
         .arg(repo)
         .arg("--supervised")
+        .env("PATH", child_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -367,6 +394,7 @@ fn run_init(app: &AppHandle, repo: &str) -> InitOutcome {
         .arg(init_script(app))
         .arg("--repo")
         .arg(repo)
+        .env("PATH", child_path())
         .stdin(Stdio::null())
         .output()
     {
@@ -874,4 +902,50 @@ fn main() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The LaunchServices default, near enough: what a Dock launch inherits.
+    const DOCK: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    #[test]
+    fn the_homebrew_prefixes_come_first() {
+        assert_eq!(
+            extended_path(Some(DOCK.into())),
+            format!("/opt/homebrew/bin:/usr/local/bin:{DOCK}")
+        );
+    }
+
+    #[test]
+    fn what_was_inherited_survives_intact() {
+        let path = extended_path(Some(DOCK.into()));
+        assert!(path.ends_with(DOCK), "the inherited PATH is added to, never replaced: {path}");
+    }
+
+    #[test]
+    fn a_path_that_already_has_homebrew_keeps_it() {
+        // A terminal launch: the duplicate is harmless — the earlier entry
+        // resolves and everything the user had is still behind it.
+        let inherited = format!("/opt/homebrew/bin:{DOCK}");
+        assert_eq!(
+            extended_path(Some(inherited.clone())),
+            format!("/opt/homebrew/bin:/usr/local/bin:{inherited}")
+        );
+    }
+
+    #[test]
+    fn no_inherited_path_is_just_ours() {
+        assert_eq!(extended_path(None), "/opt/homebrew/bin:/usr/local/bin");
+    }
+
+    #[test]
+    fn an_empty_path_is_nothing_to_keep() {
+        // Not "ours plus an empty entry": an empty entry is the working
+        // directory, and a child of ours resolving commands out of the repo
+        // it was pointed at is not what any of this is for.
+        assert_eq!(extended_path(Some(String::new())), "/opt/homebrew/bin:/usr/local/bin");
+    }
 }
