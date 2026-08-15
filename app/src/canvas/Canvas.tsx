@@ -120,7 +120,9 @@ function onFlowError(code: string, message: string): void {
 export interface CanvasProps {
   focusId: string;
   selectedId: string | null;
-  onSelect: (id: string | null) => void;
+  /** A person picked this card. Never null: the panel closes only from its
+      own close button, so nothing in here deselects. */
+  onSelect: (id: string) => void;
   onDrillIn: (id: string) => void;
   /**
    * The context menu's strong form of drill-in: make this node the whole
@@ -935,7 +937,9 @@ function CanvasBody({
               onNodeMouseLeave={() => {
                 if (drawnMode === 'tree') setHovered(null);
               }}
-              onPaneClick={() => onSelect(null)}
+              // No pane-click deselect, deliberately: the panel closes only
+              // from its own close button, so a click on empty canvas means
+              // nothing to the selection.
               onNodeContextMenu={(event, node) => openMenu(event, node.id)}
               onPaneContextMenu={(event) => openMenu(event, null)}
               onEdgeClick={(event, edge) => openEdge(event, edge.id)}

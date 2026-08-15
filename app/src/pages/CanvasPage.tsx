@@ -39,7 +39,7 @@ import {
 } from '../canvas/visibility.js';
 import { facetsBySnapshot } from '../canvas/wayfinder.js';
 import { filterableTypes } from '../canvas/writer.js';
-import { canvasNavigation, type CanvasNavigation } from './canvasSearch.js';
+import { canvasNavigation, canvasSearch, type CanvasNavigation } from './canvasSearch.js';
 import { NodePanel } from './NodePanel.js';
 
 /** Shared fallback, module-scope so the memos below keep their identity. */
@@ -267,20 +267,22 @@ export function CanvasPage({
   const selected: NodeSnapshot | null = selectedId ? (byId.get(selectedId) ?? null) : null;
 
   /**
-   * Move within the canvas, carrying the mode. Everything inside the subtree —
-   * selecting, drilling in, closing the panel — stays inside it, so the mode
-   * rides along by default and only the two places that mean to change it say
-   * so: `onFocusSubtree` turns it on, and the home link (which carries no
-   * search at all) is what turns it off.
+   * Move within the canvas, carrying the mode AND the selection. The mode
+   * rides along so everything inside the subtree stays inside it; the
+   * selection rides along because the panel closes only from its own close
+   * button — a drill-in, a crumb, a focus must never take it. The places that
+   * mean to change either say so: `onFocusSubtree` turns the mode on, the
+   * home link (which carries no mode) turns it off, and the panel's close is
+   * the one navigation that passes `sel: null`.
    */
   const go = (
     id: string,
-    sel: string | null = null,
+    sel: string | null = selectedId,
     mode: 'subtree' | null = subtree ? 'subtree' : null,
   ) => goTo(canvasNavigation(id, { sel, mode }));
 
-  /** The mode, as the search half of a breadcrumb `Link`. */
-  const crumbSearch = subtree ? { mode: 'subtree' as const } : {};
+  /** Crumb links: the mode and the selection both survive the climb. */
+  const crumbSearch = canvasSearch(selectedId, subtree ? 'subtree' : null);
 
   const focusTitle =
     projection.root === ROOT
@@ -315,10 +317,11 @@ export function CanvasPage({
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-center gap-1 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
-          {/* Home carries no search: going to the root is leaving the subtree,
+          {/* Home carries no mode: going to the root is leaving the subtree,
               and dropping the mode here is what makes "no subtree mode at the
-              root" structural instead of an effect that has to notice. */}
-          <Link to="/n/$nodeId" params={{ nodeId: ROOT }} search={{}} className="text-ink-400 hover:text-ink-50">
+              root" structural instead of an effect that has to notice. The
+              selection still rides — the pane is not part of where you are. */}
+          <Link to="/n/$nodeId" params={{ nodeId: ROOT }} search={canvasSearch(selectedId, null)} className="text-ink-400 hover:text-ink-50">
             ⌂
           </Link>
           {crumbs.map((node) => (
@@ -371,7 +374,7 @@ export function CanvasPage({
               // — `setSubtree(true)` then `go(id)` — is the whole of the
               // framed-but-not-rooted bug, and there is no longer a way to
               // write it.
-              onFocusSubtree={(id) => go(id, null, 'subtree')}
+              onFocusSubtree={(id) => go(id, selectedId, 'subtree')}
               tree={tree}
               facets={facets}
               projection={projection}
@@ -419,7 +422,9 @@ export function CanvasPage({
                     which the camera works out for itself. */}
                 <NodePanel
                   node={selected}
-                  onClose={() => go(focusId)}
+                  // The one navigation that clears the selection. Everything
+                  // else carries it: the panel closes here and nowhere else.
+                  onClose={() => go(focusId, null)}
                   onOpen={(id) => {
                     if (!byId.has(id)) return;
                     camera.raise({ kind: 'link-click', id });
