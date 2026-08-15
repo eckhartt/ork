@@ -10,13 +10,14 @@
 
 mod install;
 mod launch;
+mod recents;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -26,6 +27,7 @@ use launch::{
     advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
     LaunchState, UiEndpoint, ORK_DAEMON,
 };
+use recents::Recent;
 
 /// How long the webview gets to finish saving before the window goes anyway.
 /// The saves are local RPC to a daemon on this machine; anything slower than
@@ -268,6 +270,11 @@ fn swap_daemon(app: &AppHandle, path: &str) {
         terminate(&mut child, DAEMON_GRACE);
     }
     let outcome = spawn_daemon(app, &state, path);
+    // Recorded on the hello and nowhere else: a repo the daemon refused is not
+    // a repo you opened, and a list of those is a list of dead ends.
+    if matches!(outcome, HelloOutcome::Hello(_)) {
+        note_opened(app, path);
+    }
     let _ = apply_launch(app, LaunchEvent::Settled { outcome, source: LaunchSource::User });
     reload_root(app);
 }
@@ -526,6 +533,65 @@ fn install_cli(app: &AppHandle) -> Outcome {
     }
 }
 
+/// Where the recents document lives. The chassis is its only writer: the page
+/// reads through `recent_repos` and edits through `remove_recent`, so there is
+/// never a second process racing this file.
+fn recents_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|dir| dir.join(recents::FILE))
+}
+
+fn read_recents(app: &AppHandle) -> Vec<Recent> {
+    let Some(file) = recents_file(app) else { return Vec::new() };
+    recents::parse(&std::fs::read_to_string(file).unwrap_or_default())
+}
+
+/// Replace the document: a temp file beside it, then a rename over it. Beside
+/// it because rename is only atomic within one filesystem, and the point of the
+/// rename is that a crash mid-write leaves the previous list rather than half
+/// of this one.
+fn write_recents(app: &AppHandle, repos: &[Recent]) {
+    let Some(file) = recents_file(app) else { return };
+    let Some(dir) = file.parent() else { return };
+    let Ok(json) = serde_json::to_string_pretty(&recents::document(repos)) else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let temp = file.with_extension("json.tmp");
+    if std::fs::write(&temp, json).is_err() {
+        return;
+    }
+    if std::fs::rename(&temp, &file).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+/// Record a repo whose daemon just came up. Canonicalized here so that the same
+/// repo reached by a symlink, a relative path or a trailing slash is one entry
+/// — and so that what is stored is exactly what a later open hands the daemon
+/// as `--repo`.
+fn note_opened(app: &AppHandle, path: &str) {
+    let path = std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |found| found.display().to_string());
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let name = recents::repo_name(&path);
+    let entry = Recent { path, name, last_opened: recents::iso8601(seconds) };
+    write_recents(app, &recents::upsert(read_recents(app), entry));
+}
+
+#[tauri::command]
+fn recent_repos(app: AppHandle) -> Vec<recents::Entry> {
+    recents::flag(&read_recents(&app), |path| Path::new(path).exists())
+}
+
+/// Drop `path` and answer with what is left — the removal and the refresh in
+/// one round trip.
+#[tauri::command]
+fn remove_recent(app: AppHandle, path: String) -> Vec<recents::Entry> {
+    let repos = recents::remove(read_recents(&app), &path);
+    write_recents(&app, &repos);
+    recents::flag(&repos, |path| Path::new(path).exists())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_macos_fps::init())
@@ -536,7 +602,9 @@ fn main() {
             drafts_flushed,
             launch_state,
             open_repo,
-            relaunch_daemon
+            recent_repos,
+            relaunch_daemon,
+            remove_recent
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -594,6 +662,9 @@ fn main() {
                 let _ = apply_launch(handle, LaunchEvent::Open { path: repo.clone() });
                 let state: State<AppState> = app.state();
                 let outcome = spawn_daemon(handle, &state, &repo);
+                if matches!(outcome, HelloOutcome::Hello(_)) {
+                    note_opened(handle, &repo);
+                }
                 if let HelloOutcome::Failure { code, message } = &outcome {
                     eprintln!("ork: daemon failed to start: {code}: {message}");
                     eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");

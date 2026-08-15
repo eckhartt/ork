@@ -1,3 +1,4 @@
+import { RecentsList, RemoveFromRecents, useRecents } from './Recents.js';
 import { failureZone, type LaunchFailure } from './launchState.js';
 
 /**
@@ -9,12 +10,13 @@ import { failureZone, type LaunchFailure } from './launchState.js';
  * nothing has no daemon to ask, and a page that reached for one anyway would
  * spend the whole welcome retrying a socket that was never going to be there.
  *
- * The recents list, the picker behind `Choose…` and the `ork init` behind
- * `Create graph` each arrive with their own change. The zones are here now so
- * that a failure has somewhere to land the day the chassis reports one.
+ * The picker behind `Choose…` and the `ork init` behind `Create graph` each
+ * arrive with their own change. The zones are here now so that a failure has
+ * somewhere to land the day the chassis reports one.
  */
 export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
   const zone = failure === null ? null : failureZone(failure);
+  const recents = useRecents();
   return (
     // `m-auto` rather than `items-center`, which clips the top of a block
     // taller than the frame instead of scrolling to it.
@@ -39,9 +41,12 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
               Choose…
             </button>
           </div>
-          <p className="px-3 py-4 text-xs text-ink-400">
-            No repos here yet. The ones you open will be listed here.
-          </p>
+          <RecentsList
+            repos={recents.repos}
+            selected={recents.selected}
+            onOpen={recents.open}
+            onRemove={recents.remove}
+          />
         </section>
 
         {zone?.zone === 'init' && (
@@ -81,6 +86,7 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
             <pre className="mt-1.5 overflow-x-auto rounded border border-ink-800 bg-ink-950 px-2 py-1.5 font-mono text-[11px] whitespace-pre-wrap text-ink-200 select-text">
               {zone.message}
             </pre>
+            <RemoveFromRecents repos={recents.repos} path={zone.path} onRemove={recents.remove} />
           </section>
         )}
       </div>
