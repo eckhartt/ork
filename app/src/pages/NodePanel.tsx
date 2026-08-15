@@ -9,6 +9,8 @@ import type { NodeMenuHost } from '../canvas/useNodeMenu.js';
 import { ConfirmBody, CreateBody, NodeMenuBody } from '../canvas/Prompts.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { MarkdownView } from '../editor/MarkdownView.js';
+import { RelationshipsSection } from './RelationshipsSection.js';
+import { relationships } from './relationships.js';
 import {
   discardDraft,
   draftSeed,
@@ -69,7 +71,7 @@ export function NodePanel({
   onClose: () => void;
   onOpen: (id: string) => void;
 }) {
-  const { rpc, info } = useOrk();
+  const { rpc, info, snapshot } = useOrk();
   // Keyed by node id, so the footer always describes the node in the header —
   // a save reported by an editor this panel has already switched away from
   // updates that node's status, not this one's.
@@ -174,6 +176,15 @@ export function NodePanel({
   );
 
   const rows = useMemo(() => metaRows(node), [node]);
+
+  // Backlinks need a pass over every node's edges, so it runs against the
+  // snapshot object rather than on every render — the connection replaces that
+  // object wholesale on each broadcast, which is exactly the cadence this
+  // section should be recomputed at.
+  const relations = useMemo(
+    () => (snapshot ? relationships(node.fm.id, snapshot) : []),
+    [snapshot, node.fm.id],
+  );
 
   const act = (op: Parameters<typeof rpc>[0], args: unknown[]) => {
     setActionError(null);
@@ -508,6 +519,12 @@ export function NodePanel({
       {reading ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-5.5 pb-6 pt-0.5">
           <MarkdownView source={readSource} onOpenNode={onOpen} />
+          {/* Under the body, inside the one region that scrolls: the body is
+              what the reader came for and the relations are the appendix — and
+              a long list of backlinks must scroll with it rather than eat the
+              pane's height. Read mode only; edit mode is the raw source and
+              nothing else. */}
+          <RelationshipsSection groups={relations} onOpen={onOpen} />
         </div>
       ) : (
         <div className="mx-3.5 mb-3.5 min-h-0 flex-1 overflow-hidden rounded-md border border-ink-800 bg-ink-900">
