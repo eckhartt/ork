@@ -103,8 +103,7 @@ describe('advanceView', () => {
 describe('failureZone', () => {
   it('offers init for a repo with no graph, naming the path', () => {
     const zone = failureZone(failed('ORK_NOT_INITIALIZED', { path: '/work/fresh' }));
-    expect(zone.zone).toBe('init');
-    expect(zone.path).toBe('/work/fresh');
+    expect(zone).toMatchObject({ zone: 'init', path: '/work/fresh', createRepo: false });
     expect(zone.lead).toContain('/work/fresh');
   });
 
@@ -134,10 +133,25 @@ describe('failureZone', () => {
     expect(zone).toMatchObject({ zone: 'error', code: 'ORK_FORMAT', message: 'migrate first' });
   });
 
-  it('reports a user open of somewhere that is not a repo', () => {
-    // Only boot degrades ORK_NO_REPO to noRepo; asked for by hand, it is a
-    // failure like any other and gets the error zone.
-    expect(failureZone(failed('ORK_NO_REPO', { source: 'user' })).zone).toBe('error');
+  it('offers to make a repository of a chosen folder that is not one', () => {
+    const zone = failureZone(failed('ORK_NO_REPO', { source: 'user', path: '/work/notes' }));
+    expect(zone).toMatchObject({ zone: 'init', path: '/work/notes', createRepo: true });
+    expect(zone.lead).toContain('/work/notes');
+    // The offer answers the failure; the code is not also reported at them.
+    expect(zone.lead).not.toContain('ORK_NO_REPO');
+  });
+
+  it('offers the two failures it can fix in different words', () => {
+    const graph = failureZone(failed('ORK_NOT_INITIALIZED', { source: 'user' }));
+    const repo = failureZone(failed('ORK_NO_REPO', { source: 'user' }));
+    expect(graph.lead).not.toBe(repo.lead);
+  });
+
+  it('reports a boot open of somewhere that is not a repo rather than offering', () => {
+    // Unreachable by contract — advance() in launch.rs degrades this one to
+    // noRepo before the page ever sees it — and reported rather than offered
+    // precisely because the offer would be to initialize wherever ork started.
+    expect(failureZone(failed('ORK_NO_REPO', { source: 'boot' })).zone).toBe('error');
   });
 });
 

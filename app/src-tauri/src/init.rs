@@ -1,9 +1,24 @@
-//! Creating a repo's graph, as pure logic: what a run of the one-shot
-//! initializer reported, and what a run that reported nothing means. Spawning
-//! it stays in main.rs — which is what lets `cargo test` cover the reading
-//! without a child process.
+//! Creating a repo's graph, as pure logic: what the one-shot initializer is
+//! asked to do, what a run of it reported, and what a run that reported
+//! nothing means. Spawning it stays in main.rs — which is what lets `cargo
+//! test` cover the asking and the reading without a child process.
 
 use crate::launch::ORK_DAEMON;
+
+/// What the initializer is run with, after the script itself.
+///
+/// `create_repo` is the user's answer to the offer that names both acts —
+/// initialize a git repository here, then create the graph — carried through
+/// rather than worked out on the way. The chassis never infers it from a
+/// failure code: an inferred one would `git init` a folder on the strength of
+/// a failed open nobody confirmed anything about.
+pub fn init_args(repo: &str, create_repo: bool) -> Vec<String> {
+    let mut args = vec!["--repo".to_string(), repo.to_string()];
+    if create_repo {
+        args.push("--create-repo".to_string());
+    }
+    args
+}
 
 /// What a run of the initializer meant. Its contract is exactly one JSON line
 /// on stdout: `{"ork":"init","ok":true}` and exit 0, or an `ok:false` carrying
@@ -76,6 +91,21 @@ mod tests {
             panic!("expected a failure for stdout {stdout:?} / stderr {stderr:?}");
         };
         (code, message)
+    }
+
+    #[test]
+    fn a_graph_in_a_repo_is_asked_for_by_path_alone() {
+        assert_eq!(init_args("/work/repo", false), ["--repo", "/work/repo"]);
+    }
+
+    #[test]
+    fn the_repo_is_only_created_when_that_is_what_was_confirmed() {
+        // The flag is the whole difference between the two offers, and the
+        // initializer refuses a plain folder without it.
+        assert_eq!(
+            init_args("/work/plain", true),
+            ["--repo", "/work/plain", "--create-repo"]
+        );
     }
 
     #[test]
