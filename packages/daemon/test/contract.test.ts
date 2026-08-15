@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -26,9 +27,11 @@ const INIT_JS = join(DIST, 'init.js');
 // sun_path budget, and the one daemon here that binds must really bind.
 let box: string;
 let nonRepo: string;
+let plainDir: string;
 let bareRepo: string;
 let servingRepo: string;
 let freshRepo: string;
+let hostRepo: string;
 let socketPath: string;
 const strays: ChildProcess[] = [];
 
@@ -81,8 +84,12 @@ beforeAll(async () => {
   box = await realpath(await mkdtemp(join(tmpdir(), 'orkc')));
   nonRepo = join(box, 'n');
   await mkdir(nonRepo);
+  // A second plain directory: `nonRepo` has to stay one for the refusals.
+  plainDir = join(box, 'p');
+  await mkdir(plainDir);
   bareRepo = await gitRepo('g');
   freshRepo = await gitRepo('f');
+  hostRepo = await gitRepo('h');
   servingRepo = await gitRepo('v');
   const store = await OrkStore.init(servingRepo);
   socketPath = join(dirname(store.dataDir), 'ork.sock');
@@ -186,4 +193,32 @@ describe('one-shot initializer', () => {
       error: { code: 'ORK_NO_REPO', message: expect.stringContaining(nonRepo) },
     });
   }, 15000);
+
+  it('makes the repository too, when told it may', async () => {
+    const { code, out } = await run(INIT_JS, ['--repo', plainDir, '--create-repo']);
+    expect(code).toBe(0);
+    expect(line(out)).toEqual({ ork: 'init', ok: true });
+    // Both acts, in the order the offer names them: a repository of its own,
+    // and the graph on it.
+    const { stdout } = await execFileP('git', ['rev-parse', '--show-toplevel'], { cwd: plainDir });
+    expect(stdout.trim()).toBe(plainDir);
+    await expect(OrkStore.open(plainDir)).resolves.toBeTruthy();
+  }, 20000);
+
+  it('leaves a folder that is already inside a repository as it found it', async () => {
+    // The flag is permission to make a repository where there is none, never
+    // to nest one: the graph belongs to the repo the folder is already in.
+    const inside = join(hostRepo, 'sub');
+    await mkdir(inside);
+    const before = await execFileP('git', ['rev-parse', 'HEAD'], { cwd: hostRepo });
+
+    const { code, out } = await run(INIT_JS, ['--repo', inside, '--create-repo']);
+    expect(code).toBe(0);
+    expect(line(out)).toEqual({ ork: 'init', ok: true });
+    expect(existsSync(join(inside, '.git'))).toBe(false);
+    expect((await execFileP('git', ['rev-parse', 'HEAD'], { cwd: hostRepo })).stdout).toBe(
+      before.stdout,
+    );
+    await expect(OrkStore.open(hostRepo)).resolves.toBeTruthy();
+  }, 20000);
 });

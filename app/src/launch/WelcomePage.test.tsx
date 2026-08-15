@@ -47,6 +47,26 @@ describe('WelcomePage', () => {
     expect(out).not.toContain('ORK_NOT_INITIALIZED');
   });
 
+  it('offers to make a repository of a chosen folder that is not one, and a graph on it', () => {
+    const out = html(failed({ code: 'ORK_NO_REPO', path: '/work/notes', source: 'user' }));
+    expect(out).toContain('/work/notes is not a git repository.');
+    expect(out).toContain('Initialize repository and create graph');
+    expect(out).toContain('Cancel');
+    expect(out).not.toContain('ORK_NO_REPO');
+    // Offered, not also reported: the error zone's Try again would be an
+    // invitation to open the same folder to the same failure.
+    expect(out).not.toContain('Try again');
+  });
+
+  it('leaves a boot open of somewhere that is not a repo in the error zone', () => {
+    // The chassis degrades that one to noRepo before it can arrive (advance()
+    // in launch.rs), and a page that offered on it anyway would be offering to
+    // initialize whatever directory ork was started in.
+    const out = html(failed({ code: 'ORK_NO_REPO', source: 'boot' }));
+    expect(out).toContain('ORK_NO_REPO');
+    expect(out).not.toContain('Initialize repository');
+  });
+
   it('reports every other failure with the daemon’s message and its code', () => {
     const out = html(
       failed({ code: 'ORK_FORMAT', message: 'data branch format is 3, this build expects 2' }),

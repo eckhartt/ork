@@ -14,8 +14,9 @@ import { failureZone, type LaunchFailure } from './launchState.js';
  *
  * `Choose…` is the chassis's own folder picker — the same dialog File > Open
  * Repo… opens, because a repo comes from the filesystem and only the chassis
- * can ask macOS for one. The init offer is live too: a repo one `ork init`
- * away from working is the one failure this page can answer rather than report.
+ * can ask macOS for one. The init offer is live too, and it answers whichever
+ * of the two failures this page can fix rather than report: a repo one `ork
+ * init` away from working, or a chosen folder that is not a repo at all.
  */
 export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
   const zone = failure === null ? null : failureZone(failure);
@@ -52,7 +53,7 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
         </section>
 
         {failure !== null && zone?.zone === 'init' && (
-          <InitOffer failure={failure} lead={zone.lead} />
+          <InitOffer failure={failure} lead={zone.lead} createRepo={zone.createRepo} />
         )}
 
         {zone?.zone === 'error' && (

@@ -24,7 +24,7 @@ use tauri::menu::{IsMenuItem, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBui
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-use init::{classify_init, InitOutcome};
+use init::{classify_init, init_args, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
     advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
@@ -389,11 +389,14 @@ fn relaunch_daemon(app: AppHandle) -> Result<(), String> {
 /// the child, so it is called off the event loop only. `output()` drains both
 /// pipes, which is also what makes forwarding stderr safe: a chatty
 /// initializer cannot fill a pipe and wedge.
-fn run_init(app: &AppHandle, repo: &str) -> InitOutcome {
+///
+/// The extended PATH matters twice over here: the initializer shells out to
+/// git for the graph's branch, and with `create_repo` for the repository
+/// itself.
+fn run_init(app: &AppHandle, repo: &str, create_repo: bool) -> InitOutcome {
     match Command::new(node_binary())
         .arg(init_script(app))
-        .arg("--repo")
-        .arg(repo)
+        .args(init_args(repo, create_repo))
         .env("PATH", child_path())
         .stdin(Stdio::null())
         .output()
@@ -411,7 +414,12 @@ fn run_init(app: &AppHandle, repo: &str) -> InitOutcome {
 }
 
 /// Create the graph in `path`, then open it — the whole of "I have a repo and
-/// no graph" without a terminal.
+/// no graph" without a terminal. With `create_repo`, the same flow one rung
+/// lower: `git init` in `path` first, which is the whole of "I have a folder".
+///
+/// The intent comes from the page and is never worked out here, because the
+/// two are one confirmation apart: `create_repo` is the user having said yes
+/// to an offer that named both acts, and nothing else may stand in for that.
 ///
 /// The launch state is claimed before the initializer runs, which is what
 /// makes a second open busy for as long as this takes and what gives a failure
@@ -419,10 +427,10 @@ fn run_init(app: &AppHandle, repo: &str) -> InitOutcome {
 /// the claim is off the event loop, because the initializer is a child process
 /// this waits on.
 #[tauri::command]
-fn init_repo(app: AppHandle, path: String) -> Result<(), String> {
+fn init_repo(app: AppHandle, path: String, create_repo: bool) -> Result<(), String> {
     let (previous, _) = apply_launch(&app, LaunchEvent::Open { path: path.clone() })
         .map_err(|_| BUSY.to_string())?;
-    std::thread::spawn(move || match run_init(&app, &path) {
+    std::thread::spawn(move || match run_init(&app, &path, create_repo) {
         InitOutcome::Created => {
             // From here it is an ordinary open, and `user_open` claims the
             // state itself — so this command's claim is stood back down first,

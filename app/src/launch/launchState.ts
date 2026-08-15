@@ -38,10 +38,24 @@ export type LaunchState =
 export const NO_REPO: LaunchState = { state: 'noRepo' };
 
 /**
- * The daemon's code for a git repo with no graph on its data branch: the one
- * failure the welcome page can offer to fix, rather than only report.
+ * The daemon's code for a git repo with no graph on its data branch: the first
+ * of the two failures the welcome page can offer to fix, rather than only
+ * report.
  */
 export const ORK_NOT_INITIALIZED = 'ORK_NOT_INITIALIZED';
+
+/**
+ * The daemon's code for somewhere that is not a git repository at all — the
+ * second, one rung lower: there is a folder, and everything else is still to
+ * be made.
+ *
+ * Only ever a *user* failure here. The `Settled` arm of `advance()` in
+ * `app/src-tauri/src/launch.rs` turns a boot-sourced one into plain `noRepo`
+ * before it can become a failure at all, so nothing carrying this code and
+ * `source: 'boot'` reaches this page: launched in a folder that is not a repo,
+ * "no repo yet" is the state, and the page shows its plain welcome.
+ */
+export const ORK_NO_REPO = 'ORK_NO_REPO';
 
 // ── state → surface ──────────────────────────────────────────────────────
 
@@ -87,14 +101,19 @@ export function advanceView(view: LaunchView, state: LaunchState): LaunchView {
 // ── failure → zone ───────────────────────────────────────────────────────
 
 export type FailureZone =
-  | { zone: 'init'; path: string; lead: string }
+  /** `createRepo` is how much the offer covers: the graph alone, or the git
+   *  repository to put it on as well. It rides through to the chassis as the
+   *  one confirmation the user gave. */
+  | { zone: 'init'; path: string; lead: string; createRepo: boolean }
   | { zone: 'error'; path: string; lead: string; code: string; message: string };
 
 /**
  * Which zone of the welcome page answers a failure. A repo that is an `ork
  * init` away from working gets the offer, naming the path the init would run
- * in; every other code gets the error zone, carrying the daemon's own message
- * and code — the page never paraphrases a failure it does not understand.
+ * in, and so does a folder that is not a repository at all — one rung lower,
+ * so its offer covers both acts. Every other code gets the error zone,
+ * carrying the daemon's own message and code — the page never paraphrases a
+ * failure it does not understand.
  */
 export function failureZone(failure: LaunchFailure): FailureZone {
   const { path, code, message, source } = failure;
@@ -102,11 +121,19 @@ export function failureZone(failure: LaunchFailure): FailureZone {
     return {
       zone: 'init',
       path,
+      createRepo: false,
       lead:
         source === 'boot'
           ? `ork started in ${path}, which has no graph yet.`
           : `${path} has no graph yet.`,
     };
+  }
+  // Answering this one means making a repository out of a folder, which is
+  // only ever an answer to a folder the user went and chose. A boot-sourced
+  // one cannot arrive (see ORK_NO_REPO above); were the chassis ever to send
+  // one, reporting it beats initializing whatever directory ork launched in.
+  if (code === ORK_NO_REPO && source === 'user') {
+    return { zone: 'init', path, createRepo: true, lead: `${path} is not a git repository.` };
   }
   return {
     zone: 'error',

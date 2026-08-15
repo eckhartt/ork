@@ -8,14 +8,25 @@ import type { LaunchFailure } from './launchState.js';
 /**
  * Both sides of a create, as markup and without a chassis: what the offer
  * looks like waiting to be taken, while it is being taken, and after the
- * chassis has said it will not take it.
+ * chassis has said it will not take it — and, for each of the two failures
+ * this page can answer, what it says it is about to do.
  */
 
 const noop = () => {};
 
+/** Stand-in copy: what the panel says is the offer's, and is pinned below on
+ *  the offers themselves. */
+const WORDS = { note: 'A graph lives on its own branch.', confirm: 'Create graph' };
+
 const panel = (offer: Offer): string =>
   renderToStaticMarkup(
-    createElement(OfferPanel, { lead: '/work/fresh has no graph yet.', offer, onCreate: noop, onCancel: noop }),
+    createElement(OfferPanel, {
+      lead: '/work/fresh has no graph yet.',
+      words: WORDS,
+      offer,
+      onCreate: noop,
+      onCancel: noop,
+    }),
   );
 
 /** The attributes of the button labelled `label`, its class list dropped:
@@ -35,12 +46,6 @@ describe('OfferPanel', () => {
     expect(button(html, 'Cancel')).not.toContain('disabled');
   });
 
-  it('says what creating a graph does to the repo', () => {
-    // The one thing a user hesitates over: this writes a branch, not a
-    // working tree.
-    expect(panel({ busy: false, refusal: null })).toContain('leaves your working tree alone');
-  });
-
   it('stands both buttons down while the create is in flight', () => {
     const html = panel({ busy: true, refusal: null });
     expect(button(html, 'Create graph')).toContain('disabled');
@@ -55,20 +60,48 @@ describe('OfferPanel', () => {
 });
 
 describe('InitOffer', () => {
+  const failed = (code: string, path: string): LaunchFailure => ({
+    state: 'failed',
+    path,
+    code,
+    message: 'the daemon’s own words',
+    source: 'user',
+  });
+
   it('draws the offer for the failure it is given', () => {
-    const failure: LaunchFailure = {
-      state: 'failed',
-      path: '/work/fresh',
-      code: 'ORK_NOT_INITIALIZED',
-      message: "no 'orchestrator' branch found",
-      source: 'user',
-    };
     const html = renderToStaticMarkup(
-      createElement(InitOffer, { failure, lead: 'ork started in /work/fresh, which has no graph yet.' }),
+      createElement(InitOffer, {
+        failure: failed('ORK_NOT_INITIALIZED', '/work/fresh'),
+        lead: 'ork started in /work/fresh, which has no graph yet.',
+        createRepo: false,
+      }),
     );
     expect(html).toContain('ork started in /work/fresh');
     expect(html).toContain('Create graph');
+    // The one thing a user hesitates over: this writes a branch, not a
+    // working tree.
+    expect(html).toContain('leaves your working tree alone');
     // The offer answers the failure rather than reporting it.
     expect(html).not.toContain('ORK_NOT_INITIALIZED');
+    // A repo it is already in is not a repo it offers to make.
+    expect(html).not.toContain('Initialize repository');
+  });
+
+  it('names both acts for a folder that is not a repository yet', () => {
+    // One press does two things, so both are on the button as well as in the
+    // prose: there is no second confirmation behind it.
+    const html = renderToStaticMarkup(
+      createElement(InitOffer, {
+        failure: failed('ORK_NO_REPO', '/work/notes'),
+        lead: '/work/notes is not a git repository.',
+        createRepo: true,
+      }),
+    );
+    expect(html).toContain('/work/notes is not a git repository.');
+    expect(html).toContain('creates the git repository');
+    expect(html).toContain('adds the graph');
+    expect(html).toContain('Initialize repository and create graph');
+    expect(html).toContain('Cancel');
+    expect(html).not.toContain('ORK_NO_REPO');
   });
 });

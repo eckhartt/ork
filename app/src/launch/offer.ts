@@ -50,9 +50,20 @@ export function offerFor(failure: LaunchFailure, state: OfferState): Offer | nul
   }
 }
 
+/** What the chassis is asked for: the graph in `path`, and with `createRepo`
+ *  the git repository to put it on first. An alias rather than an interface
+ *  because only an alias satisfies the `Record<string, unknown>` the chassis's
+ *  own `invoke` takes. */
+export type CreateAsk = { path: string; createRepo: boolean };
+
 /**
  * Ask the chassis to create the graph in `path` and open it, and answer with
  * the reason it would not, or null when it took the ask.
+ *
+ * `createRepo` is passed on every ask rather than left out of the ones that do
+ * not need it: it is the user's answer to an offer that named both acts, and
+ * the chassis is not in a position to work out which offer they were looking
+ * at.
  *
  * Split from the page the way `flushForChassis` is next door: what the button
  * does is then pinnable without a chassis. A rejection here is the chassis
@@ -62,10 +73,11 @@ export function offerFor(failure: LaunchFailure, state: OfferState): Offer | nul
  */
 export async function createGraph(
   path: string,
-  invoke: (cmd: string, args: { path: string }) => Promise<unknown>,
+  createRepo: boolean,
+  invoke: (cmd: string, args: CreateAsk) => Promise<unknown>,
 ): Promise<string | null> {
   try {
-    await invoke('init_repo', { path });
+    await invoke('init_repo', { path, createRepo });
     return null;
   } catch (err) {
     // A refused command rejects with the chassis's own string, not an Error.
@@ -74,7 +86,7 @@ export async function createGraph(
 }
 
 /** The chassis's own invoke, imported on use the way the gate imports its. */
-export async function chassisInvoke(cmd: string, args: { path: string }): Promise<unknown> {
+export async function chassisInvoke(cmd: string, args: CreateAsk): Promise<unknown> {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke(cmd, args);
 }
