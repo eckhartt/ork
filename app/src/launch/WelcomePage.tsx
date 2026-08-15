@@ -1,3 +1,4 @@
+import { InitOffer } from './InitOffer.js';
 import { RecentsList, RemoveFromRecents, useRecents } from './Recents.js';
 import { failureZone, type LaunchFailure } from './launchState.js';
 
@@ -10,9 +11,9 @@ import { failureZone, type LaunchFailure } from './launchState.js';
  * nothing has no daemon to ask, and a page that reached for one anyway would
  * spend the whole welcome retrying a socket that was never going to be there.
  *
- * The picker behind `Choose…` and the `ork init` behind `Create graph` each
- * arrive with their own change. The zones are here now so that a failure has
- * somewhere to land the day the chassis reports one.
+ * The picker behind `Choose…` arrives with its own change. The init offer is
+ * live: a repo one `ork init` away from working is the one failure this page
+ * can answer rather than report.
  */
 export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
   const zone = failure === null ? null : failureZone(failure);
@@ -49,22 +50,8 @@ export function WelcomePage({ failure }: { failure: LaunchFailure | null }) {
           />
         </section>
 
-        {zone?.zone === 'init' && (
-          <section className="mt-4 rounded-md border border-ink-800 bg-ink-900 px-3 py-3">
-            <p className="text-xs text-ink-50">{zone.lead}</p>
-            <p className="mt-1 text-xs text-ink-400">
-              A graph lives on its own branch of the repo, beside the code it is about. Creating one
-              adds that branch and leaves your working tree alone.
-            </p>
-            <button
-              type="button"
-              disabled
-              title="not wired up yet — creating the graph from here arrives with its own change"
-              className="mt-2.5 rounded border border-ink-700 px-1.5 py-0.5 text-[11px] text-ink-200 disabled:opacity-40"
-            >
-              Create graph
-            </button>
-          </section>
+        {failure !== null && zone?.zone === 'init' && (
+          <InitOffer failure={failure} lead={zone.lead} />
         )}
 
         {zone?.zone === 'error' && (
