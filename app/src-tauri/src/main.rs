@@ -8,13 +8,20 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod launch;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+
+use launch::{
+    advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
+    LaunchState, UiEndpoint, ORK_DAEMON,
+};
 
 /// How long the webview gets to finish saving before the window goes anyway.
 /// The saves are local RPC to a daemon on this machine; anything slower than
@@ -24,14 +31,18 @@ const FLUSH_GRACE: Duration = Duration::from_millis(2000);
 /// How long the daemon gets to exit on its own after SIGTERM.
 const DAEMON_GRACE: Duration = Duration::from_millis(2000);
 
+/// How long the daemon gets to answer its one stdout line. A daemon that says
+/// nothing inside this is killed and reported failed — never a hung opening.
+const HELLO_DEADLINE: Duration = Duration::from_secs(10);
+
 /// Asked when the window is going away.
 const FLUSH_EVENT: &str = "ork:flush-drafts";
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct UiEndpoint {
-    port: u16,
-    token: String,
-}
+/// Carries every launch-state transition to the page.
+const LAUNCH_EVENT: &str = "ork:launch-state";
+
+/// What open_repo/relaunch_daemon answer while another open is in flight.
+const BUSY: &str = "another open is in flight";
 
 /// Why a flush is being asked for. The purpose rides the event to the page,
 /// comes back on `drafts_flushed`, and decides what completion does: quit
@@ -43,9 +54,8 @@ enum FlushPurpose {
     Switch,
 }
 
-/// What a switch resolves into once the page's saves have landed. The repo
-/// switch ticket supplies "terminate the old daemon, spawn the new one";
-/// until then a switch completion is a no-op beyond clearing the operation.
+/// What a switch resolves into once the page's saves have landed: terminate
+/// the old daemon, spawn the new one, settle the launch state on its answer.
 type Continuation = Box<dyn FnOnce(&AppHandle) + Send>;
 
 /// One flush ask in flight.
@@ -63,11 +73,6 @@ struct FlushState {
     generation: u64,
 }
 
-#[derive(serde::Deserialize)]
-struct DaemonHello {
-    ui: Option<UiEndpoint>,
-}
-
 #[derive(Default)]
 struct AppState {
     child: Mutex<Option<Child>>,
@@ -76,6 +81,9 @@ struct AppState {
     /// everything else here: drop it early and the daemon exits under us.
     daemon_stdin: Mutex<Option<ChildStdin>>,
     endpoint: Mutex<Option<UiEndpoint>>,
+    /// Where the chassis stands with respect to a repo. All transitions go
+    /// through `apply_launch`, which is what keeps state and page in step.
+    launch: Mutex<LaunchState>,
     /// The flush ask in flight, if any. Every close path checks it, so the
     /// ask happens once per operation and a second quit attempt is let
     /// straight through.
@@ -104,15 +112,34 @@ fn daemon_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/daemon/dist/main.js")
 }
 
-fn repo_root() -> String {
-    std::env::var("ORK_REPO").unwrap_or_else(|_| {
-        std::env::current_dir()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_else(|_| ".".into())
-    })
+/// Wait, bounded, for the one stdout line the daemon contract promises. The
+/// read happens on its own thread because `read_line` blocks unboundedly and
+/// a daemon that never answers must cost the deadline, not forever; a reader
+/// still holding a dead child's pipe just ends with it.
+fn await_hello(stdout: ChildStdout, deadline: Duration) -> HelloOutcome {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(match BufReader::new(stdout).read_line(&mut line) {
+            Ok(0) => Ok(None), // EOF: died before saying anything
+            Ok(_) => Ok(Some(line)),
+            Err(err) => Err(err),
+        });
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(line)) => classify_hello(line.as_deref()),
+        Ok(Err(err)) => HelloOutcome::Failure {
+            code: ORK_DAEMON.into(),
+            message: format!("reading daemon hello: {err}"),
+        },
+        Err(_) => hello_timed_out(deadline),
+    }
 }
 
-/// Start the daemon with its lifetime tied to ours.
+/// Start the daemon for `repo` with its lifetime tied to ours, and answer
+/// what its one stdout line meant. On hello the child, its stdin and the
+/// endpoint are installed in `state`; on anything else the child is
+/// terminated and the endpoint cleared.
 ///
 /// `terminate()` below is the polite exit, but it only runs if the event loop
 /// reaches `RunEvent::Exit`, and Ctrl-C under `tauri dev` kills this process
@@ -129,36 +156,164 @@ fn repo_root() -> String {
 /// life of the app: however we die, that pipe closes, and the daemon takes the
 /// EOF as notice to go. Without it the daemon survives as an orphan still
 /// holding the socket, and the next launch cannot start.
-fn spawn_daemon(state: &AppState) -> Result<(), String> {
-    let mut child = Command::new(node_binary())
+fn spawn_daemon(state: &AppState, repo: &str) -> HelloOutcome {
+    let failure = |message: String| HelloOutcome::Failure { code: ORK_DAEMON.into(), message };
+    let mut child = match Command::new(node_binary())
         .arg(daemon_script())
         .arg("--repo")
-        .arg(repo_root())
+        .arg(repo)
         .arg("--supervised")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("spawning daemon: {err}"))?;
+    {
+        Ok(child) => child,
+        Err(err) => return failure(format!("spawning daemon: {err}")),
+    };
 
-    let stdin = child.stdin.take().ok_or("daemon stdin unavailable")?;
-    let stdout = child.stdout.take().ok_or("daemon stdout unavailable")?;
-    let mut hello_line = String::new();
-    BufReader::new(stdout)
-        .read_line(&mut hello_line)
-        .map_err(|err| format!("reading daemon hello: {err}"))?;
-    let hello: DaemonHello = serde_json::from_str(&hello_line)
-        .map_err(|err| format!("parsing daemon hello: {err} (got: {hello_line})"))?;
+    // Drained for the child's whole life, forwarded to our own stderr: the
+    // daemon's prose failure line stays visible, and a chatty daemon can
+    // never fill the pipe and wedge.
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(line) => eprintln!("{line}"),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
 
-    *state.endpoint.lock().unwrap() = hello.ui;
-    *state.daemon_stdin.lock().unwrap() = Some(stdin);
-    *state.child.lock().unwrap() = Some(child);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        terminate(&mut child, DAEMON_GRACE);
+        return failure("daemon pipes unavailable".into());
+    };
+
+    let outcome = await_hello(stdout, HELLO_DEADLINE);
+    match &outcome {
+        HelloOutcome::Hello(endpoint) => {
+            *state.endpoint.lock().unwrap() = Some(endpoint.clone());
+            *state.daemon_stdin.lock().unwrap() = Some(stdin);
+            *state.child.lock().unwrap() = Some(child);
+        }
+        HelloOutcome::Failure { .. } => {
+            // A daemon that reported failure is exiting; one that answered
+            // garbage or nothing cannot be trusted with the socket. Either
+            // way terminate reaps it, and dropping `stdin` here closes the
+            // supervision pipe as a second notice.
+            terminate(&mut child, DAEMON_GRACE);
+            *state.endpoint.lock().unwrap() = None;
+        }
+    }
+    outcome
+}
+
+/// Apply `event` to the launch state, mirror the new state to the page, and
+/// hand back what was replaced alongside what now stands. Busy applies
+/// nothing and emits nothing.
+fn apply_launch(
+    app: &AppHandle,
+    event: LaunchEvent,
+) -> Result<(LaunchState, LaunchState), launch::Busy> {
+    let state: State<AppState> = app.state();
+    let mut current = state.launch.lock().unwrap();
+    let next = advance(&current, event)?;
+    let previous = std::mem::replace(&mut *current, next.clone());
+    drop(current);
+    let _ = app.emit(LAUNCH_EVENT, &next);
+    Ok((previous, next))
+}
+
+/// Send the webview back to the app's root route. A fresh document re-runs
+/// endpoint discovery via `daemon_endpoint`; nothing re-discovers in place.
+/// The hash is dropped deliberately — it deep-links a node id in the
+/// previous repo's graph.
+fn reload_root(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let Ok(mut url) = window.url() else { return };
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = window.navigate(url);
+}
+
+/// Retire whatever daemon is up, spawn one for `path`, settle the launch
+/// state on its answer, and send the page back to the root route either way:
+/// on hello the fresh page discovers the new endpoint, on failure it shows
+/// the failure (today's page shows offline until the welcome page lands).
+/// Blocks up to the hello deadline — runs off the main thread.
+fn swap_daemon(app: &AppHandle, path: &str) {
+    let state: State<AppState> = app.state();
+    // The stdin pipe closing is the old daemon's notice to go; terminate
+    // merely hurries it.
+    drop(state.daemon_stdin.lock().unwrap().take());
+    let old = state.child.lock().unwrap().take();
+    if let Some(mut child) = old {
+        terminate(&mut child, DAEMON_GRACE);
+    }
+    let outcome = spawn_daemon(&state, path);
+    let _ = apply_launch(app, LaunchEvent::Settled { outcome, source: LaunchSource::User });
+    reload_root(app);
+}
+
+/// The user open flow, shared by open_repo and relaunch_daemon: claim the
+/// state, and when a daemon is running ask the page to flush its drafts first
+/// — the switch purpose — with the swap as the continuation. No running
+/// daemon means nothing to save: straight to the swap, off this thread
+/// (commands run on the event loop, and the swap blocks on the hello).
+fn user_open(app: &AppHandle, path: String) -> Result<(), String> {
+    // Claimed before the flush ask goes out: the continuation can run the
+    // moment the page answers, and must find the state already `Opening`.
+    let (previous, _) = apply_launch(app, LaunchEvent::Open { path: path.clone() })
+        .map_err(|_| BUSY.to_string())?;
+    let continuation: Continuation = {
+        let path = path.clone();
+        Box::new(move |app: &AppHandle| swap_daemon(app, &path))
+    };
+    if matches!(previous, LaunchState::Running { .. }) {
+        if !request_flush(app, FlushPurpose::Switch, Some(continuation)) {
+            // A quit is in flight and quit always wins: stand the claimed
+            // state back down and report busy.
+            let state: State<AppState> = app.state();
+            *state.launch.lock().unwrap() = previous.clone();
+            let _ = app.emit(LAUNCH_EVENT, &previous);
+            return Err(BUSY.to_string());
+        }
+    } else {
+        let app = app.clone();
+        std::thread::spawn(move || swap_daemon(&app, &path));
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn daemon_endpoint(state: State<AppState>) -> Option<UiEndpoint> {
     state.endpoint.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn launch_state(state: State<AppState>) -> LaunchState {
+    state.launch.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn open_repo(app: AppHandle, path: String) -> Result<(), String> {
+    user_open(&app, path)
+}
+
+/// Open of the current path: respawn after a failure, full restart from
+/// running. From `NoRepo` there is nothing to relaunch.
+#[tauri::command]
+fn relaunch_daemon(app: AppHandle) -> Result<(), String> {
+    let state: State<AppState> = app.state();
+    let path = match &*state.launch.lock().unwrap() {
+        LaunchState::Running { path, .. } | LaunchState::Failed { path, .. } => path.clone(),
+        LaunchState::Opening { .. } => return Err(BUSY.into()),
+        LaunchState::NoRepo => return Err("no repo to relaunch".into()),
+    };
+    user_open(&app, path)
 }
 
 /// The webview reports it has finished saving for `purpose`. A report whose
@@ -281,7 +436,13 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_macos_fps::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![daemon_endpoint, drafts_flushed])
+        .invoke_handler(tauri::generate_handler![
+            daemon_endpoint,
+            drafts_flushed,
+            launch_state,
+            open_repo,
+            relaunch_daemon
+        ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if request_flush(window.app_handle(), FlushPurpose::Quit, None) {
@@ -321,10 +482,26 @@ fn main() {
                 .build()?;
             app.set_menu(MenuBuilder::new(app).items(&[&app_menu, &edit, &window]).build()?)?;
 
-            let state: State<AppState> = app.state();
-            if let Err(err) = spawn_daemon(&state) {
-                eprintln!("ork: daemon failed to start: {err}");
-                eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");
+            // Boot resolution: ORK_REPO, else cwd — unless cwd is "/", the
+            // Finder/Dock signature, which is NoRepo without a spawn. The
+            // hello wait is synchronous here on purpose: terminal launches
+            // behave exactly as before, endpoint ready before the page asks.
+            if let Some(repo) = boot_repo(
+                std::env::var("ORK_REPO").ok(),
+                std::env::current_dir().ok().as_deref(),
+            ) {
+                let handle = app.handle();
+                let _ = apply_launch(handle, LaunchEvent::Open { path: repo.clone() });
+                let state: State<AppState> = app.state();
+                let outcome = spawn_daemon(&state, &repo);
+                if let HelloOutcome::Failure { code, message } = &outcome {
+                    eprintln!("ork: daemon failed to start: {code}: {message}");
+                    eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");
+                }
+                let _ = apply_launch(
+                    handle,
+                    LaunchEvent::Settled { outcome, source: LaunchSource::Boot },
+                );
             }
             Ok(())
         })
