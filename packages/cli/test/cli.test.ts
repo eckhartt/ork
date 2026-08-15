@@ -1093,14 +1093,16 @@ describe('ork write-skill', () => {
     expect(result.source).toBe('graph');
     // The CLI reference, the wayfinder workflow that uses it, the interview
     // loop that resolves the tickets a map is made of, the synthesis that turns
-    // a finished map into one document, and the decomposition of that document
-    // into the queue agents build from.
+    // a finished map into one document, the decomposition of that document
+    // into the queue agents build from, and the worker that takes one item off
+    // that queue and builds it.
     expect(result.skills).toEqual([
       'ork',
       'ork-wayfinder',
       'ork-interview',
       'ork-spec',
       'ork-tickets',
+      'ork-implement',
     ]);
     expect(result.written).toEqual([
       join(dir, 'ork', 'SKILL.md'),
@@ -1108,6 +1110,7 @@ describe('ork write-skill', () => {
       join(dir, 'ork-interview', 'SKILL.md'),
       join(dir, 'ork-spec', 'SKILL.md'),
       join(dir, 'ork-tickets', 'SKILL.md'),
+      join(dir, 'ork-implement', 'SKILL.md'),
     ]);
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
@@ -1121,6 +1124,9 @@ describe('ork write-skill', () => {
     expect(await readFile(join(dir, 'ork-spec', 'SKILL.md'), 'utf8')).toContain('name: ork-spec');
     expect(await readFile(join(dir, 'ork-tickets', 'SKILL.md'), 'utf8')).toContain(
       'name: ork-tickets',
+    );
+    expect(await readFile(join(dir, 'ork-implement', 'SKILL.md'), 'utf8')).toContain(
+      'name: ork-implement',
     );
     await rm(dir, { recursive: true, force: true });
   });
@@ -1728,6 +1734,202 @@ describe('ork write-skill', () => {
     await rm(fresh, { recursive: true, force: true });
   });
 
+  it('spells the worker loop out in full, for a session holding just a ref', async () => {
+    const skill = (await ork(['write-skill', '--print', 'ork-implement'])).stdout;
+    expect(skill).toMatch(/^---\nname: ork-implement\n/);
+    // The trigger a fresh session matches on, in the siblings' shape.
+    expect(skill).toMatch(/^description: .*\bUse when\b/m);
+
+    // The ref names a build ticket — this repo's buildable type — and the
+    // planning ticket type is the confusion worth refusing by name.
+    expect(skill).toContain('a `feature` node');
+    expect(skill).toContain('ork show <ref> --body');
+    expect(skill).toContain('- A **`decision`** — a planning question, not work');
+    expect(skill).toContain('ork-interview');
+
+    // Takeability, in the build type's own words, before anything is touched.
+    expect(skill).toContain('## Is it yours to take?');
+    expect(skill).toContain('ork show <ticket> --json');
+    expect(skill).toContain('- **`todo`** — the todo-category status');
+    expect(skill).toContain('`active` means a session is on it');
+    expect(skill).toContain('blocked: false');
+    expect(skill).toContain('no `claimed` key under `meta`');
+    expect(skill).toContain('archived: false');
+    expect(skill).toContain('ork frontier <parent> --blocked');
+    expect(skill).toMatch(/Never take a claim that is not yours/);
+    expect(skill).toMatch(/stop and report which, and what it means/);
+
+    // Claim first, and the claim is the key — the phrasing ork-tickets uses.
+    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork status <ticket> active');
+    expect(skill).toMatch(/The `claimed` key is the claim/);
+    const claimAt = skill.indexOf('ork meta <ticket> claimed=<your name>');
+    const briefAt = skill.indexOf('## Brief yourself from the graph');
+    expect(claimAt).toBeGreaterThan(-1);
+    expect(briefAt).toBeGreaterThan(claimAt);
+
+    // The self-brief, in the order the skill teaches: the ticket, the spec it
+    // implements, what the blockers learned, then the language.
+    const specAt = skill.indexOf("The ticket's `implements` edge names it");
+    const blockersAt = skill.indexOf('## Brief yourself from the graph');
+    expect(specAt).toBeGreaterThan(briefAt);
+    expect(skill.indexOf('ork show <spec> --body')).toBeGreaterThan(specAt);
+    expect(skill.indexOf('ork backlinks <ticket>')).toBeGreaterThan(specAt);
+    // Session records are hidden by default, so a plain `ls` would show none.
+    expect(skill).toContain('ork ls <blocker> --hidden');
+    expect(skill.indexOf('ork search "domain glossary" --type doc')).toBeGreaterThan(blockersAt);
+    expect(skill).toMatch(/the whole document, not the excerpt/);
+
+    // One slice, and the doctrine it defers to rather than restating.
+    expect(skill).toMatch(/One ticket per session/);
+    expect(skill).toContain('ork-tickets');
+    expect(skill).toMatch(/do not restate\s*\n?it, build to it/);
+    expect(skill).toContain('ork meta <ticket> claimed=');
+    expect(skill).toContain('ork status <ticket> todo');
+
+    // Finishing: read the body before replacing it, then the bindings this
+    // type actually declares, then the done-category status, then the record.
+    const readAt = skill.indexOf('ork body <ticket>  ');
+    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    expect(readAt).toBeGreaterThan(-1);
+    expect(writeAt).toBeGreaterThan(readAt);
+    expect(skill).toContain('ork bind <ticket> --pr 142 --branch feat/x');
+    expect(skill).toContain('ork status <ticket> done');
+    expect(skill).toContain('ork prompt close.md');
+    expect(skill).toContain('ork session close --node <ticket> --stdin');
+    expect(skill).toContain('## What changed');
+    expect(skill.indexOf('ork session close')).toBeGreaterThan(
+      skill.indexOf('ork status <ticket> done'),
+    );
+
+    expect(skill).toContain('## The ork facts this workflow assumes');
+    expect(skill).toMatch(/Bodies render as markdown in the app/);
+    expect(skill).not.toMatch(/\b[0-9A-HJKMNP-TV-Z]{26}\b/);
+  });
+
+  /**
+   * The whole vocabulary the worker skill speaks is the ticket type's and the
+   * spec type's, read off live config: rename the buildable type, its status
+   * names and the word a finished document takes, and every instruction has to
+   * move with them. A literal left anywhere in here is an instruction that
+   * exits 1 in a session with no other documentation to check it against.
+   */
+  it('takes the worker skill vocabulary from live config', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-impldrift-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+
+    await writeFile(
+      configPath,
+      original
+        .replace(/^  feature:$/m, '  slice:')
+        // The first status block in the file is the buildable type's own, and
+        // `bug` and `spike` declare identical ones — so this replaces exactly
+        // the one under test and leaves theirs to prove the skill followed the
+        // type it was told to, not the first four words it found.
+        .replace(
+          '      - { name: todo,    category: todo }\n' +
+            '      - { name: active,  category: active }\n' +
+            '      - { name: done,    category: done }\n' +
+            '      - { name: dropped, category: dropped }\n',
+          '      - { name: queued,   category: todo }\n' +
+            '      - { name: cutting, category: active }\n' +
+            '      - { name: landed,  category: done }\n' +
+            '      - { name: binned,  category: dropped }\n',
+        )
+        .replace(
+          '      - { name: filed,   category: done }',
+          '      - { name: sealed,  category: done }',
+        ),
+    );
+
+    const skill = (await ork(['write-skill', '--print', 'ork-implement'], { cwd: fresh })).stdout;
+    expect(skill).toContain('a `slice` node');
+    expect(skill).toContain('- **`queued`** — the todo-category status');
+    expect(skill).toContain('ork status <ticket> cutting');
+    expect(skill).toContain('ork status <ticket> queued');
+    expect(skill).toContain('ork status <ticket> landed');
+    // The spec is a finished record in the document type's last done name.
+    expect(skill).toContain('a finished record (`sealed`)');
+
+    expect(skill).not.toContain('`feature` node');
+    expect(skill).not.toMatch(/ork status <ticket> (todo|active|done)\b/);
+    expect(skill).not.toContain('(`filed`)');
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
+   * The worker skill answers to the tickets gate from the other end of it:
+   * nothing buildable means no queue to take from, so generating a skill that
+   * told a session to claim a `${build}` node would be naming a type this
+   * taxonomy does not have. It drops out, and nothing left standing points at
+   * it — a cross-reference to a gated-away skill is a dead end a session cannot
+   * tell from its own mistake.
+   */
+  it('generates no worker skill when nothing in the taxonomy is buildable', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-implnone-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(
+      configPath,
+      original.replace(/^    bindings: \[[^\]]*\]$/gm, '').replace(/^    worktree: true$/gm, ''),
+    );
+
+    const gone = await ork(['write-skill', '--print', 'ork-implement'], { cwd: fresh });
+    expect(gone.code).toBe(1);
+    expect(gone.stderr).toMatch(/no skill 'ork-implement'/);
+
+    const dir = await mkdtemp(join(tmpdir(), 'ork-implnonedir-'));
+    const result = JSON.parse(
+      (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
+    );
+    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
+    for (const name of result.skills as string[]) {
+      const text = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
+      expect(text, name).not.toContain('ork-implement');
+      // The skill the worker takes its tickets from is gated away with it, so
+      // the pair goes or stays together.
+      expect(text, name).not.toContain('ork-tickets');
+    }
+    await rm(dir, { recursive: true, force: true });
+    await rm(fresh, { recursive: true, force: true });
+  });
+
+  /**
+   * Both ends of the handoff a worker session arrives through: the CLI skill a
+   * session may be holding alone names the worker skill where it names the rest
+   * of the pipeline, and the tickets skill names it exactly where it describes
+   * working one. The worker skill points back at the doctrine it deliberately
+   * does not restate.
+   */
+  it('points the base and tickets skills at the worker skill', async () => {
+    const base = (await ork(['write-skill', '--print'])).stdout;
+    const planning = base.slice(base.indexOf('## Planning something too big for one session'));
+    expect(planning).toContain('ork-tickets');
+    expect(planning).toContain('ork-implement');
+
+    const tickets = (await ork(['write-skill', '--print', 'ork-tickets'])).stdout;
+    const working = tickets.slice(tickets.indexOf('## Working a ticket'));
+    expect(working).toContain('ork-implement');
+
+    const implement = (await ork(['write-skill', '--print', 'ork-implement'])).stdout;
+    expect(implement).toContain('ork-tickets');
+  });
+
   /**
    * Blocking is the frontier's spine. A taxonomy without it cannot express
    * wayfinding at all, and half a workflow is worse than none — so the skill is
@@ -1766,6 +1968,10 @@ describe('ork write-skill', () => {
     expect(noTickets.code).toBe(1);
     expect(noTickets.stderr).toMatch(/no skill 'ork-tickets'/);
 
+    const noImplement = await ork(['write-skill', '--print', 'ork-implement'], { cwd: fresh });
+    expect(noImplement.code).toBe(1);
+    expect(noImplement.stderr).toMatch(/no skill 'ork-implement'/);
+
     const dir = await mkdtemp(join(tmpdir(), 'ork-wfnonedir-'));
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
@@ -1778,6 +1984,7 @@ describe('ork write-skill', () => {
     expect(cli).not.toContain('ork-interview');
     expect(cli).not.toContain('ork-spec');
     expect(cli).not.toContain('ork-tickets');
+    expect(cli).not.toContain('ork-implement');
     await rm(dir, { recursive: true, force: true });
     await rm(fresh, { recursive: true, force: true });
   });
