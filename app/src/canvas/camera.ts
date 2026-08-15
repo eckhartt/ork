@@ -125,8 +125,19 @@ export type CameraEvent =
   | { kind: 'user-select'; id: string }
   /** A broadcast landed — a CLI write, a hand edit, a sync pull. */
   | { kind: 'graph-change' }
-  /** A filter was applied or cleared. */
-  | { kind: 'filter-change' }
+  /**
+   * A filter edit changed what is drawn: a status or type toggle, needs-me,
+   * frontier, hide-archived, a chip dismissed, clear-all, a hidden type
+   * revealed — or the text filter, once the relayout it caused has settled.
+   *
+   * The name says the *set* rather than the filter because the condition has
+   * already been met by the time this is raised: `reframe.ts` compares the
+   * drawn ids before the gesture against the drawn ids after the drawing
+   * caught up, and raises this only when they differ. That is what lets the
+   * row below be unconditional — a toggle that dropped no card raises no
+   * event at all, rather than raising one the table then has to hedge on.
+   */
+  | { kind: 'filter-set-change' }
   /** The app selected something: a node it just created, a restored `?sel=`. */
   | { kind: 'programmatic-select' }
   /** The OS window resized. The user's pan is theirs; resizing does not take it. */
@@ -148,7 +159,7 @@ export const CAMERA_EVENT_KINDS = [
   'region-refit',
   'user-select',
   'graph-change',
-  'filter-change',
+  'filter-set-change',
   'programmatic-select',
   'window-resize',
 ] as const satisfies readonly CameraEventKind[];
@@ -200,12 +211,26 @@ export function intentFor(event: CameraEvent): CameraIntent {
     // that shows what was picked, and only when it is not already showing.
     case 'user-select':
       return { kind: 'bring-into-view', id: event.id };
-    // The four holds. A camera that moves when the graph changes underneath it
-    // is a camera that takes the canvas away from whoever is reading it — and
-    // a sync pull can rewrite half the graph without the reader having touched
-    // anything.
+    // A filter edit is the reader's own gesture, and it is a gesture about
+    // exactly one thing: what is visible. So the camera answers it — frame all
+    // of what is left, at the same frame-all every other whole-drawing row
+    // gets. This row used to be a hold, filed with the three below on the
+    // grounds that a reflow happens *to* the reader; 01m023hm25 reclassified
+    // the gesture and supersedes that row of 01kzzw49kx. What is genuinely
+    // ambient is what is left underneath.
+    //
+    // Unconditional, because the condition is upstream: this event is raised
+    // only when the drawn set actually changed, which `reframe.ts` decides
+    // from the two drawings the table cannot see. The no-op edit — a type
+    // toggled with no such node on this canvas — is therefore an event that
+    // never happens, not an intent that has to be talked out of itself.
+    case 'filter-set-change':
+      return { kind: 'frame-all' };
+    // The three holds. A camera that moves when the graph changes underneath
+    // it is a camera that takes the canvas away from whoever is reading it —
+    // and a sync pull can rewrite half the graph without the reader having
+    // touched anything.
     case 'graph-change':
-    case 'filter-change':
     case 'programmatic-select':
     case 'window-resize':
       return HOLD;

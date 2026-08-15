@@ -154,6 +154,18 @@ export function CanvasPage({
 
   /** Status, type and text. The focus root is not stored here — see below. */
   const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
+  /**
+   * How many filter gestures the rail has made — the marker a filter edit
+   * leaves for the camera, per 01m023hm25: a filter edit is the reader's own
+   * gesture about what is visible, so the canvas frames what is left of it.
+   *
+   * Armed here because this is the only place that knows a gesture happened,
+   * and consumed at the canvas because that is the only place that knows what
+   * came of it. All the page can honestly report is "this happened": whether
+   * the edit changed the DRAWN set is a question about two drawings, and the
+   * page has neither of them.
+   */
+  const [filterEdit, setFilterEdit] = useState(0);
   /** Collapse is workspace state: local, never committed, never in the URL. */
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   /**
@@ -253,6 +265,18 @@ export function CanvasPage({
       const wants = next.root !== ROOT;
       if (wants !== subtree) {
         goTo(canvasNavigation(focusId, { sel: selectedId, mode: wants ? 'subtree' : null }));
+      } else {
+        // Every other leg the rail can reach is a filter EDIT — a status or
+        // type toggle, needs-me, frontier, hide-archived, a revealed type, a
+        // dismissed chip, clear-all, a keystroke in the search box — and a
+        // filter edit re-frames the canvas (01m023hm25). Arming is all that
+        // happens here; the canvas raises the intent, and only if the drawn
+        // set actually came out different.
+        //
+        // The focus leg is deliberately not armed: it navigates, and a
+        // navigation is a camera move on its own account. Arming it too would
+        // be two answers to one gesture, and the second would land last.
+        setFilterEdit((made) => made + 1);
       }
       setPredicates({
         statuses: next.statuses,
@@ -526,6 +550,10 @@ export function CanvasPage({
               tree={tree}
               facets={facets}
               projection={projection}
+              // The rail's gesture, as a serial the canvas can tell apart from
+              // the reflow a broadcast causes: one re-frames, the other is
+              // ambient and moves nothing.
+              filterEdit={filterEdit}
               camera={camera}
               menu={menu}
               collapsed={collapsed}

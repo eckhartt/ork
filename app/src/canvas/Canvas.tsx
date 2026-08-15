@@ -57,6 +57,12 @@ import {
   type FilterProjection,
 } from './filter.js';
 import { boundsOf, type XY } from './geometry.js';
+import {
+  armReframe,
+  reframeOutcome,
+  type DrawingNow,
+  type PendingReframe,
+} from './reframe.js';
 import { FloatingEdge } from './FloatingEdge.js';
 import { GroupCard, NodeCard } from './NodeCard.js';
 import type { NodeMenuAction } from './nodeMenu.js';
@@ -132,6 +138,18 @@ export interface CanvasProps {
   tree: GraphTree;
   facets: ReadonlyMap<string, NodeFacets>;
   projection: FilterProjection;
+  /**
+   * The serial of the last filter gesture — bumped by the rail's single entry
+   * at the page, on every edit except the focus chip's (which navigates, and
+   * a navigation frames on its own account).
+   *
+   * A count rather than a flag because two edits in a row are two gestures and
+   * this canvas has to be able to tell them apart, and a bare marker rather
+   * than the filter itself because the page cannot say anything more than
+   * "this happened": whether the edit changed what is DRAWN is a question only
+   * the drawing can answer, and answering it is what `reframe.ts` is for.
+   */
+  filterEdit: number;
   /**
    * The camera. Every move the canvas makes goes through it, and every gesture
    * in here that means something to the camera raises an intent on it — the
@@ -231,6 +249,7 @@ function CanvasBody({
   tree,
   facets,
   projection,
+  filterEdit,
   camera,
   menu,
   collapsed,
@@ -472,6 +491,37 @@ function CanvasBody({
   ]);
 
   /**
+   * What is on screen, and whether it is the drawing the graph is asking for.
+   *
+   * "Current" is two questions — does the composition on screen belong to the
+   * layout on screen, and has every visible node been given a place in it —
+   * and they used to be two of the applying effect's early returns. The filter
+   * re-frame needs the same answer at the same moment, because a frame taken
+   * of a stale picture is exactly the bug those guards exist to prevent, so
+   * the answer is named once here and both readers use it. The layout runs a
+   * beat behind the graph (what is visible changes on the spot; the positions
+   * for it arrive after the debounce and a round trip to the worker) and
+   * `nodes` runs a commit behind the layout, because it is composed in an
+   * effect.
+   *
+   * "Nothing is drawn at all" is deliberately NOT one of them. An empty canvas
+   * is perfectly current — there was nothing to place — and the two readers
+   * want different things from that: the applying effect has no bounds to fit
+   * and waits, while `reframe.ts` must consume the gesture, because the canvas
+   * does not lay out an empty graph and no drawing is ever coming.
+   */
+  const drawn = useMemo(() => new Set(nodes.map((node) => node.id)), [nodes]);
+  const drawingCurrent = useMemo(() => {
+    if (nodesFrom !== positions) return false;
+    for (const id of visible) if (!positions.has(id)) return false;
+    return true;
+  }, [nodesFrom, positions, visible]);
+  const drawing = useMemo<DrawingNow>(
+    () => ({ drawn, laidFrom: positions, current: drawingCurrent }),
+    [drawn, positions, drawingCurrent],
+  );
+
+  /**
    * The edge a prompt is currently about. Edge selection is not xyflow's here —
    * the edge array is derived, and there is no `onEdgesChange` to accept a
    * selection change into — so the picked edge is drawn thicker and the popover
@@ -539,9 +589,12 @@ function CanvasBody({
   // raised somewhere and applied here. There is no other camera code in this
   // file, and no other file moves this canvas.
   //
-  // What is NOT here is as deliberate as what is: nothing watches the filter,
-  // the snapshot, or `selectedId`. Those are the table's `hold` rows, and a
-  // hold is implemented by not looking.
+  // What is NOT here is as deliberate as what is: nothing watches the snapshot
+  // or `selectedId`. Those are the table's `hold` rows, and a hold is
+  // implemented by not looking. The filter used to be in that list and no
+  // longer is — 01m023hm25 — but what watches it is a marker the rail arms,
+  // never the filter itself: a graph change that reflows the canvas is still
+  // ambient, and still moves nothing.
 
   const { request: cameraRequest, raise, settle } = camera;
 
@@ -598,6 +651,51 @@ function CanvasBody({
   }, [refit, raise]);
 
   /**
+   * A filter edit frames what is left of the canvas — 01m023hm25.
+   *
+   * Two halves, because the question spans two moments. The rail's gesture
+   * ARMS a marker with the picture the reader was looking at; the drawing
+   * RESOLVES it once it has caught up, and raises the intent only if the set
+   * of cards actually came out different. `reframe.ts` is the whole of the
+   * decision; what is here is the wiring that gives it the two pictures.
+   */
+  const [reframe, setReframe] = useState<PendingReframe | null>(null);
+  /**
+   * This commit's drawing, for the arming effect to read without watching it.
+   *
+   * Arming must depend on the gesture and on nothing else — an effect that
+   * also watched the drawing would re-arm on every recompose, and the "before"
+   * picture would chase the "after" one until they matched and no filter edit
+   * ever framed anything. Declared above the arm so the ref is this commit's
+   * by the time it runs; and in the commit a filter edit lands, this commit's
+   * drawing is still the one the reader was looking at, because the new
+   * composition is set from an effect and does not exist until the next
+   * render.
+   */
+  const drawingRef = useRef(drawing);
+  useEffect(() => {
+    drawingRef.current = drawing;
+  }, [drawing]);
+
+  useEffect(() => {
+    // 0 is the mount: nobody has touched the rail, and the frame that belongs
+    // to a canvas nobody has touched is the focus change raised above.
+    if (filterEdit === 0) return;
+    setReframe((pending) => armReframe(pending, drawingRef.current));
+  }, [filterEdit]);
+
+  useEffect(() => {
+    if (!reframe) return;
+    const outcome = reframeOutcome(reframe, drawing);
+    if (outcome === 'wait') return;
+    setReframe(null);
+    // Raised rather than pre-checked. The lock lives inside `raise`, and an
+    // intent that asks and is refused is the only version of the lock that
+    // covers every event — including the ones added after it.
+    if (outcome === 'frame') raise({ kind: 'filter-set-change' });
+  }, [reframe, drawing, raise]);
+
+  /**
    * Applying the pending intent — the one place this app moves the viewport.
    *
    * Frames come from the canvas's own geometry rather than from `fitView` or
@@ -611,20 +709,20 @@ function CanvasBody({
    * ELK returned and the sizes are the ones the cards are drawn to, so this
    * frames the whole picture without waiting for a paint.
    *
-   * It runs again on every commit until it succeeds, which is what the three
+   * It runs again on every commit until it succeeds, which is what the two
    * early returns are for: the layout runs a beat behind the graph — what is
    * visible changes on the spot, the positions for it arrive after the
    * debounce and a round trip to the worker — and `nodes` runs a commit behind
    * the layout, because it is composed in an effect. A frame taken of either
    * stale picture parks the viewport over wherever the last drawing happened
-   * to be.
+   * to be. `drawingCurrent` is that test, named once and shared with the
+   * filter re-frame, which must not take a frame of a stale picture either.
    */
   useEffect(() => {
     if (!cameraRequest) return;
     const { seq, intent } = cameraRequest;
     if (nodes.length === 0) return;
-    if (nodesFrom !== positions) return;
-    for (const id of visible) if (!positions.has(id)) return;
+    if (!drawingCurrent) return;
     // Past here the drawing is current, so a target with no geometry in it is
     // not a target that is late — it is one that is not on this canvas at all
     // (filtered out, or inside a collapsed group). That intent is dropped
@@ -676,17 +774,7 @@ function CanvasBody({
       showingRef.current = { kind: 'in-view', id: intent.id };
     }
     settle(seq);
-  }, [
-    cameraRequest,
-    nodes,
-    nodesFrom,
-    positions,
-    visible,
-    fitBounds,
-    getViewport,
-    setViewport,
-    settle,
-  ]);
+  }, [cameraRequest, nodes, drawingCurrent, fitBounds, getViewport, setViewport, settle]);
 
   // ── collapse is workspace state: local, never committed, never in the URL ──
 
