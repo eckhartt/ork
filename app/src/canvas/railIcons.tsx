@@ -115,3 +115,13 @@ export function ActivityIcon() {
     </Svg>
   );
 }
+
+/** A prompt and a cursor rule: the terminal pane's toggle. */
+export function TerminalIcon() {
+  return (
+    <Svg label="terminal">
+      <path d="M2.5 4.5 L6 8 L2.5 11.5" />
+      <path d="M8 11.5 H13.5" />
+    </Svg>
+  );
+}
