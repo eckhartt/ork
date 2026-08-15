@@ -8,6 +8,7 @@ import {
 } from '@tanstack/react-router';
 import { useOrk } from './data/connection.js';
 import { CanvasPage } from './pages/CanvasPage.js';
+import { validateCanvasSearch } from './pages/canvasSearch.js';
 import { useDraftTransport } from './editor/drafts.js';
 import { UnsavedDrafts } from './editor/UnsavedDrafts.js';
 import { OfflineBanner } from './launch/OfflineBanner.js';
@@ -73,22 +74,25 @@ const indexRoute = createRoute({
   component: () => <Navigate to="/n/$nodeId" params={{ nodeId: ROOT }} search={{}} />,
 });
 
-interface CanvasSearch {
-  sel?: string;
-}
-
+/**
+ * Two params, both about where you are in the graph: what is selected, and
+ * whether the focused node is the whole canvas. The shape and the validation
+ * are `pages/canvasSearch.ts`, which is also what every navigation is built
+ * from — one definition of the URL, testable without a router.
+ */
 const nodeRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'n/$nodeId',
-  validateSearch: (search: Record<string, unknown>): CanvasSearch =>
-    typeof search.sel === 'string' ? { sel: search.sel } : {},
+  validateSearch: validateCanvasSearch,
   component: NodeRouteComponent,
 });
 
 function NodeRouteComponent() {
   const { nodeId } = nodeRoute.useParams();
-  const { sel } = nodeRoute.useSearch();
-  return <CanvasPage focusId={nodeId} selectedId={sel ?? null} />;
+  const { sel, mode } = nodeRoute.useSearch();
+  return (
+    <CanvasPage focusId={nodeId} selectedId={sel ?? null} subtree={mode === 'subtree'} />
+  );
 }
 
 const routeTree = rootRoute.addChildren([indexRoute, nodeRoute]);

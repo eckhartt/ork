@@ -42,7 +42,12 @@ export interface ActivityDrawerProps {
   snapshot: GraphSnapshot;
   config: OrkConfig | null;
   selectedId: string | null;
-  /** Select the node on the canvas — never move the camera or change focus. */
+  /**
+   * Select the node on the canvas. Never a focus change — the drawer selects,
+   * it does not navigate — and never a zoom: the page raises the camera's
+   * `user-select`, which pans an off-screen node into view and leaves one that
+   * is already on screen exactly where it is.
+   */
   onSelect: (id: string) => void;
   onClose: () => void;
 }
@@ -170,7 +175,8 @@ export function ActivityDrawer({
  * The standard row, the spec's two-line entry anatomy adapted to one row:
  * type dot, coloured lead verb, current title (one-line clamp), short id,
  * relative time, then any coalesced secondary verbs inline after separators.
- * Clicking selects the node — the editor-pane precedent: no camera move.
+ * Clicking selects the node, and brings it into view if it is not already in
+ * one — a pan, never a zoom, and nothing at all when it is on screen.
  */
 function NodeRow({
   entry,
