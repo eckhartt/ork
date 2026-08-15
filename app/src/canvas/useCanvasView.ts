@@ -17,6 +17,7 @@ import {
 } from './visibility.js';
 import { DEFAULT_PANEL_WIDTH, readPanelWidth, writePanelWidth } from './splitPane.js';
 import { DEFAULT_ACTIVITY_OPEN, readActivityOpen, writeActivityOpen } from './activityPrefs.js';
+import { DEFAULT_RAIL_MODE, readRailMode, writeRailMode, type RailMode } from './railPrefs.js';
 import {
   DEFAULT_TERMINAL_WIDTH,
   readTerminalWidth,
@@ -47,6 +48,14 @@ export interface CanvasPrefs {
   /** Whether the activity drawer is open along the bottom of the canvas region. */
   activityOpen: boolean;
   setActivityOpen: (next: boolean) => void;
+  /**
+   * Whether the filter rail's shape is the region's width to decide (`auto`)
+   * or pinned to the icon strip (`collapsed`). Persisted for the same reason
+   * the view mode is: it is a fact about how someone likes to look at the
+   * graph, and a pin that came undone on every reload would not be a pin.
+   */
+  railMode: RailMode;
+  setRailMode: (next: RailMode) => void;
   /**
    * Where the canvas/terminal divider sits — the terminal pane's width in px.
    * Remembered even while the pane is shut, so reopening it puts the shell
@@ -80,6 +89,7 @@ export function useCanvasPrefs(): CanvasPrefs {
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   const [activityOpen, setActivityOpen] = useState(DEFAULT_ACTIVITY_OPEN);
   const [terminalWidth, setTerminalWidth] = useState(DEFAULT_TERMINAL_WIDTH);
+  const [railMode, setRailMode] = useState<RailMode>(DEFAULT_RAIL_MODE);
   /** The whole layout document as last read or written. */
   const stored = useRef<unknown>(null);
   const loaded = useRef(false);
@@ -106,6 +116,7 @@ export function useCanvasPrefs(): CanvasPrefs {
         setPanelWidth(readPanelWidth(data));
         setActivityOpen(readActivityOpen(data));
         setTerminalWidth(readTerminalWidth(data));
+        setRailMode(readRailMode(data));
       })
       .catch((err: unknown) => {
         // A canvas that cannot read its own preferences still opens, in the
@@ -125,17 +136,24 @@ export function useCanvasPrefs(): CanvasPrefs {
         sameVisibility(visibility, readVisibility(stored.current)) &&
         panelWidth === readPanelWidth(stored.current) &&
         activityOpen === readActivityOpen(stored.current) &&
-        terminalWidth === readTerminalWidth(stored.current))
+        terminalWidth === readTerminalWidth(stored.current) &&
+        railMode === readRailMode(stored.current))
     ) {
       return;
     }
     const timer = setTimeout(() => {
-      const next = writeTerminalWidth(
-        writeActivityOpen(
-          writePanelWidth(writeVisibility(writeView(stored.current, view), visibility), panelWidth),
-          activityOpen,
+      const next = writeRailMode(
+        writeTerminalWidth(
+          writeActivityOpen(
+            writePanelWidth(
+              writeVisibility(writeView(stored.current, view), visibility),
+              panelWidth,
+            ),
+            activityOpen,
+          ),
+          terminalWidth,
         ),
-        terminalWidth,
+        railMode,
       );
       stored.current = next;
       void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
@@ -145,7 +163,7 @@ export function useCanvasPrefs(): CanvasPrefs {
       });
     }, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [view, visibility, panelWidth, activityOpen, terminalWidth]);
+  }, [view, visibility, panelWidth, activityOpen, terminalWidth, railMode]);
 
   return {
     view,
@@ -165,5 +183,7 @@ export function useCanvasPrefs(): CanvasPrefs {
     setActivityOpen: useCallback((next: boolean) => setActivityOpen(next), []),
     terminalWidth,
     setTerminalWidth: useCallback((next: number) => setTerminalWidth(next), []),
+    railMode,
+    setRailMode: useCallback((next: RailMode) => setRailMode(next), []),
   };
 }
