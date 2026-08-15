@@ -8,16 +8,20 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod install;
 mod launch;
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
     advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
     LaunchState, UiEndpoint, ORK_DAEMON,
@@ -442,9 +446,90 @@ fn terminate(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+/// The bundled CLI, resolved the way the daemon script is: the packaged
+/// resource when it is there, else the same artifact in the source tree.
+fn cli_script(app: &AppHandle) -> PathBuf {
+    if let Ok(bundled) = app
+        .path()
+        .resolve("resources/cli/ork.mjs", tauri::path::BaseDirectory::Resource)
+    {
+        if bundled.exists() {
+            return bundled;
+        }
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/cli/ork.mjs")
+}
+
+/// Will `dir` take a file? Asked by writing one, because existence is not the
+/// question: /usr/local/bin is there on every mac and root-owned on most.
+fn probe(dir: &Path) -> Probe {
+    let probe = dir.join(".ork-install-probe");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Probe::Writable
+        }
+        Err(_) if dir.is_dir() => Probe::Present,
+        Err(_) => Probe::Missing,
+    }
+}
+
+/// What holds the name, without following it — a link to a CLI that has since
+/// moved is still a link, and replacing it is the repair.
+fn occupant(path: &Path) -> Occupant {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_symlink() => Occupant::Symlink,
+        Ok(_) => Occupant::Other,
+        Err(_) => Occupant::Nothing,
+    }
+}
+
+/// Put `ork` on the user's PATH: make the bundled CLI executable, then link to
+/// it from the first bin directory that will take a write.
+fn install_cli(app: &AppHandle) -> Outcome {
+    let target = cli_script(app);
+    let Ok(found) = std::fs::metadata(&target) else {
+        return Outcome::Failed {
+            message: format!("the bundled command is missing: {}", target.display()),
+        };
+    };
+    // The bundler leaves the artifact without its x-bit, and a shebang is only
+    // any use on a file the kernel will run. Inside an .app this still works:
+    // the copy belongs to whoever installed it.
+    let mode = found.permissions().mode() | 0o111;
+    if let Err(err) = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)) {
+        return Outcome::Failed {
+            message: format!("making {} executable: {err}", target.display()),
+        };
+    }
+
+    let probes: Vec<(&str, Probe)> =
+        BIN_DIRS.iter().map(|dir| (*dir, probe(Path::new(dir)))).collect();
+    let dest = match install::plan(&target, &probes) {
+        Plan::ByHand { command } => return Outcome::ByHand { command },
+        Plan::Link { dest } => dest,
+    };
+    match install::placement(occupant(&dest)) {
+        Placement::Refuse => return Outcome::Occupied { dest },
+        Placement::Replace => {
+            if let Err(err) = std::fs::remove_file(&dest) {
+                return Outcome::Failed {
+                    message: format!("removing {}: {err}", dest.display()),
+                };
+            }
+        }
+        Placement::Create => {}
+    }
+    match std::os::unix::fs::symlink(&target, &dest) {
+        Ok(()) => Outcome::Linked { dest },
+        Err(err) => Outcome::Failed { message: format!("linking {}: {err}", dest.display()) },
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_macos_fps::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
@@ -461,17 +546,22 @@ fn main() {
             }
         })
         .setup(|app| {
-            // Custom menu because of one item: the default menu's Quit is the
-            // predefined item, which terminates the NSApplication directly —
-            // the event loop never sees ExitRequested and the flush ask below
+            // Custom menu, originally for one item: the default menu's Quit is
+            // the predefined item, which terminates the NSApplication directly
+            // — the event loop never sees ExitRequested and the flush ask below
             // never fires. Our Quit routes Cmd-Q through the same latch as
             // the window close. Everything else is rebuilt predefined items,
             // because set_menu replaces the whole bar and losing the Edit
             // menu kills copy/paste in the webview.
+            let install =
+                MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
+                    .build(app)?;
             let quit = MenuItemBuilder::with_id("ork-quit", "Quit ork")
                 .accelerator("CmdOrCtrl+Q")
                 .build(app)?;
             let app_menu = SubmenuBuilder::new(app, "ork")
+                .item(&install)
+                .separator()
                 .hide()
                 .hide_others()
                 .separator()
@@ -515,10 +605,30 @@ fn main() {
             }
             Ok(())
         })
-        .on_menu_event(|app, event| {
-            if event.id() == "ork-quit" && !request_flush(app, FlushPurpose::Quit, None) {
-                app.exit(0); // already mid-flush or emit failed: just go
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "ork-quit" => {
+                if !request_flush(app, FlushPurpose::Quit, None) {
+                    app.exit(0); // already mid-flush or emit failed: just go
+                }
             }
+            // Off the event loop, because blocking_show blocks on the thread
+            // that would have to run the dialog.
+            "ork-install-cli" => {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let outcome = install_cli(&app);
+                    app.dialog()
+                        .message(outcome.body())
+                        .title(outcome.title())
+                        .kind(if outcome.installed() {
+                            MessageDialogKind::Info
+                        } else {
+                            MessageDialogKind::Error
+                        })
+                        .blocking_show();
+                });
+            }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building ork")

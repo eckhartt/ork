@@ -13,6 +13,10 @@ tauri = { version = "2", features = [] }
 # under load; this disables it (private API — not App Store safe; no-op on
 # macOS 26+ where the cap is gone).
 tauri-plugin-macos-fps = "0.1"
+# Native message dialogs, used from Rust only — the install menu item has no
+# page to report through. No JS API and no capability grant: capabilities gate
+# what the webview may invoke, and the webview never invokes this.
+tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
