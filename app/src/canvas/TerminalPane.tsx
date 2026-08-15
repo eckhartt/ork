@@ -40,8 +40,6 @@ const THEME = {
   selectionBackground: '#33384a',
 } as const;
 
-type Renderer = 'webgl' | 'dom';
-
 export interface TerminalPaneProps {
   /** Close the pane. The shell keeps running; this is closing a window. */
   onClose: () => void;
@@ -56,7 +54,6 @@ export interface TerminalPaneProps {
 
 export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const [renderer, setRenderer] = useState<Renderer | null>(null);
   const [trouble, setTrouble] = useState<string | null>(null);
   /**
    * The shell's parting words, or null while it is alive. This is the whole of
@@ -106,19 +103,13 @@ export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
     focusRef.current = () => term.focus();
 
     // WebGL is what makes a flood cost nothing; xterm's built-in DOM renderer
-    // is the fallback. Which one is live stays on the header — a pane that has
-    // silently fallen back to the DOM renderer explains a lot of "it got slow"
-    // and nothing else reports it.
+    // is the silent fallback when the addon cannot start or loses its context.
     try {
       const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        webgl.dispose();
-        setRenderer('dom');
-      });
+      webgl.onContextLoss(() => webgl.dispose());
       term.loadAddon(webgl);
-      setRenderer('webgl');
     } catch {
-      setRenderer('dom');
+      // The DOM renderer is already in place; nothing to do.
     }
 
     const refit = () => {
@@ -242,9 +233,6 @@ export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
     <section className="flex min-w-0 flex-1 flex-col bg-ink-950">
       <div className="flex shrink-0 items-center gap-2 border-b border-ink-850 px-3 py-2.5">
         <span className="text-[12.5px] font-semibold text-ink-50">Terminal</span>
-        <span className="font-mono text-[10px] text-ink-600">
-          {renderer === null ? 'starting…' : `${renderer} renderer`}
-        </span>
         {/* A shell that exited is not an error — `exit` is a thing people
             type — so the note is ink rather than danger, and the restart
             button beside it carries the whole affordance. A connection that
@@ -267,9 +255,6 @@ export function TerminalPane({ onClose, focusRef }: TerminalPaneProps) {
             restart shell
           </button>
         )}
-        <span className="shrink-0 font-mono text-[10px] text-ink-600">
-          the shell outlives this pane
-        </span>
         <button
           type="button"
           onClick={onClose}
