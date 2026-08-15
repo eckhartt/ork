@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { OrkDaemon } from './server.js';
+import { failureCode, repoRootFrom } from './entry.js';
 
 /**
  * Daemon entry. Spawned by the Tauri chassis on system Node (never
@@ -7,16 +8,14 @@ import { OrkDaemon } from './server.js';
  *
  *   ork-daemon --repo /path/to/repo [--no-ui] [--supervised]
  *
- * Prints one JSON line on stdout once listening; the chassis parses it to
- * hand the webview its loopback endpoint.
+ * Prints exactly one JSON line on stdout either way: the hello once listening
+ * ({ork:'daemon',pid,socket,ui}), which the chassis parses to hand the webview
+ * its loopback endpoint, or the failure line ({ork:'daemon',error:{code,
+ * message}}) before exiting 1, which tells it *why* — an ORK_NOT_INITIALIZED
+ * is an init away from working, an ORK_NO_REPO is not.
  */
 const args = process.argv.slice(2);
-const flag = (name: string): string | undefined => {
-  const at = args.indexOf(`--${name}`);
-  return at !== -1 ? args[at + 1] : undefined;
-};
-
-const repoRoot = flag('repo') ?? process.env.ORK_REPO ?? process.cwd();
+const repoRoot = repoRootFrom(args);
 const ui = !args.includes('--no-ui');
 
 /**
@@ -63,6 +62,12 @@ try {
     process.stdin.on('error', shutdown);
   }
 } catch (err) {
-  process.stderr.write(`ork-daemon: ${(err as Error).message}\n`);
+  const message = (err as Error).message;
+  // Stdout gets the structured line the chassis parses; stderr keeps the
+  // human-readable one it forwards to its own log.
+  process.stdout.write(
+    JSON.stringify({ ork: 'daemon', error: { code: failureCode(err), message } }) + '\n',
+  );
+  process.stderr.write(`ork-daemon: ${message}\n`);
   process.exit(1);
 }
