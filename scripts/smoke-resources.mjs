@@ -2,13 +2,15 @@
 /**
  * Smoke the bundled artifacts: build them, then run each one the way the
  * chassis (or a user) would and check the contracts landed in PR #41 —
- * exactly one stdout JSON line from the daemon entries, a usage line from
- * the CLI. Exits non-zero on the first failure, so CI can gate on it.
+ * exactly one stdout JSON line from the daemon entries, a usage line from the
+ * CLI on system Node and again straight off its shebang, which is how the
+ * installed `ork` on a user's PATH reaches it. Exits non-zero on failure, so
+ * CI can gate on it.
  *
  * Run from anywhere: npm run smoke:resources
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,6 +71,25 @@ try {
       'ork.mjs prints usage',
       res.status === 0 && /^Usage:/m.test(res.stdout),
       `exit ${res.status}, stdout ${JSON.stringify(res.stdout.slice(0, 200))}`,
+    );
+  }
+
+  // 4. The same CLI executed as a file, which is what the "Install 'ork'
+  //    command" menu item leaves on PATH: a symlink to this artifact, run by
+  //    the kernel off its shebang. `node ork.mjs` above proves the bundle
+  //    runs; only this proves the shebang survived bundling above the
+  //    createRequire banner. The x-bit is set here for the same reason the
+  //    install sets it — the bundler does not.
+  {
+    const cli = join(resources, 'cli/ork.mjs');
+    chmodSync(cli, statSync(cli).mode | 0o111);
+    const res = spawnSync(cli, ['--help'], { encoding: 'utf8' });
+    check(
+      'ork.mjs runs in place through its shebang',
+      res.status === 0 && /^Usage:/m.test(res.stdout),
+      `exit ${res.status}, ${res.error?.message ?? ''} stdout ${JSON.stringify(
+        (res.stdout ?? '').slice(0, 200),
+      )}`,
     );
   }
 } finally {
