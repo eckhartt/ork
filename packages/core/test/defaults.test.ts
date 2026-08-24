@@ -26,6 +26,8 @@ describe('the seed taxonomy', () => {
       // Two done-category names: one for a document that is current and stays
       // editable, one for a finished record.
       doc: ['planned', 'draft', 'living', 'filed', 'retired'],
+      // Document words minus the planning tail: born being drawn.
+      diagram: ['draft', 'current', 'retired'],
       // Born terminal — a record of what already happened.
       session: ['closed'],
     });

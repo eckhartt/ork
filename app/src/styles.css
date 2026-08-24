@@ -32,6 +32,7 @@
   --color-type-session: oklch(0.65 0.05 260);
   --color-type-group: oklch(0.6 0.03 260);
   --color-type-decision: oklch(0.7 0.17 320);
+  --color-type-diagram: oklch(0.73 0.13 195);
 
   /* One token per status *category*, not per status name. A repo that renames
      `done` to `shipped` in its config changes a word on screen and nothing

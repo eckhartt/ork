@@ -818,6 +818,7 @@ describe('the mapping rules on their own', () => {
       decision: 'moot',
       // Filed away, not repudiated.
       doc: 'filed',
+      diagram: 'retired',
       // The only status it has ever had.
       session: 'closed',
     });

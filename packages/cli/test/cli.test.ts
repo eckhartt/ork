@@ -1080,7 +1080,9 @@ describe('ork write-skill', () => {
     const after = await ork(['write-skill', '--print'], { cwd: fresh });
     expect(after.stdout).toContain('`discovers`');
     expect(after.stdout).toContain('- `gizmo` — gets a git worktree');
-    expect(after.stdout).toContain('# types: feature|bug|spike|doc|research|group|decision|gizmo');
+    expect(after.stdout).toContain(
+      '# types: feature|bug|spike|doc|research|diagram|group|decision|gizmo',
+    );
     expect(after.stdout).toContain(
       '- `gizmo`: `whittling` | `carving` | `carved` | `splinters`',
     );
@@ -1096,6 +1098,9 @@ describe('ork write-skill', () => {
     // a finished map into one document, the decomposition of that document
     // into the queue agents build from, and the worker that takes one item off
     // that queue and builds it.
+    // The CLI reference and workflow skills render from the taxonomy; the
+    // vendored diagram skill rides along because the seed taxonomy declares a
+    // `diagram` type for its output.
     expect(result.skills).toEqual([
       'ork',
       'ork-wayfinder',
@@ -1103,15 +1108,23 @@ describe('ork write-skill', () => {
       'ork-spec',
       'ork-tickets',
       'ork-implement',
+      'diagram-design',
     ]);
-    expect(result.written).toEqual([
-      join(dir, 'ork', 'SKILL.md'),
-      join(dir, 'ork-wayfinder', 'SKILL.md'),
-      join(dir, 'ork-interview', 'SKILL.md'),
-      join(dir, 'ork-spec', 'SKILL.md'),
-      join(dir, 'ork-tickets', 'SKILL.md'),
-      join(dir, 'ork-implement', 'SKILL.md'),
-    ]);
+    // Each generated skill is exactly one SKILL.md; the vendored one carries
+    // its reference files beside its SKILL.md.
+    for (const name of [
+      'ork',
+      'ork-wayfinder',
+      'ork-interview',
+      'ork-spec',
+      'ork-tickets',
+      'ork-implement',
+      'diagram-design',
+    ]) {
+      expect(result.written).toContain(join(dir, name, 'SKILL.md'));
+    }
+    expect(result.written).toContain(join(dir, 'diagram-design', 'LICENSE'));
+    expect(result.written).toContain(join(dir, 'diagram-design', 'references', 'style-guide.md'));
     const written = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(written).toContain('name: ork');
     expect(written).toContain('Edge types: `relates`');
@@ -1129,6 +1142,40 @@ describe('ork write-skill', () => {
       'name: ork-implement',
     );
     await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * The vendored diagram skill exists to fill `diagram` node bodies, so a
+   * taxonomy without that type gets no drawing instructions — same shape as
+   * the workflow skills gating on what the taxonomy can express.
+   */
+  it('ships diagram-design only when the taxonomy declares a diagram type', async () => {
+    const fresh = await mkdtemp(join(tmpdir(), 'ork-skilldiagram-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: fresh });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: fresh },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: fresh })).stdout);
+
+    const withType = await ork(['write-skill', '--print', 'diagram-design'], { cwd: fresh });
+    // Our preamble, then the upstream document — one frontmatter block, ours.
+    expect(withType.stdout).toMatch(/^---\nname: diagram-design\n/);
+    expect(withType.stdout).toContain('license: MIT');
+    expect(withType.stdout).toContain('ork create diagram');
+    expect(withType.stdout).toContain('sandboxed iframe with scripts blocked');
+    expect(withType.stdout).toContain('# Diagram Design');
+    // The upstream frontmatter was stripped — one name declaration, ours.
+    expect(withType.stdout.match(/^name: /gm)!.length).toBe(1);
+
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    await writeFile(configPath, original.replace(/ {2}diagram:[\s\S]*?\n\n/, '\n'));
+    const without = await ork(['write-skill', '--print', 'diagram-design'], { cwd: fresh });
+    expect(without.code).toBe(1);
+    expect(without.stdout + without.stderr).toContain("no skill 'diagram-design'");
+    await rm(fresh, { recursive: true, force: true });
   });
 
   /**
@@ -1723,8 +1770,15 @@ describe('ork write-skill', () => {
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
     );
-    // Planning and specs survive; only the build half drops out.
-    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
+    // Planning and specs survive; only the build half drops out. The vendored
+    // diagram skill gates on the diagram type, which this surgery left alone.
+    expect(result.skills).toEqual([
+      'ork',
+      'ork-wayfinder',
+      'ork-interview',
+      'ork-spec',
+      'diagram-design',
+    ]);
     // And nothing left standing points at the skill that was gated away.
     for (const name of result.skills as string[]) {
       const text = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
@@ -1897,7 +1951,13 @@ describe('ork write-skill', () => {
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
     );
-    expect(result.skills).toEqual(['ork', 'ork-wayfinder', 'ork-interview', 'ork-spec']);
+    expect(result.skills).toEqual([
+      'ork',
+      'ork-wayfinder',
+      'ork-interview',
+      'ork-spec',
+      'diagram-design',
+    ]);
     for (const name of result.skills as string[]) {
       const text = await readFile(join(dir, name, 'SKILL.md'), 'utf8');
       expect(text, name).not.toContain('ork-implement');
@@ -1976,8 +2036,16 @@ describe('ork write-skill', () => {
     const result = JSON.parse(
       (await ork(['write-skill', '--dir', dir, '--json'], { cwd: fresh })).stdout,
     );
-    expect(result.skills).toEqual(['ork']);
-    expect(result.written).toEqual([join(dir, 'ork', 'SKILL.md')]);
+    expect(result.skills).toEqual(['ork', 'diagram-design']);
+    expect(result.written).toContain(join(dir, 'ork', 'SKILL.md'));
+    // Every workflow skill is gone; what remains beside the CLI skill is only
+    // the vendored diagram skill's own tree.
+    for (const file of result.written as string[]) {
+      expect(
+        file.startsWith(join(dir, 'ork', '')) || file.startsWith(join(dir, 'diagram-design', '')),
+        file,
+      ).toBe(true);
+    }
     // And the CLI skill stops pointing at workflows this repo cannot run.
     const cli = await readFile(join(dir, 'ork', 'SKILL.md'), 'utf8');
     expect(cli).not.toContain('ork-wayfinder');

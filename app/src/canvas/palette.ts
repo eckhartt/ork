@@ -53,6 +53,7 @@ export const TYPE_COLOR: Record<string, string> = {
   session: 'var(--color-type-session)',
   group: 'var(--color-type-group)',
   decision: 'var(--color-type-decision)',
+  diagram: 'var(--color-type-diagram)',
 };
 
 export function typeColor(type: string): string {

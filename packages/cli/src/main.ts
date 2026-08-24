@@ -27,6 +27,7 @@ import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTr
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
 import {
   defaultSkillDirs,
+  loadDiagramSkill,
   renderImplementSkill,
   renderInterviewSkill,
   renderSkill,
@@ -34,6 +35,7 @@ import {
   renderTicketsSkill,
   renderWayfinderSkill,
   writeSkill,
+  type SkillFiles,
 } from './skill.js';
 
 /**
@@ -977,17 +979,24 @@ program
       // taxonomy with nothing buildable has neither a queue nor a session to
       // take from one.
       const implement = renderImplementSkill(config);
-      const skills: Record<string, string> = {
+      // Vendored, not rendered: installs only when the taxonomy has a
+      // `diagram` type to hold the drawings the skill produces.
+      const diagram = await loadDiagramSkill(config);
+      const skills: Record<string, SkillFiles> = {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
         ...(interview ? { 'ork-interview': interview } : {}),
         ...(spec ? { 'ork-spec': spec } : {}),
         ...(tickets ? { 'ork-tickets': tickets } : {}),
         ...(implement ? { 'ork-implement': implement } : {}),
+        ...(diagram ? { 'diagram-design': diagram } : {}),
       };
       if (opts.print !== undefined) {
         const name = opts.print === true ? 'ork' : String(opts.print);
-        const text = skills[name];
+        const entry = skills[name];
+        // A multi-file skill prints its SKILL.md — the routing document is
+        // what --print is for.
+        const text = typeof entry === 'string' ? entry : entry?.['SKILL.md'];
         if (text === undefined) {
           throw new Error(
             `no skill '${name}' for this taxonomy — generated here: ${Object.keys(skills).join(', ')}`,

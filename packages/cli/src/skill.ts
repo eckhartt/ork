@@ -1,5 +1,6 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   statusNames,
   statusesOf,
@@ -1938,22 +1939,125 @@ export interface WriteSkillResult {
   written: string[];
 }
 
+/**
+ * A skill is one SKILL.md string for the generated skills, or a map of
+ * relative path → content for a vendored one that carries reference files
+ * beside its SKILL.md.
+ */
+export type SkillFiles = string | Record<string, string>;
+
 /** One directory per agent, one subdirectory per skill, each holding a SKILL.md. */
 export async function writeSkill(
   dirs: string[],
-  skills: Record<string, string>,
+  skills: Record<string, SkillFiles>,
 ): Promise<WriteSkillResult> {
   const written: string[] = [];
   for (const dir of dirs) {
     for (const [name, content] of Object.entries(skills)) {
       const target = join(dir, name);
-      await mkdir(target, { recursive: true });
-      const file = join(target, 'SKILL.md');
-      await writeFile(file, content);
-      written.push(file);
+      const files: Record<string, string> =
+        typeof content === 'string' ? { 'SKILL.md': content } : content;
+      for (const [rel, text] of Object.entries(files)) {
+        const file = join(target, rel);
+        await mkdir(dirname(file), { recursive: true });
+        await writeFile(file, text);
+        written.push(file);
+      }
     }
   }
   return { written };
+}
+
+// ── diagram-design (vendored) ─────────────────────────────────────────
+
+/**
+ * The one skill that is not rendered from the taxonomy: a trimmed vendored
+ * copy of cathrynlavery/diagram-design (MIT), which teaches an agent to draw
+ * self-contained HTML+SVG diagrams. It installs only when the taxonomy
+ * declares a `diagram` type — that type is where the output goes, and a
+ * drawing skill with nowhere to put a drawing would be noise.
+ *
+ * The vendor tree keeps the upstream SKILL.md byte-for-byte as
+ * UPSTREAM-SKILL.md; the installed SKILL.md is our frontmatter and preamble
+ * (what is absent from the trim, and where output goes) followed by the
+ * upstream body verbatim. Deviations live in the preamble, never as edits to
+ * upstream text — that is what keeps the vendor copy diffable against a new
+ * upstream release.
+ */
+const VENDOR_DIAGRAM_DIR = fileURLToPath(new URL('../vendor/diagram-design/', import.meta.url));
+
+function diagramPreamble(): string {
+  return `---
+name: diagram-design
+description: Create editorial diagrams — architecture, flowchart, sequence, state, ER, timeline, swimlane, quadrant, radar, bar, line, Gantt, Sankey, org chart, and two dozen more — as self-contained HTML+SVG documents stored as diagram nodes on the ork graph. Use when a reader would learn more from a visual than from prose, or when asked to draw, chart, or diagram something.
+license: MIT
+---
+
+# Diagram Design — ork edition
+
+Vendored from [cathrynlavery/diagram-design](https://github.com/cathrynlavery/diagram-design)
+(MIT — the upstream license is the LICENSE file beside this one), trimmed for
+use inside an ork repository. The upstream document follows the divider below;
+everything in this preamble overrides it where they disagree.
+
+## Where output goes
+
+A finished diagram is the **body of a \`diagram\` node** on the ork graph, not a
+file in the repo. Write the document to a temp file, then:
+
+\`\`\`sh
+ork create diagram "Title" --parent <ref> --body-file <path>   # new diagram
+ork body <ref> --file <path>                                   # revise one
+\`\`\`
+
+The app renders the body in a **sandboxed iframe with scripts blocked**, so the
+document must be fully static:
+
+- **No JavaScript, no animation.** Skip §0's profile machinery, the animation
+  reference, and the motion template — they do not exist here. Static is the
+  only mode.
+- Inline SVG + CSS only, one self-contained document, no external assets —
+  except Google Fonts links, which are allowed but must carry real fallback
+  font stacks (the document may render offline).
+
+## What the trim removed
+
+This copy ships SKILL.md, the per-type references, the core references
+(output-spec, style-guide, semantic-patterns, the annotation/sketchy/terminal
+primitives) and the minimal light/dark/terminal templates. Absent: the Python
+extractors and validators (\`scripts/\`), the draw.io/Mermaid importers, export,
+onboarding, client profiles, the icon set, the animation reference, the
+full-editorial template, and every example file. When the upstream text says to
+run a script or load one of those references, **skip that step** — do the
+checklist items that scripts backed by eye instead. For brand tokens, edit
+\`references/style-guide.md\` directly or proceed with the defaults; there is no
+onboarding flow.
+
+---
+
+`;
+}
+
+async function vendorFiles(dir: string, prefix: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  for (const entry of await readdir(join(VENDOR_DIAGRAM_DIR, dir))) {
+    files[`${prefix}${entry}`] = await readFile(join(VENDOR_DIAGRAM_DIR, dir, entry), 'utf8');
+  }
+  return files;
+}
+
+/** null when the taxonomy has no \`diagram\` type to hold the output. */
+export async function loadDiagramSkill(config: OrkConfig): Promise<Record<string, string> | null> {
+  if (!config.types['diagram']) return null;
+  const upstream = await readFile(join(VENDOR_DIAGRAM_DIR, 'UPSTREAM-SKILL.md'), 'utf8');
+  // Strip the upstream frontmatter block; ours replaces it.
+  const body = upstream.replace(/^---\n[\s\S]*?\n---\n/, '');
+  return {
+    'SKILL.md': diagramPreamble() + body,
+    LICENSE: await readFile(join(VENDOR_DIAGRAM_DIR, 'LICENSE'), 'utf8'),
+    ...(await vendorFiles('references', 'references/')),
+    ...(await vendorFiles('assets', 'assets/')),
+  };
 }
 
 /**

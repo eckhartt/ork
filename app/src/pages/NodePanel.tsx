@@ -10,6 +10,7 @@ import { ConfirmBody, CreateBody, NodeMenuBody } from '../canvas/Prompts.js';
 import { MaximizeButton } from '../canvas/MaximizeButton.js';
 import type { Maximized } from '../canvas/maximize.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
+import { DiagramView } from '../editor/DiagramView.js';
 import { MarkdownView } from '../editor/MarkdownView.js';
 import { RelationshipsSection } from './RelationshipsSection.js';
 import { relationships } from './relationships.js';
@@ -548,7 +549,14 @@ export function NodePanel({
       {/* The one region that scrolls. */}
       {reading ? (
         <div className="min-h-0 flex-1 overflow-y-auto px-5.5 pb-6 pt-0.5">
-          <MarkdownView source={readSource} onOpenNode={onOpen} />
+          {/* A diagram body is an HTML document, not markdown: it renders in
+              DiagramView's sandboxed iframe instead of being parsed. Edit mode
+              is untouched — either way the body is plain text to the editor. */}
+          {node.fm.type === 'diagram' ? (
+            <DiagramView source={readSource} />
+          ) : (
+            <MarkdownView source={readSource} onOpenNode={onOpen} />
+          )}
           {/* Under the body, inside the one region that scrolls: the body is
               what the reader came for and the relations are the appendix — and
               a long list of backlinks must scroll with it rather than eat the

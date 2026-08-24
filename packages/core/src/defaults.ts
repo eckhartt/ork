@@ -172,6 +172,19 @@ types:
     hiddenByDefault: true
     contextWeight: 0.4
 
+  diagram:
+    # A self-contained HTML+SVG document, not markdown. The app renders the
+    # body visually in a sandboxed iframe (scripts inert) instead of parsing
+    # it. Document words like doc, minus the planning tail: a diagram is born
+    # being drawn, stays current, and ends retired.
+    statuses:
+      - { name: draft,   category: active }
+      - { name: current, category: done }
+      - { name: retired, category: dropped }
+    traversal:
+      relates: 0.6
+    contextWeight: 0.5
+
   group:
     # Scope, not work. Not actionable: you take a group's children, never the
     # group.

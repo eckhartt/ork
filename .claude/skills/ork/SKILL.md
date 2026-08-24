@@ -22,6 +22,7 @@ Node types in this repository:
 - `doc`
 - `research` — read-only sessions
 - `session` — app-generated; never create by hand
+- `diagram`
 - `group`
 - `decision` — frozen once `ruled` or `moot`; takeable work
 
@@ -34,6 +35,7 @@ cross-type question asks by category (`--category`), never by name:
 - `feature`, `bug`, `spike`, `research`, `group`: `todo` | `active` | `done` | `dropped`
 - `doc`: `planned` | `draft` | `living` | `filed` | `retired`
 - `session`: `closed`
+- `diagram`: `draft` | `current` | `retired`
 - `decision`: `proposed` | `deciding` | `ruled` | `moot`
 
 `archived` is not a status. It is a separate flag — `ork archive <ref>` sets it,
@@ -58,7 +60,7 @@ ork log <ref>              # git history of a node
 ## Recording work
 
 ```sh
-ork create <type> "Title" --parent <ref> --body-stdin   # types: feature|bug|spike|doc|research|group|decision
+ork create <type> "Title" --parent <ref> --body-stdin   # types: feature|bug|spike|doc|research|diagram|group|decision
 ork body <ref> --stdin      # replace a node body (research findings go here)
 ork status <ref> done       # feature: todo | active | done | dropped — per type
 ork archive <ref>           # hide it without changing what happened to it
