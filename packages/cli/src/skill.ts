@@ -2046,10 +2046,24 @@ async function vendorFiles(dir: string, prefix: string): Promise<Record<string, 
   return files;
 }
 
-/** null when the taxonomy has no \`diagram\` type to hold the output. */
+/**
+ * null when the taxonomy has no \`diagram\` type to hold the output — and also,
+ * with a loud stderr note, when the vendor tree is missing. An install whose
+ * packaging dropped the vendor files (a bundle step that forgot to copy them)
+ * should still write every generated skill; dying here would take them all
+ * down for the one skill that cannot be produced.
+ */
 export async function loadDiagramSkill(config: OrkConfig): Promise<Record<string, string> | null> {
   if (!config.types['diagram']) return null;
-  const upstream = await readFile(join(VENDOR_DIAGRAM_DIR, 'UPSTREAM-SKILL.md'), 'utf8');
+  let upstream: string;
+  try {
+    upstream = await readFile(join(VENDOR_DIAGRAM_DIR, 'UPSTREAM-SKILL.md'), 'utf8');
+  } catch {
+    process.stderr.write(
+      `warning: diagram-design skill skipped — vendor files missing at ${VENDOR_DIAGRAM_DIR} (packaging bug: the bundle step must ship packages/cli/vendor/ beside the CLI)\n`,
+    );
+    return null;
+  }
   // Strip the upstream frontmatter block; ours replaces it.
   const body = upstream.replace(/^---\n[\s\S]*?\n---\n/, '');
   return {

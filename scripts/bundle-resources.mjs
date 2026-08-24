@@ -14,7 +14,7 @@
  * Run from anywhere: npm run bundle:resources
  */
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
+import { cpSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -51,3 +51,12 @@ for (const [entry, outfile] of bundles) {
     logLevel: 'info',
   });
 }
+
+// The CLI's vendored diagram-design skill is files beside its dist, not code
+// esbuild can flatten: the bundled ork.mjs resolves `../vendor/diagram-design/`
+// relative to itself, which from resources/cli/ is resources/vendor/. Ship it
+// there, wiped first so removed vendor files cannot linger in the bundle.
+rmSync(join(root, 'app/src-tauri/resources/vendor'), { recursive: true, force: true });
+cpSync(join(root, 'packages/cli/vendor'), join(root, 'app/src-tauri/resources/vendor'), {
+  recursive: true,
+});
