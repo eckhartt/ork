@@ -92,6 +92,24 @@ try {
       )}`,
     );
   }
+  // 5. The vendored diagram-design skill from the bundled CLI. Outside a repo
+  //    write-skill falls back to the seed taxonomy, which declares `diagram`,
+  //    so this passes only when the vendor files shipped beside the bundle —
+  //    the exact thing esbuild cannot carry and bundle-resources must copy.
+  {
+    // cwd is the scratch non-repo on purpose: the fallback taxonomy, and no
+    // chance of this smoke spawning a daemon against the real repository.
+    const res = spawnSync(
+      process.execPath,
+      [join(resources, 'cli/ork.mjs'), 'write-skill', '--print', 'diagram-design'],
+      { encoding: 'utf8', cwd: scratch },
+    );
+    check(
+      'ork.mjs finds its vendored diagram-design skill',
+      res.status === 0 && res.stdout.includes('name: diagram-design'),
+      `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
+    );
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
