@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import type { NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
+import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 
 /**
  * Unsaved body text lives here, in module scope, rather than inside the
@@ -298,10 +299,11 @@ export async function flushAllDrafts(): Promise<void> {
 }
 
 /** Why the chassis is asking for a flush: the app is quitting, or the repo is
- *  about to be switched. Completion is reported back with the same purpose so
- *  the chassis resolves the operation that asked — exit, or the switch's
- *  continuation — never one for the other. */
-export type FlushPurpose = 'quit' | 'switch';
+ *  about to be switched, or this window about to close. Completion is reported
+ *  back with the same purpose so the chassis resolves the operation that asked
+ *  — exit, the switch's continuation, or letting this one window go — never
+ *  one for the other. */
+export type FlushPurpose = 'quit' | 'switch' | 'close';
 
 /**
  * One chassis flush ask, one step below the Tauri surface so a test can stand
@@ -487,9 +489,9 @@ export function useDraftTransport(): void {
  * Cmd-Q without dispatching beforeunload or pagehide, so the chassis holds
  * the close instead: it asks here, we save with ordinary RPC — the window is
  * still alive, so there is no beacon quota and we can wait for the daemon to
- * answer — and then tell it to proceed. The ask carries its purpose (quit, or
- * a repo switch) and the report echoes it back, so the chassis knows which
- * operation the saves have unblocked. The chassis caps the wait, so a slow or
+ * answer — and then tell it to proceed. The ask carries its purpose (a quit, a
+ * repo switch, or this window closing) and the report echoes it back, so the
+ * chassis knows which operation the saves have unblocked. The chassis caps the wait, so a slow or
  * dead daemon delays quit rather than preventing it.
  *
  * Mounted above the launch gate rather than beside the transport, because the
@@ -500,17 +502,16 @@ export function useDraftTransport(): void {
  */
 function useDraftFlushOnClose(): void {
   useEffect(() => {
-    if (!('__TAURI_INTERNALS__' in window)) return;
+    if (!hasChassis()) return;
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
     void (async () => {
-      const [{ listen }, { invoke }] = await Promise.all([
-        import('@tauri-apps/api/event'),
-        import('@tauri-apps/api/core'),
-      ]);
-      const stop = await listen<FlushPurpose>('ork:flush-drafts', (event) => {
-        void flushForChassis(event.payload, invoke);
+      const { invoke } = await import('@tauri-apps/api/core');
+      // Scoped to this window: the ask names one workspace, and a page that
+      // answered somebody else's would report saves for a window it is not.
+      const stop = await listenForThisWindow<FlushPurpose>('ork:flush-drafts', (purpose) => {
+        void flushForChassis(purpose, invoke);
       });
       if (disposed) stop();
       else unlisten = stop;
