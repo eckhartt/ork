@@ -6,6 +6,7 @@ import {
   NO_SELECTION,
   openable,
   recentsIntent,
+  spawnsWorkspace,
   type RecentRepo,
 } from './recentRepos.js';
 
@@ -82,5 +83,35 @@ describe('what the failure zone asks', () => {
 
   it('knows a repo opened from somewhere else is not', () => {
     expect(isRecent(THREE, '/work/elsewhere')).toBe(false);
+  });
+});
+
+describe('spawnsWorkspace', () => {
+  /**
+   * Rule 5 of decision `01M11DYFC3`: a plain click replaces the repo in this
+   * window, a modified one opens a workspace of its own. Plain being the
+   * replace is what keeps the single-window habit the app taught.
+   */
+  it('is replace for a plain click', () => {
+    expect(spawnsWorkspace({})).toBe(false);
+    expect(spawnsWorkspace({ metaKey: false, ctrlKey: false, shiftKey: false })).toBe(false);
+  });
+
+  it('is spawn for the three modifiers that open a new window everywhere else', () => {
+    expect(spawnsWorkspace({ metaKey: true })).toBe(true);
+    expect(spawnsWorkspace({ ctrlKey: true })).toBe(true);
+    expect(spawnsWorkspace({ shiftKey: true })).toBe(true);
+  });
+
+  it('is spawn for any combination of them', () => {
+    expect(spawnsWorkspace({ metaKey: true, shiftKey: true })).toBe(true);
+  });
+
+  it('reads a real event without being handed one', () => {
+    // The shape is the overlap with KeyboardEvent and MouseEvent, so the same
+    // rule answers Shift+Return and Cmd-click without either caller unpacking
+    // its event first.
+    const asKeyboard = { key: 'Enter', metaKey: false, ctrlKey: false, shiftKey: true };
+    expect(spawnsWorkspace(asKeyboard)).toBe(true);
   });
 });

@@ -35,6 +35,25 @@ export async function openRepo(path: string, invoke: ChassisInvoke): Promise<voi
 }
 
 /**
+ * Ask the chassis to open `path` in a workspace of its own — the spawn half of
+ * decision `01M11DYFC3` (rules 1 and 5).
+ *
+ * Nothing comes back and nothing is reported. The new window carries its own
+ * launch state and tells its own story; a repo another window already has open
+ * brings that window forward instead, which the user sees happen.
+ */
+export async function openRepoInNewWindow(
+  path: string,
+  invoke: ChassisInvoke,
+): Promise<void> {
+  try {
+    await invoke('open_repo_in_new_window', { path });
+  } catch {
+    // Nothing to say here either: the window that opens is the report.
+  }
+}
+
+/**
  * Show the chassis's folder picker and open what was chosen, answering the
  * path or null.
  *

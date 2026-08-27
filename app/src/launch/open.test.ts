@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { chooseRepo, openRepo } from './open.js';
+import { chooseRepo, openRepo, openRepoInNewWindow } from './open.js';
 
 /**
  * The two opens the page asks for, without a chassis. What matters is the pair
@@ -55,5 +55,28 @@ describe('openRepo', () => {
     const invoke = vi.fn().mockRejectedValue('another open is in flight');
 
     await expect(openRepo('/work/ork', invoke)).resolves.toBeUndefined();
+  });
+});
+
+describe('openRepoInNewWindow', () => {
+  it('asks the chassis for a workspace of its own', async () => {
+    // A different command, not a flag: replacing this window's repo and
+    // spawning a window are two verbs (decision `01M11DYFC3`, rule 1), and
+    // which one a click means is decided before it reaches the chassis.
+    const invoke = vi.fn().mockResolvedValue(undefined);
+
+    await openRepoInNewWindow('/work/ork', invoke);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_repo_in_new_window', {
+      path: '/work/ork',
+    });
+  });
+
+  it('drops a refusal rather than throwing it at the page', async () => {
+    // A repo another window already has open brings that window forward and
+    // opens nothing here; the user watches it happen, and there is nowhere on
+    // the welcome page to put a sentence about it.
+    const invoke = vi.fn().mockRejectedValue('no');
+
+    await expect(openRepoInNewWindow('/work/ork', invoke)).resolves.toBeUndefined();
   });
 });
