@@ -10,6 +10,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -19,11 +20,12 @@ import {
 } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import type { CameraChannel } from '../canvas/camera.js';
+import { currentRepo } from '../launch/repoScope.js';
 import { canvasNavigation } from '../pages/canvasSearch.js';
+import { readTabs, storeTabs, writeTabs } from './persist.js';
 import {
   activeTab,
   createTabStore,
-  initialTabs,
   locationOf,
   reconcile,
   type CanvasLocation,
@@ -44,9 +46,44 @@ const TabsContext = createContext<TabStore | null>(null);
  * `at` is the location the first tab opens on, read once. Seeding from the URL
  * rather than from the root is what keeps a deep link from painting the wrong
  * canvas for a commit — see `initialTabs`.
+ *
+ * Where this window's tabs come FROM is `persist.ts`: a reload of the same
+ * window gets its tab list back, and a fresh app gets one tab at `at`. The
+ * read is in the lazy initializer for the same reason the seed is — the store
+ * has to be right on the first render, or the window paints a canvas it is
+ * about to replace.
  */
 export function TabsProvider({ at, children }: { at: CanvasLocation; children: ReactNode }) {
-  const [store] = useState(() => createTabStore(initialTabs(at)));
+  const [store] = useState(() =>
+    createTabStore(readTabs(globalThis.sessionStorage, currentRepo(), at)),
+  );
+
+  /**
+   * Write the list back on every change that a reload would be able to see.
+   *
+   * Subscribed rather than driven from the gestures, so there is one writer
+   * and nothing to forget: a transition added later persists by existing. The
+   * cost of that is being called for changes that are not persisted at all —
+   * a camera request raised and settled, a lock toggled — so the guard is the
+   * serialized document itself. Comparing what would be WRITTEN is the only
+   * comparison that cannot drift from what `storeTabs` actually keeps, and it
+   * is what keeps a divider drag (which raises a `region-refit` per frame)
+   * from being a `sessionStorage` write per frame.
+   */
+  useEffect(() => {
+    const repo = currentRepo();
+    let written: string | null = null;
+    const save = () => {
+      const state = store.getState();
+      const next = storeTabs(state);
+      if (next === written) return;
+      written = next;
+      writeTabs(globalThis.sessionStorage, repo, state);
+    };
+    save();
+    return store.subscribe(save);
+  }, [store]);
+
   return <TabsContext.Provider value={store}>{children}</TabsContext.Provider>;
 }
 

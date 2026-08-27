@@ -808,6 +808,15 @@ export function CanvasPage({
                 // exists now. Restoring is therefore a re-frame like any other,
                 // rather than a special case somebody has to remember.
                 refit={`${selected ? prefs.panelWidth : 0}|${railCollapsed ? 'strip' : 'rail'}|${prefs.activityOpen ? 'feed' : 'nofeed'}|${terminalOpen ? prefs.terminalWidth : 0}|${maximizeToken(maximized)}`}
+                // Which tab this canvas is drawing, so it can tell a switch
+                // from a gesture, plus the one piece of a tab that lives inside
+                // xyflow rather than in the store — see the canvas's own note.
+                // `store.stashViewport` is stable for the life of the window
+                // like every other store method, so it is passed straight
+                // through rather than wrapped.
+                tabId={tab.id}
+                tabViewport={tab.viewport}
+                stashViewport={store.stashViewport}
               />
             </div>
             {selected && (

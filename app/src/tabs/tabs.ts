@@ -19,7 +19,13 @@
  * binding in `useTabs.tsx` is thin enough to read in one sitting.
  */
 
-import { cameraIntent, isMove, type CameraEvent, type CameraRequest } from '../canvas/camera.js';
+import {
+  cameraIntent,
+  isMove,
+  type CameraEvent,
+  type CameraRequest,
+  type CameraViewport,
+} from '../canvas/camera.js';
 import { NO_FILTER, type FilterState } from '../canvas/filter.js';
 import { ROOT } from '../data/graph.js';
 import { validateCanvasSearch, type CanvasMode } from '../pages/canvasSearch.js';
@@ -101,6 +107,23 @@ export interface Tab {
   mode: CanvasMode | null;
   camera: TabCamera;
   filter: TabFilter;
+  /**
+   * Where this tab's viewport actually is, remembered so switching back to it
+   * puts it there — `null` until the tab has been left at least once.
+   *
+   * Beside `camera` rather than inside it, because it is the other half of the
+   * question: `camera` is what this tab has ASKED for and whether it may move,
+   * and this is where it ended up. The distinction is not tidiness — the
+   * request is this store's own value, and the viewport is xyflow's, read out
+   * of it at the one moment the answer is still this tab's (the commit the
+   * reader leaves on) and handed back at the one moment it is wanted again.
+   *
+   * The tab store is the only place it can live. The canvas is one mounted
+   * component serving every tab — that is the whole point of the design the
+   * ruling picked — so an inactive tab has no component of its own holding a
+   * viewport for it, and a ref in the canvas would hold exactly one.
+   */
+  viewport: CameraViewport | null;
 }
 
 /**
@@ -114,6 +137,23 @@ export interface Tab {
 export interface TabsState {
   tabs: readonly Tab[];
   activeId: TabId;
+  /**
+   * The tabs that have been left, most recently left first — what "the
+   * previous tab" means when one closes.
+   *
+   * A stack rather than a neighbour in the strip, because the ruling's rule is
+   * about where the reader came FROM: closing the tab you just opened off
+   * another one puts you back on the one you were reading, wherever it sits in
+   * the row. Positional order answers a different question, and answers this
+   * one wrong every time a tab is opened out of order.
+   *
+   * Invariants, all three maintained by the transitions below: it never holds
+   * `activeId`, it never holds a tab that has closed, and it holds no id
+   * twice. It may be SHORTER than `tabs.length - 1` — a tab nobody has visited
+   * since it opened has never been left, so it is not in here, and
+   * `closeTab`'s fallback to the first remaining tab is what covers that.
+   */
+  recent: readonly TabId[];
   /**
    * The next camera request serial, monotonic across the window.
    *
@@ -133,6 +173,7 @@ export function newTab(id: TabId, at: CanvasLocation): Tab {
     mode: at.mode,
     camera: { request: null, locked: false },
     filter: { predicates: NO_FILTER, edits: 0 },
+    viewport: null,
   };
 }
 
@@ -144,7 +185,7 @@ export function newTab(id: TabId, at: CanvasLocation): Tab {
  * adopted the URL afterwards would show the wrong canvas for a commit.
  */
 export function initialTabs(at: CanvasLocation, id: TabId = 'tab-1'): TabsState {
-  return { tabs: [newTab(id, at)], activeId: id, seq: 0 };
+  return { tabs: [newTab(id, at)], activeId: id, recent: [], seq: 0 };
 }
 
 /**
@@ -255,6 +296,156 @@ export function armFilterEdit(state: TabsState): TabsState {
   }));
 }
 
+// ── the tab list ─────────────────────────────────────────────────────────
+// Opening, closing and switching. These are the only transitions that change
+// WHICH tabs exist or which one is on screen; everything above changes the one
+// that already is.
+
+/** Tab ids, as this file makes them. Opaque to everything that reads one. */
+const TAB_ID = /^tab-(\d+)$/;
+
+/**
+ * An id no open tab is using.
+ *
+ * Derived from the list rather than kept as a counter, so a tab list restored
+ * from `sessionStorage` cannot collide with one: the numbers come back with
+ * the tabs, and the next one is past all of them without anything having to
+ * persist a counter beside them.
+ *
+ * A closed tab's number can be handed out again, which is why an id means
+ * nothing outside the list it came from. Nothing keys anything durable on one
+ * — the strip renders from the list, the store's transitions look tabs up in
+ * it, and what is persisted is the list.
+ */
+export function nextTabId(state: TabsState): TabId {
+  let highest = 0;
+  for (const tab of state.tabs) {
+    const digits = TAB_ID.exec(tab.id)?.[1];
+    if (digits !== undefined) highest = Math.max(highest, Number(digits));
+  }
+  return `tab-${highest + 1}`;
+}
+
+/**
+ * `+` — a second view of what is on screen, which the reader can then drill
+ * somewhere else.
+ *
+ * A copy of the active tab's VIEW, per the ruling: the same location, the same
+ * filter predicates, the same camera lock. Two things are deliberately not
+ * copied. The pending camera request is a move that was asked for and has not
+ * happened yet — one gesture, one frame, and duplicating it would take a frame
+ * in a tab nobody asked to move. And `filter.edits` starts at zero because it
+ * counts gestures made in THIS tab; a copied counter would be a copied
+ * gesture, and the canvas would frame a filter edit the reader made somewhere
+ * else.
+ *
+ * The viewport starts null, which the canvas reads as "stay exactly where you
+ * are" — and staying is right, because the new tab is a picture of the same
+ * place. Opening a tab moves nothing on screen; that is what makes it feel
+ * like a copy rather than a navigation.
+ */
+export function openTab(state: TabsState): TabsState {
+  const from = activeTab(state);
+  const id = nextTabId(state);
+  const opened: Tab = {
+    ...newTab(id, locationOf(from)),
+    camera: { request: null, locked: from.camera.locked },
+    filter: { predicates: from.filter.predicates, edits: 0 },
+  };
+  return {
+    ...state,
+    tabs: [...state.tabs, opened],
+    activeId: id,
+    recent: [state.activeId, ...state.recent.filter((left) => left !== state.activeId)],
+  };
+}
+
+/**
+ * Show a tab that is already open.
+ *
+ * The tab being left goes to the front of `recent`, which is the whole of how
+ * "close returns to the previous tab" knows where to go. A switch to the tab
+ * already on screen is a no-op that returns the same state — identity is what
+ * keeps a redundant write from re-rendering the canvas, and a strip click on
+ * the active tab is the commonest redundant write there is.
+ *
+ * An id naming no open tab is ignored rather than thrown on: the strip cannot
+ * produce one, and a window that blanked because something upstream was a
+ * commit behind would be a worse answer than a click that did nothing.
+ */
+export function setActive(state: TabsState, id: TabId): TabsState {
+  if (id === state.activeId) return state;
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return {
+    ...state,
+    activeId: id,
+    recent: [state.activeId, ...state.recent.filter((left) => left !== id)],
+  };
+}
+
+/**
+ * Close a tab. **The last one cannot close.**
+ *
+ * Refused here rather than hidden in the strip, because it is an invariant and
+ * not a piece of chrome: `activeTab` is total precisely because the list is
+ * never empty, and every consumer is written without a "no canvas" branch on
+ * the strength of that. The strip does not draw a close control on a lone tab
+ * either — but that is the rule being VISIBLE, not the rule being enforced.
+ *
+ * Closing the active one lands on the previous tab — `recent`'s head, which is
+ * the tab the reader was last reading. A tab that has never been left has no
+ * previous, and the first remaining tab is the fallback; that is reachable
+ * only by closing the very first tab of a session from a tab list restored
+ * around it, and any answer there is arbitrary, so the leftmost is the one
+ * that is at least predictable.
+ */
+export function closeTab(state: TabsState, id: TabId): TabsState {
+  if (state.tabs.length <= 1) return state;
+  const remaining = state.tabs.filter((tab) => tab.id !== id);
+  if (remaining.length === state.tabs.length) return state;
+  const recent = state.recent.filter((left) => left !== id);
+  if (id !== state.activeId) return { ...state, tabs: remaining, recent };
+  const activeId = recent[0] ?? remaining[0]!.id;
+  return {
+    ...state,
+    tabs: remaining,
+    activeId,
+    recent: recent.filter((left) => left !== activeId),
+  };
+}
+
+/**
+ * Remember where a tab's viewport was, by id.
+ *
+ * The one transition that names a tab instead of acting on the active one, and
+ * it has to: it is called at the moment the active tab has ALREADY changed,
+ * with the viewport the outgoing tab was left at. Naming the tab is what makes
+ * that honest — an "active tab" version of this would write the arriving tab's
+ * record with the departing tab's viewport, which is the bug rather than the
+ * fix.
+ */
+export function stashViewport(
+  state: TabsState,
+  id: TabId,
+  viewport: CameraViewport,
+): TabsState {
+  const tab = state.tabs.find((candidate) => candidate.id === id);
+  if (!tab) return state;
+  if (
+    tab.viewport?.x === viewport.x &&
+    tab.viewport.y === viewport.y &&
+    tab.viewport.zoom === viewport.zoom
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    tabs: state.tabs.map((candidate) =>
+      candidate === tab ? { ...candidate, viewport } : candidate,
+    ),
+  };
+}
+
 // ── the URL mirror ───────────────────────────────────────────────────────
 
 /**
@@ -351,6 +542,17 @@ export interface TabStore {
   setCameraLock: (on: boolean) => void;
   setFilter: (predicates: FilterState) => void;
   armFilterEdit: () => void;
+  /** `+` — a second view of what is on screen, and it becomes the active one. */
+  openTab: () => void;
+  /** Close one by id. The last tab does not close. */
+  closeTab: (id: TabId) => void;
+  /** Show a tab that is already open. */
+  setActive: (id: TabId) => void;
+  /**
+   * Remember where a NAMED tab's viewport was — the one method that does not
+   * act on the active tab, because it is called after the active tab moved.
+   */
+  stashViewport: (id: TabId, viewport: CameraViewport) => void;
 }
 
 export function createTabStore(initial: TabsState): TabStore {
@@ -376,5 +578,9 @@ export function createTabStore(initial: TabsState): TabStore {
     setCameraLock: (on) => commit(setCameraLock(state, on)),
     setFilter: (predicates) => commit(setFilter(state, predicates)),
     armFilterEdit: () => commit(armFilterEdit(state)),
+    openTab: () => commit(openTab(state)),
+    closeTab: (id) => commit(closeTab(state, id)),
+    setActive: (id) => commit(setActive(state, id)),
+    stashViewport: (id, viewport) => commit(stashViewport(state, id, viewport)),
   };
 }

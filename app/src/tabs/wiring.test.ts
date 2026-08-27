@@ -20,6 +20,7 @@ const STORE = read('./tabs.ts');
 const BINDING = read('./useTabs.tsx');
 const PAGE = read('../pages/CanvasPage.tsx');
 const ROUTES = read('../routes.tsx');
+const PERSIST = read('./persist.ts');
 
 describe('the store is testable without a DOM', () => {
   it('imports no React at all', () => {
@@ -124,5 +125,123 @@ describe('the store sits above the outlet', () => {
     // *workspace* now means the window, so the tab list is "arrangement".
     expect(ROUTES).toContain('Arrangement (panes, tabs) lives in local stores, never here.');
     expect(ROUTES).not.toContain('Workspace arrangement');
+  });
+});
+
+// ── T2: the strip, and what a switch must not do ─────────────────────────
+
+const CANVAS = read('../canvas/Canvas.tsx');
+const STRIP = read('./TabStrip.tsx');
+
+describe('the strip is chrome for the window, not for the page', () => {
+  it('is mounted in the shell, under the header and above the outlet', () => {
+    expect(ROUTES).toContain('<TabStrip />');
+    expect(ROUTES.indexOf('<TabStrip />')).toBeGreaterThan(ROUTES.indexOf('</header>'));
+    expect(ROUTES.indexOf('<TabStrip />')).toBeLessThan(ROUTES.indexOf('<Outlet />'));
+  });
+
+  it('subscribes to the store itself rather than being handed the tabs', () => {
+    // The shell holds the connection banner and the drafts transport, and a
+    // camera raise has nothing to do with either. Subscribing down here is
+    // what keeps a filter keystroke from re-rendering all of it.
+    expect(STRIP).toContain('useTabsState()');
+    expect(ROUTES).not.toContain('useTabsState');
+  });
+
+  it('never navigates — every control writes the store', () => {
+    // Same rule as the page: the URL mirrors the active tab, so a tab click
+    // moves the tab and the address bar follows. A navigation here would be a
+    // second answer to "which tab is on screen".
+    expect(STRIP).not.toContain('useNavigate');
+    expect(STRIP).toContain('store.setActive(');
+    expect(STRIP).toContain('store.closeTab(');
+    expect(STRIP).toContain('store.openTab()');
+  });
+});
+
+describe('the tab list is never in the URL', () => {
+  it('lives in `sessionStorage`, under a key that names the repo', () => {
+    // Decision `01m11eymwk` §4, and the multi-repo requirement `01m11dyfc3`:
+    // web storage is per origin and this app is one however many repos are
+    // open in it.
+    expect(PERSIST).toContain("repoScopedKey(TABS_KEY, repo)");
+    expect(BINDING).toContain('readTabs(globalThis.sessionStorage, currentRepo(), at)');
+    expect(BINDING).toContain('writeTabs(globalThis.sessionStorage, repo, state)');
+  });
+
+  it('is not something the strip could put in a URL even by accident', () => {
+    // `validateCanvasSearch` already drops `?tab=` (routes.tsx says so in as
+    // many words). The strip has no way to build a URL at all: it does not
+    // reach the router, and it does not reach the one module every navigation
+    // in this app is built from.
+    expect(STRIP).not.toMatch(/\btab=/);
+    expect(STRIP).not.toContain('canvasSearch');
+    expect(STRIP).not.toContain('canvasNavigation');
+  });
+});
+
+describe('a tab switch restores, it does not re-frame', () => {
+  // The load-bearing claim of this ticket, and one this app's tooling cannot
+  // drive: it needs a mounted xyflow, a layout worker and a daemon. So it is
+  // made against the source, the same way the URL mirror's is above.
+
+  it('tells the canvas WHICH tab it is drawing', () => {
+    // One canvas serves every tab, so a switch reaches it as its props
+    // changing underneath it. Without the id it cannot tell a switch from a
+    // drill-in — they change the focus in exactly the same way.
+    expect(PAGE).toContain('tabId={tab.id}');
+    expect(CANVAS).toContain('tabId,');
+  });
+
+  it('keys the focus raiser by tab, so a switch frames nothing', () => {
+    const raiser = CANVAS.slice(
+      CANVAS.indexOf('const framedRef'),
+      CANVAS.indexOf('}, [focusId, tabId, raise]);'),
+    );
+    expect(raiser).toContain('if (previous !== null && previous.tab !== tabId) return;');
+    expect(raiser).toContain("raise({ kind: 'focus-change', focusId })");
+  });
+
+  it('keys the filter marker by tab too, and does NOT make the counter shared', () => {
+    // `filter.edits` is per-tab, so switching between two filtered tabs
+    // changes it — and that is a different tab's history arriving, not a
+    // gesture. Sharing the counter would fix the symptom by putting one tab's
+    // gesture on another tab's camera.
+    const arm = CANVAS.slice(
+      CANVAS.indexOf('const armedRef'),
+      CANVAS.indexOf('}, [filterEdit, tabId]);'),
+    );
+    expect(arm).toContain('if (previous !== tabId) return;');
+    expect(STORE).toContain('filter: { ...tab.filter, edits: tab.filter.edits + 1 }');
+  });
+
+  it('carries the viewport across the switch, in a LAYOUT effect', () => {
+    // Where a canvas actually is lives inside xyflow, and there is one xyflow
+    // here. After paint, every switch would show one frame of the outgoing
+    // tab's viewport under the incoming tab's canvas.
+    const swap = CANVAS.slice(
+      CANVAS.indexOf('const shownTabRef'),
+      CANVAS.indexOf('], [tabId, tabViewport'),
+    );
+    expect(CANVAS).toContain('useLayoutEffect(() => {\n    const left = shownTabRef.current;');
+    expect(swap).toContain('stashViewport(left, getViewport());');
+    expect(swap).toContain('setViewport(tabViewport);');
+    // A re-frame armed in the tab being left would otherwise resolve against
+    // the drawing of the tab being arrived in.
+    expect(swap).toContain('setReframe(null);');
+  });
+
+  it('stashes by id, because the active tab has already moved by then', () => {
+    expect(STORE).toContain('export function stashViewport(');
+    expect(STORE).toMatch(/stashViewport:\s*\(id, viewport\) =>/);
+  });
+});
+
+describe('the last tab cannot close', () => {
+  it('is refused in the store, not merely undrawn in the strip', () => {
+    // `activeTab` is total because the list is never empty, and every consumer
+    // is written without a "no canvas" branch on the strength of that.
+    expect(STORE).toContain('if (state.tabs.length <= 1) return state;');
+    expect(STRIP).toContain('const closable = tabs.length > 1;');
   });
 });

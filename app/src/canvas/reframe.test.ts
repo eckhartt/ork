@@ -305,6 +305,15 @@ describe('one armer, one raiser', () => {
     // The canvas is handed the projection on every broadcast and on every
     // filter edit alike. Only the marker tells them apart, so the marker is
     // the only thing the re-frame may depend on.
-    expect(CANVAS).toMatch(/\}, \[filterEdit\]\);/);
+    //
+    // The tab id joined it with tabs (decision 01m11eymwk) and is the one
+    // other thing allowed in here. It is not a second trigger — it is the
+    // opposite, a guard: the counter is PER TAB, so switching between two
+    // filtered tabs changes it without anyone having touched the rail, and
+    // the arm has to be able to tell that apart from a gesture. What is still
+    // absent is what this claim is about: the drawing, the projection and the
+    // filter state itself.
+    expect(CANVAS).toMatch(/\}, \[filterEdit, tabId\]\);/);
+    expect(CANVAS).not.toMatch(/\}, \[filterEdit, (drawing|projection|filter)\b/);
   });
 });
