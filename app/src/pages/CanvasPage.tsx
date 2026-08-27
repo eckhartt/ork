@@ -54,6 +54,7 @@ import {
   type Maximized,
   type MaximizePane,
 } from '../canvas/maximize.js';
+import { currentRepo } from '../launch/repoScope.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
@@ -210,11 +211,13 @@ export function CanvasPage({
    * repo switch, so the pane has to come back with it — a surviving shell
    * behind a pane you have to reopen by hand looks exactly like a lost one.
    * Session storage survives that navigation and dies with the app, which is
-   * the right lifetime for "am I in the middle of something". Committing it
+   * the right lifetime for "am I in the middle of something". Keyed by repo,
+   * because surviving that navigation is exactly what would otherwise carry
+   * the previous repo's answer into the next one. Committing it
    * would also make opening a terminal once a commit on the data branch.
    */
   const [terminalOpen, setTerminalOpen] = useState(() =>
-    readTerminalOpen(globalThis.sessionStorage),
+    readTerminalOpen(globalThis.sessionStorage, currentRepo()),
   );
   /**
    * Which region has the whole workspace, if any — the split row and the
@@ -244,7 +247,7 @@ export function CanvasPage({
   const showTerminal = useCallback((open: boolean) => {
     if (!open) setMaximizeRequest((was) => closingPane(was, 'terminal'));
     setTerminalOpen(open);
-    writeTerminalOpen(globalThis.sessionStorage, open);
+    writeTerminalOpen(globalThis.sessionStorage, currentRepo(), open);
   }, []);
   const { setActivityOpen } = prefs;
   const showActivity = useCallback(

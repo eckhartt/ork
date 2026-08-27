@@ -9,6 +9,8 @@
  * effects, and none of that belongs in a test.
  */
 
+import { repoScopedKey } from '../launch/repoScope.js';
+
 /**
  * Unacknowledged bytes past which the page's acknowledgement goes out without
  * waiting for the end of the task.
@@ -20,8 +22,21 @@
  */
 export const ACK_CHUNK = 32 * 1024;
 
-/** Where the pane remembers it was open across a reload. */
+/** What the pane remembers it was open under. Never used bare on the desktop:
+ *  `terminalOpenKey` scopes it to the repo. */
 export const TERMINAL_OPEN_KEY = 'ork:terminal:open';
+
+/**
+ * The key for one repo's answer.
+ *
+ * Scoped because the store outlives the repo in it. `sessionStorage` survives
+ * the navigation `reload_root` does on every repo switch, so an unscoped key
+ * would carry one repo's open pane into the next one — and the pane would
+ * come back open over a shell that is not the shell it was opened for.
+ */
+export function terminalOpenKey(repo: string | null): string {
+  return repoScopedKey(TERMINAL_OPEN_KEY, repo);
+}
 
 /**
  * What Ctrl+` should do, given what is on screen.
@@ -126,9 +141,12 @@ export function readTerminalFrame(text: string): TerminalFrame {
  * answers that matter — no store at all, and a store that throws — are
  * reachable from a test instead of only from a locked-down webview.
  */
-export function readTerminalOpen(store: Pick<Storage, 'getItem'> | undefined | null): boolean {
+export function readTerminalOpen(
+  store: Pick<Storage, 'getItem'> | undefined | null,
+  repo: string | null,
+): boolean {
   try {
-    return store?.getItem(TERMINAL_OPEN_KEY) === 'open';
+    return store?.getItem(terminalOpenKey(repo)) === 'open';
   } catch {
     return false;
   }
@@ -137,10 +155,11 @@ export function readTerminalOpen(store: Pick<Storage, 'getItem'> | undefined | n
 /** Remember the pane's state for the next load of this session. */
 export function writeTerminalOpen(
   store: Pick<Storage, 'setItem'> | undefined | null,
+  repo: string | null,
   open: boolean,
 ): void {
   try {
-    store?.setItem(TERMINAL_OPEN_KEY, open ? 'open' : 'shut');
+    store?.setItem(terminalOpenKey(repo), open ? 'open' : 'shut');
   } catch {
     // A webview with storage denied still gets a terminal; it just forgets
     // whether the pane was open. Never worth an exception mid-render.
