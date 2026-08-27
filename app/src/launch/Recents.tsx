@@ -5,8 +5,10 @@ import {
   moveSelection,
   openable,
   recentsIntent,
+  spawnsWorkspace,
   type RecentRepo,
 } from './recentRepos.js';
+import { hasChassis } from '../data/chassis.js';
 
 /**
  * The recents area of the welcome page: the list the chassis is holding, and
@@ -16,12 +18,9 @@ import {
  * The chassis owns the file. Nothing here writes it: `recent_repos` reads,
  * `remove_recent` edits and answers with what is left, and an open is an
  * ordinary `open_repo` whose outcome arrives back through the launch state
- * like any other.
+ * like any other — or an `open_repo_in_new_window`, which is the same open in
+ * a workspace of its own (decision `01M11DYFC3`, rule 5).
  */
-
-/** Whether there is a chassis to ask. Browser dev has none — the same probe as
- *  `LaunchGate`, because it is the same question. */
-const hasChassis = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
@@ -57,7 +56,10 @@ export interface Recents {
   /** Which row Return acts on. `NO_SELECTION` while the list is empty. */
   selected: number;
   select: (index: number) => void;
-  open: (index: number) => void;
+  /** Open the row. `spawn` is the modified click, the right click and
+   *  Shift+Return: a workspace of its own rather than this window's repo
+   *  replaced. */
+  open: (index: number, spawn?: boolean) => void;
   remove: (path: string) => void;
 }
 
@@ -77,11 +79,15 @@ export function useRecents(): Recents {
   }, []);
 
   const open = useCallback(
-    (at: number) => {
+    (at: number, spawn = false) => {
       const entry = openable(repos, at);
+      if (entry === null) return;
       // An open that the chassis refuses because another is in flight reports
-      // itself through the launch state; there is nothing to say here.
-      if (entry !== null) void call('open_repo', { path: entry.path }).catch(() => {});
+      // itself through the launch state; there is nothing to say here. Nor for
+      // a spawn: the window that opens is the whole report, and a repo already
+      // open comes forward instead of opening twice.
+      const command = spawn ? 'open_repo_in_new_window' : 'open_repo';
+      void call(command, { path: entry.path }).catch(() => {});
     },
     [repos],
   );
@@ -94,11 +100,13 @@ export function useRecents(): Recents {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // Shift is read rather than refused: Shift+Return is the keyboard's
+      // half of "spawn", the way Shift-click is the pointer's.
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const intent = recentsIntent(event.key);
       if (intent === null || focusedElsewhere(event.target)) return;
       event.preventDefault();
-      if (intent === 'open') open(index);
+      if (intent === 'open') open(index, spawnsWorkspace(event));
       else setSelected(moveSelection(repos.length, index, intent === 'next' ? 1 : -1));
     };
     window.addEventListener('keydown', onKeyDown);
@@ -146,7 +154,7 @@ export function RecentsList({
 }: {
   repos: readonly RecentRepo[];
   selected: number;
-  onOpen: (index: number) => void;
+  onOpen: (index: number, spawn?: boolean) => void;
   onRemove: (path: string) => void;
 }) {
   if (repos.length === 0) {
@@ -165,11 +173,18 @@ export function RecentsList({
               type="button"
               disabled={repo.missing}
               aria-current={index === selected ? 'true' : undefined}
-              onClick={() => onOpen(index)}
+              onClick={(event) => onOpen(index, spawnsWorkspace(event))}
+              // The right-click half of rule 5. No menu to put over one item,
+              // so the item IS the menu: a context click on a repo opens it in
+              // a window of its own.
+              onContextMenu={(event) => {
+                event.preventDefault();
+                onOpen(index, true);
+              }}
               title={
                 repo.missing
                   ? `${repo.path} is not there any more`
-                  : `Last opened ${repo.lastOpened}`
+                  : `Last opened ${repo.lastOpened} — ⌘-click for a new window`
               }
               className={`flex min-w-0 flex-1 items-baseline gap-2 rounded px-1.5 py-1 text-left ${
                 index === selected ? 'bg-ink-850' : ''
@@ -198,7 +213,8 @@ export function RecentsList({
         ))}
       </ul>
       <p className="border-t border-ink-800 px-3 py-1.5 text-[11px] text-ink-600">
-        Return opens the highlighted repo; ↑ and ↓ choose another.
+        Return opens the highlighted repo; ↑ and ↓ choose another. ⌘-click or
+        Shift+Return opens one in a new window.
       </p>
     </>
   );

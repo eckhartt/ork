@@ -3,6 +3,7 @@ import {
   TERMINAL_OPEN_KEY,
   readTerminalFrame,
   readTerminalOpen,
+  terminalOpenKey,
   terminalShortcut,
   writeTerminalOpen,
   type TerminalChord,
@@ -109,38 +110,39 @@ describe('control frames from the chassis', () => {
 });
 
 describe('whether the pane comes back', () => {
-  const store = (initial?: string) => {
+  const REPO = '/work/ork';
+  const store = (initial?: string, key: string = terminalOpenKey(REPO)) => {
     const held = new Map<string, string>();
-    if (initial !== undefined) held.set(TERMINAL_OPEN_KEY, initial);
+    if (initial !== undefined) held.set(key, initial);
     return {
       held,
-      getItem: (key: string) => held.get(key) ?? null,
-      setItem: (key: string, value: string) => void held.set(key, value),
+      getItem: (name: string) => held.get(name) ?? null,
+      setItem: (name: string, value: string) => void held.set(name, value),
     };
   };
 
   it('is shut until this session says otherwise', () => {
-    expect(readTerminalOpen(store())).toBe(false);
-    expect(readTerminalOpen(store('shut'))).toBe(false);
+    expect(readTerminalOpen(store(), REPO)).toBe(false);
+    expect(readTerminalOpen(store('shut'), REPO)).toBe(false);
   });
 
   /** The whole point: the shell survived the reload, so the pane must too. */
   it('comes back open when the session left it open', () => {
-    expect(readTerminalOpen(store('open'))).toBe(true);
+    expect(readTerminalOpen(store('open'), REPO)).toBe(true);
   });
 
   it('round-trips through the store', () => {
     const held = store();
-    writeTerminalOpen(held, true);
-    expect(readTerminalOpen(held)).toBe(true);
-    writeTerminalOpen(held, false);
-    expect(readTerminalOpen(held)).toBe(false);
+    writeTerminalOpen(held, REPO, true);
+    expect(readTerminalOpen(held, REPO)).toBe(true);
+    writeTerminalOpen(held, REPO, false);
+    expect(readTerminalOpen(held, REPO)).toBe(false);
   });
 
   it('opens shut rather than not at all when there is no storage', () => {
-    expect(readTerminalOpen(undefined)).toBe(false);
-    expect(readTerminalOpen(null)).toBe(false);
-    expect(() => writeTerminalOpen(undefined, true)).not.toThrow();
+    expect(readTerminalOpen(undefined, REPO)).toBe(false);
+    expect(readTerminalOpen(null, REPO)).toBe(false);
+    expect(() => writeTerminalOpen(undefined, REPO, true)).not.toThrow();
   });
 
   it('survives a webview that has denied storage', () => {
@@ -152,7 +154,38 @@ describe('whether the pane comes back', () => {
         throw new Error('denied');
       },
     };
-    expect(readTerminalOpen(denied)).toBe(false);
-    expect(() => writeTerminalOpen(denied, true)).not.toThrow();
+    expect(readTerminalOpen(denied, REPO)).toBe(false);
+    expect(() => writeTerminalOpen(denied, REPO, true)).not.toThrow();
+  });
+});
+
+describe('the key one repo answers under', () => {
+  const OTHER = '/work/other';
+
+  /**
+   * The requirement behind rule 5's fallout: web storage is per origin, and
+   * this app is one origin however many repos are open in it. Unscoped, the
+   * pane a reader opened in one repo would come back open in the next.
+   */
+  it('keeps two repos apart', () => {
+    const held = new Map<string, string>();
+    const store = {
+      getItem: (name: string) => held.get(name) ?? null,
+      setItem: (name: string, value: string) => void held.set(name, value),
+    };
+    writeTerminalOpen(store, '/work/ork', true);
+    writeTerminalOpen(store, OTHER, false);
+    expect(readTerminalOpen(store, '/work/ork')).toBe(true);
+    expect(readTerminalOpen(store, OTHER)).toBe(false);
+  });
+
+  it('names the repo it belongs to', () => {
+    expect(terminalOpenKey('/work/ork')).toBe(`${TERMINAL_OPEN_KEY}:/work/ork`);
+  });
+
+  /** Browser dev and the welcome page: one document, one repo or none, and a
+   *  suffix would only be a suffix. */
+  it('is the bare key when there is no repo', () => {
+    expect(terminalOpenKey(null)).toBe(TERMINAL_OPEN_KEY);
   });
 });

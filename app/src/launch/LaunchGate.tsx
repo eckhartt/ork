@@ -1,4 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { hasChassis, listenForThisWindow } from '../data/chassis.js';
+import { setCurrentRepo } from './repoScope.js';
 import {
   advanceView,
   INITIAL_VIEW,
@@ -76,10 +78,6 @@ export function watchLaunchState(hooks: LaunchWatchHooks): () => void {
   };
 }
 
-/** Whether there is a chassis to gate on. Browser dev has none — same probe as
- *  `connection.tsx`, because it is the same question. */
-const hasChassis = (): boolean => '__TAURI_INTERNALS__' in window;
-
 function useLaunchView(): LaunchView | null {
   // Null the whole way through outside the chassis: there is no launch state
   // to have, and the gate must stand aside rather than guess at one.
@@ -92,11 +90,15 @@ function useLaunchView(): LaunchView | null {
         const { invoke } = await import('@tauri-apps/api/core');
         return invoke<LaunchState>('launch_state');
       },
-      listen: async (onState) => {
-        const { listen } = await import('@tauri-apps/api/event');
-        return listen<LaunchState>(LAUNCH_EVENT, (event) => onState(event.payload));
+      // This window's transitions and no other window's: every workspace has
+      // a launch state of its own, and they all ride the same event name.
+      listen: async (onState) => listenForThisWindow<LaunchState>(LAUNCH_EVENT, onState),
+      onState: (state) => {
+        // Recorded before the render, so a store key read by anything mounting
+        // under the gate already names the repo it belongs to.
+        setCurrentRepo(state.state === 'running' ? state.path : null);
+        setView((current) => advanceView(current ?? INITIAL_VIEW, state));
       },
-      onState: (state) => setView((current) => advanceView(current ?? INITIAL_VIEW, state)),
     });
   }, []);
 

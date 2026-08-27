@@ -1,29 +1,37 @@
 import { useEffect } from 'react';
 import { needsMeCount } from '../canvas/wayfinder.js';
+import { hasChassis } from './chassis.js';
 import { useOrk } from './connection.js';
 
 /**
  * The dock icon's badge: the needs-me count, so the owner's queue reaches them
  * while the app is behind other windows.
  *
- * Driven from the webview, deliberately. The chassis knows nothing about the
+ * Derived in the webview, deliberately. The chassis knows nothing about the
  * graph — the daemon API is the sole data plane — and a badge the chassis
  * computed for itself would be a second consumer of the graph on the wrong
  * side of that line. So the number is derived here, from the same snapshot and
  * config broadcast everything else reads, and the chassis is only ever handed
- * a count it does not understand (via Tauri's own window API — no custom
- * command, no Rust).
+ * a count it does not understand.
+ *
+ * *Drawn* by the chassis, though, which is the part that changed with a
+ * workspace per window (decision `01M11DYFC3`, rule 3). The macOS badge is per
+ * app: two windows setting it directly would each overwrite the other, last
+ * writer winning, and the owner would see one repo's queue and never know the
+ * other had one. So each window reports its own count and the chassis sums
+ * across workspaces — a job no window can do, since no window knows another
+ * exists.
  */
 
 /** What the badge can be asked to show: a needs-me count, or the danger glyph
  *  for a daemon connection that is down. */
 export type BadgeState = number | 'offline';
 
-/** The order the dock receives, one step lower — so a test can stand in for
- *  it. Counts above zero pass through; zero becomes `undefined` (a cleared
- *  badge — the dock draws nothing, not a "0"); 'offline' stays itself for the
- *  real set to translate into a label. */
-type SetBadge = (order: number | 'offline' | undefined) => Promise<void>;
+/** The report the chassis receives, one step lower — so a test can stand in
+ *  for it. The state goes over whole, zero included: what a zero means for the
+ *  dock is now the sum's business, and a window that reported nothing is not
+ *  the same as one reporting nothing to do. */
+type SetBadge = (state: BadgeState) => Promise<void>;
 
 /**
  * One badge, updated in order, told nothing twice.
@@ -42,16 +50,15 @@ export function createBadgeApplier(set: SetBadge): (state: BadgeState) => void {
   return (state) => {
     if (state === asked) return;
     asked = state;
-    const order = state === 'offline' ? state : state > 0 ? state : undefined;
-    chain = chain.then(() => set(order)).catch(() => {});
+    chain = chain.then(() => set(state)).catch(() => {});
   };
 }
 
 /**
- * What the badge shows once no graph is mounted: nothing. A count belongs to
- * the repo it was derived from, and the gate takes the graph away the moment a
- * switch fails — leaving the previous repo's queue drawn over a welcome page
- * that knows nothing about it.
+ * What this workspace contributes once no graph is mounted: nothing. A count
+ * belongs to the repo it was derived from, and the gate takes the graph away
+ * the moment a switch fails — leaving the previous repo's queue in the sum
+ * behind a welcome page that knows nothing about it.
  */
 const NO_GRAPH: BadgeState = 0;
 
@@ -67,24 +74,17 @@ export function releaseDockBadge(apply: (state: BadgeState) => void): () => void
   return () => apply(NO_GRAPH);
 }
 
-/** Whether there is a dock to badge at all — the same chassis probe as
- *  connection.tsx's, because it is the same question. */
-const hasDock = (): boolean => '__TAURI_INTERNALS__' in window;
-
 /**
- * The real dock. The import is dynamic for the same reason connection.tsx's
+ * The real report. The import is dynamic for the same reason connection.tsx's
  * is: `@tauri-apps/api` may be loaded only behind the `__TAURI_INTERNALS__`
  * guard, so browser dev mode never touches it.
  *
- * Both calls write the same macOS dock-tile label underneath, so each state
- * fully replaces the last: a count after '!' resumes counting, and clearing
- * from '!' clears like any other badge.
+ * The two shapes are the two the chassis's `Badge` reads: an object for a
+ * count, the bare string for the danger glyph.
  */
-const applyToDock = createBadgeApplier(async (order) => {
-  const { getCurrentWindow } = await import('@tauri-apps/api/window');
-  const dock = getCurrentWindow();
-  if (order === 'offline') await dock.setBadgeLabel('!');
-  else await dock.setBadgeCount(order);
+const applyToDock = createBadgeApplier(async (state) => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('set_badge', { badge: state === 'offline' ? 'offline' : { count: state } });
 });
 
 /**
@@ -106,14 +106,14 @@ export function useDockBadge(): void {
   useEffect(() => {
     // Browser dev mode has no dock. Not an error, not a log line — the same
     // silence as every other Tauri call outside the chassis.
-    if (!hasDock()) return;
+    if (!hasChassis()) return;
     applyToDock(state);
   }, [state]);
   // Its own effect, on the mount rather than on the state: folded into the one
   // above, the release would run between every two counts and flicker the
   // badge through cleared on every broadcast.
   useEffect(() => {
-    if (!hasDock()) return;
+    if (!hasChassis()) return;
     return releaseDockBadge(applyToDock);
   }, []);
 }

@@ -1,5 +1,11 @@
-//! The terminal pane's chassis half: one PTY, one shell, and a byte pipe to
-//! whichever page is currently looking at it.
+//! The terminal pane's chassis half: one PTY per workspace, its shell, and a
+//! byte pipe to whichever page is currently looking at it.
+//!
+//! One session per window, keyed by window label. A workspace is one window,
+//! one repo, one daemon (decision `01M11DYFC3`) and one terminal with it: two
+//! windows sharing a shell would have the second attach evict the first, which
+//! is last-attach-wins doing exactly what it is for to somebody who never
+//! reloaded anything.
 //!
 //! Three decisions carry the whole design, and all three were measured in the
 //! spike this grew out of:
@@ -29,6 +35,7 @@
 mod flow;
 mod ring;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -36,7 +43,7 @@ use std::sync::mpsc::{channel, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tungstenite::http::{Response, StatusCode};
 use tungstenite::{accept_hdr, Message};
 
@@ -153,6 +160,11 @@ struct Session {
     /// today's repo: a respawn is meant to feel like the shell coming back,
     /// and coming back somewhere else is a different thing.
     cwd: Option<String>,
+    /// How the current shell is ended from outside its pump thread — the one
+    /// thing a closing window needs and `pump`, which owns the child, cannot
+    /// give it. Replaced with the shell on every respawn, so this always kills
+    /// the shell that is actually up.
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
 }
 
 impl Session {
@@ -211,6 +223,12 @@ impl Session {
 
     fn is_dead(&self) -> bool {
         self.exited.lock().unwrap().is_some()
+    }
+
+    /// End the shell. The pump thread reads EOF (EIO on macOS) within a beat
+    /// and ends with it; a shell that has already exited is killed harmlessly.
+    fn kill(&self) {
+        let _ = self.killer.lock().unwrap().kill();
     }
 }
 
@@ -306,6 +324,7 @@ fn respawn(session: &Arc<Session>) -> Result<(), String> {
     let (shell, reader, child) = open_shell(session.cwd.as_deref())?;
     // Each lock taken and released in turn — nothing here nests, so this can
     // never meet `publish`'s client-then-ring order head on.
+    *session.killer.lock().unwrap() = child.clone_killer();
     *session.shell.lock().unwrap() = shell;
     session.ring.lock().unwrap().clear();
     *session.exited.lock().unwrap() = None;
@@ -534,7 +553,7 @@ fn open_shell(
 }
 
 /// Open the PTY, start the shell, and put a loopback listener in front of it.
-fn start(cwd: Option<String>) -> Result<Endpoint, String> {
+fn start(cwd: Option<String>) -> Result<(Endpoint, Arc<Session>), String> {
     let (shell, reader, child) = open_shell(cwd.as_deref())?;
     let session = Arc::new(Session {
         shell: Mutex::new(shell),
@@ -545,6 +564,7 @@ fn start(cwd: Option<String>) -> Result<Endpoint, String> {
         attaches: Mutex::new(0),
         generation: AtomicU64::new(0),
         cwd,
+        killer: Mutex::new(child.clone_killer()),
     });
 
     // Loopback, explicitly and only. Nothing about this listener is safe to
@@ -578,33 +598,59 @@ fn start(cwd: Option<String>) -> Result<Endpoint, String> {
             }
         });
     }
-    std::thread::spawn(move || pump(session, 0, reader, child));
+    let pumped = Arc::clone(&session);
+    std::thread::spawn(move || pump(pumped, 0, reader, child));
 
-    Ok(Endpoint { url: format!("ws://127.0.0.1:{port}/pty?token={token}") })
+    Ok((Endpoint { url: format!("ws://127.0.0.1:{port}/pty?token={token}") }, session))
 }
 
-/// The chassis's terminal: nothing until the page asks for it, one session
+/// One workspace's terminal: its endpoint and the session behind it.
+struct Open {
+    endpoint: Endpoint,
+    session: Arc<Session>,
+}
+
+/// The chassis's terminals: nothing until a page asks, one session per window
 /// after that.
 #[derive(Default)]
 pub struct Terminal {
-    endpoint: Mutex<Option<Endpoint>>,
+    sessions: Mutex<HashMap<String, Open>>,
 }
 
 impl Terminal {
-    /// The ws URL for the page, starting the shell on the first ask.
+    /// The ws URL for `window`'s page, starting that window's shell on the
+    /// first ask.
     ///
-    /// `cwd` is where the shell opens — the repo the chassis has up, or the
+    /// `cwd` is where the shell opens — the repo that window has up, or the
     /// user's home when there is none. Resolved once, at the first ask, and
     /// then never again: a later repo switch must not move a shell somebody
     /// may be standing in, and where this shell is, is its owner's business.
-    pub fn endpoint(&self, cwd: Option<String>) -> Result<Endpoint, String> {
-        let mut endpoint = self.endpoint.lock().unwrap();
-        if let Some(running) = endpoint.as_ref() {
-            return Ok(running.clone());
+    ///
+    /// Keyed by window, so two workspaces are two shells in two repos. Sharing
+    /// one would put both pages on the same screen and let the second attach
+    /// take it from the first.
+    pub fn endpoint(&self, window: &str, cwd: Option<String>) -> Result<Endpoint, String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(open) = sessions.get(window) {
+            return Ok(open.endpoint.clone());
         }
-        let started = start(cwd)?;
-        *endpoint = Some(started.clone());
-        Ok(started)
+        let (endpoint, session) = start(cwd)?;
+        sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), session });
+        Ok(endpoint)
+    }
+
+    /// The window is going: end its shell.
+    ///
+    /// A login shell nobody can reach any more is not "its owner's business",
+    /// it is a process left running with no window to type into. The listener
+    /// thread behind it stays until the app exits — it is a bound loopback
+    /// socket and a blocked accept, and unwinding it would cost a shutdown
+    /// channel this does not otherwise need.
+    pub fn close(&self, window: &str) {
+        let open = self.sessions.lock().unwrap().remove(window);
+        if let Some(open) = open {
+            open.session.kill();
+        }
     }
 }
 
