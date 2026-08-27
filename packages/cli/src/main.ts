@@ -9,11 +9,13 @@ import {
   STATUS_CATEGORIES,
   hiddenByDefaultTypes,
   migrateBranch,
+  missingSeedTypes,
   parseConfig,
   parseNodeHistory,
   readOverrides,
   statusNames,
   statusesOf,
+  type AddTypesResult,
   type GraphSnapshot,
   type MigrationResult,
   type NodeSnapshot,
@@ -29,6 +31,7 @@ import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTr
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
 import {
   defaultSkillDirs,
+  gatedSkillsFor,
   loadDiagramSkill,
   renderImplementSkill,
   renderInterviewSkill,
@@ -850,6 +853,75 @@ program
     }),
   );
 
+// ── taxonomy ──────────────────────────────────────────────────────────
+
+/**
+ * Node types are data on the data branch, seeded once at `ork init`. When the
+ * seed taxonomy gains a type, an existing repo has no way in short of editing
+ * `config.yml` inside the hidden worktree by hand — which is how a repo ends up
+ * with a taxonomy the validator rejects, or with a type that looks right and
+ * unlocks nothing because the name is a near-miss.
+ *
+ * `add-type` is the primitive: one type, seed block verbatim when the seed
+ * knows the name, a minimal scaffold when it does not. `migrate
+ * --adopt-seed-types` is that primitive run over the whole diff.
+ */
+function renderTypeAdditions(result: AddTypesResult, nothingToDo: string): void {
+  const out = process.stdout;
+  if (result.added.length === 0) {
+    out.write(`${nothingToDo}\n`);
+    return;
+  }
+  for (const addition of result.added) {
+    if (addition.source === 'seed') {
+      out.write(`added type ${addition.name} — the seed block, verbatim\n`);
+    } else {
+      // The seed has no opinion about this name, so what landed is a guess the
+      // author has to be shown before they can correct it.
+      out.write(
+        `added type ${addition.name} — the seed taxonomy has no such type, so this block was written:\n`,
+      );
+      out.write(`${addition.block}\n`);
+    }
+  }
+  if (result.present.length > 0) {
+    out.write(`already on branch: ${result.present.join(', ')}\n`);
+  }
+  if (result.commit) out.write(`committed ${result.commit.slice(0, 9)}\n`);
+  // The skills are generated from the taxonomy, so every one of them is a
+  // sentence out of date now. Naming what a vendored skill would newly install
+  // is the part a reader cannot work out for themselves — but running it is
+  // their call: one command, one effect.
+  const gated = result.added.flatMap((addition) => gatedSkillsFor(addition.name));
+  out.write(
+    gated.length > 0
+      ? `hint: run \`ork write-skill\` to regenerate the skills — it now installs ${gated.join(', ')} too\n`
+      : 'hint: run `ork write-skill` to regenerate the skills from the new taxonomy\n',
+  );
+}
+
+/** Said by the adopt path whichever way it is reached — dry run or not. */
+const NOTHING_TO_ADOPT = 'every seed type is already on this branch — nothing to do';
+
+const configCmd = program.command('config').description("the data branch's taxonomy");
+
+configCmd
+  .command('add-type')
+  .argument('<name>', 'the node type to add')
+  .description('add a node type to this branch — the seed block if the name is a seed type')
+  .option('--json', 'machine-readable output')
+  .action(async (name: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const result = await client.addTypes([name]);
+      if (json) printJson(result);
+      else {
+        // Idempotent on purpose, and the same shape as `migrate`'s
+        // already-migrated line: the adopt loop is built on this exit code.
+        renderTypeAdditions(result, `${name} is already on this branch — nothing to do`);
+      }
+    }),
+  );
+
 // ── migration ─────────────────────────────────────────────────────────
 
 /**
@@ -901,25 +973,73 @@ function renderMigration(result: MigrationResult): void {
 program
   .command('migrate')
   .description('rewrite this data branch to the current format, in one commit')
+  .option(
+    '--adopt-seed-types',
+    'add every seed node type this branch is missing — a taxonomy change, not a format one',
+  )
   .option('--overrides <path>', 'per-node status exceptions (YAML or JSON: id → status)')
   .option('--dry-run', 'compute and print the whole migration without writing it')
   .option('--json', 'machine-readable output')
-  .action(async (opts: { overrides?: string; dryRun?: boolean; json?: boolean }) => {
-    try {
-      const overrides = opts.overrides ? await readOverrides(opts.overrides) : {};
-      // Not openClient: a daemon speaks the graph, and a branch that needs
-      // migrating is one this build declines to load as a graph at all.
-      const store = await OrkStore.openUnchecked(process.cwd());
-      const result = await migrateBranch(store.dataDir, store.branch, {
-        overrides,
-        ...(opts.dryRun ? { dryRun: true } : {}),
-      });
-      if (opts.json) printJson(result);
-      else renderMigration(result);
-    } catch (err) {
-      fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
-    }
-  });
+  .action(
+    async (opts: {
+      adoptSeedTypes?: boolean;
+      overrides?: string;
+      dryRun?: boolean;
+      json?: boolean;
+    }) => {
+      // Adopting seed types is the other sense of "make this branch current",
+      // and it is a different operation: the branch is already at this format,
+      // so it goes through the client — a daemon, if one is up — rather than
+      // around it the way the format rewrite has to.
+      if (opts.adoptSeedTypes) {
+        if (opts.overrides) {
+          fail(
+            '--overrides sets per-node statuses in the format migration; it has no meaning for --adopt-seed-types',
+            !!opts.json,
+            'ORK_USAGE',
+          );
+        }
+        return withClient(!!opts.json, async ({ client, json }) => {
+          if (opts.dryRun) {
+            const { config } = await client.info();
+            const missing = missingSeedTypes(Object.keys(config.types));
+            if (json) {
+              printJson({ adoptSeedTypes: true, dryRun: true, missing });
+              return;
+            }
+            if (missing.length === 0) {
+              process.stdout.write(`${NOTHING_TO_ADOPT}\n`);
+              return;
+            }
+            for (const name of missing) {
+              process.stdout.write(`would add type ${name} — the seed block, verbatim\n`);
+            }
+            process.stdout.write('dry run — nothing written\n');
+            return;
+          }
+          const result = await client.adoptSeedTypes();
+          if (json) printJson(result);
+          else {
+            renderTypeAdditions(result, NOTHING_TO_ADOPT);
+          }
+        });
+      }
+      try {
+        const overrides = opts.overrides ? await readOverrides(opts.overrides) : {};
+        // Not openClient: a daemon speaks the graph, and a branch that needs
+        // migrating is one this build declines to load as a graph at all.
+        const store = await OrkStore.openUnchecked(process.cwd());
+        const result = await migrateBranch(store.dataDir, store.branch, {
+          overrides,
+          ...(opts.dryRun ? { dryRun: true } : {}),
+        });
+        if (opts.json) printJson(result);
+        else renderMigration(result);
+      } catch (err) {
+        fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+      }
+    },
+  );
 
 // ── sessions ──────────────────────────────────────────────────────────
 

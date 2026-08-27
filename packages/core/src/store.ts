@@ -9,6 +9,13 @@ import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { parseConfig, type OrkConfig } from './config.js';
+import {
+  addTypeCommitMessage,
+  addTypesToConfig,
+  missingSeedTypes,
+  typeNamesIn,
+  type TypeAddition,
+} from './taxonomy.js';
 import type { ActivityCommit } from './protocol.js';
 import {
   DEFAULT_CONFIG_YML,
@@ -54,6 +61,16 @@ export interface CreateNodeInput {
   edges?: EdgeSpec[];
   bindings?: NodeFrontmatter['bindings'];
   meta?: Record<string, unknown>;
+}
+
+/** What `addTypes` / `adoptSeedTypes` did — enough for a caller to report it. */
+export interface AddTypesResult {
+  /** Types written, in the order they were added. Empty means nothing changed. */
+  added: TypeAddition[];
+  /** Names asked for that the branch already declared. The no-op set. */
+  present: string[];
+  /** The one commit, or null when nothing was written. */
+  commit: string | null;
 }
 
 export interface SyncResult {
@@ -829,6 +846,57 @@ export class OrkStore {
     } catch {
       throw new OrkError(`no prompt template '${name}'`, 'ORK_NOT_FOUND');
     }
+  }
+
+  // ── taxonomy ────────────────────────────────────────────────────────
+
+  /**
+   * Add type blocks to `config.yml` — one commit, whatever the count.
+   *
+   * The whole point of routing this through the store rather than letting a
+   * caller edit the hidden worktree: the write is serialized against every
+   * other mutation, it is committed by the same `add -A` discipline, a failed
+   * commit puts the file back, and the config this process is holding is
+   * replaced only once the new one is on the branch.
+   *
+   * Validation happens on the resulting **text**, before a byte is written. A
+   * block that `parseConfig` rejects never reaches disk, so the failure mode is
+   * an error message rather than a data branch nothing can open.
+   */
+  async addTypes(names: readonly string[]): Promise<AddTypesResult> {
+    return this.applyTypeAdditions(() => names);
+  }
+
+  /**
+   * Every seed type this branch is missing, adopted verbatim, in one commit.
+   * The diff is computed inside the lock so it cannot be stale by the time it
+   * is written, and it is the primitive above that does the adding.
+   */
+  async adoptSeedTypes(): Promise<AddTypesResult> {
+    return this.applyTypeAdditions((have) => missingSeedTypes(have));
+  }
+
+  private async applyTypeAdditions(
+    select: (have: string[]) => readonly string[],
+  ): Promise<AddTypesResult> {
+    return this.mutate(async () => {
+      const file = 'config.yml';
+      const current = await readFile(join(this.dataDir, file), 'utf8');
+      const result = addTypesToConfig(current, select(typeNamesIn(current)));
+      if (result.added.length === 0) {
+        return { added: [], present: result.present, commit: null };
+      }
+      // Before the write, never after: this is the gate the whole command
+      // exists to put between a hand edit and the branch.
+      const config = parseConfig(result.text);
+      await this.writeAndCommit(file, result.text, addTypeCommitMessage(result.added));
+      this.config = config;
+      return {
+        added: result.added,
+        present: result.present,
+        commit: await git(this.dataDir, 'rev-parse', 'HEAD'),
+      };
+    });
   }
 
   // ── sync ────────────────────────────────────────────────────────────

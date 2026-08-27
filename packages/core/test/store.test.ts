@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as YAML from 'yaml';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DirectClient } from '../src/client.js';
 import { MANIFEST_FORMAT, MIN_MANIFEST_FORMAT } from '../src/defaults.js';
@@ -937,5 +938,153 @@ describe('sync', () => {
     // pull has to validate after it.
     const node = await store.createNode({ type: 'telemetry', title: 'ingest lag' });
     expect(node.fm.type).toBe('telemetry');
+  });
+});
+
+/**
+ * Taxonomy evolution: a branch seeded before a type existed, catching up.
+ *
+ * The gate these tests are really about is ordering — the resulting config is
+ * validated BEFORE anything is written, so a block that would break the branch
+ * costs an error message rather than a repo nobody can open.
+ */
+describe('adding types to an existing branch', () => {
+  /** The data branch as it would look if it had been seeded before `drop`. */
+  async function backdateTaxonomy(...drop: string[]): Promise<void> {
+    const file = join(store.dataDir, 'config.yml');
+    const doc = YAML.parseDocument(await readFile(file, 'utf8'));
+    const types = doc.get('types') as YAML.YAMLMap;
+    for (const name of drop) types.delete(name);
+    await writeFile(file, doc.toString({ lineWidth: 0 }));
+    await git(store.dataDir, 'add', '-A');
+    await git(
+      store.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'test: an older taxonomy',
+    );
+    await store.invalidate();
+  }
+
+  const commitCount = (): Promise<string> =>
+    git(store.dataDir, 'rev-list', '--count', 'HEAD');
+
+  it('adopts a seed type and the store is speaking it immediately', async () => {
+    await backdateTaxonomy('diagram');
+    expect(store.config.types.diagram).toBeUndefined();
+
+    const result = await store.addTypes(['diagram']);
+    expect(result.added).toHaveLength(1);
+    expect(result.added[0]).toMatchObject({ name: 'diagram', source: 'seed' });
+    expect(result.commit).toMatch(/^[0-9a-f]{40}$/);
+
+    // No reload, no daemon restart: the config this process holds is the one
+    // that just landed on the branch.
+    expect(store.config.types.diagram?.statuses?.map((s) => s.name)).toEqual([
+      'draft',
+      'current',
+      'retired',
+    ]);
+    // And the graph validator agrees, which is the whole point of adopting it.
+    const node = await store.createNode({ type: 'diagram', title: 'a drawing' });
+    expect(node.fm.status).toBe('draft');
+  });
+
+  it('commits through the store, message and all', async () => {
+    await backdateTaxonomy('diagram');
+    const before = Number(await commitCount());
+    await store.addTypes(['diagram']);
+    expect(Number(await commitCount())).toBe(before + 1);
+    const subject = await git(store.dataDir, 'log', '-1', '--format=%s');
+    expect(subject).toBe('config: add type diagram');
+    expect(await git(store.dataDir, 'log', '-1', '--format=%b')).toContain(
+      'adopted verbatim from the seed taxonomy',
+    );
+    // Nothing left behind in the worktree — the store's `add -A` took it all.
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+  });
+
+  it('is a no-op on a type the branch already has', async () => {
+    const before = await git(store.dataDir, 'rev-parse', 'HEAD');
+    const result = await store.addTypes(['feature']);
+    expect(result).toMatchObject({ added: [], present: ['feature'], commit: null });
+    expect(await git(store.dataDir, 'rev-parse', 'HEAD')).toBe(before);
+  });
+
+  it('adopts every missing seed type in one commit', async () => {
+    await backdateTaxonomy('diagram', 'research');
+    const before = Number(await commitCount());
+
+    const result = await store.adoptSeedTypes();
+    expect(result.added.map((a) => a.name)).toEqual(['research', 'diagram']);
+    // One commit, not one per type: this is a single taxonomy change.
+    expect(Number(await commitCount())).toBe(before + 1);
+    expect(await git(store.dataDir, 'log', '-1', '--format=%s')).toBe(
+      'config: add types research, diagram',
+    );
+
+    // And it is idempotent, which is what makes it safe to run on any branch.
+    const again = await store.adoptSeedTypes();
+    expect(again).toMatchObject({ added: [], commit: null });
+    expect(Number(await commitCount())).toBe(before + 1);
+  });
+
+  it('scaffolds a name the seed has never heard of', async () => {
+    const result = await store.addTypes(['runbook']);
+    expect(result.added[0]).toMatchObject({ name: 'runbook', source: 'scaffold' });
+    expect(store.config.types.runbook?.actionable).toBe(true);
+    const node = await store.createNode({ type: 'runbook', title: 'restart the thing' });
+    expect(node.fm.status).toBe('todo');
+  });
+
+  it('never lets a block that fails validation reach the branch', async () => {
+    // A branch whose config is already unacceptable to parseConfig: the
+    // addition is fine, the file it would produce is not.
+    await backdateTaxonomy('diagram');
+    const file = join(store.dataDir, 'config.yml');
+    const broken = (await readFile(file, 'utf8')).replace('contextWeight: 0.9', 'contextWeight: high');
+    await writeFile(file, broken);
+    await git(store.dataDir, 'add', '-A');
+    await git(
+      store.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'test: a config the validator rejects',
+    );
+    const head = await git(store.dataDir, 'rev-parse', 'HEAD');
+
+    await expect(store.addTypes(['diagram'])).rejects.toThrow(/contextWeight must be a number/);
+    // Not a byte written, not a commit made, and the config this process is
+    // holding is the one it opened with.
+    expect(await readFile(file, 'utf8')).toBe(broken);
+    expect(await git(store.dataDir, 'rev-parse', 'HEAD')).toBe(head);
+    expect(await git(store.dataDir, 'status', '--porcelain')).toBe('');
+    expect(store.config.types.diagram).toBeUndefined();
+  });
+
+  it('refuses a name that is not usable as a type, before touching anything', async () => {
+    const head = await git(store.dataDir, 'rev-parse', 'HEAD');
+    await expect(store.addTypes(['Runbook'])).rejects.toThrow(/usable type name/);
+    expect(await git(store.dataDir, 'rev-parse', 'HEAD')).toBe(head);
+  });
+
+  it('rides the client seam like every other mutation', async () => {
+    expect(CLIENT_OPS).toContain('addTypes');
+    expect(CLIENT_OPS).toContain('adoptSeedTypes');
+    await backdateTaxonomy('diagram');
+    const client = new DirectClient(store);
+    const result = await client.addTypes(['diagram']);
+    expect(result.added.map((a) => a.name)).toEqual(['diagram']);
+    expect((await client.info()).config.types.diagram).toBeDefined();
   });
 });

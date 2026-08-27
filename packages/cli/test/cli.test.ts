@@ -2458,3 +2458,189 @@ describe('a fresh repo, in the new vocabulary end to end', () => {
     // The budget is the only thing raised; every assertion above is unchanged.
   }, 20_000);
 });
+
+/**
+ * Taxonomy evolution from the command line.
+ *
+ * Node types are seeded once at `ork init`, so a repo initialized before the
+ * seed grew a type stays behind forever unless something brings it forward.
+ * These are the two commands that do: the primitive, and the primitive run
+ * over the whole seed diff.
+ */
+describe('ork config add-type / ork migrate --adopt-seed-types', () => {
+  /** A repo whose data branch predates a seed type, committed and clean. */
+  async function backdatedRepo(prefix: string, drop: string): Promise<{ dir: string; dataDir: string }> {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: dir });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: dir },
+    );
+    const info = JSON.parse((await ork(['init', '--json'], { cwd: dir })).stdout);
+    const configPath = join(info.dataDir, 'config.yml');
+    const original = await readFile(configPath, 'utf8');
+    const stripped = original.replace(new RegExp(` {2}${drop}:[\\s\\S]*?\\n\\n`), '');
+    expect(stripped, `${drop} block not found`).not.toBe(original);
+    await writeFile(configPath, stripped);
+    await execFileP('git', ['add', '-A'], { cwd: info.dataDir });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'an older taxonomy'],
+      { cwd: info.dataDir },
+    );
+    return { dir, dataDir: info.dataDir };
+  }
+
+  const commitCount = async (dataDir: string): Promise<number> =>
+    Number((await execFileP('git', ['rev-list', '--count', 'HEAD'], { cwd: dataDir })).stdout.trim());
+
+  it('adopts a seed type, and write-skill then installs what it gates', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-addtype-', 'diagram');
+    expect((await ork(['info'], { cwd: dir })).stdout).not.toContain('diagram');
+
+    const added = await ork(['config', 'add-type', 'diagram'], { cwd: dir });
+    expect(added.code, added.stdout + added.stderr).toBe(0);
+    expect(added.stdout).toContain('added type diagram');
+    expect(added.stdout).toContain('the seed block, verbatim');
+    // The hint names the command and the skill; it does not run it.
+    expect(added.stdout).toContain('ork write-skill');
+    expect(added.stdout).toContain('diagram-design');
+
+    expect((await ork(['info'], { cwd: dir })).stdout).toContain('diagram   draft | current | retired');
+    expect(
+      (await execFileP('git', ['log', '-1', '--format=%s'], { cwd: dataDir })).stdout.trim(),
+    ).toBe('config: add type diagram');
+
+    // The Done-when this ticket is really about: the gated skill installs now.
+    const skillDir = await mkdtemp(join(tmpdir(), 'ork-addtype-skills-'));
+    const result = JSON.parse(
+      (await ork(['write-skill', '--dir', skillDir, '--json'], { cwd: dir })).stdout,
+    );
+    expect(result.skills).toContain('diagram-design');
+    expect(result.written).toContain(join(skillDir, 'diagram-design', 'SKILL.md'));
+
+    await rm(skillDir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('is a no-op, exit 0, on a type the branch already has', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-addtype-noop-', 'diagram');
+    await ork(['config', 'add-type', 'diagram'], { cwd: dir });
+    const before = await commitCount(dataDir);
+
+    const again = await ork(['config', 'add-type', 'diagram'], { cwd: dir });
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain('already on this branch — nothing to do');
+    // Idempotence is what the adopt loop is built on: no commit, no churn.
+    expect(await commitCount(dataDir)).toBe(before);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('scaffolds a name the seed has never heard of, and prints the block', async () => {
+    const { dir } = await backdatedRepo('ork-addtype-new-', 'diagram');
+    const added = await ork(['config', 'add-type', 'runbook'], { cwd: dir });
+    expect(added.code, added.stdout + added.stderr).toBe(0);
+    expect(added.stdout).toContain('the seed taxonomy has no such type');
+    expect(added.stdout).toContain('  runbook:');
+    expect(added.stdout).toContain('{ name: todo, category: todo }');
+    expect(added.stdout).toContain('actionable: true');
+    // No vendored skill gates on it, so the hint names the command only.
+    expect(added.stdout).toContain('ork write-skill');
+    expect(added.stdout).not.toContain('diagram-design');
+
+    // And the type is immediately usable, which is the point of the scaffold:
+    // a node is born at `todo` and the frontier will hand it to somebody.
+    const group = JSON.parse((await ork(['create', 'group', 'ops', '--json'], { cwd: dir })).stdout);
+    const node = JSON.parse(
+      (await ork(['create', 'runbook', 'restart the thing', '--parent', group.id, '--json'], {
+        cwd: dir,
+      })).stdout,
+    );
+    expect(node).toMatchObject({ type: 'runbook', status: 'todo' });
+    expect(
+      JSON.parse((await ork(['frontier', group.id, '--json'], { cwd: dir })).stdout).nodes.map(
+        (n: any) => n.id,
+      ),
+    ).toContain(node.id);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('refuses a name that is not usable as a type', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-addtype-bad-', 'diagram');
+    const before = await commitCount(dataDir);
+    const bad = await ork(['config', 'add-type', 'Run Book'], { cwd: dir });
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toMatch(/usable type name/);
+    expect(await commitCount(dataDir)).toBe(before);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('reports the addition in JSON', async () => {
+    const { dir } = await backdatedRepo('ork-addtype-json-', 'diagram');
+    const result = JSON.parse((await ork(['config', 'add-type', 'diagram', '--json'], { cwd: dir })).stdout);
+    expect(result.added).toHaveLength(1);
+    expect(result.added[0]).toMatchObject({ name: 'diagram', source: 'seed' });
+    expect(result.commit).toMatch(/^[0-9a-f]{40}$/);
+
+    const noop = JSON.parse((await ork(['config', 'add-type', 'diagram', '--json'], { cwd: dir })).stdout);
+    expect(noop).toMatchObject({ added: [], present: ['diagram'], commit: null });
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('adopts every missing seed type in one commit, and says so twice the same way', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-adopt-', 'diagram');
+    const before = await commitCount(dataDir);
+
+    const dry = await ork(['migrate', '--adopt-seed-types', '--dry-run'], { cwd: dir });
+    expect(dry.code, dry.stdout + dry.stderr).toBe(0);
+    expect(dry.stdout).toContain('would add type diagram');
+    expect(dry.stdout).toContain('dry run — nothing written');
+    expect(await commitCount(dataDir)).toBe(before);
+
+    const adopted = await ork(['migrate', '--adopt-seed-types'], { cwd: dir });
+    expect(adopted.code, adopted.stdout + adopted.stderr).toBe(0);
+    expect(adopted.stdout).toContain('added type diagram');
+    expect(await commitCount(dataDir)).toBe(before + 1);
+    expect((await ork(['info'], { cwd: dir })).stdout).toContain('diagram');
+
+    const again = await ork(['migrate', '--adopt-seed-types'], { cwd: dir });
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain('every seed type is already on this branch — nothing to do');
+    expect(await commitCount(dataDir)).toBe(before + 1);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  it('refuses --overrides on the adopt path, where it means nothing', async () => {
+    const { dir } = await backdatedRepo('ork-adopt-bad-', 'diagram');
+    const bad = await ork(['migrate', '--adopt-seed-types', '--overrides', 'nope.yml'], { cwd: dir });
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toMatch(/--overrides/);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+
+  /**
+   * Adoption is a taxonomy change on a branch that is already current, not a
+   * format one: it must not restate a single node or touch the format stamp,
+   * which is the whole distinction the two flags are keeping apart.
+   */
+  it('changes config.yml and nothing else', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-adopt-scope-', 'diagram');
+    const manifest = await readFile(join(dataDir, 'manifest.json'), 'utf8');
+
+    const adopted = await ork(['migrate', '--adopt-seed-types'], { cwd: dir });
+    expect(adopted.code, adopted.stdout + adopted.stderr).toBe(0);
+    // None of the format migration's vocabulary appears on this path.
+    expect(adopted.stdout).not.toContain('nodes restated');
+    expect(adopted.stdout).not.toContain('format');
+
+    const touched = (
+      await execFileP('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd: dataDir })
+    ).stdout
+      .trim()
+      .split('\n');
+    expect(touched).toEqual(['config.yml']);
+    expect(await readFile(join(dataDir, 'manifest.json'), 'utf8')).toBe(manifest);
+    await rm(dir, { recursive: true, force: true });
+  }, 20_000);
+});
