@@ -40,6 +40,8 @@ export const CLIENT_OPS = [
   'readLayout',
   'writeLayout',
   'readPrompt',
+  'addTypes',
+  'adoptSeedTypes',
   'sync',
   'nodeHistory',
   'activityLog',

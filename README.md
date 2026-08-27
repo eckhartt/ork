@@ -64,6 +64,14 @@ branch — re-run `ork write-skill` after editing it so the skills follow):
 - **Edges** — `relates`, `implements`, `supersedes`, `blocks`.
 - **Statuses** — `idea`, `active`, `done`, `archived`.
 
+The taxonomy is data on that branch rather than something the binary
+hardcodes, so a graph created before a type existed can still adopt it:
+`ork config add-type <name>` adds one (bringing the built-in block verbatim
+when the name is one ork ships), and `ork migrate --adopt-seed-types` adds
+every built-in type the branch is missing in a single commit. Both are
+idempotent, both validate the result before committing it, and neither
+rewrites your skill files — re-run `ork write-skill` after either.
+
 A few rules do most of the work:
 
 - A `decision` node's body freezes when it reaches `done`; changing course
@@ -179,6 +187,10 @@ ork create group "My first plan" --status active
 ork ls              # prints the node you just made
 ork write-skill     # installs the agent skills into .claude/skills/
 ```
+
+If you have used ork before and a newer version ships a node type your graph
+predates, `ork migrate --adopt-seed-types` brings it forward, and
+`ork write-skill` then installs whatever that type unlocks.
 
 From there, open a Claude Code session in that repository and ask it to look
 at the plan — the installed skill teaches it the rest.

@@ -43,6 +43,21 @@ cross-type question asks by category (`--category`), never by name:
 what happened to it. What a node's status says it is stays true after it is put
 away.
 
+The taxonomy above is data on the data branch, written once when the graph was
+created — so a repo that predates a type can still gain one, without editing
+`config.yml` by hand:
+
+```sh
+ork config add-type <name>       # one type; a built-in name brings its block verbatim
+ork migrate --adopt-seed-types   # every built-in type this branch is missing, one commit
+```
+
+Both are idempotent — a type the branch already has is a no-op that exits 0 —
+and both validate the result before committing, so a block the loader would
+reject never lands. A name the built-in taxonomy has never heard of gets a
+minimal block, printed for you to edit. Neither rewrites this file: run
+`ork write-skill` afterwards.
+
 ## Reading context
 
 ```sh

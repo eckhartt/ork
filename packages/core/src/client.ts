@@ -1,4 +1,4 @@
-import { OrkStore, type CreateNodeInput, type SyncResult } from './store.js';
+import { OrkStore, type AddTypesResult, type CreateNodeInput, type SyncResult } from './store.js';
 import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
 import type { ActivityCommit, OrkInfo } from './protocol.js';
 import type { EdgeSpec, NodeStatus } from './types.js';
@@ -32,6 +32,10 @@ export interface OrkClient {
   readLayout(canvasId: string): Promise<unknown | null>;
   writeLayout(canvasId: string, data: unknown): Promise<boolean>;
   readPrompt(name: string): Promise<string>;
+  /** Add node types to the data branch's taxonomy — one commit, any count. */
+  addTypes(names: readonly string[]): Promise<AddTypesResult>;
+  /** Adopt every seed type this branch is missing, in one commit. */
+  adoptSeedTypes(): Promise<AddTypesResult>;
   sync(): Promise<SyncResult>;
   nodeHistory(id: string): Promise<string>;
   activityLog(count: number): Promise<ActivityCommit[]>;
@@ -131,6 +135,14 @@ export class DirectClient implements OrkClient {
 
   readPrompt(name: string): Promise<string> {
     return this.store.readPrompt(name);
+  }
+
+  addTypes(names: readonly string[]): Promise<AddTypesResult> {
+    return this.store.addTypes(names);
+  }
+
+  adoptSeedTypes(): Promise<AddTypesResult> {
+    return this.store.adoptSeedTypes();
   }
 
   sync(): Promise<SyncResult> {

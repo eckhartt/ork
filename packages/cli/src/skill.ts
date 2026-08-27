@@ -151,6 +151,21 @@ ${statusVocabularies(config)}
 what happened to it. What a node's status says it is stays true after it is put
 away.
 
+The taxonomy above is data on the data branch, written once when the graph was
+created — so a repo that predates a type can still gain one, without editing
+\`config.yml\` by hand:
+
+\`\`\`sh
+ork config add-type <name>       # one type; a built-in name brings its block verbatim
+ork migrate --adopt-seed-types   # every built-in type this branch is missing, one commit
+\`\`\`
+
+Both are idempotent — a type the branch already has is a no-op that exits 0 —
+and both validate the result before committing, so a block the loader would
+reject never lands. A name the built-in taxonomy has never heard of gets a
+minimal block, printed for you to edit. Neither rewrites this file: run
+\`ork write-skill\` afterwards.
+
 ## Reading context
 
 \`\`\`sh
@@ -1986,6 +2001,28 @@ export async function writeSkill(
  */
 const VENDOR_DIAGRAM_DIR = fileURLToPath(new URL('../vendor/diagram-design/', import.meta.url));
 
+/**
+ * Which vendored skills a type name unlocks.
+ *
+ * The gate is a literal type name, which is exactly why this table exists:
+ * `ork config add-type diagram` has to be able to say what the addition just
+ * made installable without knowing anything about diagrams, and the loader
+ * below has to gate on the same name. Kept as data so the two cannot drift —
+ * `cli.test.ts` adds the type through the CLI and then asserts that
+ * `write-skill` really does install what the hint promised.
+ */
+const VENDORED_TYPE_GATES: Readonly<Record<string, readonly string[]>> = {
+  diagram: ['diagram-design'],
+};
+
+/**
+ * The vendored skills a taxonomy that has just gained this type would now
+ * install. Empty for every type that gates nothing.
+ */
+export function gatedSkillsFor(type: string): readonly string[] {
+  return VENDORED_TYPE_GATES[type] ?? [];
+}
+
 function diagramPreamble(): string {
   return `---
 name: diagram-design
@@ -2054,6 +2091,8 @@ async function vendorFiles(dir: string, prefix: string): Promise<Record<string, 
  * down for the one skill that cannot be produced.
  */
 export async function loadDiagramSkill(config: OrkConfig): Promise<Record<string, string> | null> {
+  // The literal name `VENDORED_TYPE_GATES` promises `add-type` — same gate,
+  // stated twice, checked once by the test named above.
   if (!config.types['diagram']) return null;
   let upstream: string;
   try {
