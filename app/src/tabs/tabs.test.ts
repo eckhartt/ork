@@ -4,18 +4,22 @@ import { ROOT } from '../data/graph.js';
 import {
   activeTab,
   armFilterEdit,
+  closeTab,
   createTabStore,
   goTo,
   initialTabs,
   locationFromUrl,
   locationOf,
   newTab,
+  openTab,
   raiseCamera,
   reconcile,
   sameLocation,
+  setActive,
   setCameraLock,
   setFilter,
   settleCamera,
+  stashViewport,
   updateActive,
   type CanvasLocation,
   type TabsState,
@@ -63,7 +67,7 @@ describe('the window opens with one tab', () => {
   });
 
   it('refuses to answer with no tabs at all', () => {
-    expect(() => activeTab({ tabs: [], activeId: 'gone', seq: 0 })).toThrow(/at least one tab/);
+    expect(() => activeTab({ tabs: [], activeId: 'gone', recent: [], seq: 0 })).toThrow(/at least one tab/);
   });
 });
 
@@ -165,6 +169,7 @@ describe('writes land on the active tab and leave the others alone', () => {
   const two: TabsState = {
     tabs: [newTab('a', at('01abc')), newTab('b', at('01def'))],
     activeId: 'b',
+    recent: ['a'],
     seq: 0,
   };
 
@@ -313,5 +318,262 @@ describe('the store', () => {
       predicates: { ...NO_FILTER, text: 'zoom' },
       edits: 1,
     });
+  });
+});
+
+// ── the tab list: opening, closing, switching ────────────────────────────
+
+/** A window with three tabs, opened one off the next, sitting on the third. */
+const three = () => {
+  let state = one(at('01aaa'));
+  state = openTab(state);
+  state = goTo(state, at('01bbb'));
+  state = openTab(state);
+  state = goTo(state, at('01ccc'));
+  return state;
+};
+
+describe('opening a tab', () => {
+  it('adds one, and it is the one on screen', () => {
+    const opened = openTab(one(at('01abc')));
+    expect(opened.tabs).toHaveLength(2);
+    expect(opened.activeId).toBe(opened.tabs[1]!.id);
+  });
+
+  it('gives it an id no open tab is using', () => {
+    const opened = openTab(one(at('01abc')));
+    expect(opened.tabs[1]!.id).not.toBe(opened.tabs[0]!.id);
+  });
+
+  it('opens it where the active tab is looking', () => {
+    // The ruling: `+` is a second view of what is on screen, which the reader
+    // can then drill somewhere else.
+    const opened = openTab(one(at('01abc', '01def', 'subtree')));
+    expect(locationOf(activeTab(opened))).toEqual(at('01abc', '01def', 'subtree'));
+  });
+
+  it('copies the filter and the camera lock', () => {
+    const narrowed: FilterState = { ...NO_FILTER, text: 'zoom' };
+    let state = setFilter(one(at('01abc')), narrowed);
+    state = setCameraLock(state, true);
+    const opened = activeTab(openTab(state));
+    expect(opened.filter.predicates).toBe(narrowed);
+    expect(opened.camera.locked).toBe(true);
+  });
+
+  it('copies neither the pending frame nor the filter gesture count', () => {
+    // Both are things that HAPPENED in the other tab. A copied request would
+    // take a frame in a tab nobody asked to move, and a copied counter would
+    // be a filter gesture nobody made — which the canvas would then frame.
+    let state = armFilterEdit(one(at('01abc')));
+    state = raiseCamera(state, { kind: 'focus-change', focusId: '01abc' });
+    expect(activeTab(state).camera.request).not.toBeNull();
+    const opened = activeTab(openTab(state));
+    expect(opened.camera.request).toBeNull();
+    expect(opened.filter.edits).toBe(0);
+  });
+
+  it('starts with no viewport, so opening one moves nothing on screen', () => {
+    // Null is "stay exactly where you are" to the canvas — and staying is
+    // right, because the new tab is a picture of the same place.
+    expect(activeTab(openTab(one(at('01abc')))).viewport).toBeNull();
+  });
+
+  it('leaves the tab it was opened from exactly as it was', () => {
+    const before = activeTab(one(at('01abc')));
+    const opened = openTab({ ...one(at('01abc')), tabs: [before], activeId: before.id });
+    expect(opened.tabs[0]).toBe(before);
+  });
+});
+
+describe('switching tabs', () => {
+  it('shows the one that was asked for', () => {
+    const state = three();
+    const first = state.tabs[0]!.id;
+    expect(locationOf(activeTab(setActive(state, first)))).toEqual(at('01aaa'));
+  });
+
+  it('remembers the one it left, most recent first', () => {
+    const state = three();
+    const [a, b, c] = state.tabs.map((tab) => tab.id);
+    // Opened a → b → c, so leaving c for a should stack c on top of b.
+    expect(state.recent).toEqual([b, a]);
+    expect(setActive(state, a!).recent).toEqual([c, b]);
+  });
+
+  it('never lists the active tab among the ones it left', () => {
+    const state = three();
+    const [a] = state.tabs.map((tab) => tab.id);
+    const switched = setActive(state, a!);
+    expect(switched.recent).not.toContain(switched.activeId);
+  });
+
+  it('changes nothing when the tab is already on screen', () => {
+    // Identity: a strip click on the active tab is the commonest redundant
+    // write there is, and it must not re-render the canvas.
+    const state = three();
+    expect(setActive(state, state.activeId)).toBe(state);
+  });
+
+  it('ignores an id that names no open tab', () => {
+    const state = three();
+    expect(setActive(state, 'tab-99')).toBe(state);
+  });
+
+  it('leaves every tab’s own view untouched', () => {
+    // The whole promise: switching restores the tab you left. Nothing about
+    // where a tab is pointed changes because another one came on screen.
+    const state = three();
+    const before = state.tabs;
+    const switched = setActive(state, before[0]!.id);
+    expect(switched.tabs).toEqual(before);
+  });
+});
+
+describe('closing a tab', () => {
+  it('removes it', () => {
+    const state = three();
+    const closed = closeTab(state, state.tabs[0]!.id);
+    expect(closed.tabs).toHaveLength(2);
+    expect(closed.tabs.map((tab) => tab.id)).not.toContain(state.tabs[0]!.id);
+  });
+
+  it('returns to the previous tab when the active one closes', () => {
+    const state = three();
+    const [, b, c] = state.tabs.map((tab) => tab.id);
+    expect(state.activeId).toBe(c);
+    expect(closeTab(state, c!).activeId).toBe(b);
+  });
+
+  it('returns to where the reader CAME from, not to the neighbour in the row', () => {
+    // The rule is about the tab you were last reading. Sitting on the third
+    // tab, jumping to the first, then closing it goes back to the third —
+    // never to the second, which is merely next door.
+    const opened = three();
+    const [a, , c] = opened.tabs.map((tab) => tab.id);
+    const jumped = setActive(opened, a!);
+    expect(jumped.activeId).toBe(a);
+    expect(closeTab(jumped, a!).activeId).toBe(c);
+  });
+
+  it('keeps the reader where they are when an inactive tab closes', () => {
+    const state = three();
+    const [a, , c] = state.tabs.map((tab) => tab.id);
+    const closed = closeTab(state, a!);
+    expect(closed.activeId).toBe(c);
+  });
+
+  it('forgets a closed tab, so it is never returned to', () => {
+    const state = three();
+    const [a, b, c] = state.tabs.map((tab) => tab.id);
+    // `a` is in `recent` behind `b`. Closing `a` outright, then closing the
+    // active tab, must land on `b` and not on the tab that is gone.
+    const closed = closeTab(closeTab(state, a!), c!);
+    expect(closed.recent).not.toContain(a);
+    expect(closed.activeId).toBe(b);
+  });
+
+  it('REFUSES to close the last tab', () => {
+    // An invariant, not a piece of chrome: `activeTab` is total because the
+    // list is never empty, and every consumer is written without a "no canvas"
+    // branch on the strength of it.
+    const state = one(at('01abc'));
+    expect(closeTab(state, state.activeId)).toBe(state);
+    expect(closeTab(state, state.tabs[0]!.id).tabs).toHaveLength(1);
+  });
+
+  it('ignores an id that names no open tab', () => {
+    const state = three();
+    expect(closeTab(state, 'tab-99')).toBe(state);
+  });
+
+  it('falls back to the leftmost tab when there is no previous one', () => {
+    // Reachable only from a restored list: two tabs, neither of them ever
+    // left, so `recent` is empty. Arbitrary either way — the leftmost is at
+    // least predictable.
+    const state: TabsState = {
+      tabs: [newTab('a', at('01aaa')), newTab('b', at('01bbb'))],
+      activeId: 'b',
+      recent: [],
+      seq: 0,
+    };
+    expect(closeTab(state, 'b').activeId).toBe('a');
+  });
+
+  it('hands the freed id back out', () => {
+    // Ids mean nothing outside the list they came from — nothing durable is
+    // keyed on one, and the list itself is what gets persisted.
+    const state = three();
+    const closed = closeTab(state, state.tabs[2]!.id);
+    expect(openTab(closed).tabs[2]!.id).toBe(state.tabs[2]!.id);
+  });
+});
+
+describe('a tab remembers where its viewport was', () => {
+  const somewhere = { x: 12, y: -40, zoom: 0.75 };
+
+  it('stashes it on the tab that is named, not on the active one', () => {
+    // The whole reason it takes an id: it is called on the commit the active
+    // tab has ALREADY changed, with the viewport the outgoing tab was left at.
+    const state = three();
+    const [a] = state.tabs.map((tab) => tab.id);
+    const stashed = stashViewport(state, a!, somewhere);
+    expect(stashed.tabs[0]!.viewport).toEqual(somewhere);
+    expect(activeTab(stashed).viewport).toBeNull();
+  });
+
+  it('survives being switched away from and back to', () => {
+    const state = three();
+    const [a, , c] = state.tabs.map((tab) => tab.id);
+    let next = stashViewport(state, c!, somewhere);
+    next = setActive(next, a!);
+    next = setActive(next, c!);
+    expect(activeTab(next).viewport).toEqual(somewhere);
+  });
+
+  it('changes nothing when the viewport did not move', () => {
+    const opened = three();
+    const state = stashViewport(opened, opened.tabs[0]!.id, somewhere);
+    expect(stashViewport(state, state.tabs[0]!.id, { ...somewhere })).toBe(state);
+  });
+
+  it('ignores a tab that has closed', () => {
+    const state = three();
+    expect(stashViewport(state, 'tab-99', somewhere)).toBe(state);
+  });
+});
+
+describe('the store grows the list', () => {
+  it('opens, switches and closes through the same commit rule', () => {
+    const store = createTabStore(one(at('01abc')));
+    let heard = 0;
+    store.subscribe(() => (heard += 1));
+    store.openTab();
+    expect(store.getState().tabs).toHaveLength(2);
+    const [first, second] = store.getState().tabs.map((tab) => tab.id);
+    store.setActive(first!);
+    expect(store.getState().activeId).toBe(first);
+    store.setActive(first!); // redundant: publishes nothing
+    store.closeTab(second!);
+    expect(store.getState().tabs).toHaveLength(1);
+    expect(heard).toBe(3);
+  });
+
+  it('refuses the last close without publishing', () => {
+    const store = createTabStore(one(at('01abc')));
+    let heard = 0;
+    store.subscribe(() => (heard += 1));
+    store.closeTab(store.getState().activeId);
+    expect(heard).toBe(0);
+    expect(store.getState().tabs).toHaveLength(1);
+  });
+
+  it('keeps the list methods stable for the life of the window', () => {
+    const store = createTabStore(one(at('01abc')));
+    const open = store.openTab;
+    const stash = store.stashViewport;
+    store.openTab();
+    expect(store.openTab).toBe(open);
+    expect(store.stashViewport).toBe(stash);
   });
 });

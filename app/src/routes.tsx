@@ -15,6 +15,7 @@ import { useDraftTransport } from './editor/drafts.js';
 import { UnsavedDrafts } from './editor/UnsavedDrafts.js';
 import { OfflineBanner } from './launch/OfflineBanner.js';
 import { locationFromUrl } from './tabs/tabs.js';
+import { TabStrip } from './tabs/TabStrip.js';
 import { TabsProvider } from './tabs/useTabs.js';
 import { ROOT } from './data/graph.js';
 
@@ -75,6 +76,11 @@ function Shell() {
             {status}
           </span>
         </header>
+        {/* The window's views over the one canvas. Under the header and above
+            the outlet, per the ruling: the strip has to outlive every
+            navigation the tabs make, and it is chrome for the whole window
+            rather than for the page inside it. */}
+        <TabStrip />
         {/* Under the header, over the page: the dot says the socket is down, and
             this says what can be done about it. */}
         {status === 'offline' && <OfflineBanner error={error} />}

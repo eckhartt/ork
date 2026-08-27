@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,6 +24,7 @@ import {
 import '@xyflow/react/dist/style.css';
 import { type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
+import type { TabId } from '../tabs/tabs.js';
 import {
   CanvasActionsContext,
   ConnectingContext,
@@ -41,6 +43,7 @@ import {
   frameRectOf,
   type CameraChannel,
   type CameraTarget,
+  type CameraViewport,
 } from './camera.js';
 import {
   absolutePositionsOf,
@@ -192,6 +195,27 @@ export interface CanvasProps {
    * resize handling, and the camera only needs to know "now".
    */
   refit: string;
+  /**
+   * Which tab this canvas is drawing.
+   *
+   * One canvas serves every tab — that is the design the ruling picked, and
+   * the reason the alternative (a `CanvasPage` per tab) was rejected. So this
+   * component sees a switch as its props changing underneath it, and it has to
+   * be able to TELL: a focus that changed because the reader drilled in is a
+   * camera move, and the identical change because they clicked another tab is
+   * a restore. Nothing else here can distinguish the two.
+   */
+  tabId: TabId;
+  /**
+   * Where that tab's viewport was when it was last left, or null for a tab
+   * that has never been left — which reads as "stay exactly where you are".
+   */
+  tabViewport: CameraViewport | null;
+  /**
+   * Hand a tab's viewport back as it is left. Named by id rather than implied,
+   * because it is called on the commit the ACTIVE tab has already changed.
+   */
+  stashViewport: (id: TabId, viewport: CameraViewport) => void;
 }
 
 /**
@@ -260,6 +284,9 @@ function CanvasBody({
   setCollapsed,
   prefs,
   refit,
+  tabId,
+  tabViewport,
+  stashViewport,
 }: CanvasProps) {
   const { snapshot, info, rpc } = useOrk();
   const { fitBounds, getViewport, setViewport, screenToFlowPosition } = useReactFlow();
@@ -615,10 +642,24 @@ function CanvasBody({
    *
    * It covers the double-click drill-in too, which reaches the camera as the
    * focus change it causes; the table's `drill-in` row is the same frame.
+   *
+   * **Not across a change of tab.** The reader clicking another tab moves the
+   * focus in exactly the same way as drilling in does, and the two must not
+   * get the same answer: a switch restores the tab you left, and framing its
+   * focus would throw away the viewport that tab was left at. So the raiser
+   * remembers which tab it last framed for and stays quiet when that is not
+   * this one — a marker keyed by tab, which is what makes a focus change
+   * inside the new tab still frame, on the very next commit.
    */
+  const framedRef = useRef<{ tab: TabId; focus: string } | null>(null);
   useEffect(() => {
+    const previous = framedRef.current;
+    framedRef.current = { tab: tabId, focus: focusId };
+    // `previous === null` is the mount, and a canvas opening on a focus frames
+    // it — reload, deep link and first paint all want that.
+    if (previous !== null && previous.tab !== tabId) return;
     raise({ kind: 'focus-change', focusId });
-  }, [focusId, raise]);
+  }, [focusId, tabId, raise]);
 
   /**
    * The drawing changed shape: nested ⇄ tree, or the tree's direction. Keyed
@@ -681,12 +722,24 @@ function CanvasBody({
     drawingRef.current = drawing;
   }, [drawing]);
 
+  /** Which tab the marker above was last read for — see the guard below. */
+  const armedRef = useRef<TabId | null>(null);
   useEffect(() => {
+    const previous = armedRef.current;
+    armedRef.current = tabId;
     // 0 is the mount: nobody has touched the rail, and the frame that belongs
     // to a canvas nobody has touched is the focus change raised above.
     if (filterEdit === 0) return;
+    // The counter is per-tab, so switching from a tab with seven edits to one
+    // with two changes it — and that is not a gesture, it is a different tab's
+    // history arriving. Arming on it would frame the canvas on every switch
+    // between two filtered tabs, which is the opposite of restoring the one
+    // you left. Making the counter SHARED would fix the symptom by putting one
+    // tab's gesture on another tab's camera; keying the marker by tab is the
+    // fix that says what is actually true.
+    if (previous !== tabId) return;
     setReframe((pending) => armReframe(pending, drawingRef.current));
-  }, [filterEdit]);
+  }, [filterEdit, tabId]);
 
   useEffect(() => {
     if (!reframe) return;
@@ -698,6 +751,56 @@ function CanvasBody({
     // covers every event — including the ones added after it.
     if (outcome === 'frame') raise({ kind: 'filter-set-change' });
   }, [reframe, drawing, raise]);
+
+  /**
+   * Leaving one tab for another.
+   *
+   * "Switching restores the tab you left" is half a store problem and half
+   * this one. The store keeps where a tab was POINTED — focus, selection,
+   * mode, filter, lock — and puts all of it back by itself, because the page
+   * simply draws whichever tab is active. What it cannot keep is where the
+   * canvas actually IS: a viewport lives inside xyflow, and there is one
+   * xyflow here serving every tab. So this reads the viewport out of it at the
+   * last moment it still belongs to the tab being left, and hands it back the
+   * moment that tab comes round again.
+   *
+   * A LAYOUT effect, for the reason the URL mirror is one: after paint, every
+   * switch would show one frame of the outgoing tab's viewport under the
+   * incoming tab's canvas.
+   *
+   * What a switch must NOT do is frame anything, and the two raisers that
+   * could — the focus change above and the filter marker below — refuse to
+   * fire across a change of tab for exactly that reason. A switch is not a
+   * gesture about where the camera should be; it is a request for the camera
+   * the reader already had.
+   */
+  const shownTabRef = useRef<TabId | null>(null);
+  useLayoutEffect(() => {
+    const left = shownTabRef.current;
+    shownTabRef.current = tabId;
+    if (left === null || left === tabId) return;
+    // Where it actually was, not where it was last asked to go: the reader may
+    // have panned by hand since, and that pan is theirs.
+    stashViewport(left, getViewport());
+    // A re-frame armed by a filter edit in the tab being left would otherwise
+    // resolve against the drawing of the tab being arrived in, and frame a
+    // canvas nobody filtered.
+    setReframe(null);
+    // A tab that has never been left has nothing to put back, and staying
+    // exactly where we are is the right answer for it: that is what a tab
+    // opened with `+` is — a copy of this view, which is already on screen.
+    if (!tabViewport) return;
+    setViewport(tabViewport);
+    // Two things the restore invalidates. `showingRef` describes the viewport
+    // that WAS on screen, and this is a different one — so a region change now
+    // holds rather than putting back a framing this tab never had. And a
+    // request banked in this tab before it was put away is a move it asked for
+    // in a drawing that has since been replaced; the viewport we just restored
+    // is the better answer to the same question, so the request is settled
+    // rather than left to fire a beat later and undo it.
+    showingRef.current = null;
+    if (cameraRequest) settle(cameraRequest.seq);
+  }, [tabId, tabViewport, stashViewport, getViewport, setViewport, cameraRequest, settle]);
 
   /**
    * Applying the pending intent — the one place this app moves the viewport.
