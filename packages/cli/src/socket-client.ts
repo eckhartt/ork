@@ -3,6 +3,7 @@ import {
   CLIENT_OPS,
   type ClientOp,
   type OrkClient,
+  type RpcOp,
   type RpcRequest,
   type RpcResponse,
 } from '@ork/core';
@@ -34,11 +35,11 @@ export const DEFAULT_TIMEOUT_MS = 30_000;
  * seconds of that is normal and ten minutes is not impossible, so the CLI
  * waits ten minutes before it is willing to call it a failure.
  */
-const OP_TIMEOUT_MS: Partial<Record<ClientOp, number>> = {
+const OP_TIMEOUT_MS: Partial<Record<RpcOp, number>> = {
   sync: 10 * 60_000,
 };
 
-export function timeoutFor(op: ClientOp): number {
+export function timeoutFor(op: RpcOp): number {
   return OP_TIMEOUT_MS[op] ?? DEFAULT_TIMEOUT_MS;
 }
 
@@ -90,7 +91,13 @@ export function post(
  * when a daemon owns the repo, the CLI stops being a writer entirely.
  */
 export class SocketClient implements OrkClient {
-  private constructor(private socketPath: string) {}
+  /**
+   * Public because a daemon op needs it. `zoom` is not an `OrkClient` method
+   * — no store answers it — so `ork zoom` posts to the same socket this client
+   * is already talking to rather than opening a second one, and "is this a
+   * SocketClient?" is how the CLI learns a daemon is there at all.
+   */
+  private constructor(readonly socketPath: string) {}
 
   /** Returns null when no live daemon answers on the socket. */
   static async connect(socketPath: string): Promise<SocketClient | null> {
