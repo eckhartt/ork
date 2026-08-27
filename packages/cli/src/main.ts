@@ -449,7 +449,7 @@ program
 
 program
   .command('search <query>')
-  .description('substring search over titles and bodies')
+  .description('substring search over titles, bodies and ids')
   .option('--all', 'include archived nodes')
   .option('--archived', 'only archived nodes')
   .option('--type <type>', 'filter by node type')

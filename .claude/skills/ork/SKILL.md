@@ -49,7 +49,7 @@ away.
 ork ls                     # roots of the graph
 ork ls <ref> --tree        # subtree under a node
 ork show <ref> --body      # one node with its markdown body
-ork search <query>         # substring match over titles and bodies
+ork search <query>         # substring match over titles, bodies and ids
 ork backlinks <ref>        # every node whose edges point AT this one
 ork frontier <ref>         # children takeable now: todo, unblocked, unclaimed, unarchived
 ork prompt <name>          # a body/session template from the data branch

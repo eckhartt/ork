@@ -445,6 +445,31 @@ describe('ork search', () => {
     expect(byId[bodied.id].excerpt).toContain('zorblat handshake');
   });
 
+  /**
+   * The id is the handle people already have — pasted out of a log, a ticket
+   * or a close-out — so it has to be findable by the string they are holding.
+   * A substring rather than the resolution `ork show <ref>` does: a prefix
+   * two nodes share keeps both, which is the question search asks.
+   */
+  it('matches ids, whole and by prefix, case-insensitively', async () => {
+    const target = await orkJson(['create', 'doc', 'Nothing like an identifier']);
+    const whole = await orkJson(['search', target.id.toLowerCase()]);
+    const hit = whole.results.find((r: any) => r.id === target.id);
+    // Neither the title nor the (empty) body holds the id, so this is the new
+    // field on its own — and there is no body match to excerpt.
+    expect(hit.matched).toEqual(['id']);
+    expect(hit.excerpt).toBeNull();
+
+    const prefix = target.id.slice(0, 12).toLowerCase();
+    const byPrefix = await orkJson(['search', prefix]);
+    expect(byPrefix.results.find((r: any) => r.id === target.id).matched).toEqual(['id']);
+
+    // Human output is the same listing as any other hit.
+    const human = await ork(['search', target.id.toLowerCase()]);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toContain('Nothing like an identifier');
+  });
+
   it('hides archived unless --all, and filters by type', async () => {
     const gone = await orkJson(['create', 'doc', 'Quixlefarb retired']);
     await orkJson(['create', 'feature', 'Quixlefarb live']);

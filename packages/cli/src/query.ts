@@ -18,12 +18,12 @@ import { walkTree } from './ui.js';
  * these promote to indexed core ops without the command surface changing.
  */
 
-export type MatchField = 'title' | 'body';
+export type MatchField = 'title' | 'body' | 'id';
 
 export interface SearchHit {
   node: NodeSnapshot;
   matched: MatchField[];
-  /** Text around the first body match; null when only the title matched. */
+  /** Text around the first body match; null when the body did not match. */
   excerpt: string | null;
 }
 
@@ -41,7 +41,16 @@ function excerptAround(body: string, at: number, length: number): string {
   return `${start > 0 ? '…' : ''}${slice}${end < body.length ? '…' : ''}`;
 }
 
-/** Case-insensitive substring match over title and body, in snapshot order. */
+/**
+ * Case-insensitive substring match over title, body and id, in snapshot order.
+ *
+ * The id is a match field because it is the handle people already have: a ULID
+ * pasted out of a log, a session close-out or another ticket is the one string
+ * a reader is certain of, and a search that could not find it sent them back to
+ * guessing the title. A substring rather than the resolution `ork show <ref>`
+ * does — two nodes sharing a prefix both match, which is the question search
+ * asks — so a lowercased prefix hits the same way `ork show` accepts one.
+ */
 export function searchNodes(snapshot: GraphSnapshot, query: string): SearchHit[] {
   const needle = query.toLowerCase();
   const hits: SearchHit[] = [];
@@ -50,6 +59,9 @@ export function searchNodes(snapshot: GraphSnapshot, query: string): SearchHit[]
     if (node.fm.title.toLowerCase().includes(needle)) matched.push('title');
     const at = node.body.toLowerCase().indexOf(needle);
     if (at !== -1) matched.push('body');
+    // Ids are Crockford base32 and stored upper-case, so this is where a
+    // lowercased paste is folded to meet the needle.
+    if (node.fm.id.toLowerCase().includes(needle)) matched.push('id');
     if (matched.length === 0) continue;
     hits.push({
       node,

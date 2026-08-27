@@ -67,7 +67,7 @@ export interface FilterState {
    * `derived.archived`, the same answer the card dims on.
    */
   hideArchived: boolean;
-  /** Case-insensitive substring over title and body. Blank searches nothing. */
+  /** Case-insensitive substring over title, body and id. Blank searches nothing. */
   text: string;
   /**
    * The node the graph is re-rooted at: it and its descendants are the whole
@@ -198,8 +198,16 @@ function matches(
   // this is a scan over what we have rather than a fetch or an index, and a
   // search that could not find "the thing that mentions elkjs" would be a
   // search people stop using.
+  //
+  // The id for the same reason, and it is the same field `ork search` matches
+  // on: a ULID copied out of a log or a close-out is the one string a reader is
+  // sure of, so pasting it into the box has to land on the node. Substring, not
+  // resolution — a prefix keeps every node that shares it, which is what a
+  // filter box is for. Ids are stored upper-case, hence the fold.
   return (
-    snap.fm.title.toLowerCase().includes(needle) || snap.body.toLowerCase().includes(needle)
+    snap.fm.title.toLowerCase().includes(needle) ||
+    snap.body.toLowerCase().includes(needle) ||
+    snap.fm.id.toLowerCase().includes(needle)
   );
 }
 
