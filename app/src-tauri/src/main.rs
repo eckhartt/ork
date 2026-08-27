@@ -14,15 +14,19 @@ mod launch;
 mod menu;
 mod recents;
 mod terminal;
+mod workspace;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{IsMenuItem, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
+use tauri::{
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent, Wry,
+};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use init::{classify_init, init_args, InitOutcome};
@@ -33,6 +37,9 @@ use launch::{
 };
 use recents::Recent;
 use terminal::Terminal;
+use workspace::{
+    Badge, Continuation, FlushOp, FlushPurpose, QuitState, Registry, Workspace, FIRST,
+};
 
 /// How long the webview gets to finish saving before the window goes anyway.
 /// The saves are local RPC to a daemon on this machine; anything slower than
@@ -55,50 +62,70 @@ const LAUNCH_EVENT: &str = "ork:launch-state";
 /// What open_repo/relaunch_daemon answer while another open is in flight.
 const BUSY: &str = "another open is in flight";
 
-/// Why a flush is being asked for. The purpose rides the event to the page,
-/// comes back on `drafts_flushed`, and decides what completion does: quit
-/// exits, switch resolves a chassis-side continuation.
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum FlushPurpose {
-    Quit,
-    Switch,
-}
+/// How far a new workspace's window sits down and right of the one in front,
+/// in logical pixels. Enough to read as a second window at a glance, small
+/// enough that it is plainly the same app.
+const WINDOW_CASCADE: f64 = 32.0;
 
-/// What a switch resolves into once the page's saves have landed: terminate
-/// the old daemon, spawn the new one, settle the launch state on its answer.
-type Continuation = Box<dyn FnOnce(&AppHandle) + Send>;
-
-/// One flush ask in flight.
-struct FlushOp {
-    purpose: FlushPurpose,
-    /// Which ask this is, so a grace timer armed for an ask a quit has since
-    /// superseded stands down instead of resolving the wrong operation.
-    generation: u64,
-    continuation: Option<Continuation>,
-}
-
-#[derive(Default)]
-struct FlushState {
-    current: Option<FlushOp>,
-    generation: u64,
-}
-
+/// Everything the chassis holds, and none of it once: a workspace per window
+/// (`workspace.rs`), plus the one operation that is not per-window.
 #[derive(Default)]
 struct AppState {
-    child: Mutex<Option<Child>>,
-    /// The daemon's stdin, held open and never written to. Its closing is what
-    /// tells a `--supervised` daemon we are gone, so this handle must outlive
-    /// everything else here: drop it early and the daemon exits under us.
-    daemon_stdin: Mutex<Option<ChildStdin>>,
-    endpoint: Mutex<Option<UiEndpoint>>,
-    /// Where the chassis stands with respect to a repo. All transitions go
-    /// through `apply_launch`, which is what keeps state and page in step.
-    launch: Mutex<LaunchState>,
-    /// The flush ask in flight, if any. Every close path checks it, so the
-    /// ask happens once per operation and a second quit attempt is let
-    /// straight through.
-    flush: Mutex<FlushState>,
+    /// One workspace per open window, by label.
+    workspaces: Registry,
+    /// The quit in flight, if any. Quit asks every workspace at once and goes
+    /// when the last of them has answered, so it is held here rather than in
+    /// any one of them.
+    quit: Mutex<QuitState>,
+}
+
+/// Whether an open may put a repo in a window when another already has it.
+///
+/// `Refuse` is the ordinary Open (decision `01M11DYFC3`, rule 2): the window
+/// already holding the repo comes forward and nothing else happens, because
+/// one daemon per repo is an invariant. `Allow` is for the paths that mean the
+/// repo they name and nothing else — Relaunch, and the open a window we just
+/// spawned for this very repo does.
+#[derive(Clone, Copy, PartialEq)]
+enum Duplicates {
+    Refuse,
+    Allow,
+}
+
+/// Which ask wins when two land on one window. Quit beats everything, a close
+/// beats a repo switch — the window is going away, so the switch is moot —
+/// and an ask that meets its own kind collapses into it.
+fn precedence(purpose: FlushPurpose) -> u8 {
+    match purpose {
+        FlushPurpose::Quit => 2,
+        FlushPurpose::Close => 1,
+        FlushPurpose::Switch => 0,
+    }
+}
+
+/// The one name two spellings of a repo share. What `note_opened` records, and
+/// what the duplicate-open check compares, so the same repo reached by a
+/// symlink, a relative path or a trailing slash is one workspace.
+fn canonical(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |found| found.display().to_string())
+}
+
+/// Send `payload` to one window and nobody else.
+///
+/// `emit` on a window is still an app-wide emit in Tauri 2 — it is the
+/// `Emitter` trait, and every listener registered with the default `Any`
+/// target hears it whatever it was emitted from. Scoping takes `emit_to` on
+/// this side AND a labelled target on the page's `listen`, which is why both
+/// halves name the window: without the pair, window A's flush ask lands on
+/// window B and B saves and reports for an operation it is not part of.
+fn emit_to_window<S: serde::Serialize + Clone>(
+    app: &AppHandle,
+    label: &str,
+    event: &str,
+    payload: S,
+) -> bool {
+    app.emit_to(label, event, payload).is_ok()
 }
 
 /// The bin directories a Dock launch never hears about: Homebrew's prefixes,
@@ -221,7 +248,7 @@ fn await_hello(stdout: ChildStdout, deadline: Duration) -> HelloOutcome {
 /// life of the app: however we die, that pipe closes, and the daemon takes the
 /// EOF as notice to go. Without it the daemon survives as an orphan still
 /// holding the socket, and the next launch cannot start.
-fn spawn_daemon(app: &AppHandle, state: &AppState, repo: &str) -> HelloOutcome {
+fn spawn_daemon(app: &AppHandle, workspace: &Workspace, repo: &str) -> HelloOutcome {
     let failure = |message: String| HelloOutcome::Failure { code: ORK_DAEMON.into(), message };
     let mut child = match Command::new(node_binary())
         .arg(daemon_script(app))
@@ -260,9 +287,9 @@ fn spawn_daemon(app: &AppHandle, state: &AppState, repo: &str) -> HelloOutcome {
     let outcome = await_hello(stdout, HELLO_DEADLINE);
     match &outcome {
         HelloOutcome::Hello(endpoint) => {
-            *state.endpoint.lock().unwrap() = Some(endpoint.clone());
-            *state.daemon_stdin.lock().unwrap() = Some(stdin);
-            *state.child.lock().unwrap() = Some(child);
+            *workspace.endpoint.lock().unwrap() = Some(endpoint.clone());
+            *workspace.daemon_stdin.lock().unwrap() = Some(stdin);
+            *workspace.child.lock().unwrap() = Some(child);
         }
         HelloOutcome::Failure { .. } => {
             // A daemon that reported failure is exiting; one that answered
@@ -270,34 +297,35 @@ fn spawn_daemon(app: &AppHandle, state: &AppState, repo: &str) -> HelloOutcome {
             // way terminate reaps it, and dropping `stdin` here closes the
             // supervision pipe as a second notice.
             terminate(&mut child, DAEMON_GRACE);
-            *state.endpoint.lock().unwrap() = None;
+            *workspace.endpoint.lock().unwrap() = None;
         }
     }
     outcome
 }
 
-/// Apply `event` to the launch state, mirror the new state to the page, and
-/// hand back what was replaced alongside what now stands. Busy applies
-/// nothing and emits nothing.
+/// Apply `event` to this window's launch state, mirror the new state to that
+/// window's page, and hand back what was replaced alongside what now stands.
+/// Busy applies nothing and emits nothing.
 fn apply_launch(
-    app: &AppHandle,
+    window: &WebviewWindow,
     event: LaunchEvent,
 ) -> Result<(LaunchState, LaunchState), launch::Busy> {
+    let app = window.app_handle();
     let state: State<AppState> = app.state();
-    let mut current = state.launch.lock().unwrap();
+    let workspace = state.workspaces.of(window.label());
+    let mut current = workspace.launch.lock().unwrap();
     let next = advance(&current, event)?;
     let previous = std::mem::replace(&mut *current, next.clone());
     drop(current);
-    let _ = app.emit(LAUNCH_EVENT, &next);
+    emit_to_window(app, window.label(), LAUNCH_EVENT, &next);
     Ok((previous, next))
 }
 
-/// Send the webview back to the app's root route. A fresh document re-runs
-/// endpoint discovery via `daemon_endpoint`; nothing re-discovers in place.
-/// The hash is dropped deliberately — it deep-links a node id in the
+/// Send one window's webview back to the app's root route. A fresh document
+/// re-runs endpoint discovery via `daemon_endpoint`; nothing re-discovers in
+/// place. The hash is dropped deliberately — it deep-links a node id in the
 /// previous repo's graph.
-fn reload_root(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+fn reload_root(window: &WebviewWindow) {
     let Ok(mut url) = window.url() else { return };
     url.set_path("/");
     url.set_query(None);
@@ -305,68 +333,172 @@ fn reload_root(app: &AppHandle) {
     let _ = window.navigate(url);
 }
 
-/// Retire whatever daemon is up, spawn one for `path`, settle the launch
-/// state on its answer, and send the page back to the root route either way:
-/// on hello the fresh page discovers the new endpoint, on failure it shows
-/// the failure (today's page shows offline until the welcome page lands).
-/// Blocks up to the hello deadline — runs off the main thread.
-fn swap_daemon(app: &AppHandle, path: &str) {
+/// Retire whatever daemon this window has up, spawn one for `path`, settle its
+/// launch state on the answer, and send its page back to the root route either
+/// way: on hello the fresh page discovers the new endpoint, on failure it shows
+/// the failure. Blocks up to the hello deadline — runs off the main thread.
+///
+/// Only this window's daemon. Every other workspace keeps the one it has.
+fn swap_daemon(window: &WebviewWindow, path: &str) {
+    let app = window.app_handle();
     let state: State<AppState> = app.state();
+    let workspace = state.workspaces.of(window.label());
     // The stdin pipe closing is the old daemon's notice to go; terminate
     // merely hurries it.
-    drop(state.daemon_stdin.lock().unwrap().take());
-    let old = state.child.lock().unwrap().take();
+    drop(workspace.daemon_stdin.lock().unwrap().take());
+    let old = workspace.child.lock().unwrap().take();
     if let Some(mut child) = old {
         terminate(&mut child, DAEMON_GRACE);
     }
-    let outcome = spawn_daemon(app, &state, path);
+    // A count belongs to the repo it was derived from, and the page that
+    // derived it is about to be navigated away. Clearing it here is what stops
+    // the previous repo's queue standing in the dock over the next one.
+    *workspace.badge.lock().unwrap() = None;
+    apply_badge(app);
+    let outcome = spawn_daemon(app, &workspace, path);
     // Recorded on the hello and nowhere else: a repo the daemon refused is not
     // a repo you opened, and a list of those is a list of dead ends.
     if matches!(outcome, HelloOutcome::Hello(_)) {
         note_opened(app, path);
     }
-    let _ = apply_launch(app, LaunchEvent::Settled { outcome, source: LaunchSource::User });
-    reload_root(app);
+    let _ = apply_launch(window, LaunchEvent::Settled { outcome, source: LaunchSource::User });
+    reload_root(window);
 }
 
-/// The user open flow, shared by open_repo and relaunch_daemon: claim the
-/// state, and when a daemon is running ask the page to flush its drafts first
-/// — the switch purpose — with the swap as the continuation. No running
-/// daemon means nothing to save: straight to the swap, off this thread
-/// (commands run on the event loop, and the swap blocks on the hello).
-fn user_open(app: &AppHandle, path: String) -> Result<(), String> {
+/// The user open flow, shared by open_repo and relaunch_daemon: refuse a repo
+/// another window already has, claim this window's state, and when a daemon is
+/// running ask its page to flush its drafts first — the switch purpose — with
+/// the swap as the continuation. No running daemon means nothing to save:
+/// straight to the swap, off this thread (commands run on the event loop, and
+/// the swap blocks on the hello).
+fn user_open(window: &WebviewWindow, path: String, duplicates: Duplicates) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    let state: State<AppState> = app.state();
+    if duplicates == Duplicates::Refuse {
+        if let Some(label) = state.workspaces.holder_of(&path, canonical) {
+            // Rule 2: bring that window forward and do nothing else. Never a
+            // second daemon on one repo's socket — including this window's own
+            // repo, where the answer to "open what is already open" is that it
+            // already is. Relaunch is the verb for starting it again.
+            focus(&app, &label);
+            return Ok(());
+        }
+    }
     // Claimed before the flush ask goes out: the continuation can run the
     // moment the page answers, and must find the state already `Opening`.
-    let (previous, _) = apply_launch(app, LaunchEvent::Open { path: path.clone() })
+    let (previous, _) = apply_launch(window, LaunchEvent::Open { path: path.clone() })
         .map_err(|_| BUSY.to_string())?;
     let continuation: Continuation = {
+        let window = window.clone();
         let path = path.clone();
-        Box::new(move |app: &AppHandle| swap_daemon(app, &path))
+        Box::new(move || swap_daemon(&window, &path))
     };
     if matches!(previous, LaunchState::Running { .. }) {
-        if !request_flush(app, FlushPurpose::Switch, Some(continuation)) {
-            // A quit is in flight and quit always wins: stand the claimed
+        if !request_flush(window, FlushPurpose::Switch, Some(continuation)) {
+            // A quit or a close is in flight and both win: stand the claimed
             // state back down and report busy.
-            let state: State<AppState> = app.state();
-            *state.launch.lock().unwrap() = previous.clone();
-            let _ = app.emit(LAUNCH_EVENT, &previous);
+            let workspace = state.workspaces.of(window.label());
+            *workspace.launch.lock().unwrap() = previous.clone();
+            emit_to_window(&app, window.label(), LAUNCH_EVENT, &previous);
             return Err(BUSY.to_string());
         }
     } else {
-        let app = app.clone();
-        std::thread::spawn(move || swap_daemon(&app, &path));
+        let window = window.clone();
+        std::thread::spawn(move || swap_daemon(&window, &path));
     }
     Ok(())
 }
 
-#[tauri::command]
-fn daemon_endpoint(state: State<AppState>) -> Option<UiEndpoint> {
-    state.endpoint.lock().unwrap().clone()
+/// Bring the window with this label forward.
+fn focus(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Open `path` in a window of its own — the `Open in New Window…` verb
+/// (decision `01M11DYFC3`, rule 1), and what a modified click on a recent
+/// asks for. `None` opens an empty workspace on the welcome page.
+///
+/// Blocking: building a window dispatches to the event loop and waits, so this
+/// must never be called from it — every caller is on a thread of its own.
+fn new_workspace(app: &AppHandle, path: Option<String>) {
+    let state: State<AppState> = app.state();
+    // Rule 2 holds for the new-window verb too: a repo somebody already has
+    // open never gets a second window, and never a second daemon.
+    if let Some(path) = &path {
+        if let Some(label) = state.workspaces.holder_of(path, canonical) {
+            focus(app, &label);
+            return;
+        }
+    }
+    let label = state.workspaces.next_label();
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title("ork")
+        .inner_size(1440.0, 900.0)
+        .resizable(true);
+    // Offset from whatever is in front, so a new workspace is visibly a second
+    // window rather than the same one having changed under the reader.
+    if let Some(front) = front_window(app) {
+        if let (Ok(at), Ok(scale)) = (front.outer_position(), front.scale_factor()) {
+            let at = at.to_logical::<f64>(scale);
+            builder = builder.position(at.x + WINDOW_CASCADE, at.y + WINDOW_CASCADE);
+        }
+    }
+    let window = match builder.build() {
+        Ok(window) => window,
+        Err(err) => {
+            eprintln!("ork: opening a window: {err}");
+            return;
+        }
+    };
+    // Registered before the open, so the close path and the duplicate check
+    // both see this workspace from the moment its window exists.
+    state.workspaces.of(&label);
+    if let Some(path) = path {
+        // Already checked above, and checking again would find the claim this
+        // very open is about to make.
+        let _ = user_open(&window, path, Duplicates::Allow);
+    }
 }
 
 #[tauri::command]
-fn launch_state(state: State<AppState>) -> LaunchState {
-    state.launch.lock().unwrap().clone()
+fn daemon_endpoint(window: WebviewWindow, state: State<AppState>) -> Option<UiEndpoint> {
+    state.workspaces.of(window.label()).endpoint.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn launch_state(window: WebviewWindow, state: State<AppState>) -> LaunchState {
+    state.workspaces.of(window.label()).launch.lock().unwrap().clone()
+}
+
+/// The page's needs-me count for THIS workspace, or the danger glyph for a
+/// daemon connection that is down.
+///
+/// The chassis still knows nothing about the graph — it is handed a number it
+/// does not understand, exactly as the page's own dock call used to be. What
+/// it does with the number is the part the page cannot do: the macOS dock
+/// badge is per app, so a page setting it directly would have every window
+/// overwrite every other, last writer winning. Here each workspace's last word
+/// is kept and `badge_order` sums them (decision `01M11DYFC3`, rule 3).
+#[tauri::command]
+fn set_badge(window: WebviewWindow, badge: Badge, state: State<AppState>) {
+    *state.workspaces.of(window.label()).badge.lock().unwrap() = Some(badge);
+    apply_badge(window.app_handle());
+}
+
+/// Draw the sum. Any window will do — the dock tile belongs to the app, not to
+/// the window the call is made on.
+fn apply_badge(app: &AppHandle) {
+    let state: State<AppState> = app.state();
+    let order = state.workspaces.badge();
+    let Some(window) = front_window(app) else { return };
+    let _ = match order {
+        Some(Badge::Offline) => window.set_badge_label(Some("!".into())),
+        Some(Badge::Count(count)) => window.set_badge_count(Some(i64::from(count))),
+        None => window.set_badge_count(None),
+    };
 }
 
 /// Where the page reaches the chassis-owned PTY: a loopback ws URL carrying a
@@ -383,32 +515,45 @@ fn launch_state(state: State<AppState>) -> LaunchState {
 /// the token is the only reason reaching it is useless.
 #[tauri::command]
 fn terminal_endpoint(
+    window: WebviewWindow,
     state: State<AppState>,
     terminal: State<Terminal>,
 ) -> Result<terminal::Endpoint, String> {
-    let cwd = match &*state.launch.lock().unwrap() {
+    let workspace = state.workspaces.of(window.label());
+    let cwd = match &*workspace.launch.lock().unwrap() {
         LaunchState::Running { path, .. } => Some(path.clone()),
         _ => None,
     };
-    terminal.endpoint(cwd)
+    terminal.endpoint(window.label(), cwd)
 }
 
 #[tauri::command]
-fn open_repo(app: AppHandle, path: String) -> Result<(), String> {
-    user_open(&app, path)
+fn open_repo(window: WebviewWindow, path: String) -> Result<(), String> {
+    user_open(&window, path, Duplicates::Refuse)
+}
+
+/// The same open, in a window of its own. Async because building a window
+/// waits on the event loop, and a synchronous command runs on it.
+#[tauri::command]
+async fn open_repo_in_new_window(app: AppHandle, path: Option<String>) {
+    new_workspace(&app, path);
 }
 
 /// Open of the current path: respawn after a failure, full restart from
 /// running. From `NoRepo` there is nothing to relaunch.
+///
+/// The one open that means this window's own repo and is not a duplicate of
+/// it: "start it again" is the whole verb, so the refuse-and-focus rule would
+/// turn it into a no-op that focuses the window it was invoked from.
 #[tauri::command]
-fn relaunch_daemon(app: AppHandle) -> Result<(), String> {
-    let state: State<AppState> = app.state();
-    let path = match &*state.launch.lock().unwrap() {
+fn relaunch_daemon(window: WebviewWindow, state: State<AppState>) -> Result<(), String> {
+    let workspace = state.workspaces.of(window.label());
+    let path = match &*workspace.launch.lock().unwrap() {
         LaunchState::Running { path, .. } | LaunchState::Failed { path, .. } => path.clone(),
         LaunchState::Opening { .. } => return Err(BUSY.into()),
         LaunchState::NoRepo => return Err("no repo to relaunch".into()),
     };
-    user_open(&app, path)
+    user_open(&window, path, Duplicates::Allow)
 }
 
 /// Run the initializer once for `repo` and answer what it reported. Blocks on
@@ -453,9 +598,10 @@ fn run_init(app: &AppHandle, repo: &str, create_repo: bool) -> InitOutcome {
 /// the claim is off the event loop, because the initializer is a child process
 /// this waits on.
 #[tauri::command]
-fn init_repo(app: AppHandle, path: String, create_repo: bool) -> Result<(), String> {
-    let (previous, _) = apply_launch(&app, LaunchEvent::Open { path: path.clone() })
+fn init_repo(window: WebviewWindow, path: String, create_repo: bool) -> Result<(), String> {
+    let (previous, _) = apply_launch(&window, LaunchEvent::Open { path: path.clone() })
         .map_err(|_| BUSY.to_string())?;
+    let app = window.app_handle().clone();
     std::thread::spawn(move || match run_init(&app, &path, create_repo) {
         InitOutcome::Created => {
             // From here it is an ordinary open, and `user_open` claims the
@@ -464,12 +610,14 @@ fn init_repo(app: AppHandle, path: String, create_repo: bool) -> Result<(), Stri
             // state in the gap is one it would only have to unsee. Whatever
             // user_open then makes of it, the page hears about from user_open.
             let state: State<AppState> = app.state();
-            *state.launch.lock().unwrap() = previous;
-            let _ = user_open(&app, path);
+            *state.workspaces.of(window.label()).launch.lock().unwrap() = previous;
+            // A graph this window just made in a repo nobody else has open:
+            // the duplicate check would only be re-reading the claim above.
+            let _ = user_open(&window, path, Duplicates::Allow);
         }
         InitOutcome::Failed { code, message } => {
             let _ = apply_launch(
-                &app,
+                &window,
                 LaunchEvent::Settled {
                     outcome: HelloOutcome::Failure { code, message },
                     source: LaunchSource::User,
@@ -481,13 +629,14 @@ fn init_repo(app: AppHandle, path: String, create_repo: bool) -> Result<(), Stri
 }
 
 /// The webview reports it has finished saving for `purpose`. A report whose
-/// purpose does not match the ask in flight is from an operation a quit has
-/// since superseded: it resolves nothing, the live ask gets its own report.
+/// purpose does not match the ask in flight for that window is from an
+/// operation something else has since superseded: it resolves nothing, the
+/// live ask gets its own report.
 #[tauri::command]
-fn drafts_flushed(app: AppHandle, purpose: FlushPurpose) {
-    let state: State<AppState> = app.state();
+fn drafts_flushed(window: WebviewWindow, purpose: FlushPurpose, state: State<AppState>) {
+    let Some(workspace) = state.workspaces.find(window.label()) else { return };
     let generation = {
-        let flush = state.flush.lock().unwrap();
+        let flush = workspace.flush.lock().unwrap();
         match &flush.current {
             Some(op) if op.purpose == purpose => op.generation,
             _ => return,
@@ -495,11 +644,13 @@ fn drafts_flushed(app: AppHandle, purpose: FlushPurpose) {
     };
     // Off this thread: quit's exit() is dispatched through the event loop
     // and must not be issued from a command running on it.
-    std::thread::spawn(move || finish_flush(&app, generation));
+    let app = window.app_handle().clone();
+    let label = window.label().to_string();
+    std::thread::spawn(move || finish_flush(&app, &label, generation));
 }
 
-/// Ask the webview to save what it is holding, and answer whether the caller
-/// should hold the window open for it.
+/// Ask one window's webview to save what it is holding, and answer whether the
+/// caller should hold that window open for it.
 ///
 /// macOS deallocates the WKWebView on window close and on Cmd-Q without ever
 /// dispatching `beforeunload` or `pagehide`, so the page gets no teardown hook
@@ -507,19 +658,29 @@ fn drafts_flushed(app: AppHandle, purpose: FlushPurpose) {
 /// goes out, the page saves over ordinary RPC (the window is still alive, so
 /// there is no beacon quota and it can wait for the daemon), and it calls
 /// `drafts_flushed` when it is done. The grace timer means a page that never
-/// answers costs two seconds, not a wedged quit.
+/// answers costs two seconds, not a wedged close.
 ///
-/// The ask names what it is for. Quit is the original path: completion exits.
-/// Switch runs the same save but resolves `continuation` instead, leaving the
-/// app up — the hook the repo switch will hang "terminate the old daemon,
-/// spawn the new one" on. One ask is in flight at a time: a repeat of the
-/// same purpose collapses into it, a switch never displaces a quit, and a
-/// quit over an in-flight switch supersedes it — quit is never blocked.
-fn request_flush(app: &AppHandle, purpose: FlushPurpose, continuation: Option<Continuation>) -> bool {
+/// The ask names what it is for, and it goes to ONE window: a broadcast would
+/// land this window's ask on every other page, each of which would save and
+/// report for an operation it is not part of. Switch is the repo swap, close
+/// is the window going away, and `precedence` decides which of two asks on one
+/// window stands. Quit is not here — it asks every workspace at once, from
+/// `request_quit`.
+fn request_flush(
+    window: &WebviewWindow,
+    purpose: FlushPurpose,
+    continuation: Option<Continuation>,
+) -> bool {
+    let app = window.app_handle().clone();
     let state: State<AppState> = app.state();
-    let mut flush = state.flush.lock().unwrap();
+    // Quit always wins, and it is already asking this very window.
+    if state.quit.lock().unwrap().active {
+        return false;
+    }
+    let workspace = state.workspaces.of(window.label());
+    let mut flush = workspace.flush.lock().unwrap();
     if let Some(op) = &flush.current {
-        if op.purpose == purpose || op.purpose == FlushPurpose::Quit {
+        if precedence(op.purpose) >= precedence(purpose) {
             return false; // already asked — this attempt goes through
         }
     }
@@ -527,30 +688,76 @@ fn request_flush(app: &AppHandle, purpose: FlushPurpose, continuation: Option<Co
     let generation = flush.generation;
     flush.current = Some(FlushOp { purpose, generation, continuation });
     drop(flush);
-    let asked = app.emit(FLUSH_EVENT, purpose).is_ok();
+    let label = window.label().to_string();
+    let asked = emit_to_window(&app, &label, FLUSH_EVENT, purpose);
     // The timer runs even when the emit failed: a page the ask cannot reach
     // is a silent page, and silence costs the grace period, after which the
     // operation resolves with its own purpose — never someone else's exit.
-    let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(FLUSH_GRACE);
-        finish_flush(&app, generation);
+        finish_flush(&app, &label, generation);
     });
     asked
 }
 
-/// Resolve the flush operation `generation`, if it is still the ask in
-/// flight — the completion report and the grace timer both land here, and
-/// whichever comes second finds the operation gone (or superseded by a quit)
-/// and stands down.
+/// Ask every workspace to save, and answer whether the caller should hold the
+/// exit for them.
 ///
-/// Quit exits without clearing the latch: exit() re-enters through
-/// ExitRequested, and that re-entry passing straight through the latch is
-/// what lets the app actually go. Switch clears the latch — a later ask, a
-/// real quit included, flushes again — and hands the app to the continuation.
-fn finish_flush(app: &AppHandle, generation: u64) {
+/// Quit is the one operation that is not per-window: the app goes when the
+/// last workspace has answered, so every page is asked at once and the ask
+/// supersedes whatever that window was doing. The grace period is one period
+/// for the whole quit — a second window's slow page does not buy the first
+/// another two seconds.
+///
+/// Nothing is ever cleared: `app.exit` re-enters through `ExitRequested`, and
+/// that re-entry passing straight through is what lets the app actually go.
+fn request_quit(app: &AppHandle) -> bool {
     let state: State<AppState> = app.state();
-    let mut flush = state.flush.lock().unwrap();
+    // The runtime's window list, not the registry: waiting on a workspace
+    // whose window has already gone would spend the whole grace period on an
+    // answer that cannot arrive, and a window so new it has not issued a
+    // command yet has no registry entry to be found by.
+    let labels: Vec<String> = app.webview_windows().into_keys().collect();
+    if !state.quit.lock().unwrap().begin(&labels) {
+        return false;
+    }
+    let mut asked = false;
+    for label in &labels {
+        let workspace = state.workspaces.of(label);
+        let mut flush = workspace.flush.lock().unwrap();
+        flush.generation += 1;
+        let generation = flush.generation;
+        // Whatever this window had in flight is superseded: its continuation
+        // is dropped here, and the timer armed for it finds a generation that
+        // has moved on and stands down.
+        flush.current =
+            Some(FlushOp { purpose: FlushPurpose::Quit, generation, continuation: None });
+        drop(flush);
+        asked |= emit_to_window(app, label, FLUSH_EVENT, FlushPurpose::Quit);
+    }
+    if !asked {
+        return false; // nothing to hold the exit for
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FLUSH_GRACE);
+        app.exit(0);
+    });
+    true
+}
+
+/// Resolve the flush operation `generation` on `label`, if it is still the ask
+/// in flight there — the completion report and the grace timer both land here,
+/// and whichever comes second finds the operation gone (or superseded) and
+/// stands down.
+///
+/// Quit exits once the LAST workspace has answered, and without clearing the
+/// latch. Switch and close each clear their own window's latch and hand it to
+/// the continuation.
+fn finish_flush(app: &AppHandle, label: &str, generation: u64) {
+    let state: State<AppState> = app.state();
+    let Some(workspace) = state.workspaces.find(label) else { return };
+    let mut flush = workspace.flush.lock().unwrap();
     let purpose = match &flush.current {
         Some(op) if op.generation == generation => op.purpose,
         _ => return,
@@ -558,15 +765,74 @@ fn finish_flush(app: &AppHandle, generation: u64) {
     match purpose {
         FlushPurpose::Quit => {
             drop(flush);
-            app.exit(0);
+            if state.quit.lock().unwrap().answered(label) {
+                app.exit(0);
+            }
         }
-        FlushPurpose::Switch => {
+        FlushPurpose::Switch | FlushPurpose::Close => {
             let continuation = flush.current.take().and_then(|op| op.continuation);
             drop(flush);
             if let Some(run) = continuation {
-                run(app);
+                run();
             }
         }
+    }
+}
+
+/// A window is being closed. Answers whether the close should be held.
+///
+/// The last workspace closing is the app quitting (decision `01M11DYFC3`,
+/// rule 6) — no windowless process left in the Dock. Any other window flushes
+/// its own drafts and takes its own daemon with it; every other workspace
+/// carries on untouched.
+fn close_workspace(app: &AppHandle, label: &str) -> bool {
+    // The window is still on the runtime's list at CloseRequested, so one left
+    // means this one. Asked of the runtime rather than the registry because
+    // the runtime is the thing that actually knows what a window is.
+    if app.webview_windows().len() <= 1 {
+        return request_quit(app);
+    }
+    let Some(window) = app.get_webview_window(label) else { return false };
+    let continuation: Continuation = {
+        let app = app.clone();
+        let label = label.to_string();
+        Box::new(move || finish_close(&app, &label))
+    };
+    request_flush(&window, FlushPurpose::Close, Some(continuation))
+}
+
+/// The saves are in: end this workspace and let its window go.
+///
+/// Order is the whole point. The page has finished saving before the daemon
+/// that would write those saves is signalled, and only this workspace's daemon
+/// is signalled at all.
+fn finish_close(app: &AppHandle, label: &str) {
+    let state: State<AppState> = app.state();
+    let Some(workspace) = state.workspaces.remove(label) else { return };
+    end_daemon(&workspace);
+    let terminal: State<Terminal> = app.state();
+    terminal.close(label);
+    // The window is gone from the sum the moment it is gone from the registry.
+    apply_badge(app);
+    if let Some(window) = app.get_webview_window(label) {
+        // `destroy`, not `close`: close asks again through CloseRequested and
+        // this would be a loop.
+        let _ = window.destroy();
+    }
+    // Belt and braces for two windows closing at once, where both saw a
+    // sibling still standing: an app with no workspaces left has nothing to be.
+    if state.workspaces.is_empty() {
+        app.exit(0);
+    }
+}
+
+/// Retire one workspace's daemon. The stdin pipe closing is its notice to go;
+/// terminate merely hurries it.
+fn end_daemon(workspace: &Workspace) {
+    drop(workspace.daemon_stdin.lock().unwrap().take());
+    let taken = workspace.child.lock().unwrap().take();
+    if let Some(mut child) = taken {
+        terminate(&mut child, DAEMON_GRACE);
     }
 }
 
@@ -739,6 +1005,22 @@ fn remove_recent(app: AppHandle, path: String) -> Vec<recents::Entry> {
     recents::flag(&repos, |path| Path::new(path).exists())
 }
 
+/// The window a menu click acts on: whatever is in front, or the first one
+/// there. A menu event carries an id and nothing else — not the window — and
+/// on macOS the bar belongs to the app, so the focused window is what "this
+/// window" means for File > Open.
+fn front_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let mut windows: Vec<(String, WebviewWindow)> = app.webview_windows().into_iter().collect();
+    // A HashMap has no order, and "whichever one the map happened to yield"
+    // is not an answer a reader can predict when nothing is focused.
+    windows.sort_by(|(a, _), (b, _)| a.cmp(b));
+    windows
+        .iter()
+        .find(|(_, window)| window.is_focused().unwrap_or(false))
+        .or_else(|| windows.first())
+        .map(|(_, window)| window.clone())
+}
+
 /// The native folder picker, shown and waited on, answering the chosen path or
 /// None for a cancel. Blocking, so it is called from a spawned thread and never
 /// from the event loop — that is the thread that has to run the dialog.
@@ -773,6 +1055,25 @@ async fn pick_repo(app: AppHandle) -> Option<String> {
 /// the same latch as the window close. Edit and Window are predefined items
 /// rebuilt here, because set_menu replaces the whole bar and losing the Edit
 /// menu kills copy/paste in the webview.
+/// One Open Recent submenu, built from items that already carry their ids.
+///
+/// Nothing opened yet leaves the submenu there and greyed: that is what a mac
+/// menu says for "nothing to reopen", where one that opens on nothing reads as
+/// a bug.
+fn recents_submenu(
+    app: &AppHandle,
+    title: &str,
+    items: Vec<menu::RecentItem>,
+) -> tauri::Result<tauri::menu::Submenu<Wry>> {
+    let entries: Vec<MenuItem<Wry>> = items
+        .into_iter()
+        .map(|entry| MenuItemBuilder::with_id(entry.id, entry.label).build(app))
+        .collect::<tauri::Result<_>>()?;
+    let listed: Vec<&dyn IsMenuItem<Wry>> =
+        entries.iter().map(|entry| entry as &dyn IsMenuItem<Wry>).collect();
+    SubmenuBuilder::new(app, title).enabled(!listed.is_empty()).items(&listed).build()
+}
+
 fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     let install = MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
         .build(app)?;
@@ -790,20 +1091,29 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("ork-open-repo", "Open Repo…")
         .accelerator("CmdOrCtrl+O")
         .build(app)?;
-    let entries: Vec<MenuItem<Wry>> = menu::recent_items(&read_recents(app))
-        .into_iter()
-        .map(|entry| MenuItemBuilder::with_id(entry.id, entry.label).build(app))
-        .collect::<tauri::Result<_>>()?;
-    let listed: Vec<&dyn IsMenuItem<Wry>> =
-        entries.iter().map(|entry| entry as &dyn IsMenuItem<Wry>).collect();
-    // Nothing opened yet leaves the submenu there and greyed: that is what a
-    // mac menu says for "nothing to reopen", where one that opens on nothing
-    // reads as a bug.
-    let recent = SubmenuBuilder::new(app, "Open Recent")
-        .enabled(!listed.is_empty())
-        .items(&listed)
+    // Both Open verbs, side by side (decision `01M11DYFC3`, rule 1): one
+    // replaces the repo in this window, one spawns a workspace of its own.
+    let open_new = MenuItemBuilder::with_id("ork-open-repo-new", "Open Repo in New Window…")
+        .accelerator("CmdOrCtrl+Shift+O")
+        .build(app)?;
+    let repos = read_recents(app);
+    let recent = recents_submenu(app, "Open Recent", menu::recent_items(&repos))?;
+    // A native menu item cannot be Cmd-clicked — the event carries an id and
+    // nothing else — so the modifier half of rule 5 is a submenu of its own
+    // here. On the welcome page, where the rows are ordinary DOM, the
+    // modifier and the right-click both work as the rule words them.
+    let recent_new = recents_submenu(
+        app,
+        "Open Recent in New Window",
+        menu::recent_new_window_items(&repos),
+    )?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&open)
+        .item(&open_new)
+        .separator()
+        .item(&recent)
+        .item(&recent_new)
         .build()?;
-    let file = SubmenuBuilder::new(app, "File").item(&open).item(&recent).build()?;
 
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
@@ -831,15 +1141,17 @@ fn main() {
             init_repo,
             launch_state,
             open_repo,
+            open_repo_in_new_window,
             pick_repo,
             recent_repos,
             relaunch_daemon,
             remove_recent,
+            set_badge,
             terminal_endpoint
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if request_flush(window.app_handle(), FlushPurpose::Quit, None) {
+                if close_workspace(window.app_handle(), window.label()) {
                     api.prevent_close();
                 }
             }
@@ -847,18 +1159,26 @@ fn main() {
         .setup(|app| {
             install_menu(app.handle())?;
 
+            let handle = app.handle();
+            // The window `tauri.conf.json` declares is the first workspace,
+            // registered before anything can ask about it.
+            let state: State<AppState> = app.state();
+            let workspace = state.workspaces.of(FIRST);
+            let Some(window) = handle.get_webview_window(FIRST) else { return Ok(()) };
+
             // Boot resolution: ORK_REPO, else cwd — unless cwd is "/", the
-            // Finder/Dock signature, which is NoRepo without a spawn. The
-            // hello wait is synchronous here on purpose: terminal launches
-            // behave exactly as before, endpoint ready before the page asks.
+            // Finder/Dock signature, which is NoRepo without a spawn. The set
+            // of open windows is a per-launch arrangement and is not restored
+            // (decision `01M11DYFC3`, rule 4): boot opens this one repo in
+            // this one window, exactly as it always did. The hello wait is
+            // synchronous here on purpose: terminal launches behave exactly as
+            // before, endpoint ready before the page asks.
             if let Some(repo) = boot_repo(
                 std::env::var("ORK_REPO").ok(),
                 std::env::current_dir().ok().as_deref(),
             ) {
-                let handle = app.handle();
-                let _ = apply_launch(handle, LaunchEvent::Open { path: repo.clone() });
-                let state: State<AppState> = app.state();
-                let outcome = spawn_daemon(handle, &state, &repo);
+                let _ = apply_launch(&window, LaunchEvent::Open { path: repo.clone() });
+                let outcome = spawn_daemon(handle, &workspace, &repo);
                 if matches!(outcome, HelloOutcome::Hello(_)) {
                     note_opened(handle, &repo);
                 }
@@ -867,7 +1187,7 @@ fn main() {
                     eprintln!("ork: the UI will show 'daemon offline'; fix and relaunch");
                 }
                 let _ = apply_launch(
-                    handle,
+                    &window,
                     LaunchEvent::Settled { outcome, source: LaunchSource::Boot },
                 );
             }
@@ -876,16 +1196,25 @@ fn main() {
         .on_menu_event(|app, event| {
             // An Open Recent item carries its repo in its id, so it is matched
             // by prefix rather than by name — the ids are the list, and the
-            // list is whatever was opened.
+            // list is whatever was opened. The two submenus carry two
+            // prefixes, which is the whole of replace versus spawn here.
+            if let Some(path) = menu::recent_new_window_path(event.id().as_ref()) {
+                let app = app.clone();
+                let path = path.to_string();
+                std::thread::spawn(move || new_workspace(&app, Some(path)));
+                return;
+            }
             if let Some(path) = menu::recent_path(event.id().as_ref()) {
                 // A refused open is another in flight, which the launch state
                 // is already telling the page about.
-                let _ = user_open(app, path.to_string());
+                if let Some(window) = front_window(app) {
+                    let _ = user_open(&window, path.to_string(), Duplicates::Refuse);
+                }
                 return;
             }
             match event.id().as_ref() {
                 "ork-quit" => {
-                    if !request_flush(app, FlushPurpose::Quit, None) {
+                    if !request_quit(app) {
                         app.exit(0); // already mid-flush or emit failed: just go
                     }
                 }
@@ -894,8 +1223,19 @@ fn main() {
                 "ork-open-repo" => {
                     let app = app.clone();
                     std::thread::spawn(move || {
+                        let Some(path) = pick_folder(&app) else { return };
+                        if let Some(window) = front_window(&app) {
+                            let _ = user_open(&window, path, Duplicates::Refuse);
+                        }
+                    });
+                }
+                // Off the event loop twice over: the picker blocks, and so
+                // does building the window it opens into.
+                "ork-open-repo-new" => {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
                         if let Some(path) = pick_folder(&app) {
-                            let _ = user_open(&app, path);
+                            new_workspace(&app, Some(path));
                         }
                     });
                 }
@@ -923,17 +1263,17 @@ fn main() {
         .expect("error while building ork")
         .run(|app, event| match event {
             // Cmd-Q does not go through the window's close request, so the
-            // same ask hangs off the app's exit as well.
+            // same ask hangs off the app's exit as well — and it is one ask
+            // per workspace, all of them before any daemon is signalled.
             RunEvent::ExitRequested { api, .. } => {
-                if request_flush(app, FlushPurpose::Quit, None) {
+                if request_quit(app) {
                     api.prevent_exit();
                 }
             }
             RunEvent::Exit => {
                 let state: State<AppState> = app.state();
-                let taken = state.child.lock().unwrap().take();
-                if let Some(mut child) = taken {
-                    terminate(&mut child, DAEMON_GRACE);
+                for (_, workspace) in state.workspaces.all() {
+                    end_daemon(&workspace);
                 }
             }
             _ => {}
