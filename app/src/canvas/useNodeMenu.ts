@@ -7,7 +7,7 @@ import {
   type NodeMenuCommandAction,
   type NodeMenuItem,
 } from './nodeMenu.js';
-import type { CameraChannel } from './useCamera.js';
+import type { CameraChannel } from './camera.js';
 import { createMutation, creatableTypes, reparentMutation } from './writer.js';
 import type { GraphTree } from './tree.js';
 

@@ -1,0 +1,380 @@
+/**
+ * Tabs — the window's views over the one canvas.
+ *
+ * A **canvas** is the layout-bearing surface: node positions and view mode,
+ * persisted under `CANVAS_ID`. There is exactly one. A **tab** is one view
+ * over it: where the focus is, what is selected, whether the focus is the
+ * whole canvas, where the camera is pointed and whether it is locked, and what
+ * the filter rail is narrowing to. Decision `01m11eymwk` is the rulebook, and
+ * that table is this file's type.
+ *
+ * The store owns that state; the URL MIRRORS the active tab. The router does
+ * not own it, which is what makes a second tab possible at all — an inactive
+ * tab has a focus and a selection with no address bar to keep them in. What
+ * the URL keeps is the rule `routes.tsx` already stated: view scope is
+ * addressable (deep links need it), arrangement lives in local stores.
+ *
+ * Everything here is pure data and pure transitions. No React, no DOM: the
+ * whole of what a tab is can be tested by calling functions, and the React
+ * binding in `useTabs.tsx` is thin enough to read in one sitting.
+ */
+
+import { cameraIntent, isMove, type CameraEvent, type CameraRequest } from '../canvas/camera.js';
+import { NO_FILTER, type FilterState } from '../canvas/filter.js';
+import { ROOT } from '../data/graph.js';
+import { validateCanvasSearch, type CanvasMode } from '../pages/canvasSearch.js';
+
+/** Identifies a tab for as long as the window lives. Opaque; never displayed. */
+export type TabId = string;
+
+/**
+ * Where a tab is pointed in the graph — the three facts the URL carries, as
+ * one value.
+ *
+ * They travel together for the reason `canvasSearch.ts` gives at length: the
+ * focus and the mode changing by two mechanisms is the whole of the
+ * framed-but-not-rooted bug, and a type that cannot spell them apart is how
+ * that stays fixed. The selection joins them because every navigation carries
+ * it and exactly one clears it.
+ */
+export interface CanvasLocation {
+  /** The focused node. `ROOT` is the whole graph. */
+  focus: string;
+  /** The selected node — what the panel is showing — or nothing. */
+  sel: string | null;
+  /** Whether the focus is the whole canvas rather than where the camera is. */
+  mode: CanvasMode | null;
+}
+
+/**
+ * A tab's camera: the intent waiting to be applied, and the lock.
+ *
+ * One request at a time, and the last one wins. Camera moves are not a queue —
+ * two intents raised before either could be applied are two answers to "where
+ * should the view be", and the newer one is the one the person just asked for.
+ * The request survives across commits because a frame cannot always be taken
+ * when it is asked for: the layout runs a beat behind the graph and the node
+ * array a commit behind the layout, so the request waits here until the
+ * drawing can answer it.
+ *
+ * Per-tab because a camera is how a canvas is pointed, and two tabs pointed at
+ * the same place would not be two views of anything.
+ */
+export interface TabCamera {
+  /** The intent waiting to be applied, or null when the camera is at rest. */
+  request: CameraRequest | null;
+  /**
+   * Session state, deliberately: a lock is a thing you do for the next few
+   * minutes while you read something, and one that survived a reload would be
+   * a canvas that mysteriously stopped following the focus a day later.
+   */
+  locked: boolean;
+}
+
+/**
+ * A tab's filter: what the rail is narrowing to, and how many times it has
+ * been edited.
+ *
+ * `predicates` is the rail's own state — statuses, types, needs-me, frontier,
+ * text. It is NOT the whole `FilterState` the canvas draws from: the focus
+ * root is assembled from the tab's location, and the two visibility axes
+ * (`hiddenTypes`, `hideArchived`) are assembled from the live config and the
+ * deviations persisted in the `layout/` document. Those are canvas-side and
+ * shared, so they are absent here rather than stored twice.
+ *
+ * `edits` is the marker a filter edit leaves for the camera (01m023hm25): the
+ * rail arms it because that is the only place that knows a gesture happened,
+ * and the canvas consumes it because that is the only place that knows what
+ * came of it. A serial rather than a flag, so the canvas can tell one gesture
+ * from the next without anything having to clear it.
+ */
+export interface TabFilter {
+  predicates: FilterState;
+  edits: number;
+}
+
+/** One view over the canvas. The ruling's per-tab column, as a record. */
+export interface Tab {
+  id: TabId;
+  focus: string;
+  sel: string | null;
+  mode: CanvasMode | null;
+  camera: TabCamera;
+  filter: TabFilter;
+}
+
+/**
+ * Every tab, and which one is on screen.
+ *
+ * **There is always at least one tab, and `activeId` always names one of
+ * them.** That is the ruling's last-tab rule as an invariant rather than a
+ * check: `activeTab` is total, and no consumer has a "no canvas" branch to
+ * render.
+ */
+export interface TabsState {
+  tabs: readonly Tab[];
+  activeId: TabId;
+  /**
+   * The next camera request serial, monotonic across the window.
+   *
+   * Window-wide rather than per-tab so a serial identifies a request
+   * outright — `settle(seq)` never has to say which tab it settled, which
+   * matters because the tab may have changed under it.
+   */
+  seq: number;
+}
+
+/** A fresh tab at a location, with the resting camera and filter. */
+export function newTab(id: TabId, at: CanvasLocation): Tab {
+  return {
+    id,
+    focus: at.focus,
+    sel: at.sel,
+    mode: at.mode,
+    camera: { request: null, locked: false },
+    filter: { predicates: NO_FILTER, edits: 0 },
+  };
+}
+
+/**
+ * The window's opening state: one tab, at wherever the URL says.
+ *
+ * Seeded from the location rather than from `ROOT` so a deep link paints the
+ * node it names on the first frame. A store that started at the root and
+ * adopted the URL afterwards would show the wrong canvas for a commit.
+ */
+export function initialTabs(at: CanvasLocation, id: TabId = 'tab-1'): TabsState {
+  return { tabs: [newTab(id, at)], activeId: id, seq: 0 };
+}
+
+/**
+ * The tab on screen.
+ *
+ * Total, so no consumer carries a "no canvas" branch. The throw is the
+ * invariant written down rather than a case anything handles: an empty tab
+ * list is not a state this store can reach, and a future close that could
+ * reach it should fail here loudly rather than render a window with nothing in
+ * it.
+ */
+export function activeTab(state: TabsState): Tab {
+  const tab = state.tabs.find((candidate) => candidate.id === state.activeId) ?? state.tabs[0];
+  if (!tab) throw new Error('a window always has at least one tab');
+  return tab;
+}
+
+/** Where a tab is pointed — the half of it the URL mirrors. */
+export function locationOf(tab: Tab): CanvasLocation {
+  return { focus: tab.focus, sel: tab.sel, mode: tab.mode };
+}
+
+/** Whether two locations address the same thing. */
+export function sameLocation(a: CanvasLocation, b: CanvasLocation): boolean {
+  return a.focus === b.focus && a.sel === b.sel && a.mode === b.mode;
+}
+
+/**
+ * Change the active tab, and nothing else.
+ *
+ * Identity-preserving: a change that returns the same tab returns the same
+ * state, so a no-op write notifies no subscriber and re-renders nothing. Every
+ * transition below goes through here, which is why none of them has to
+ * remember that rule for itself.
+ */
+export function updateActive(state: TabsState, change: (tab: Tab) => Tab): TabsState {
+  const current = activeTab(state);
+  const next = change(current);
+  if (next === current) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab === current ? next : tab)) };
+}
+
+/** Point the active tab somewhere — focus, selection and mode in one move. */
+export function goTo(state: TabsState, at: CanvasLocation): TabsState {
+  return updateActive(state, (tab) =>
+    sameLocation(locationOf(tab), at) ? tab : { ...tab, focus: at.focus, sel: at.sel, mode: at.mode },
+  );
+}
+
+/**
+ * Report something that happened to the active tab's camera. The table decides
+ * what it means and the lock decides whether it happens; `hold` — including
+ * every intent while locked — stores nothing.
+ */
+export function raiseCamera(state: TabsState, event: CameraEvent): TabsState {
+  const intent = cameraIntent(event, activeTab(state).camera.locked);
+  if (!isMove(intent)) return state;
+  const seq = state.seq + 1;
+  return updateActive({ ...state, seq }, (tab) => ({
+    ...tab,
+    camera: { ...tab.camera, request: { seq, intent } },
+  }));
+}
+
+/**
+ * A request was applied (or found unanswerable).
+ *
+ * Compared by serial rather than cleared outright: applying a frame takes a
+ * commit or two, and a gesture in between raises a request this one must not
+ * throw away.
+ */
+export function settleCamera(state: TabsState, applied: number): TabsState {
+  return updateActive(state, (tab) =>
+    tab.camera.request?.seq === applied ? { ...tab, camera: { ...tab.camera, request: null } } : tab,
+  );
+}
+
+/**
+ * The rail's lock control.
+ *
+ * Locking suppresses what is already waiting too. Nothing is banked while
+ * locked, so unlocking moves nothing — the whole point of the control.
+ */
+export function setCameraLock(state: TabsState, on: boolean): TabsState {
+  return updateActive(state, (tab) =>
+    tab.camera.locked === on
+      ? tab
+      : { ...tab, camera: { locked: on, request: on ? null : tab.camera.request } },
+  );
+}
+
+/** The rail handed back a new set of predicates. */
+export function setFilter(state: TabsState, predicates: FilterState): TabsState {
+  return updateActive(state, (tab) => ({ ...tab, filter: { ...tab.filter, predicates } }));
+}
+
+/**
+ * The rail made a filter gesture — the marker the canvas re-frames on.
+ *
+ * Arming is all that happens here. Whether the edit changed the DRAWN set is a
+ * question about two drawings, and neither the rail nor this store has either
+ * of them.
+ */
+export function armFilterEdit(state: TabsState): TabsState {
+  return updateActive(state, (tab) => ({
+    ...tab,
+    filter: { ...tab.filter, edits: tab.filter.edits + 1 },
+  }));
+}
+
+// ── the URL mirror ───────────────────────────────────────────────────────
+
+/**
+ * What has to happen to bring the address bar and the active tab back into
+ * agreement.
+ *
+ * - `adopt` — the URL moved on its own (a deep link, the back button, a
+ *   breadcrumb `<Link>`, the unsaved-drafts banner). The tab follows it.
+ * - `mirror` — the tab moved (a card click, a drill-in, the panel's close).
+ *   The address bar follows it.
+ * - `idle` — they already agree, which is the resting state and by far the
+ *   commonest answer.
+ */
+export type MirrorStep =
+  | { kind: 'adopt'; at: CanvasLocation }
+  | { kind: 'mirror'; at: CanvasLocation }
+  | { kind: 'idle' };
+
+/**
+ * Which side moved, decided by what was mirrored LAST rather than by guessing
+ * from the two current values.
+ *
+ * Comparing the URL and the tab alone cannot answer it: they differ in exactly
+ * the same way whichever one moved, so a rule built on that comparison picks a
+ * winner by luck and the loser's change is reverted. `mirrored` is the last
+ * location the two were known to agree on, so a URL that no longer matches it
+ * is a URL that moved, and everything else is a tab that moved.
+ *
+ * The URL wins when both moved in one commit. A location the reader typed or
+ * navigated to is a request; a tab that also moved will raise its own gesture
+ * again if it meant it.
+ */
+export function reconcile(
+  mirrored: CanvasLocation | null,
+  url: CanvasLocation,
+  tab: CanvasLocation,
+): MirrorStep {
+  if (mirrored === null || !sameLocation(mirrored, url)) {
+    return sameLocation(url, tab) ? { kind: 'idle' } : { kind: 'adopt', at: url };
+  }
+  if (!sameLocation(tab, url)) return { kind: 'mirror', at: tab };
+  return { kind: 'idle' };
+}
+
+/** The canvas route's path, as this file has to recognise it in a raw URL. */
+const NODE_PATH = /^\/n\/([^/]+)\/?$/;
+
+/**
+ * Read a location out of the router's raw location — how the first tab is
+ * seeded, before any route has matched.
+ *
+ * The provider sits in the shell, above the outlet, so it cannot ask the node
+ * route for its params: at the moment it mounts there may not be a match yet.
+ * The search half still goes through `validateCanvasSearch`, so an unknown
+ * `mode` is dropped here exactly as it is dropped there. Anything that is not
+ * a canvas URL seeds at the root, which is where `/` redirects anyway.
+ */
+export function locationFromUrl(location: {
+  pathname: string;
+  search: Record<string, unknown>;
+}): CanvasLocation {
+  const id = NODE_PATH.exec(location.pathname)?.[1];
+  const { sel, mode } = validateCanvasSearch(location.search);
+  return {
+    focus: id ? decodeURIComponent(id) : ROOT,
+    sel: sel ?? null,
+    mode: mode ?? null,
+  };
+}
+
+// ── the store ────────────────────────────────────────────────────────────
+
+/**
+ * The tab store: the state, a subscription, and one method per gesture.
+ *
+ * Every method acts on **whatever tab is active when it is called**, never on
+ * a tab captured when the method was made. That is what keeps all of them
+ * permanently stable in identity — which matters more than it looks: half the
+ * camera's raisers are effects, and a `raise` that changed on every lock
+ * toggle would re-run them and raise the very intents the lock exists to
+ * suppress.
+ *
+ * Hand-rolled rather than a store library because there is no store library in
+ * this app and this is 40 lines. `useSyncExternalStore` is the React binding;
+ * nothing here imports React.
+ */
+export interface TabStore {
+  subscribe: (listener: () => void) => () => void;
+  getState: () => TabsState;
+  /** Point the active tab somewhere. The URL follows, it does not lead. */
+  goTo: (at: CanvasLocation) => void;
+  raiseCamera: (event: CameraEvent) => void;
+  settleCamera: (applied: number) => void;
+  setCameraLock: (on: boolean) => void;
+  setFilter: (predicates: FilterState) => void;
+  armFilterEdit: () => void;
+}
+
+export function createTabStore(initial: TabsState): TabStore {
+  let state = initial;
+  const listeners = new Set<() => void>();
+
+  /** Nothing changed, nothing published: identity is the whole comparison. */
+  const commit = (next: TabsState) => {
+    if (next === state) return;
+    state = next;
+    for (const listener of listeners) listener();
+  };
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getState: () => state,
+    goTo: (at) => commit(goTo(state, at)),
+    raiseCamera: (event) => commit(raiseCamera(state, event)),
+    settleCamera: (applied) => commit(settleCamera(state, applied)),
+    setCameraLock: (on) => commit(setCameraLock(state, on)),
+    setFilter: (predicates) => commit(setFilter(state, predicates)),
+    armFilterEdit: () => commit(armFilterEdit(state)),
+  };
+}

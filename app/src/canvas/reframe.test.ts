@@ -292,11 +292,13 @@ describe('one armer, one raiser', () => {
     expect(count(CANVAS, /raise\(\{\s*kind: 'filter-set-change'/g)).toBe(1);
   });
 
-  it('arms at the rail’s single entry, once — the focus leg navigates instead', () => {
-    // `applyFilter` is the whole rail, and its focus-chip leg is a navigation:
-    // a navigation frames on its own account, and arming it as well would be
-    // two answers to one gesture.
-    expect(count(PAGE, /setFilterEdit\(/g)).toBe(1);
+  it('arms at the rail’s single entry, once — the focus leg moves the tab instead', () => {
+    // `applyFilter` is the whole rail, and its focus-chip leg moves the tab:
+    // a move frames on its own account, and arming it as well would be two
+    // answers to one gesture. The counter itself lives on the tab now
+    // (decision 01m11eymwk), which changes where it is kept and not who may
+    // touch it — still exactly one armer, and it is still here.
+    expect(count(PAGE, /store\.armFilterEdit\(/g)).toBe(1);
   });
 
   it('never watches the filter itself, which is what keeps a broadcast ambient', () => {
