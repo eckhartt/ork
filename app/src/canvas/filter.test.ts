@@ -64,6 +64,41 @@ describe('matchNodes', () => {
     expect(ids(matchNodes(withBodies, filter({ text: 'elkjs' })))).toEqual(['a']);
   });
 
+  it('searches ids too, whole and by prefix', () => {
+    const withIds = buildTree(
+      graph(
+        bodied(node('01M0TYTT5249DH0X9KB11KK4P2', { title: 'nothing' }), 'nor in here'),
+        node('b'),
+      ),
+    );
+    // A lowercased paste of the whole id, and of a prefix of it — neither is
+    // anywhere in the title or the body.
+    expect(ids(matchNodes(withIds, filter({ text: '01m0tytt5249dh0x9kb11kk4p2' })))).toEqual([
+      '01M0TYTT5249DH0X9KB11KK4P2',
+    ]);
+    expect(ids(matchNodes(withIds, filter({ text: '01m0tytt' })))).toEqual([
+      '01M0TYTT5249DH0X9KB11KK4P2',
+    ]);
+  });
+
+  /**
+   * Substring, not resolution: `ork show` refuses an ambiguous prefix, and a
+   * filter box showing both nodes that share one is doing its job.
+   */
+  it('keeps every node sharing an id prefix', () => {
+    const twins = buildTree(
+      graph(
+        node('01M0TYTTAAAAAAAAAAAAAAAAAA'),
+        node('01M0TYTTBBBBBBBBBBBBBBBBBB'),
+        node('other'),
+      ),
+    );
+    expect(ids(matchNodes(twins, filter({ text: '01m0tytt' })))).toEqual([
+      '01M0TYTTAAAAAAAAAAAAAAAAAA',
+      '01M0TYTTBBBBBBBBBBBBBBBBBB',
+    ]);
+  });
+
   it('intersects the facets rather than uniting them', () => {
     const state = filter({ statuses: statuses('active'), types: new Set(['doc']) });
     expect(ids(matchNodes(tree, state))).toEqual([]);
