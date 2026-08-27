@@ -57,6 +57,7 @@ import {
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
+import { useZoomEvents } from '../canvas/zoom.js';
 import {
   deviationsFrom,
   hiddenTypesFor,
@@ -100,7 +101,7 @@ export function CanvasPage({
    */
   subtree: boolean;
 }) {
-  const { snapshot, status, error, info, rpc } = useOrk();
+  const { snapshot, status, error, info, rpc, subscribe } = useOrk();
   const navigate = useNavigate();
   /**
    * The camera — created here so the rail's lock and the surfaces that raise
@@ -530,6 +531,22 @@ export function CanvasPage({
     onFocus: focusSubtree,
     onCreated: selectNode,
     rpc,
+  });
+
+  /**
+   * `ork zoom <ref>`, arriving over the same socket every broadcast does.
+   *
+   * Wired here rather than in the canvas because it needs both halves of what
+   * this page owns: the camera channel and the navigation. It raises the node
+   * menu's `menu-zoom` and selects — one framing path in the app, and the
+   * camera lock suppresses an agent's zoom exactly as it suppresses a
+   * reader's. See `canvas/zoom.ts` for the whole of the reasoning.
+   */
+  useZoomEvents({
+    subscribe,
+    knows: (id) => byId.has(id),
+    raise: camera.raise,
+    select: (id) => go(focusId, id),
   });
 
   /** What is on screen, not what exists: the buttons sit beside the filter. */

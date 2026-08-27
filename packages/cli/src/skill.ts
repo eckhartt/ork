@@ -165,6 +165,23 @@ ork export                 # the whole graph as one JSON document
 ork log <ref>              # git history of a node
 \`\`\`
 
+## Pointing at a node
+
+\`\`\`sh
+ork zoom <ref>             # frame and select this node in the open ork window
+\`\`\`
+
+The one command that drives the app instead of printing to you. Use it when
+you are about to talk about a node the person cannot see: they are looking at
+the same canvas, and this puts the node in front of them instead of asking
+them to go and find it. It prints nothing of substance and changes nothing on
+the graph.
+
+It fails out loud rather than pretending: no app window connected is
+\`ORK_NO_UI\`, and an unknown ref is \`ORK_NOT_FOUND\` like anywhere else. A
+reader who has locked the camera has locked out your zoom too — that is what
+the lock is for, and the command cannot tell.
+
 ## Recording work
 
 \`\`\`sh

@@ -47,6 +47,25 @@ export const CLIENT_OPS = [
 export type ClientOp = (typeof CLIENT_OPS)[number];
 
 /**
+ * Ops the daemon answers **itself**, with no `OrkClient` method behind them.
+ *
+ * Every `ClientOp` is a question about the graph, which is why one list can
+ * serve the store, the direct client and the socket client alike. `zoom` is
+ * not: it asks the daemon to point the windows it is serving at a node, and
+ * the store has no opinion about that. Putting it in `CLIENT_OPS` would oblige
+ * `DirectClient` — the CLI's own in-process path, which has no windows and no
+ * sockets — to implement a method it could only ever refuse.
+ *
+ * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
+ * split is the point: this list is "things only a daemon can do".
+ */
+export const DAEMON_OPS = ['zoom'] as const;
+export type DaemonOp = (typeof DAEMON_OPS)[number];
+
+/** Anything nameable in an `RpcRequest` — the store's ops plus the daemon's own. */
+export type RpcOp = ClientOp | DaemonOp;
+
+/**
  * One commit in the data branch's recent history — the activity feed's raw
  * material. The subject is returned unparsed: the grammar it follows is the
  * store's commit-subject grammar, and the feed's derivation (drop `layout:`,
@@ -65,9 +84,14 @@ export interface ActivityCommit {
 }
 
 export interface RpcRequest {
-  op: ClientOp;
+  op: RpcOp;
   /** Positional arguments, matching the OrkClient method signature. */
   args: unknown[];
+}
+
+/** What `zoom` answers with: how many windows were pointed at the node. */
+export interface ZoomResult {
+  delivered: number;
 }
 
 export type RpcResponse =
@@ -77,6 +101,17 @@ export type RpcResponse =
 export type ServerEvent =
   | { type: 'hello'; info: OrkInfo; snapshot: GraphSnapshot }
   | { type: 'graph'; snapshot: GraphSnapshot }
+  /**
+   * Point the window at a node: frame it and select it. Raised by `ork zoom`,
+   * so an agent holding a ref can put it in front of whoever is watching.
+   *
+   * It carries an id and nothing else on purpose. HOW a node gets framed is
+   * the canvas's own ruling — the `menu-zoom` camera event — and this event
+   * asks for that same move rather than describing one of its own. It is
+   * addressed to webviews only; the daemon does not send it down the unix
+   * socket, where nothing draws.
+   */
+  | { type: 'zoom'; id: string }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */

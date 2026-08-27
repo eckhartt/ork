@@ -70,6 +70,16 @@ function raw(
   });
 }
 
+/** Poll until a condition holds, or say what we were waiting for. */
+async function until(what: string, ready: () => Promise<boolean>, ms = 2000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < ms) {
+    if (await ready()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out after ${ms}ms waiting for ${what}`);
+}
+
 function nextEvent(ws: WebSocket, type: string, timeoutMs = 5000): Promise<ServerEvent> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`no '${type}' event in ${timeoutMs}ms`)), timeoutMs);
@@ -246,6 +256,66 @@ describe('OrkDaemon', () => {
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
     expect(body.ok).toBe(true);
+  });
+});
+
+/**
+ * `ork zoom` — the one op the daemon answers itself, and the one whose whole
+ * point is what happens when nobody is listening.
+ */
+describe('zoom', () => {
+  /** A webview, as far as the daemon can tell: a socket on the UI listener. */
+  function openWebview(): Promise<WebSocket> {
+    const { port, token } = daemon.uiEndpoint!;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    return nextEvent(ws, 'hello').then(() => ws);
+  }
+
+  const closed = (ws: WebSocket): Promise<void> =>
+    new Promise((resolve) => {
+      ws.on('close', () => resolve());
+      ws.close();
+    });
+
+  it('refuses with ORK_NO_UI when no webview is connected', async () => {
+    // A subscriber on the UNIX socket is not a window. This is the case the
+    // error code exists for: a broadcast to it would be a zoom into a void
+    // that the CLI then reported as a success.
+    const worker = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
+    await nextEvent(worker, 'hello');
+    const refused = await rpc('zoom', ['01ZOOMNOBODYISWATCHING00']);
+    expect(refused.ok).toBe(false);
+    expect(refused.error.code).toBe('ORK_NO_UI');
+    await closed(worker);
+  });
+
+  it('broadcasts to the connected webview and reports the count', async () => {
+    const ws = await openWebview();
+    const zoomEvent = nextEvent(ws, 'zoom');
+    const answer = await rpc('zoom', ['01ZOOMTHISONE00000000000']);
+    expect(answer.ok).toBe(true);
+    expect(answer.result).toEqual({ delivered: 1 });
+    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
+    expect(event.id).toBe('01ZOOMTHISONE00000000000');
+    await closed(ws);
+  });
+
+  it('stops counting a webview that went away', async () => {
+    const ws = await openWebview();
+    expect((await rpc('zoom', ['01ZOOMSTILLHERE000000000'])).ok).toBe(true);
+    await closed(ws);
+    // The close has to have reached the server, not just the client.
+    await until('the daemon to drop the closed webview', async () =>
+      (await rpc('zoom', ['01ZOOMGONENOW00000000000'])).error?.code === 'ORK_NO_UI',
+    );
+  });
+
+  it('rejects a zoom with no id', async () => {
+    const ws = await openWebview();
+    const bad = await rpc('zoom', []);
+    expect(bad.ok).toBe(false);
+    expect(bad.error.code).toBe('ORK_BAD_REQUEST');
+    await closed(ws);
   });
 });
 

@@ -10,7 +10,9 @@ import {
   socketPathFor,
   git,
   CLIENT_OPS,
+  DAEMON_OPS,
   type ClientOp,
+  type DaemonOp,
   type RpcRequest,
   type RpcResponse,
   type ServerEvent,
@@ -36,6 +38,7 @@ export interface UiEndpoint {
 }
 
 const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
+const isDaemonOp = (op: string): op is DaemonOp => (DAEMON_OPS as readonly string[]).includes(op);
 
 /**
  * The request-target, or null when it is not one a URL can be built from.
@@ -67,6 +70,17 @@ export class OrkDaemon {
   private watcher: FSWatcher | null = null;
   private broadcastTimer: NodeJS.Timeout | null = null;
   private sockets = new Set<WebSocket>();
+  /**
+   * The subset of `sockets` that arrived on the loopback UI listener — the
+   * connected webviews, and the only clients with a canvas to move.
+   *
+   * Kept apart from `sockets` because "is anyone watching?" is a question
+   * `sockets` cannot answer: a worker session subscribing over the unix socket
+   * is a subscriber and not a window, and counting it would let `ork zoom`
+   * report success into a repo with no app open — the exact silent failure the
+   * command exists to avoid.
+   */
+  private uiSockets = new Set<WebSocket>();
   /** The inode we published at socketPath; what makes our unlink on the way out ours. */
   private socketIno = 0;
   uiEndpoint: UiEndpoint | null = null;
@@ -218,12 +232,15 @@ export class OrkDaemon {
       return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'invalid JSON' } };
     }
     const op = request?.op;
-    if (typeof op !== 'string' || !Array.isArray(request.args) || !isClientOp(op)) {
-      return {
-        ok: false,
-        error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(op)}'` },
-      };
-    }
+    const unknown: RpcResponse = {
+      ok: false,
+      error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(op)}'` },
+    };
+    if (typeof op !== 'string' || !Array.isArray(request.args)) return unknown;
+    // Answered here, before the store is consulted: these ops drive the
+    // windows this daemon is serving and there is no client method behind them.
+    if (isDaemonOp(op)) return this.handleDaemonOp(op, request.args);
+    if (!isClientOp(op)) return unknown;
 
     try {
       const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
@@ -240,6 +257,41 @@ export class OrkDaemon {
     } catch (err) {
       const e = err as Error & { code?: string };
       return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+    }
+  }
+
+  /**
+   * The ops with no store behind them. One so far: `zoom`.
+   *
+   * Synchronous, and deliberately so — a broadcast is a `send` per socket and
+   * there is nothing to await. Delivery is not confirmed either: the answer is
+   * "the frame went to N windows", never "N windows moved". A window with its
+   * camera locked, or drawing a canvas the node is filtered off, refuses the
+   * move by its own rules and the CLI cannot see that from here. Reporting
+   * how many were told is honest; reporting how many obeyed would not be.
+   */
+  private handleDaemonOp(op: DaemonOp, args: unknown[]): RpcResponse {
+    switch (op) {
+      case 'zoom': {
+        const id = args[0];
+        if (typeof id !== 'string' || id.length === 0) {
+          return {
+            ok: false,
+            error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a node id' },
+          };
+        }
+        const delivered = this.broadcastUi({ type: 'zoom', id });
+        if (delivered === 0) {
+          return {
+            ok: false,
+            error: {
+              code: 'ORK_NO_UI',
+              message: 'no ork window is connected to this repo — open the app first',
+            },
+          };
+        }
+        return { ok: true, result: { delivered } };
+      }
     }
   }
 
@@ -261,8 +313,13 @@ export class OrkDaemon {
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
         this.sockets.add(ws);
-        ws.on('close', () => this.sockets.delete(ws));
-        ws.on('error', () => this.sockets.delete(ws));
+        if (ui) this.uiSockets.add(ws);
+        const drop = () => {
+          this.sockets.delete(ws);
+          this.uiSockets.delete(ws);
+        };
+        ws.on('close', drop);
+        ws.on('error', drop);
         void this.hello(ws);
       });
     });
@@ -286,6 +343,25 @@ export class OrkDaemon {
     for (const ws of this.sockets) {
       if (ws.readyState === WebSocket.OPEN) ws.send(frame);
     }
+  }
+
+  /**
+   * Send to the connected webviews only, and report how many took it.
+   *
+   * The count is the answer to a real question — `ork zoom` has to fail when
+   * it is zero — so it is returned rather than logged. Every open window of
+   * this repo gets the frame: one repo is one workspace today, and a second
+   * window seeing the same node is the benign case if that ever changes.
+   */
+  broadcastUi(event: ServerEvent): number {
+    const frame = JSON.stringify(event);
+    let delivered = 0;
+    for (const ws of this.uiSockets) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      ws.send(frame);
+      delivered += 1;
+    }
+    return delivered;
   }
 
   private scheduleBroadcast(): void {

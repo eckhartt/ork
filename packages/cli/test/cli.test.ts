@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -2194,6 +2195,107 @@ describe('ork write-skill', () => {
     expect(result.stdout.startsWith('---\nname: ork\n')).toBe(true);
     expect(result.stdout).toContain('- `feature`');
     await rm(bare, { recursive: true, force: true });
+  });
+});
+
+/**
+ * `ork zoom` — the only command that talks to the running app instead of the
+ * graph. There is no daemon in this suite, so the two cases here are the
+ * refusals; a real broadcast is the daemon suite's to prove.
+ */
+describe('ork zoom', () => {
+  it('reports an unknown ref as ORK_NOT_FOUND, exactly as show does', async () => {
+    // Resolution happens BEFORE the transport is inspected, so a typo reads as
+    // a typo whether or not the window is open.
+    const zoomed = await ork(['zoom', 'no-such-node-anywhere', '--json']);
+    const shown = await ork(['show', 'no-such-node-anywhere', '--json']);
+    expect(zoomed.code).toBe(1);
+    expect(JSON.parse(zoomed.stdout).error.code).toBe('ORK_NOT_FOUND');
+    expect(JSON.parse(shown.stdout).error.code).toBe('ORK_NOT_FOUND');
+  });
+
+  it('fails with ORK_NO_UI when no daemon owns the repo', async () => {
+    const node = await orkJson(['create', 'feature', 'Point at me']);
+    const result = await ork(['zoom', node.id, '--json']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).error.code).toBe('ORK_NO_UI');
+  });
+
+  it('posts one zoom op carrying the resolved id, and reports the count', async () => {
+    // A daemon, as far as the CLI can tell: health, resolve, and the zoom op
+    // itself. What is under test is the wiring — that the ref becomes an id,
+    // that the id rides a `zoom` op, and that the daemon's answer is the
+    // command's answer.
+    const node = await orkJson(['create', 'feature', 'Stubbed zoom']);
+    const posted: unknown[] = [];
+    const socketPath = join(await mkdtemp(join(tmpdir(), 'ork-zoom-')), 'd.sock');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
+          op: string;
+          args: unknown[];
+        };
+        posted.push(request);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            request.op === 'resolve'
+              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed zoom' } } }
+              : { ok: true, result: { delivered: 2 } },
+          ),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const result = await ork(['zoom', 'stubbed', '--json'], { env: { ORK_SOCKET: socketPath } });
+      expect(result.code, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, delivered: 2 });
+      expect(posted).toContainEqual({ op: 'zoom', args: [node.id] });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('surfaces the daemon\'s refusal — a running app is not a connected window', async () => {
+    const socketPath = join(await mkdtemp(join(tmpdir(), 'ork-zoom-')), 'd.sock');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as { op: string };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            request.op === 'resolve'
+              ? { ok: true, result: { fm: { id: '01STUB', title: 'Stub' } } }
+              : { ok: false, error: { code: 'ORK_NO_UI', message: 'no ork window is connected' } },
+          ),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const result = await ork(['zoom', 'anything', '--json'], { env: { ORK_SOCKET: socketPath } });
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).error.code).toBe('ORK_NO_UI');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
 

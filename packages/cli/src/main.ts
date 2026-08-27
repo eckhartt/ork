@@ -21,8 +21,10 @@ import {
   type OrkClient,
   type OrkConfig,
   type StatusCategory,
+  type ZoomResult,
 } from '@ork/core';
 import { openClient } from './open.js';
+import { SocketClient, post } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, frontierOf, searchNodes } from './query.js';
 import {
@@ -428,6 +430,41 @@ program
         process.stdout.write(`  meta:   ${key} = ${JSON.stringify(value)}\n`);
       }
       if (opts.body && node.body) process.stdout.write(`\n${node.body}\n`);
+    }),
+  );
+
+/**
+ * The one command that writes nothing and prints nothing: it drives the app.
+ *
+ * `show` prints a node to stdout, for the agent. This points the *person* at
+ * one — the agent already holds the ref, and until now the only way to say
+ * "look at this" was to read the title out and let them find it themselves.
+ *
+ * Two failures, both loud, because a zoom that quietly went nowhere is worse
+ * than no zoom at all: an unknown ref is `ORK_NOT_FOUND` exactly as `ork show`
+ * would report it, and a repo with no window open is `ORK_NO_UI`. Success is
+ * the frame reaching N windows — not N windows moving. A locked camera refuses
+ * a zoom asked for by name (that is what the lock is for) and the CLI cannot
+ * see that from out here.
+ */
+program
+  .command('zoom <ref>')
+  .description('frame and select a node in the open ork window')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      // Resolved first, so a typo is a typo whether or not the app is running.
+      const node = await client.resolve(ref);
+      // No daemon means no window, which is the same refusal one step earlier:
+      // the CLI is its own writer here, and nothing is listening.
+      if (!(client instanceof SocketClient)) {
+        fail('no ork daemon is running for this repo — open the app first', json, 'ORK_NO_UI');
+      }
+      const response = await post(client.socketPath, { op: 'zoom', args: [node.fm.id] });
+      if (!response.ok) fail(response.error.message, json, response.error.code);
+      const { delivered } = response.result as ZoomResult;
+      if (json) printJson({ id: node.fm.id, delivered });
+      else process.stdout.write(`zoomed ${shortId(node.fm.id)} — ${node.fm.title}\n`);
     }),
   );
 
