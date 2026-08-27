@@ -141,18 +141,22 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// This window's workspace, made if this is the first time it is asked
-    /// for. Commands take this path: a window that exists has a workspace by
-    /// definition, and the alternative is every command carrying an "unknown
-    /// window" arm nothing can reach.
-    pub fn of(&self, label: &str) -> Arc<Workspace> {
+    /// Start a workspace for a window that has just been made. The ONLY thing
+    /// that puts one in the registry: a window is opened here, at the moment
+    /// it is built, and never later by something that merely asked about it.
+    ///
+    /// That is what stops a closing window coming back. Its page outlives
+    /// `remove` by a moment — long enough to notice its daemon go and report
+    /// a badge — and a lookup that created on demand would put the workspace
+    /// back, leaving the registry holding a window nobody can see and the dock
+    /// showing a repo nobody has open.
+    pub fn open(&self, label: &str) -> Arc<Workspace> {
         let mut workspaces = self.workspaces.lock().unwrap();
         Arc::clone(workspaces.entry(label.to_string()).or_default())
     }
 
-    /// This window's workspace if it has one, without making it. The close and
-    /// quit paths take this one: making a workspace for a window on its way
-    /// out would leave the registry holding it forever.
+    /// This window's workspace, or None once it has been closed. Everything
+    /// but the two window-creating paths asks this way.
     pub fn find(&self, label: &str) -> Option<Arc<Workspace>> {
         self.workspaces.lock().unwrap().get(label).map(Arc::clone)
     }
@@ -271,7 +275,7 @@ mod tests {
     }
 
     fn running(registry: &Registry, label: &str, path: &str) -> Arc<Workspace> {
-        let workspace = registry.of(label);
+        let workspace = registry.open(label);
         *workspace.launch.lock().unwrap() =
             LaunchState::Running { path: path.into(), endpoint: endpoint() };
         workspace
@@ -282,9 +286,9 @@ mod tests {
     #[test]
     fn a_window_asked_for_twice_is_one_workspace() {
         let registry = Registry::default();
-        let first = registry.of(FIRST);
+        let first = registry.open(FIRST);
         *first.badge.lock().unwrap() = Some(Badge::Count(2));
-        let again = registry.of(FIRST);
+        let again = registry.open(FIRST);
         assert_eq!(*again.badge.lock().unwrap(), Some(Badge::Count(2)));
         assert_eq!(registry.len(), 1, "asking twice must not make a second workspace");
     }
@@ -320,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_window_cannot_come_back_by_being_asked_about() {
+        // Measured, not imagined: a closing window's page outlives the close
+        // by a moment, notices its daemon go and reports 'offline'. When a
+        // lookup created on demand, that report put the workspace back — the
+        // registry held a window nobody could see and the dock showed the
+        // danger glyph for a repo nobody had open.
+        let registry = Registry::default();
+        registry.open(FIRST);
+        *registry.open("workspace-1").badge.lock().unwrap() = Some(Badge::Offline);
+        registry.remove("workspace-1");
+        assert!(registry.find("workspace-1").is_none(), "a lookup must not make one");
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.badge(), None, "and the closed window is out of the sum");
+    }
+
+    #[test]
     fn a_spawned_label_is_never_reused() {
         let registry = Registry::default();
         let first = registry.next_label();
@@ -329,7 +349,7 @@ mod tests {
         // Closing the window does not put its name back in the pot: a label
         // that named two windows in one run would confuse every event, badge
         // and flush keyed on it.
-        registry.of(&first);
+        registry.open(&first);
         registry.remove(&first);
         assert_ne!(registry.next_label(), first);
     }
@@ -371,7 +391,7 @@ mod tests {
         // Otherwise two opens of one repo racing each other would each find
         // the other's workspace idle and spawn a daemon on the same socket.
         let registry = Registry::default();
-        let workspace = registry.of(FIRST);
+        let workspace = registry.open(FIRST);
         *workspace.launch.lock().unwrap() = LaunchState::Opening { path: "/work/one".into() };
         assert_eq!(registry.holder_of("/work/one", str::to_string), Some(FIRST.into()));
     }
@@ -381,7 +401,7 @@ mod tests {
         // There is no daemon and no socket behind a failure, so opening it
         // again is the retry the welcome page offers — not a duplicate.
         let registry = Registry::default();
-        let workspace = registry.of(FIRST);
+        let workspace = registry.open(FIRST);
         *workspace.launch.lock().unwrap() = LaunchState::Failed {
             path: "/work/one".into(),
             code: "ORK_DAEMON".into(),
@@ -394,7 +414,7 @@ mod tests {
     #[test]
     fn a_window_on_the_welcome_page_holds_no_repo() {
         let registry = Registry::default();
-        registry.of(FIRST);
+        registry.open(FIRST);
         assert_eq!(registry.holder_of("/work/one", str::to_string), None);
     }
 
@@ -437,8 +457,8 @@ mod tests {
     #[test]
     fn the_registry_sums_what_its_workspaces_last_said() {
         let registry = Registry::default();
-        *registry.of(FIRST).badge.lock().unwrap() = Some(Badge::Count(1));
-        *registry.of("workspace-1").badge.lock().unwrap() = Some(Badge::Count(2));
+        *registry.open(FIRST).badge.lock().unwrap() = Some(Badge::Count(1));
+        *registry.open("workspace-1").badge.lock().unwrap() = Some(Badge::Count(2));
         assert_eq!(registry.badge(), Some(Badge::Count(3)));
         // The window going away takes its share of the badge with it.
         registry.remove("workspace-1");

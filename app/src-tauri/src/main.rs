@@ -312,7 +312,10 @@ fn apply_launch(
 ) -> Result<(LaunchState, LaunchState), launch::Busy> {
     let app = window.app_handle();
     let state: State<AppState> = app.state();
-    let workspace = state.workspaces.of(window.label());
+    // A window whose workspace has been closed has no state left to move, and
+    // a transition that made one would be a workspace for a window on its way
+    // out. Busy is the honest answer: nothing was applied.
+    let workspace = state.workspaces.find(window.label()).ok_or(launch::Busy)?;
     let mut current = workspace.launch.lock().unwrap();
     let next = advance(&current, event)?;
     let previous = std::mem::replace(&mut *current, next.clone());
@@ -342,7 +345,9 @@ fn reload_root(window: &WebviewWindow) {
 fn swap_daemon(window: &WebviewWindow, path: &str) {
     let app = window.app_handle();
     let state: State<AppState> = app.state();
-    let workspace = state.workspaces.of(window.label());
+    // The window closed while its hello was in flight: `finish_close` has
+    // already retired the daemon this was going to replace.
+    let Some(workspace) = state.workspaces.find(window.label()) else { return };
     // The stdin pipe closing is the old daemon's notice to go; terminate
     // merely hurries it.
     drop(workspace.daemon_stdin.lock().unwrap().take());
@@ -397,7 +402,9 @@ fn user_open(window: &WebviewWindow, path: String, duplicates: Duplicates) -> Re
         if !request_flush(window, FlushPurpose::Switch, Some(continuation)) {
             // A quit or a close is in flight and both win: stand the claimed
             // state back down and report busy.
-            let workspace = state.workspaces.of(window.label());
+            let Some(workspace) = state.workspaces.find(window.label()) else {
+                return Err(BUSY.to_string());
+            };
             *workspace.launch.lock().unwrap() = previous.clone();
             emit_to_window(&app, window.label(), LAUNCH_EVENT, &previous);
             return Err(BUSY.to_string());
@@ -454,8 +461,9 @@ fn new_workspace(app: &AppHandle, path: Option<String>) {
         }
     };
     // Registered before the open, so the close path and the duplicate check
-    // both see this workspace from the moment its window exists.
-    state.workspaces.of(&label);
+    // both see this workspace from the moment its window exists — and long
+    // before the webview has loaded enough to ask anything.
+    state.workspaces.open(&label);
     if let Some(path) = path {
         // Already checked above, and checking again would find the claim this
         // very open is about to make.
@@ -465,12 +473,20 @@ fn new_workspace(app: &AppHandle, path: Option<String>) {
 
 #[tauri::command]
 fn daemon_endpoint(window: WebviewWindow, state: State<AppState>) -> Option<UiEndpoint> {
-    state.workspaces.of(window.label()).endpoint.lock().unwrap().clone()
+    let workspace = state.workspaces.find(window.label())?;
+    let endpoint = workspace.endpoint.lock().unwrap().clone();
+    endpoint
 }
 
 #[tauri::command]
 fn launch_state(window: WebviewWindow, state: State<AppState>) -> LaunchState {
-    state.workspaces.of(window.label()).launch.lock().unwrap().clone()
+    // A window with no workspace has no repo, which is exactly what `NoRepo`
+    // says — the default this falls back to.
+    let Some(workspace) = state.workspaces.find(window.label()) else {
+        return LaunchState::default();
+    };
+    let state = workspace.launch.lock().unwrap().clone();
+    state
 }
 
 /// The page's needs-me count for THIS workspace, or the danger glyph for a
@@ -484,7 +500,12 @@ fn launch_state(window: WebviewWindow, state: State<AppState>) -> LaunchState {
 /// is kept and `badge_order` sums them (decision `01M11DYFC3`, rule 3).
 #[tauri::command]
 fn set_badge(window: WebviewWindow, badge: Badge, state: State<AppState>) {
-    *state.workspaces.of(window.label()).badge.lock().unwrap() = Some(badge);
+    // Dropped from a window that has closed. Its page outlives the close by a
+    // moment and reports 'offline' as its daemon goes, which is true of a repo
+    // nobody has open any more — and would leave the danger glyph standing
+    // over workspaces that are perfectly well.
+    let Some(workspace) = state.workspaces.find(window.label()) else { return };
+    *workspace.badge.lock().unwrap() = Some(badge);
     apply_badge(window.app_handle());
 }
 
@@ -519,7 +540,10 @@ fn terminal_endpoint(
     state: State<AppState>,
     terminal: State<Terminal>,
 ) -> Result<terminal::Endpoint, String> {
-    let workspace = state.workspaces.of(window.label());
+    // No workspace, no shell: a window on its way out asking for a terminal
+    // would leave a login shell running with nothing to type into.
+    let workspace =
+        state.workspaces.find(window.label()).ok_or("this window has no workspace")?;
     let cwd = match &*workspace.launch.lock().unwrap() {
         LaunchState::Running { path, .. } => Some(path.clone()),
         _ => None,
@@ -547,7 +571,8 @@ async fn open_repo_in_new_window(app: AppHandle, path: Option<String>) {
 /// turn it into a no-op that focuses the window it was invoked from.
 #[tauri::command]
 fn relaunch_daemon(window: WebviewWindow, state: State<AppState>) -> Result<(), String> {
-    let workspace = state.workspaces.of(window.label());
+    let workspace =
+        state.workspaces.find(window.label()).ok_or("this window has no workspace")?;
     let path = match &*workspace.launch.lock().unwrap() {
         LaunchState::Running { path, .. } | LaunchState::Failed { path, .. } => path.clone(),
         LaunchState::Opening { .. } => return Err(BUSY.into()),
@@ -610,7 +635,9 @@ fn init_repo(window: WebviewWindow, path: String, create_repo: bool) -> Result<(
             // state in the gap is one it would only have to unsee. Whatever
             // user_open then makes of it, the page hears about from user_open.
             let state: State<AppState> = app.state();
-            *state.workspaces.of(window.label()).launch.lock().unwrap() = previous;
+            if let Some(workspace) = state.workspaces.find(window.label()) {
+                *workspace.launch.lock().unwrap() = previous;
+            }
             // A graph this window just made in a repo nobody else has open:
             // the duplicate check would only be re-reading the claim above.
             let _ = user_open(&window, path, Duplicates::Allow);
@@ -677,7 +704,7 @@ fn request_flush(
     if state.quit.lock().unwrap().active {
         return false;
     }
-    let workspace = state.workspaces.of(window.label());
+    let Some(workspace) = state.workspaces.find(window.label()) else { return false };
     let mut flush = workspace.flush.lock().unwrap();
     if let Some(op) = &flush.current {
         if precedence(op.purpose) >= precedence(purpose) {
@@ -723,7 +750,7 @@ fn request_quit(app: &AppHandle) -> bool {
     }
     let mut asked = false;
     for label in &labels {
-        let workspace = state.workspaces.of(label);
+        let Some(workspace) = state.workspaces.find(label) else { continue };
         let mut flush = workspace.flush.lock().unwrap();
         flush.generation += 1;
         let generation = flush.generation;
@@ -1163,7 +1190,7 @@ fn main() {
             // The window `tauri.conf.json` declares is the first workspace,
             // registered before anything can ask about it.
             let state: State<AppState> = app.state();
-            let workspace = state.workspaces.of(FIRST);
+            let workspace = state.workspaces.open(FIRST);
             let Some(window) = handle.get_webview_window(FIRST) else { return Ok(()) };
 
             // Boot resolution: ORK_REPO, else cwd — unless cwd is "/", the
