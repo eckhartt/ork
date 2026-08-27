@@ -254,6 +254,50 @@ export function cameraIntent(event: CameraEvent, locked: boolean): CameraIntent 
   return applyLock(intentFor(event), locked);
 }
 
+// ── the channel ──────────────────────────────────────────────────────────
+
+/**
+ * A move waiting to be applied.
+ *
+ * It waits because raising and applying happen in different places and at
+ * different times. Gestures happen at the page (a link click, a drawer entry)
+ * and in the canvas (a card click, the new drawing landing); applying needs
+ * xyflow's viewport, which only exists inside the provider. And a frame cannot
+ * always be taken when it is asked for — the layout runs a beat behind the
+ * graph and the node array a commit behind the layout — so the request stays
+ * put until the drawing can answer it.
+ */
+export interface CameraRequest {
+  /** Identifies this request across the commits it may take to apply. */
+  seq: number;
+  intent: CameraMove;
+}
+
+/**
+ * The camera channel: where intents are raised, and where the one that is
+ * waiting to be applied is kept.
+ *
+ * The state behind it is per-tab and lives in the tab store — a camera is how
+ * a canvas is pointed, and each tab points its own. This is the shape the
+ * canvas, the node menu and the rail see, and it does not say where the state
+ * came from: `useTabCamera` projects the active tab into it.
+ */
+export interface CameraChannel {
+  /** The intent waiting to be applied, or null when the camera is at rest. */
+  request: CameraRequest | null;
+  /**
+   * Report something that happened. The table decides what it means and the
+   * lock decides whether it happens; `hold` — including every intent while
+   * locked — stores nothing.
+   */
+  raise: (event: CameraEvent) => void;
+  /** Applied (or found unanswerable). Clears the request unless it is newer. */
+  settle: (seq: number) => void;
+  /** Whether the camera is held still by hand. Session state, per tab. */
+  locked: boolean;
+  setLocked: (on: boolean) => void;
+}
+
 // ── geometry ─────────────────────────────────────────────────────────────
 
 /**

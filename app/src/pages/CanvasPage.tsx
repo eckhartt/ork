@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react';
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link } from '@tanstack/react-router';
 import {
   hiddenByDefaultTypes,
   type GraphSnapshot,
@@ -21,10 +21,11 @@ import { ActivityDrawer } from '../canvas/ActivityDrawer.js';
 import { Canvas } from '../canvas/Canvas.js';
 import { TerminalPane } from '../canvas/TerminalPane.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
-import { NO_FILTER, projectTree, type FilterState } from '../canvas/filter.js';
+import { projectTree, type FilterState } from '../canvas/filter.js';
 import { facetCounts, railCollapsedNext, railIsStrip } from '../canvas/rail.js';
 import { toggleRailMode } from '../canvas/railPrefs.js';
-import { useCameraChannel } from '../canvas/useCamera.js';
+import { useActiveTab, useTabCamera, useTabStore, useUrlMirror } from '../tabs/useTabs.js';
+import type { CanvasLocation } from '../tabs/tabs.js';
 import {
   DEFAULT_PANEL_WIDTH,
   MIN_CANVAS_WIDTH,
@@ -66,7 +67,7 @@ import {
 } from '../canvas/visibility.js';
 import { facetsBySnapshot } from '../canvas/wayfinder.js';
 import { filterableTypes } from '../canvas/writer.js';
-import { canvasNavigation, canvasSearch, type CanvasNavigation } from './canvasSearch.js';
+import { canvasSearch } from './canvasSearch.js';
 import { NodePanel } from './NodePanel.js';
 
 /** Shared fallback, module-scope so the memos below keep their identity. */
@@ -79,46 +80,49 @@ const EMPTY_SNAPSHOT: GraphSnapshot = { nodes: [], problems: [] };
  * filter) — it just receives the arguments instead of assembling them.
  */
 export function CanvasPage({
-  focusId,
-  selectedId,
-  subtree,
+  url,
 }: {
-  focusId: string;
-  selectedId: string | null;
+  /**
+   * Where the ADDRESS BAR says this window is — the route's params and search,
+   * as one value.
+   *
+   * Not what the page draws. The page draws the active tab, and the URL
+   * mirrors it (decision `01m11eymwk`): the router carries a location because
+   * deep links need one, but it does not own it, because an inactive tab has a
+   * focus and a selection with no address bar to keep them in. `useUrlMirror`
+   * is the whole of the agreement between the two.
+   */
+  url: CanvasLocation;
+}) {
+  const { snapshot, status, error, info, rpc, subscribe } = useOrk();
+  const store = useTabStore();
+  useUrlMirror(url);
+  const tab = useActiveTab();
+  /** Where THIS tab is pointed. Everything below reads these three, not `url`. */
+  const focusId = tab.focus;
+  const selectedId = tab.sel;
   /**
    * Whether the focused node is the whole canvas or just where the camera is
-   * pointed — `?mode=subtree`, off the route rather than state here. This is
-   * the entire difference between drill-in and focus: `focusId` says where you
-   * are, and this says whether anything outside it exists.
+   * pointed. This is the entire difference between drill-in and focus:
+   * `focusId` says where you are, and this says whether anything outside it
+   * exists.
    *
-   * It is in the URL because it used to be state beside a `focusId` that was
+   * It travels with the focus — in the tab, and in the `?mode=subtree` that
+   * mirrors it — because it used to be React state beside a `focusId` that was
    * not, and focusing from the root set the state and then navigated. For the
    * commits in between, subtree mode was on at the root — which is the one
    * combination that cannot be — and the effect that guarded the invariant
    * dutifully turned the mode back off mid-transition. The node got framed and
-   * never rooted. One navigation carries both now, so the gap does not exist,
-   * and the invariant holds structurally: the links that go home carry no mode.
+   * never rooted. One move carries both now, so the gap does not exist, and
+   * the invariant holds structurally: the links that go home carry no mode.
    */
-  subtree: boolean;
-}) {
-  const { snapshot, status, error, info, rpc, subscribe } = useOrk();
-  const navigate = useNavigate();
+  const subtree = tab.mode === 'subtree';
   /**
-   * The camera — created here so the rail's lock and the surfaces that raise
-   * intents (the panel's relation links, the activity drawer) can reach the
-   * same channel the canvas applies from.
+   * The camera — the ACTIVE TAB's, projected into the channel shape, so the
+   * rail's lock and the surfaces that raise intents (the panel's relation
+   * links, the activity drawer) reach the same one the canvas applies from.
    */
-  const camera = useCameraChannel();
-  /**
-   * Every canvas navigation, through one call. `canvasNavigation` builds the
-   * whole descriptor — node, selection and mode together — which is what makes
-   * "focus and mode change in one navigation" a property of the type rather
-   * than a rule to remember.
-   */
-  const goTo = useCallback(
-    (nav: CanvasNavigation) => void navigate({ to: nav.to, params: nav.params, search: nav.search }),
-    [navigate],
-  );
+  const camera = useTabCamera();
   /**
    * Move within the canvas, carrying the mode AND the selection. The mode
    * rides along so everything inside the subtree stays inside it; the
@@ -126,15 +130,19 @@ export function CanvasPage({
    * button — a drill-in, a crumb, a focus, a menu action must never take it.
    * The places that mean to change either say so: `focusSubtree` turns the
    * mode on, the home link (which carries no mode) turns it off, and the
-   * panel's close is the one navigation that passes `sel: null`.
+   * panel's close is the one move that passes `sel: null`.
+   *
+   * It writes the TAB. The address bar follows a beat later, from the mirror —
+   * which is what makes this the same call whether the tab is on screen or
+   * not, and what T2 needs to move a tab nobody is looking at.
    */
   const go = useCallback(
     (
       id: string,
       sel: string | null = selectedId,
       mode: 'subtree' | null = subtree ? 'subtree' : null,
-    ) => goTo(canvasNavigation(id, { sel, mode })),
-    [goTo, selectedId, subtree],
+    ) => store.goTo({ focus: id, sel, mode }),
+    [store, selectedId, subtree],
   );
   /**
    * The context menu's strong form of drill-in: make this node the whole
@@ -167,21 +175,30 @@ export function CanvasPage({
    */
   const terminalFocus = useRef<(() => void) | null>(null);
 
-  /** Status, type and text. The focus root is not stored here — see below. */
-  const [predicates, setPredicates] = useState<FilterState>(NO_FILTER);
   /**
-   * How many filter gestures the rail has made — the marker a filter edit
-   * leaves for the camera, per 01m023hm25: a filter edit is the reader's own
-   * gesture about what is visible, so the canvas frames what is left of it.
-   *
-   * Armed here because this is the only place that knows a gesture happened,
-   * and consumed at the canvas because that is the only place that knows what
-   * came of it. All the page can honestly report is "this happened": whether
-   * the edit changed the DRAWN set is a question about two drawings, and the
-   * page has neither of them.
+   * Status, type and text — this TAB's, because the whole filter rail is
+   * per-tab (decision `01m11eymwk`). The focus root is not stored here, and
+   * neither are the two visibility axes — see the `filter` memo below.
    */
-  const [filterEdit, setFilterEdit] = useState(0);
-  /** Collapse is workspace state: local, never committed, never in the URL. */
+  const predicates = tab.filter.predicates;
+  /**
+   * How many filter gestures the rail has made in this tab — the marker a
+   * filter edit leaves for the camera, per 01m023hm25: a filter edit is the
+   * reader's own gesture about what is visible, so the canvas frames what is
+   * left of it.
+   *
+   * Armed at the rail's single entry because that is the only place that knows
+   * a gesture happened, and consumed at the canvas because that is the only
+   * place that knows what came of it. All the page can honestly report is
+   * "this happened": whether the edit changed the DRAWN set is a question
+   * about two drawings, and the page has neither of them.
+   */
+  const filterEdit = tab.filter.edits;
+  /**
+   * Collapse is canvas state, not tab state: it changes what the ONE canvas
+   * draws and therefore where the layout puts everything, which is the shared
+   * column of the ruling's table. Local, never committed, never in the URL.
+   */
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   /**
    * What the CANVAS REGION's width says the rail should be, with hysteresis —
@@ -342,11 +359,11 @@ export function CanvasPage({
     (next: FilterState) => {
       // Dismissing the focus chip is the only way the rail reaches this leg:
       // it asks for the whole graph back, keeping the focus and the selection
-      // exactly where they are. Only navigate when the answer actually
-      // changed, so an unrelated filter edit does not push a history entry.
+      // exactly where they are. Only move when the answer actually changed,
+      // so an unrelated filter edit does not push a history entry.
       const wants = next.root !== ROOT;
       if (wants !== subtree) {
-        goTo(canvasNavigation(focusId, { sel: selectedId, mode: wants ? 'subtree' : null }));
+        go(focusId, selectedId, wants ? 'subtree' : null);
       } else {
         // Every other leg the rail can reach is a filter EDIT — a status or
         // type toggle, needs-me, frontier, hide-archived, a revealed type, a
@@ -355,12 +372,12 @@ export function CanvasPage({
         // happens here; the canvas raises the intent, and only if the drawn
         // set actually came out different.
         //
-        // The focus leg is deliberately not armed: it navigates, and a
-        // navigation is a camera move on its own account. Arming it too would
-        // be two answers to one gesture, and the second would land last.
-        setFilterEdit((made) => made + 1);
+        // The focus leg is deliberately not armed: it moves the tab, and a
+        // move is a camera move on its own account. Arming it too would be two
+        // answers to one gesture, and the second would land last.
+        store.armFilterEdit();
       }
-      setPredicates({
+      store.setFilter({
         statuses: next.statuses,
         types: next.types,
         // Dead fields here — the live values are assembled from config and
@@ -375,7 +392,7 @@ export function CanvasPage({
       });
       setVisibility(deviationsFrom(hiddenDefaults, next.hiddenTypes, next.hideArchived));
     },
-    [hiddenDefaults, setVisibility, goTo, focusId, selectedId, subtree],
+    [hiddenDefaults, setVisibility, store, go, focusId, selectedId, subtree],
   );
 
   /**
@@ -537,10 +554,16 @@ export function CanvasPage({
    * `ork zoom <ref>`, arriving over the same socket every broadcast does.
    *
    * Wired here rather than in the canvas because it needs both halves of what
-   * this page owns: the camera channel and the navigation. It raises the node
-   * menu's `menu-zoom` and selects — one framing path in the app, and the
-   * camera lock suppresses an agent's zoom exactly as it suppresses a
-   * reader's. See `canvas/zoom.ts` for the whole of the reasoning.
+   * this page owns: the camera channel and the move. It raises the node menu's
+   * `menu-zoom` and selects — one framing path in the app, and the camera lock
+   * suppresses an agent's zoom exactly as it suppresses a reader's. See
+   * `canvas/zoom.ts` for the whole of the reasoning.
+   *
+   * **It lands on the ACTIVE TAB, and only there** — decision `01m11eymwk`,
+   * and by construction rather than by a lookup. `camera.raise` is the active
+   * tab's channel and `go` writes the active tab, so neither arm has a way to
+   * name an inactive one. `focusId` is that tab's own focus, which is what
+   * keeps a zoom from re-rooting somebody's canvas from the command line.
    */
   useZoomEvents({
     subscribe,

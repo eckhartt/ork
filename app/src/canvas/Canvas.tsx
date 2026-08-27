@@ -39,6 +39,7 @@ import {
   PAN_OPTIONS,
   bringIntoView,
   frameRectOf,
+  type CameraChannel,
   type CameraTarget,
 } from './camera.js';
 import {
@@ -85,7 +86,6 @@ import {
   type GraphTree,
 } from './tree.js';
 import { buildTreeElkGraph, treeEdgesOf, type TreeEdge } from './treeLayout.js';
-import type { CameraChannel } from './useCamera.js';
 import type { CanvasPrefs } from './useCanvasView.js';
 import { DEFAULT_VIEW, sameView, type CanvasView } from './viewMode.js';
 import {
