@@ -77,6 +77,12 @@ export function node(
     blockers?: string[];
     meta?: Record<string, unknown>;
     archived?: boolean;
+    /**
+     * When this node was last touched, ISO 8601. Absent is `null` — a node git
+     * knows nothing about, which is the resting fixture and the state every
+     * test that does not care about recency wants.
+     */
+    lastActivity?: string;
     /** The taxonomy this node's status is read against. */
     config?: OrkConfig;
   } = {},
@@ -115,6 +121,7 @@ export function node(
       blockers,
       superseded: false,
       supersededBy: [],
+      lastActivity: options.lastActivity ?? null,
     },
   };
 }

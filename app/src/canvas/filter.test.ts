@@ -1027,3 +1027,205 @@ describe('the neighbourhood’s ancestors', () => {
     expect(projected.tree.parentOf.get('mid')).toBe(ROOT);
   });
 });
+
+// ── the recency axis ─────────────────────────────────────────────────────
+
+describe('touchedWithin', () => {
+  const NOW = Date.parse('2026-08-28T12:00:00Z');
+  const daysAgo = (n: number) => new Date(NOW - n * 86_400_000).toISOString();
+
+  const tree = buildTree(
+    graph(
+      node('group', { type: 'group', status: 'active', lastActivity: daysAgo(200) }),
+      node('fresh', { parent: 'group', lastActivity: daysAgo(2) }),
+      node('month', { parent: 'group', lastActivity: daysAgo(20) }),
+      node('quarter', { parent: 'group', lastActivity: daysAgo(60) }),
+      node('ancient', { parent: 'group', lastActivity: daysAgo(200) }),
+      node('never', { parent: 'group' }),
+    ),
+  );
+
+  const kept = (days: 7 | 30 | 90 | null) =>
+    ids(matchNodes(tree, filter({ touchedWithin: days }), NO_FACETS, undefined, NOW));
+
+  it('keeps everything at any, which is where it rests', () => {
+    expect(NO_FILTER.touchedWithin).toBeNull();
+    expect(kept(null)).toEqual(['ancient', 'fresh', 'group', 'month', 'never', 'quarter']);
+  });
+
+  it('keeps only what each window covers', () => {
+    expect(kept(7)).toEqual(['fresh']);
+    expect(kept(30)).toEqual(['fresh', 'month']);
+    expect(kept(90)).toEqual(['fresh', 'month', 'quarter']);
+  });
+
+  it('drops a node nothing has ever touched, at every window', () => {
+    for (const days of [7, 30, 90] as const) expect(kept(days)).not.toContain('never');
+  });
+
+  it('measures the window from the `now` it is given, not from the clock', () => {
+    const later = NOW + 100 * 86_400_000;
+    expect(
+      ids(matchNodes(tree, filter({ touchedWithin: 7 }), NO_FACETS, undefined, later)),
+    ).toEqual([]);
+  });
+
+  it('compares instants, not text, across offsets', () => {
+    // Same moment, written two ways: both are inside a one-day window.
+    const utc = buildTree(graph(node('u', { lastActivity: '2026-08-28T02:00:00+00:00' })));
+    const offset = buildTree(graph(node('u', { lastActivity: '2026-08-28T12:00:00+10:00' })));
+    const at = Date.parse('2026-08-28T03:00:00Z');
+    for (const t of [utc, offset]) {
+      expect(ids(matchNodes(t, filter({ touchedWithin: 7 }), NO_FACETS, undefined, at))).toEqual([
+        'u',
+      ]);
+    }
+  });
+
+  it('is a conjunct: it narrows what the other axes left', () => {
+    expect(
+      ids(
+        matchNodes(
+          tree,
+          filter({ touchedWithin: 90, types: new Set(['group']) }),
+          NO_FACETS,
+          undefined,
+          NOW,
+        ),
+      ),
+    ).toEqual([]);
+    expect(
+      ids(
+        matchNodes(
+          tree,
+          filter({ touchedWithin: 90, types: new Set(['feature']) }),
+          NO_FACETS,
+          undefined,
+          NOW,
+        ),
+      ),
+    ).toEqual(['fresh', 'month', 'quarter']);
+  });
+
+  it('keeps a quiet ancestor as a dimmed container, not as a result', () => {
+    const projection = projectTree(tree, filter({ touchedWithin: 7 }), NO_FACETS, NOW);
+    // The group has been quiet for 200 days and is on screen anyway, because
+    // xyflow cannot draw a child without its parent.
+    expect(ids(projection.matched)).toEqual(['fresh']);
+    expect(ids(projection.contextOnly)).toEqual(['group']);
+    expect(projection.tree.ordered.map((n) => n.fm.id).sort()).toEqual(['fresh', 'group']);
+  });
+
+  it('counts as a predicate, so clear-all and the count anchor see it', () => {
+    expect(hasPredicates(filter({ touchedWithin: 30 }))).toBe(true);
+    expect(hasPredicates(NO_FILTER)).toBe(false);
+    expect(isNarrowed(filter({ touchedWithin: 30 }))).toBe(true);
+  });
+
+  it('is part of what makes two filters the same filter', () => {
+    expect(sameFilter(filter({ touchedWithin: 30 }), filter({ touchedWithin: 30 }))).toBe(true);
+    expect(sameFilter(filter({ touchedWithin: 30 }), filter({ touchedWithin: 7 }))).toBe(false);
+    expect(sameFilter(filter({ touchedWithin: 30 }), NO_FILTER)).toBe(false);
+  });
+});
+
+// ── the two new axes, composed ───────────────────────────────────────────
+
+/**
+ * Neighbourhood ∩ recency — "what is live around this spec" — is what the pair
+ * was designed for (`01m12sqsep`, notes), and neither axis knows the other
+ * exists. Both were built on separate branches against the same `matches`
+ * conjunction, so this is the test that says the intersection is real rather
+ * than two features that happen to sit in one file.
+ */
+describe('touchedWithin ∩ neighbourhood', () => {
+  const NOW = Date.parse('2026-08-28T12:00:00Z');
+  const daysAgo = (n: number) => new Date(NOW - n * 86_400_000).toISOString();
+
+  // A quiet group holding the anchor, one fresh neighbour and one stale one,
+  // plus a fresh node that is nowhere near the anchor.
+  const tree = buildTree(
+    graph(
+      node('quiet-group', { type: 'group', status: 'active', lastActivity: daysAgo(300) }),
+      node('anchor', {
+        parent: 'quiet-group',
+        lastActivity: daysAgo(1),
+        edges: [
+          { to: 'fresh-neighbour', type: 'relates' },
+          { to: 'stale-neighbour', type: 'relates' },
+        ],
+      }),
+      node('fresh-neighbour', { parent: 'quiet-group', lastActivity: daysAgo(2) }),
+      node('stale-neighbour', { parent: 'quiet-group', lastActivity: daysAgo(300) }),
+      node('far-and-fresh', { lastActivity: daysAgo(1) }),
+    ),
+  );
+
+  const kept = (over: Partial<FilterState>) =>
+    ids(matchNodes(tree, filter({ ...over }), NO_FACETS, undefined, NOW));
+
+  it('each axis alone keeps what it should', () => {
+    // One hop of the anchor: itself, both its `relates` targets, and its
+    // parent — direction-agnostic and status-blind, as the ruling says.
+    expect(kept({ neighbourhood: { anchor: 'anchor', hops: 1 } })).toEqual([
+      'anchor',
+      'fresh-neighbour',
+      'quiet-group',
+      'stale-neighbour',
+    ]);
+    expect(kept({ touchedWithin: 7 })).toEqual(['anchor', 'far-and-fresh', 'fresh-neighbour']);
+  });
+
+  it('composed, keeps only the fresh nodes near the anchor', () => {
+    // The intersection drops both halves' leftovers: the stale neighbour goes
+    // because it is quiet, the fresh distant node because it is far.
+    expect(
+      kept({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 7 }),
+    ).toEqual(['anchor', 'fresh-neighbour']);
+  });
+
+  it('keeps the quiet ancestor as a dimmed container, not as a result', () => {
+    // The group is 300 days quiet AND only on screen because it holds matches
+    // up — so it fails both axes and is still drawn, dimmed. That is the same
+    // rule both axes inherited from `keepSet`, holding under the intersection.
+    const projection = projectTree(
+      tree,
+      filter({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 7 }),
+      NO_FACETS,
+      NOW,
+    );
+    expect(ids(projection.matched)).toEqual(['anchor', 'fresh-neighbour']);
+    expect(ids(projection.contextOnly)).toEqual(['quiet-group']);
+    expect(projection.tree.ordered.map((n) => n.fm.id).sort()).toEqual([
+      'anchor',
+      'fresh-neighbour',
+      'quiet-group',
+    ]);
+  });
+
+  it('is symmetric: neither axis can widen what the other narrowed', () => {
+    const both = filter({ neighbourhood: { anchor: 'anchor', hops: 3 }, touchedWithin: 90 });
+    const near = kept({ neighbourhood: both.neighbourhood });
+    const recent = kept({ touchedWithin: 90 });
+    const composed = kept(both);
+    for (const id of composed) {
+      expect(near, `${id} came from the neighbourhood`).toContain(id);
+      expect(recent, `${id} came from the window`).toContain(id);
+    }
+  });
+
+  it('are both part of what makes two filters the same filter', () => {
+    expect(
+      sameFilter(
+        filter({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 30 }),
+        filter({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 30 }),
+      ),
+    ).toBe(true);
+    expect(
+      sameFilter(
+        filter({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 30 }),
+        filter({ neighbourhood: { anchor: 'anchor', hops: 1 }, touchedWithin: 7 }),
+      ),
+    ).toBe(false);
+  });
+});

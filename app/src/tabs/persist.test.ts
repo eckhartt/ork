@@ -381,3 +381,100 @@ describe('a neighbourhood survives the reload', () => {
     expect(restoredFilter(after).text).toBe('');
   });
 });
+
+// ── the recency axis across a reload ─────────────────────────────────────
+
+describe('the touched-within window survives a reload', () => {
+  const roundTrip = (predicates: Partial<FilterState>): FilterState => {
+    const store = fakeStore();
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, { ...NO_FILTER, ...predicates });
+    writeTabs(store, '/repos/ork', state);
+    return activeTab(readTabs(store, '/repos/ork', at(ROOT))).filter.predicates;
+  };
+
+  it('comes back at every window', () => {
+    for (const days of [7, 30, 90] as const) {
+      expect(roundTrip({ touchedWithin: days }).touchedWithin).toBe(days);
+    }
+  });
+
+  it('comes back as any when it was any', () => {
+    expect(roundTrip({ touchedWithin: null }).touchedWithin).toBeNull();
+  });
+
+  it('is written absent when off, so a pre-axis tab and this one are the same bytes', () => {
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, { ...NO_FILTER, text: 'elk' });
+    const stored = JSON.parse(storeTabs(state));
+    expect('touchedWithin' in stored.tabs[0].filter).toBe(false);
+  });
+
+  it('reads a tab list written before the axis existed as any', () => {
+    const store = fakeStore();
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, { ...NO_FILTER, text: 'elk' });
+    const stored = JSON.parse(storeTabs(state));
+    delete stored.tabs[0].filter.touchedWithin;
+    store.setItem(tabsKey('/repos/ork'), JSON.stringify(stored));
+    const tab = activeTab(readTabs(store, '/repos/ork', at(ROOT)));
+    expect(tab.filter.predicates.touchedWithin).toBeNull();
+    expect(tab.filter.predicates.text).toBe('elk');
+  });
+
+  it('drops a window no gesture could have set, rather than half-reading it', () => {
+    for (const junk of [14, 0, -7, '30', null, {}]) {
+      const store = fakeStore();
+      const stored = JSON.parse(storeTabs(initialTabs(at('01aaa'))));
+      stored.tabs[0].filter.touchedWithin = junk;
+      store.setItem(tabsKey('/repos/ork'), JSON.stringify(stored));
+      expect(
+        activeTab(readTabs(store, '/repos/ork', at(ROOT))).filter.predicates.touchedWithin,
+        String(junk),
+      ).toBeNull();
+    }
+  });
+
+  it('rides + into a new tab, because + copies the active view', () => {
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, { ...NO_FILTER, touchedWithin: 30 });
+    state = openTab(state);
+    expect(activeTab(state).filter.predicates.touchedWithin).toBe(30);
+  });
+});
+
+describe('both new axes ride the tab list together', () => {
+  it('comes back with the neighbourhood and the window intact', () => {
+    // Written on separate branches against the same `StoredFilter`; this is
+    // the test that says one tab can hold both across a reload.
+    const store = fakeStore();
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, {
+      ...NO_FILTER,
+      neighbourhood: { anchor: '01spec', hops: 3 },
+      touchedWithin: 30,
+      text: 'elk',
+    });
+    writeTabs(store, '/repos/ork', state);
+    const back = activeTab(readTabs(store, '/repos/ork', at(ROOT))).filter.predicates;
+    expect(back.neighbourhood).toEqual({ anchor: '01spec', hops: 3 });
+    expect(back.touchedWithin).toBe(30);
+    expect(back.text).toBe('elk');
+  });
+
+  it('reads one back when the other is garbled, rather than dropping both', () => {
+    const store = fakeStore();
+    let state = initialTabs(at('01aaa'));
+    state = setFilter(state, {
+      ...NO_FILTER,
+      neighbourhood: { anchor: '01spec', hops: 2 },
+      touchedWithin: 7,
+    });
+    const stored = JSON.parse(storeTabs(state));
+    stored.tabs[0].filter.neighbourhood = { anchor: '', hops: 2 };
+    store.setItem(tabsKey('/repos/ork'), JSON.stringify(stored));
+    const back = activeTab(readTabs(store, '/repos/ork', at(ROOT))).filter.predicates;
+    expect(back.neighbourhood).toBeNull();
+    expect(back.touchedWithin).toBe(7);
+  });
+});

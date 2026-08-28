@@ -38,9 +38,11 @@
 import {
   DEFAULT_HOPS,
   NO_FILTER,
+  TOUCHED_WINDOWS,
   type FilterState,
   type Neighbourhood,
   type NeighbourhoodHops,
+  type TouchedWithin,
 } from '../canvas/filter.js';
 import { repoScopedKey } from '../launch/repoScope.js';
 import type { CameraViewport } from '../canvas/camera.js';
@@ -83,6 +85,8 @@ interface StoredFilter {
   types: string[];
   needsMe: boolean;
   frontier: boolean;
+  /** Absent when the recency axis is off, so `any` and a pre-axis tab agree. */
+  touchedWithin?: TouchedWithin;
   text: string;
   /**
    * Absent when the axis is off, rather than written as `null`: the reader
@@ -120,6 +124,10 @@ function storeFilter(predicates: FilterState): StoredFilter {
     types: [...predicates.types],
     needsMe: predicates.needsMe,
     frontier: predicates.frontier,
+    // Written absent rather than as null when off, so a tab list from before
+    // the axis existed and one whose reader never set a window are the same
+    // bytes — and the reader below cannot tell them apart, which is right.
+    ...(predicates.touchedWithin === null ? {} : { touchedWithin: predicates.touchedWithin }),
     text: predicates.text,
     ...(predicates.neighbourhood
       ? {
@@ -189,6 +197,19 @@ function readNeighbourhood(value: unknown): Neighbourhood | null {
   return { anchor, hops: depth };
 }
 
+/**
+ * A stored recency window, or `null` for off.
+ *
+ * Only the three the control offers survive. A stored `14` is not a window any
+ * gesture could have set, so it is a hand-edited or a future build's value, and
+ * `any` is the honest reading — the version stamp exists to refuse a value that
+ * would be *half* read, and a field whose absence has a correct meaning cannot
+ * be half read.
+ */
+function readTouchedWithin(value: unknown): TouchedWithin | null {
+  return TOUCHED_WINDOWS.find((days) => days === value) ?? null;
+}
+
 function readFilter(value: unknown): FilterState {
   if (!isRecord(value)) return NO_FILTER;
   return {
@@ -197,6 +218,7 @@ function readFilter(value: unknown): FilterState {
     types: new Set(strings(value.types)),
     needsMe: value.needsMe === true,
     frontier: value.frontier === true,
+    touchedWithin: readTouchedWithin(value.touchedWithin),
     text: typeof value.text === 'string' ? value.text : '',
     neighbourhood: readNeighbourhood(value.neighbourhood),
   };

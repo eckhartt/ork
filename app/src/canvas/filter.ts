@@ -50,6 +50,39 @@ export function sameNeighbourhood(a: Neighbourhood | null, b: Neighbourhood | nu
  * set means "every one of these", not "none of them", so the resting state
  * narrows nothing.
  */
+/**
+ * The windows the `touched within` control offers, in days. Presets rather
+ * than a free number because the question is "is this still moving", not "how
+ * many days exactly" — and three widely spaced answers are the whole of what a
+ * reader can tell apart at a glance. `null` is `any`, the resting state.
+ *
+ * The same three the CLI's `--since 7d|30d|90d` spells, so the two surfaces
+ * cannot mean different things by the same words.
+ */
+export type TouchedWithin = 7 | 30 | 90;
+export const TOUCHED_WINDOWS: readonly TouchedWithin[] = [7, 30, 90];
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Was this node touched inside `days` of `now`?
+ *
+ * A node with no recorded activity is out. `lastActivity` is null when git
+ * knows nothing that touched the file, and "nothing ever touched it" is not a
+ * yes to "touched in the last seven days". Parsed rather than compared as
+ * text: the field carries the committer's own UTC offset.
+ */
+export function touchedWithinDays(
+  snap: NodeSnapshot,
+  days: TouchedWithin,
+  now: number,
+): boolean {
+  const at = snap.derived.lastActivity;
+  if (at === null) return false;
+  const ms = Date.parse(at);
+  return !Number.isNaN(ms) && ms >= now - days * DAY_MS;
+}
+
 export interface FilterState {
   /**
    * Status **names** to keep. Empty keeps every status.
@@ -93,6 +126,21 @@ export interface FilterState {
    * once per broadcast and never restated here. Off keeps everything.
    */
   frontier: boolean;
+  /**
+   * Keep only what has been touched inside this many days — the recency axis.
+   * `null` is `any`, and `any` is where it rests: nothing fades until the
+   * reader asks for it.
+   *
+   * A window rather than a date because the question a reader has is "is this
+   * still moving", which is asked relative to right now; `now` therefore
+   * arrives as an argument rather than being read from the clock down in the
+   * predicate, so a test can state the answer instead of racing it.
+   *
+   * Ancestors of what survives stay as dimmed containers, exactly like text
+   * and every other predicate — so a live ticket keeps its group on screen
+   * while the group's quieter children fade.
+   */
+  touchedWithin: TouchedWithin | null;
   /**
    * Take archived nodes off the canvas instead of dimming them. The canvas
    * *starts* with this engaged — `DEFAULT_HIDE_ARCHIVED` in `visibility.ts` is
@@ -138,6 +186,7 @@ export const NO_FILTER: FilterState = {
   hiddenTypes: new Set(),
   needsMe: false,
   frontier: false,
+  touchedWithin: null,
   hideArchived: false,
   text: '',
   neighbourhood: null,
@@ -152,6 +201,7 @@ export function hasPredicates(state: FilterState): boolean {
     state.hiddenTypes.size > 0 ||
     state.needsMe ||
     state.frontier ||
+    state.touchedWithin !== null ||
     state.hideArchived ||
     state.text.trim().length > 0 ||
     state.neighbourhood !== null
@@ -173,6 +223,7 @@ export function sameFilter(a: FilterState, b: FilterState): boolean {
     sameSet(a.hiddenTypes, b.hiddenTypes) &&
     a.needsMe === b.needsMe &&
     a.frontier === b.frontier &&
+    a.touchedWithin === b.touchedWithin &&
     a.hideArchived === b.hideArchived &&
     a.text.trim() === b.text.trim() &&
     sameNeighbourhood(a.neighbourhood, b.neighbourhood) &&
@@ -226,6 +277,7 @@ function matches(
   needle: string,
   facets: ReadonlyMap<string, NodeFacets>,
   near: ReadonlySet<string> | null,
+  now: number,
 ): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
@@ -264,6 +316,14 @@ function matches(
   // it on either data format, and it is the very field the card reads to dim —
   // so hiding and dimming cannot disagree about which nodes are archived.
   if (state.hideArchived && snap.derived.archived) return false;
+  // Recency, from the snapshot's own field: the daemon computed it once per
+  // load out of one git pass, so the canvas is reading an answer rather than
+  // asking a question. `now` is handed down from the caller rather than read
+  // here, so the whole projection is a pure function of its arguments and a
+  // test can pin a window instead of racing the clock.
+  if (state.touchedWithin !== null && !touchedWithinDays(snap, state.touchedWithin, now)) {
+    return false;
+  }
   if (needle.length === 0) return true;
   // Body as well as title: the snapshot already holds every body in memory, so
   // this is a scan over what we have rather than a fetch or an index, and a
@@ -292,6 +352,8 @@ export function matchNodes(
   state: FilterState,
   facets: ReadonlyMap<string, NodeFacets> = NO_FACETS,
   scope: ReadonlySet<string> = new Set(tree.byId.keys()),
+  /** The instant the recency window is measured back from. */
+  now: number = Date.now(),
 ): Set<string> {
   const needle = state.text.trim().toLowerCase();
   // Once per scan, over the FULL tree rather than over `scope`: distance is a
@@ -306,7 +368,7 @@ export function matchNodes(
   const out = new Set<string>();
   for (const id of scope) {
     const snap = tree.byId.get(id);
-    if (snap && matches(snap, state, needle, facets, near)) out.add(id);
+    if (snap && matches(snap, state, needle, facets, near, now)) out.add(id);
   }
   return out;
 }
@@ -377,6 +439,12 @@ export function projectTree(
   tree: GraphTree,
   state: FilterState,
   facets: ReadonlyMap<string, NodeFacets> = NO_FACETS,
+  /**
+   * The instant the recency window is measured back from. Defaulted rather
+   * than required so every existing caller reads the clock exactly where it
+   * always did, and a test can pin it.
+   */
+  now: number = Date.now(),
 ): FilterProjection {
   // A focus on a node that has since been deleted is not an empty canvas: the
   // id outlives the node (it is in the URL), and answering with nothing at all
@@ -385,7 +453,7 @@ export function projectTree(
   const scope: ReadonlySet<string> =
     root === ROOT ? new Set(tree.byId.keys()) : subtreeIds(tree, root);
   const predicates = hasPredicates(state);
-  const matched = predicates ? matchNodes(tree, state, facets, scope) : scope;
+  const matched = predicates ? matchNodes(tree, state, facets, scope, now) : scope;
   const kept = predicates ? keepSet(tree, scope, matched) : scope;
 
   // `tree.ordered` is parents-first, and a subsequence of it still is — which
