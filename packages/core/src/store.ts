@@ -3,7 +3,15 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-import { ACTIVITY_FORMAT, git, gitOk, HISTORY_FORMAT, parseActivityLog } from './git.js';
+import {
+  ACTIVITY_FORMAT,
+  git,
+  gitOk,
+  HISTORY_FORMAT,
+  lastActivityByNode,
+  parseActivityLog,
+  RECENCY_FORMAT,
+} from './git.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
@@ -17,6 +25,7 @@ import {
   type TypeAddition,
 } from './taxonomy.js';
 import type { ActivityCommit } from './protocol.js';
+import { activityKeyOf } from './snapshot.js';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
@@ -149,6 +158,7 @@ async function writeFileAtomic(path: string, content: string): Promise<void> {
 export class OrkStore {
   private queue = new WriteQueue();
   private cached: Graph | null = null;
+  private cachedActivity: Map<string, string> | null = null;
   private identityFlags: string[] = [];
   private observedFormat = MANIFEST_FORMAT;
 
@@ -424,11 +434,43 @@ export class OrkStore {
     const before = await readFile(path, 'utf8').catch(() => null);
     await writeFileAtomic(path, content);
     try {
-      return await this.commitAll(message);
+      const committed = await this.commitAll(message);
+      if (committed) await this.stampActivity(file);
+      return committed;
     } catch (err) {
       await this.rollback(file, before);
       throw err;
     }
+  }
+
+  /**
+   * The recency map's one incremental update, and the reason a write does not
+   * cost a fresh log pass.
+   *
+   * A commit made a moment ago by this process is, by construction, the newest
+   * thing that has ever touched that file — so the cached answer can be
+   * corrected in place instead of thrown away and rebuilt over the whole
+   * branch, which on a real branch is the difference between five milliseconds
+   * and a hundred and seventy.
+   *
+   * The date is READ BACK off the commit rather than taken from our own clock.
+   * The two are the same to within a millisecond in normal use, and are not the
+   * same at all when `GIT_AUTHOR_DATE` is in the environment — at which point
+   * the cache would quietly disagree with what the next full pass finds, which
+   * is the one failure a cache like this must not have. One `git log -1` is a
+   * cheap price for never having to reason about that.
+   *
+   * Only node files: nothing looks up `layout/` or `config.yml`, and a map
+   * holding them would answer questions nobody asks. A cold cache is left
+   * cold — the next reader builds it, and builds it including this commit.
+   */
+  private async stampActivity(file: string): Promise<void> {
+    if (this.cachedActivity === null || !file.startsWith('nodes/')) return;
+    const at = await git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
+    // A date we could not read is one we must not guess at: drop the cache and
+    // let the next reader rebuild it from the branch.
+    if (at === '') this.cachedActivity = null;
+    else this.cachedActivity.set(activityKeyOf(file), at);
   }
 
   /** Undo one writeAndCommit. Best effort: the caller's failure is the news. */
@@ -487,9 +529,32 @@ export class OrkStore {
     return this.cached;
   }
 
+  /**
+   * When each node was last touched, cached beside the graph.
+   *
+   * ONE `git log` over the branch, built lazily on the first reader and held
+   * until `invalidate()` drops it — the file watcher, a pull, a rebase. Our
+   * own writes correct it in place rather than dropping it (`stampActivity`),
+   * so a mutation never pays for the pass.
+   *
+   * A branch whose log cannot be read — an unborn HEAD, a repository somebody
+   * moved out from under us — yields an empty map rather than an error.
+   * Recency is a field ON the snapshot, not the snapshot's truth: a listing
+   * that refused to print because git could not answer a date question would
+   * be trading a working command for a missing ornament.
+   */
+  async lastActivity(force = false): Promise<ReadonlyMap<string, string>> {
+    if (this.cachedActivity && !force) return this.cachedActivity;
+    this.cachedActivity = await lastActivityByNode(this.dataDir).catch(() => new Map());
+    return this.cachedActivity;
+  }
+
   /** Drop caches after external changes (file watcher, pull). Re-reads config too. */
   async invalidate(): Promise<void> {
     this.cached = null;
+    // The recency map goes with the graph: an external change is a commit this
+    // process did not make and could not have stamped.
+    this.cachedActivity = null;
     const configPath = join(this.dataDir, 'config.yml');
     if (existsSync(configPath)) {
       this.config = parseConfig(await readFile(configPath, 'utf8'));

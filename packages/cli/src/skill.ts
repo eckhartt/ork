@@ -96,6 +96,10 @@ function statusVocabularies(config: OrkConfig): string {
 export function renderSkill(config: OrkConfig): string {
   const types = Object.entries(config.types);
   const authorable = types.filter(([, rule]) => rule.humanAuthored !== false).map(([name]) => name);
+  // The types whose nodes ARE a record that somebody was here — the same
+  // `humanAuthored: false` flag the snapshot's activity roll-up reads, so the
+  // sentence below cannot name a type this repo does not have.
+  const records = types.filter(([, rule]) => rule.humanAuthored === false).map(([name]) => name);
   const frozen = types.filter(([, rule]) => rule.freezeAtTerminal).map(([name]) => name);
   const list = (names: string[]): string => names.map((name) => `\`${name}\``).join(' | ');
   // The `ork status` example needs a type to speak for: the one an agent is
@@ -173,12 +177,31 @@ ork ls                     # roots of the graph
 ork ls <ref> --tree        # subtree under a node
 ork show <ref> --body      # one node with its markdown body
 ork search <query>         # substring match over titles, bodies and ids
+ork ls --since 30d         # only what was touched recently (also on search)
 ork backlinks <ref>        # every node whose edges point AT this one
 ork frontier <ref>         # children takeable now: todo, unblocked, unclaimed, unarchived
 ork prompt <name>          # a body/session template from the data branch
 ork export                 # the whole graph as one JSON document
 ork log <ref>              # git history of a node
 \`\`\`
+
+### Recency
+
+Every node carries \`lastActivity\` — an ISO 8601 timestamp of the newest commit
+that touched its file, in \`--json\` on \`ls\`, \`show\`, \`search\` and \`export\`.
+It is when the node was **touched**, not when it was created; creation is
+already in the ULID.${
+    records.length > 0
+      ? ` A \`${records[0]}\` record counts as activity on its parent, so
+a ticket somebody closed out yesterday reads as touched yesterday.`
+      : ''
+  }
+
+\`--since\` filters on it, on \`ls\` and \`search\` alike: \`<n>d\` is a rolling
+window back from now (\`7d\`, \`30d\`, \`90d\`), \`YYYY-MM-DD\` is a date, read as
+local midnight. Anything else is a usage error rather than an empty listing. A
+node git knows nothing about — written but not yet committed — is never inside
+a window.
 
 ## Pointing at a node
 

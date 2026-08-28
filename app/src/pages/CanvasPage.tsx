@@ -406,6 +406,7 @@ export function CanvasPage({
         hiddenTypes: new Set<string>(),
         needsMe: next.needsMe,
         frontier: next.frontier,
+        touchedWithin: next.touchedWithin,
         hideArchived: false,
         text: next.text,
         // Carried through, unlike the two dead axes above: `predicates` is the

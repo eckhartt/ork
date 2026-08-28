@@ -28,7 +28,7 @@ import {
 import { openClient } from './open.js';
 import { SocketClient, post } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
-import { backlinksOf, frontierOf, searchNodes } from './query.js';
+import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
 import {
   defaultSkillDirs,
   gatedSkillsFor,
@@ -109,6 +109,7 @@ interface Filters {
   type?: string;
   status?: string;
   category?: string;
+  since?: string;
 }
 
 /**
@@ -140,6 +141,10 @@ function visible(
 ): NodeSnapshot[] {
   const wantsArchived = !!opts.all || !!opts.archived;
   const wantsHidden = !!opts.all || !!opts.hidden || !!opts.type;
+  // Parsed once for the walk, not once per node — and already validated by
+  // `checkFilters`, which is what turns a bad form into a usage error before
+  // any client work happens rather than into a throw halfway down a listing.
+  const since = opts.since === undefined ? null : parseSince(opts.since);
   return nodes.filter(
     (node) =>
       (wantsArchived || !node.derived.archived) &&
@@ -147,7 +152,8 @@ function visible(
       (wantsHidden || !hiddenTypes.has(node.fm.type)) &&
       (!opts.type || node.fm.type === opts.type) &&
       (!opts.status || node.fm.status === opts.status) &&
-      (!opts.category || node.derived.category === opts.category),
+      (!opts.category || node.derived.category === opts.category) &&
+      (since === null || touchedSince(node, since)),
   );
 }
 
@@ -178,6 +184,10 @@ function checkFilters(opts: Filters): void {
       `--category expects one of ${STATUS_CATEGORIES.join(' | ')}, got '${opts.category}'`,
     );
   }
+  // Parsed for its throw. `--since` has a closed grammar, so a form outside it
+  // is a typo, and a listing that silently matched nothing would read as an
+  // answer — the same argument that checks `--category` above.
+  if (opts.since !== undefined) parseSince(opts.since);
 }
 
 /**
@@ -352,6 +362,7 @@ program
   .option('--type <type>', 'filter by node type (naming a hidden type reveals it)')
   .option('--status <status>', 'filter by status name (per type; see ork info)')
   .option('--category <category>', `filter by status category (${STATUS_CATEGORIES.join('|')})`)
+  .option('--since <when>', 'only nodes touched since — <n>d (7d, 30d, 90d) or YYYY-MM-DD')
   .option('--json', 'machine-readable output')
   .action(async (ref: string | undefined, opts: Record<string, unknown>) => {
     validated(!!opts.json, () => checkFilters(opts as Filters));
@@ -495,6 +506,7 @@ program
   .option('--type <type>', 'filter by node type')
   .option('--status <status>', 'filter by status name (per type; see ork info)')
   .option('--category <category>', `filter by status category (${STATUS_CATEGORIES.join('|')})`)
+  .option('--since <when>', 'only nodes touched since — <n>d (7d, 30d, 90d) or YYYY-MM-DD')
   .option('--json', 'machine-readable output')
   .action(async (query: string, opts: Filters & { json?: boolean }) => {
     validated(!!opts.json, () => checkFilters(opts));

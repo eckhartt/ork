@@ -301,3 +301,32 @@ describe('the page drives one rail shape', () => {
     expect(PAGE).toContain('railCollapsedNext(region.clientWidth, railCollapsed)');
   });
 });
+
+describe('the touched-within control', () => {
+  it('offers any and the three windows, each naming itself', () => {
+    const rail = render();
+    expect(rail).toContain('touched within');
+    for (const label of ['>any<', '>7d<', '>30d<', '>90d<']) expect(rail).toContain(label);
+    expect(rail).toContain('however long ago it was last touched');
+    expect(rail).toContain('only nodes touched in the last 30 days');
+  });
+
+  it('reads its own state back — the window in force is the selected segment', () => {
+    // `Segmented` marks the live option with the raised background, so the
+    // rail says which window is on without the reader opening anything.
+    const any = render();
+    const thirty = render({ state: { ...NO_FILTER, touchedWithin: 30 } });
+    expect(any).not.toEqual(thirty);
+    expect(thirty).toContain('touched: 30d');
+  });
+
+  it('counts on the strip, where the control itself is behind a popover', () => {
+    // The strip's filters popover only exists after a click, which
+    // `renderToStaticMarkup` cannot make — so what the strip can be held to is
+    // that the window shows up in the badge counting what is applied.
+    const strip = render({ collapsed: true, state: { ...NO_FILTER, touchedWithin: 7 } });
+    expect(strip).toContain('the badge counts what is applied');
+    expect(strip).toContain('>1</span>');
+    expect(render({ collapsed: true })).not.toContain('>1</span>');
+  });
+});

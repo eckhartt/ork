@@ -119,6 +119,7 @@ A quick tour:
 ork ls --tree            # the whole plan at a glance
 ork show <ref> --body    # one node (ULID, unique prefix, or slug fragment)
 ork search <query>       # substring match over titles, bodies and ids
+ork ls --since 30d       # only what has been touched lately (also on search)
 ork backlinks <ref>      # what points at this node, and with which edge type
 ork frontier <ref>       # children takeable now: open, unblocked, unclaimed
 ork log <ref>            # a node's git history

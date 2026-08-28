@@ -7,7 +7,13 @@ import {
   type RefObject,
 } from 'react';
 import type { StatusFacetGroup } from '../data/taxonomy.js';
-import { isNarrowed, toggleFacet, type FilterState } from './filter.js';
+import {
+  TOUCHED_WINDOWS,
+  isNarrowed,
+  toggleFacet,
+  type FilterState,
+  type TouchedWithin,
+} from './filter.js';
 import { CATEGORY_COLOR, typeColor } from './palette.js';
 import {
   anythingToClear,
@@ -316,6 +322,53 @@ function BooleanRows({
         />
       ))}
     </>
+  );
+}
+
+/**
+ * The recency axis: `any · 7d · 30d · 90d`.
+ *
+ * A segmented switch rather than a row of checkboxes because the windows are
+ * exclusive — "touched within 7 days or within 30" is just "within 30" — and
+ * `any` is one of the four rather than an off switch beside them, so the
+ * resting state is a position on the control instead of an absence.
+ *
+ * Shared between the wide rail and the strip's filters popover, like the
+ * boolean rows above, so the two shapes can never offer different windows.
+ */
+function TouchedControl({
+  state,
+  onChange,
+}: {
+  state: FilterState;
+  onChange: (next: FilterState) => void;
+}) {
+  const options = [
+    {
+      value: 'any' as const,
+      label: 'any',
+      title: 'every node, however long ago it was last touched',
+    },
+    ...TOUCHED_WINDOWS.map((days) => ({
+      value: String(days) as `${TouchedWithin}`,
+      label: `${days}d`,
+      title: `only nodes touched in the last ${days} days — a session close-out counts for its parent`,
+    })),
+  ];
+  return (
+    <div className="flex flex-col gap-[5px]">
+      <span className="text-[11px] text-ink-500">touched within</span>
+      <Segmented
+        value={state.touchedWithin === null ? 'any' : (String(state.touchedWithin) as `${TouchedWithin}`)}
+        options={options}
+        onPick={(next) =>
+          onChange({
+            ...state,
+            touchedWithin: next === 'any' ? null : (Number(next) as TouchedWithin),
+          })
+        }
+      />
+    </div>
   );
 }
 
@@ -1149,6 +1202,9 @@ export function FilterRail({
                 <span className={GROUP_LABEL}>filters</span>
                 <BooleanRows state={state} onChange={onChange} hiddenDefaults={hiddenDefaults} />
                 <div className="mt-0.5">
+                  <TouchedControl state={state} onChange={onChange} />
+                </div>
+                <div className="mt-0.5">
                   <FacetTrigger
                     label={facetLabel('status', state.statuses)}
                     active={state.statuses.size > 0}
@@ -1257,7 +1313,10 @@ export function FilterRail({
       <div className="flex flex-col gap-[7px]">
         <span className={GROUP_LABEL}>filters</span>
         <BooleanRows state={state} onChange={onChange} hiddenDefaults={hiddenDefaults} />
-        <div className="relative mt-0.5">
+        <div className="mt-0.5">
+          <TouchedControl state={state} onChange={onChange} />
+        </div>
+        <div className="relative">
           <FacetTrigger
             label={facetLabel('status', state.statuses)}
             active={state.statuses.size > 0}

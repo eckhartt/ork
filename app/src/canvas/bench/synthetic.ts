@@ -49,6 +49,13 @@ export function benchId(index: number): string {
 
 const EDGE_KINDS = ['blocks', 'relates', 'informs', 'supersedes'] as const;
 
+/**
+ * The instant the bench graph's `lastActivity` dates are spread back from —
+ * fixed, not the clock, so one seed is always one graph. A benchmark that
+ * wants the recency axis to do real work passes this as `projectTree`'s `now`.
+ */
+export const BENCH_NOW = Date.parse('2026-06-01T00:00:00Z');
+
 const TITLES = [
   'auth',
   'the daemon watches the working tree for changes',
@@ -251,6 +258,11 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
         blockers: [],
         superseded: false,
         supersededBy: [],
+        // Spread back from a FIXED instant rather than from the clock, so two
+        // builds of the same seed are the same graph. A recency benchmark
+        // passes `BENCH_NOW` as `projectTree`'s `now`; everything else ignores
+        // the field, which is the point of pinning it.
+        lastActivity: new Date(BENCH_NOW - Math.floor(next() * 180) * 86_400_000).toISOString(),
       },
     };
   });
@@ -300,6 +312,8 @@ export function addNode(snapshot: GraphSnapshot, parentFraction = 0.4): GraphSna
       blockers: [],
       superseded: false,
       supersededBy: [],
+      // It did not exist a moment ago, so it was touched a moment ago.
+      lastActivity: new Date(BENCH_NOW).toISOString(),
     },
   });
   return out;

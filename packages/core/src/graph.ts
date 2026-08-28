@@ -131,6 +131,16 @@ export class Graph {
     for (const ids of this.childrenIx.values()) ids.sort();
   }
 
+  /**
+   * The taxonomy this graph was built against, for the derivations that need
+   * more of a type than its status names — `humanAuthored`, say. Read-only and
+   * undefined on a graph built without one, exactly as `categoryOf` behaves:
+   * a derivation that needs the config cannot invent one.
+   */
+  get taxonomy(): OrkConfig | undefined {
+    return this.config;
+  }
+
   get(id: string): OrkNode | undefined {
     return this.nodes.get(id);
   }

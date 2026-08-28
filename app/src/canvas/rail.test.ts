@@ -362,3 +362,54 @@ describe('facetCounts', () => {
     expect(type.get('feature')).toBe(3);
   });
 });
+
+// ── the recency chip ─────────────────────────────────────────────────────
+
+describe('the touched-within chip', () => {
+  const resting = restingFilter([]);
+
+  it('is absent at any and present at every window', () => {
+    expect(appliedChips(NO_FILTER, null).map((c) => c.kind)).not.toContain('touched');
+    for (const days of [7, 30, 90] as const) {
+      const chip = appliedChips(filter({ touchedWithin: days }), null).find(
+        (c) => c.kind === 'touched',
+      );
+      expect(chip?.label).toBe(`touched: ${days}d`);
+    }
+  });
+
+  it('clears exactly its own axis when dismissed', () => {
+    const state = filter({ touchedWithin: 30, frontier: true, text: 'elk' });
+    const chip = appliedChips(state, null).find((c) => c.kind === 'touched')!;
+    const next = dismissChip(state, chip);
+    expect(next.touchedWithin).toBeNull();
+    expect(next.frontier).toBe(true);
+    expect(next.text).toBe('elk');
+  });
+
+  it('agrees with clear all: setting it offers a clear, dismissing withdraws it', () => {
+    // The gap N1's close-out named on its own axis: `anythingToClear` counting
+    // a narrowing the cluster draws no chip for would light up "clear all" with
+    // nothing saying why.
+    const state = filter({ touchedWithin: 7 });
+    expect(anythingToClear(state, resting)).toBe(true);
+    expect(appliedChips(state, null).some((c) => c.kind === 'touched')).toBe(true);
+    expect(clearAllFilters(state, resting).touchedWithin).toBeNull();
+    expect(anythingToClear(clearAllFilters(state, resting), resting)).toBe(false);
+  });
+
+  it('is counted by the facet dropdowns, which narrow against it', () => {
+    const now = Date.parse('2026-08-28T12:00:00Z');
+    const tree = buildTree(
+      graph(
+        node('fresh', { type: 'feature', lastActivity: new Date(now - 86_400_000).toISOString() }),
+        node('old', { type: 'doc', status: 'planned', lastActivity: '2020-01-01T00:00:00Z' }),
+      ),
+    );
+    // The type dropdown counts with `types` cleared but the recency window
+    // still on, which is what makes the number say what clicking would show.
+    const counts = facetCounts(tree, filter({ touchedWithin: 7 }), NO_FACETS, now);
+    expect(counts.type.get('doc')).toBeUndefined();
+    expect(counts.type.get('feature')).toBe(1);
+  });
+});

@@ -28,6 +28,9 @@ export function nodeJson(node: NodeSnapshot, withBody = false): Record<string, u
     file: node.file,
     blocked: node.derived.blocked,
     superseded: node.derived.superseded,
+    // Always present, `null` included: a key that appeared only sometimes
+    // would make "never touched" indistinguishable from an older ork.
+    lastActivity: node.derived.lastActivity,
   };
   if (node.derived.blocked) out.blockers = node.derived.blockers;
   if (node.derived.superseded) out.supersededBy = node.derived.supersededBy;

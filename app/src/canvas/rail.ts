@@ -92,6 +92,7 @@ export function countAnchor(shown: number, total: number, narrowed: boolean): Co
 export type AppliedChipKind =
   | 'frontier'
   | 'needsMe'
+  | 'touched'
   | 'hideArchived'
   | 'hideType'
   | 'status'
@@ -141,6 +142,13 @@ export function appliedChips(state: FilterState, focusTitle: string | null): App
   }
   if (state.frontier) chips.push({ kind: 'frontier', key: 'frontier', label: 'frontier' });
   if (state.needsMe) chips.push({ kind: 'needsMe', key: 'needs-you', label: 'needs you' });
+  if (state.touchedWithin !== null) {
+    chips.push({
+      kind: 'touched',
+      key: 'touched',
+      label: `touched: ${state.touchedWithin}d`,
+    });
+  }
   if (state.statuses.size > 0) {
     chips.push({ kind: 'status', key: 'status', label: facetLabel('status', state.statuses) });
   }
@@ -168,6 +176,8 @@ export function dismissChip(state: FilterState, chip: AppliedChip): FilterState 
       return { ...state, frontier: false };
     case 'needsMe':
       return { ...state, needsMe: false };
+    case 'touched':
+      return { ...state, touchedWithin: null };
     case 'hideArchived':
       return { ...state, hideArchived: false };
     case 'hideType': {
@@ -267,18 +277,24 @@ export function facetCounts(
   tree: GraphTree,
   state: FilterState,
   facets: ReadonlyMap<string, NodeFacets>,
+  /**
+   * The instant the recency window is measured back from — the same argument
+   * `projectTree` takes, so a count and the drawing it predicts are answering
+   * the question at one moment rather than at two.
+   */
+  now: number = Date.now(),
 ): FacetCounts {
   const root = state.root !== ROOT && tree.byId.has(state.root) ? state.root : ROOT;
   const scope: ReadonlySet<string> =
     root === ROOT ? new Set(tree.byId.keys()) : subtreeIds(tree, root);
 
   const status = new Map<string, number>();
-  for (const id of matchNodes(tree, { ...state, statuses: new Set() }, facets, scope)) {
+  for (const id of matchNodes(tree, { ...state, statuses: new Set() }, facets, scope, now)) {
     const name = tree.byId.get(id)!.fm.status;
     status.set(name, (status.get(name) ?? 0) + 1);
   }
   const type = new Map<string, number>();
-  for (const id of matchNodes(tree, { ...state, types: new Set() }, facets, scope)) {
+  for (const id of matchNodes(tree, { ...state, types: new Set() }, facets, scope, now)) {
     const name = tree.byId.get(id)!.fm.type;
     type.set(name, (type.get(name) ?? 0) + 1);
   }
