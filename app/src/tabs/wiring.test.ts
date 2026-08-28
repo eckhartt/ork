@@ -142,7 +142,7 @@ describe('the node menu opens a tab through the store, and only through it', () 
     // walking away from, so the framing belongs in `openTab` and nowhere else.
     const arm = MENU_HOST.slice(
       MENU_HOST.indexOf("case 'open-in-new-tab':"),
-      MENU_HOST.indexOf("case 'collapse':"),
+      MENU_HOST.indexOf("case 'show-neighbourhood':"),
     );
     expect(arm).not.toMatch(/\braise\(/);
     expect(STORE).toContain("raiseCamera(next, { kind: 'focus-change', focusId: opened.focus })");
@@ -205,6 +205,68 @@ describe('the node menu opens a tab through the store, and only through it', () 
     // by the ticket that adds `--new-tab` remembering to keep them apart.
     const wiring = PAGE.slice(PAGE.indexOf('useZoomEvents({'), PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')));
     expect(wiring).not.toMatch(/\bopenTab\b/);
+  });
+});
+
+describe('the node menu anchors the neighbourhood, and arms the edit beside it', () => {
+  // Ticket `01m12rhvf0`, ruling `01m12qxf1r` §5. The same kind of claim as the
+  // spawn above: which values reach what, read off the source, because driving
+  // it would need a canvas, a daemon and a router.
+
+  const ANCHOR = PAGE.slice(
+    PAGE.indexOf('const showNeighbourhood'),
+    PAGE.indexOf('const prefs = useCanvasPrefs()'),
+  );
+
+  it('sets the anchor through the store’s own transition, at the ruled depth', () => {
+    expect(ANCHOR).toContain('store.setNeighbourhood({ anchor: id, hops: DEFAULT_HOPS })');
+    // `DEFAULT_HOPS`, never a literal 2: the ruling's default belongs to the
+    // filter module, and a second copy at the caller is a second answer to
+    // "how near is near" that nothing would keep in step.
+    expect(ANCHOR).not.toMatch(/hops:\s*\d/);
+  });
+
+  it('arms a filter edit beside it — that is what re-frames the canvas', () => {
+    // `setNeighbourhood` deliberately arms nothing of its own: the two callers
+    // want different camera answers, and this is the one that wants the rail's.
+    // Setting an anchor is a filter gesture, so the canvas frames what is left
+    // of the graph (`01m023hm25`), exactly as it does for a status toggle.
+    expect(ANCHOR).toContain('store.armFilterEdit()');
+    expect(STORE).toContain('setNeighbourhood: (near) => commit(setNeighbourhood(state, near)),');
+    expect(STORE).toContain('armFilterEdit: () => commit(armFilterEdit(state)),');
+  });
+
+  it('reaches the store through the page, never from the menu host', () => {
+    // Same reason as the spawn: the store lives above the outlet, where
+    // neither the host nor either mount can see it.
+    expect(MENU_HOST).toContain('onShowNeighbourhood(id)');
+    expect(MENU_HOST).not.toMatch(/\bsetNeighbourhood\(/);
+    expect(MENU_HOST).not.toMatch(/\barmFilterEdit\(/);
+  });
+
+  it('raises no camera event of its own — the armed edit is the camera answer', () => {
+    // A `menu-zoom` on top of the arm would be a second answer to one gesture,
+    // and the two would name different subjects: the node, and what is left of
+    // the graph around it. Last raise wins, so the reader would get whichever.
+    const arm = MENU_HOST.slice(
+      MENU_HOST.indexOf("case 'show-neighbourhood':"),
+      MENU_HOST.indexOf("case 'collapse':"),
+    );
+    expect(arm).not.toMatch(/\braise\(/);
+  });
+
+  it('does not open a tab — the neighbourhood lands on the tab you are in', () => {
+    // Per-tab is the ruling's whole point (§4), and the tab it applies to is
+    // the active one. `--new-tab` is N3's (`01m12rhw2d`), on `openTab`.
+    expect(ANCHOR).not.toMatch(/\bopenTab\(/);
+  });
+
+  it('names the anchor for the rail from the WHOLE tree, not the projection', () => {
+    // An anchor filtered off its own canvas still has a name; an anchor the
+    // graph no longer holds does not, and the chip shows the short id then.
+    expect(PAGE).toContain('const anchorTitle = filter.neighbourhood');
+    expect(PAGE).toContain('tree.byId.get(filter.neighbourhood.anchor)?.fm.title ?? null');
+    expect(PAGE).toContain('anchorTitle={anchorTitle}');
   });
 });
 

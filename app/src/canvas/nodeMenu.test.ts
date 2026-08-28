@@ -48,6 +48,7 @@ describe('the ruled order', () => {
       'focus',
       'zoom',
       'open-in-new-tab',
+      'show-neighbourhood',
       'collapse-children',
       'collapse-deep',
       'copy-ref',
@@ -114,6 +115,43 @@ describe('open in new tab', () => {
     // visibility rule here — unlike the collapse items or the move out.
     for (const id of ['parent', 'child', 'grandchild', 'leaf']) {
       expect(keys(menu(id))).toContain('open-in-new-tab');
+    }
+  });
+});
+
+describe('show neighbourhood', () => {
+  // The addition `01m12qxf1r` §5 made to the ruled menu, once the filter axis
+  // existed to set. The third answer to "take me to this node".
+
+  it('sits directly under open in new tab, in the same band', () => {
+    // Three rows, one question. Zoom moves the camera, open-in-new-tab hands
+    // you another one, and this clears the graph around the node instead of
+    // moving anything — so it comes last of the three and stays in `go`.
+    const items = menu('child');
+    const tab = items.findIndex((item) => item.key === 'open-in-new-tab');
+    expect(items[tab + 1]!.key).toBe('show-neighbourhood');
+    expect(items[tab + 1]!.group).toBe('go');
+  });
+
+  it('is worded the way the ruling worded it', () => {
+    // And names no target, like every other row: the menu opens ON the node.
+    expect(find(menu('child'), 'show-neighbourhood')!.label).toBe('show neighbourhood');
+  });
+
+  it('carries no node id, and no depth either', () => {
+    // The verb and nothing else. The default depth is `DEFAULT_HOPS`, and it
+    // belongs to the filter module rather than to a menu row — a second copy
+    // here would be a second answer to "how near is near".
+    expect(find(menu('child'), 'show-neighbourhood')!.action).toEqual({
+      kind: 'show-neighbourhood',
+    });
+  });
+
+  it('is offered on every node, leaves and roots included', () => {
+    // Every node has a neighbourhood, a leaf's included — its parent and
+    // whatever points at it are one hop away. There is no visibility rule.
+    for (const id of ['parent', 'child', 'grandchild', 'leaf']) {
+      expect(keys(menu(id))).toContain('show-neighbourhood');
     }
   });
 });

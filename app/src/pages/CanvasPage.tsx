@@ -21,7 +21,7 @@ import { ActivityDrawer } from '../canvas/ActivityDrawer.js';
 import { Canvas } from '../canvas/Canvas.js';
 import { TerminalPane } from '../canvas/TerminalPane.js';
 import { AppliedStrip, FilterRail } from '../canvas/FilterRail.js';
-import { projectTree, type FilterState } from '../canvas/filter.js';
+import { DEFAULT_HOPS, projectTree, type FilterState } from '../canvas/filter.js';
 import { facetCounts, railCollapsedNext, railIsStrip } from '../canvas/rail.js';
 import { toggleRailMode } from '../canvas/railPrefs.js';
 import { useActiveTab, useTabCamera, useTabStore, useUrlMirror } from '../tabs/useTabs.js';
@@ -169,6 +169,26 @@ export function CanvasPage({
    */
   const openInNewTab = useCallback(
     (id: string) => store.openTab({ focus: id, sel: id }),
+    [store],
+  );
+  /**
+   * The node menu's **show neighbourhood** — anchor this tab's neighbourhood
+   * on the node, at the ruled default depth (`01m12qxf1r` §5).
+   *
+   * The arm is the second half of the gesture, not decoration. `setNeighbourhood`
+   * deliberately does not arm one of its own — the two callers want different
+   * camera answers, and this is the one that wants the rail's: setting an anchor
+   * is a filter gesture, so the canvas re-frames what is left of the graph
+   * (`01m023hm25`), exactly as it does when a status is toggled. The menu raises
+   * no camera event beside it; that would be a second answer to one gesture.
+   *
+   * Depends on the store alone, so it is stable for the life of the window.
+   */
+  const showNeighbourhood = useCallback(
+    (id: string) => {
+      store.setNeighbourhood({ anchor: id, hops: DEFAULT_HOPS });
+      store.armFilterEdit();
+    },
     [store],
   );
   /**
@@ -574,6 +594,7 @@ export function CanvasPage({
     camera,
     onFocus: focusSubtree,
     onOpenInNewTab: openInNewTab,
+    onShowNeighbourhood: showNeighbourhood,
     onCreated: selectNode,
     rpc,
   });
@@ -637,6 +658,21 @@ export function CanvasPage({
     projection.root === ROOT
       ? null
       : (tree.byId.get(projection.root)?.fm.title ?? projection.root);
+  /**
+   * The anchor's title for the rail's chip, looked up the way the focus's is
+   * and for the same reason: the filter state holds an id and only this page
+   * has the graph to name it in.
+   *
+   * `null` when the graph does not hold the node — deleted, or pulled out from
+   * under the tab by a sync. The chip shows the short id then rather than
+   * hiding: the axis is still filtering, and N1's walk keeps nothing, so the
+   * canvas is empty and the chip is the only way back. The WHOLE tree, not the
+   * projection: an anchor filtered off its own canvas (archived, with hide
+   * archived engaged) is still a node with a name.
+   */
+  const anchorTitle = filter.neighbourhood
+    ? (tree.byId.get(filter.neighbourhood.anchor)?.fm.title ?? null)
+    : null;
   const showing = { shown: projection.tree.ordered.length, total: tree.ordered.length };
 
   return (
@@ -655,6 +691,7 @@ export function CanvasPage({
         hiddenDefaults={hiddenDefaults}
         resting={resting}
         focusTitle={focusTitle}
+        anchorTitle={anchorTitle}
         showing={showing}
         counts={counts}
         view={prefs.view}
@@ -715,6 +752,7 @@ export function CanvasPage({
             onChange={applyFilter}
             resting={resting}
             focusTitle={focusTitle}
+            anchorTitle={anchorTitle}
           />
         )}
         {/* The maximize area: the split row and the activity drawer together.

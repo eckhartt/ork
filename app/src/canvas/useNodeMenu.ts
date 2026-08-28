@@ -48,6 +48,15 @@ export interface NodeMenuHostInput {
    * lives above the outlet and neither mount can see it.
    */
   onOpenInNewTab: (id: string) => void;
+  /**
+   * Anchor this tab's neighbourhood here, at the default depth — the tab
+   * store's `setNeighbourhood`, reached through the page for the same reason
+   * `onOpenInNewTab` is: the store lives above the outlet.
+   *
+   * The page arms the filter edit beside it, which is what re-frames the
+   * canvas. Nothing here raises a camera event of its own — see `run`.
+   */
+  onShowNeighbourhood: (id: string) => void;
   /** A node was just created: select it, without moving the focus. */
   onCreated: (id: string) => void;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
@@ -74,6 +83,7 @@ export function useNodeMenu({
   camera,
   onFocus,
   onOpenInNewTab,
+  onShowNeighbourhood,
   onCreated,
   rpc,
 }: NodeMenuHostInput): NodeMenuHost {
@@ -117,6 +127,16 @@ export function useNodeMenu({
         case 'open-in-new-tab':
           onOpenInNewTab(id);
           return null;
+        // No camera event here either, and for a different reason than its
+        // neighbour's: setting an anchor IS a filter gesture, and the canvas
+        // already re-frames what a filter edit left behind (`01m023hm25`).
+        // The page arms that edit beside the anchor; a `menu-zoom` on top of
+        // it would be a second camera answer to one gesture, and the two
+        // would name different subjects — the node, and what is left of the
+        // graph around it.
+        case 'show-neighbourhood':
+          onShowNeighbourhood(id);
+          return null;
         case 'collapse':
           setCollapsed((previous) => collapseNext(previous, tree, id, action));
           return null;
@@ -139,7 +159,7 @@ export function useNodeMenu({
         }
       }
     },
-    [onFocus, onOpenInNewTab, raise, setCollapsed, tree, send],
+    [onFocus, onOpenInNewTab, onShowNeighbourhood, raise, setCollapsed, tree, send],
   );
 
   const create = useCallback(

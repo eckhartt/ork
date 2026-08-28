@@ -1,5 +1,10 @@
-import { ROOT } from '../data/graph.js';
-import { matchNodes, sameFilter, type FilterState } from './filter.js';
+import { ROOT, shortId } from '../data/graph.js';
+import {
+  matchNodes,
+  sameFilter,
+  type FilterState,
+  type NeighbourhoodHops,
+} from './filter.js';
 import type { RailMode } from './railPrefs.js';
 import { subtreeIds, type GraphTree } from './tree.js';
 import type { NodeFacets } from './wayfinder.js';
@@ -98,15 +103,22 @@ export type AppliedChipKind =
   | 'status'
   | 'type'
   | 'search'
+  | 'neighbourhood'
   | 'focus';
 
 export interface AppliedChip {
   kind: AppliedChipKind;
   /** Unique across the cluster: the React key and the dismiss route. */
   key: string;
-  /** A muted lead-in — only the focus chip has one. */
+  /** A muted lead-in — the focus and neighbourhood chips have one. */
   prefix?: string;
   label: string;
+  /**
+   * Draw the label muted: it is an identifier standing in for a name, not a
+   * name. Only the anchor chip sets it, and only when the graph has no title
+   * to give — see `appliedChips`.
+   */
+  muted?: boolean;
   /** For `hideType`: which type this chip re-reveals when dismissed. */
   value?: string;
 }
@@ -130,8 +142,18 @@ export function facetLabel(name: string, selected: ReadonlySet<string>): string 
  *
  * The focus chip renders only here and only when something is focused;
  * `focusTitle` is the canvas saying so. It comes last, as the design draws it.
+ *
+ * `anchorTitle` is the same arrangement for the neighbourhood: the state holds
+ * an id and only the canvas has the graph to name it in, so the canvas passes
+ * the title down the way it passes the focus's. Both default to null so a
+ * caller with no graph to hand — every test of the arithmetic below — can
+ * still ask what a filter state projects to.
  */
-export function appliedChips(state: FilterState, focusTitle: string | null): AppliedChip[] {
+export function appliedChips(
+  state: FilterState,
+  focusTitle: string | null,
+  anchorTitle: string | null = null,
+): AppliedChip[] {
   const chips: AppliedChip[] = [];
   if (state.hideArchived) {
     chips.push({ kind: 'hideArchived', key: 'hide-archived', label: 'hide archived' });
@@ -157,6 +179,30 @@ export function appliedChips(state: FilterState, focusTitle: string | null): App
   }
   if (state.text.trim().length > 0) {
     chips.push({ kind: 'search', key: 'search', label: `search: “${state.text.trim()}”` });
+  }
+  // Before the focus chip and after every other narrowing, because that is
+  // what it is: an axis of `tab.filter`, composed as an intersection with the
+  // rest (`01m12qxf1r` §4). Focus stays last — it is canvas state rather than
+  // a filter, and it keeps its own dismiss.
+  //
+  // Driven by the STATE, never by the title. An anchor whose node has gone —
+  // deleted, or pulled out from under the reader by a sync — still filters the
+  // canvas, hard: N1's walk keeps nothing, so the count reads `0 of 311`. A
+  // chip that hid itself for want of a title would leave that reader an empty
+  // canvas and no way back. The short id stands in, muted, so the chip reads as
+  // an identifier doing a name's job rather than as a node called `01m12qxf`.
+  //
+  // The tab strip's row-ambiguity rule does not transfer: it asks whether
+  // ANOTHER tab in the row shares this title, and there is only ever one anchor.
+  if (state.neighbourhood) {
+    const { anchor } = state.neighbourhood;
+    chips.push({
+      kind: 'neighbourhood',
+      key: 'neighbourhood',
+      prefix: 'near',
+      label: anchorTitle ?? shortId(anchor),
+      muted: anchorTitle === null,
+    });
   }
   if (focusTitle !== null) {
     chips.push({ kind: 'focus', key: 'focus', prefix: 'focused', label: focusTitle });
@@ -191,9 +237,35 @@ export function dismissChip(state: FilterState, chip: AppliedChip): FilterState 
       return { ...state, types: new Set() };
     case 'search':
       return { ...state, text: '' };
+    // The × on the anchor chip, and the whole of clearing an anchor: the axis
+    // goes to null, which is off. Here rather than only in the rail's markup
+    // so `clear all` and the chip cannot come to disagree — `hasPredicates`
+    // has counted this axis since N1, so the moment an anchor is set the
+    // cluster offers a clear, and until now nothing drew the chip that clear
+    // was about.
+    case 'neighbourhood':
+      return { ...state, neighbourhood: null };
     case 'focus':
       return { ...state, root: ROOT };
   }
+}
+
+/**
+ * The stepper: the same anchor, a different reach.
+ *
+ * A transition rather than an inline spread at the button, for the reason the
+ * dismisses above are: the rail's arithmetic is testable by calling it, and
+ * "the anchor survives a step" is the claim worth pinning. Without an anchor
+ * there is nothing to be near, so a step is a no-op — the stepper does not
+ * draw then, and this says the same thing rather than inventing an anchor.
+ *
+ * It does not arm the filter edit. Nothing in this file does: `applyFilter`
+ * arms once, at the rail's single entry, because every path out of the rail is
+ * a filter gesture.
+ */
+export function setHops(state: FilterState, hops: NeighbourhoodHops): FilterState {
+  if (!state.neighbourhood) return state;
+  return { ...state, neighbourhood: { ...state.neighbourhood, hops } };
 }
 
 /**

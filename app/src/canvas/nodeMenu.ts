@@ -43,6 +43,13 @@ export type NodeMenuAction =
    */
   | { kind: 'open-in-new-tab' }
   /**
+   * Narrow this tab to the node's neighbourhood — anchor here, two hops
+   * (`01m12qxf1r` §5). The third of the three "take me to this node" answers:
+   * zoom moves the camera, open-in-new-tab hands you another one, and this
+   * one clears the graph around the node instead of moving anything.
+   */
+  | { kind: 'show-neighbourhood' }
+  /**
    * Collapse or expand what is under it. `deep` is the recursive variant;
    * `expand` is the direction, decided by the builder from the node's current
    * state so the mounts never have to work out which verb they are showing.
@@ -142,6 +149,23 @@ export function nodeMenuItems({ id, tree, collapsed, config }: NodeMenuInput): N
       group: 'go',
       label: 'open in new tab',
       action: { kind: 'open-in-new-tab' },
+    },
+    // The third answer to "take me to this node", and the only one that moves
+    // nothing: it clears the graph AROUND the node instead. In the same band
+    // as zoom and open-in-new-tab because it answers the same question, and
+    // after them because it is the one that changes what is on the canvas
+    // rather than where the canvas is pointed.
+    //
+    // Offered on every node, including one that is already the anchor —
+    // re-anchoring there is a no-op in the store, and a row that vanished on
+    // the one node the reader is looking at would be a menu that hides its
+    // own answer. An addition to the ruled menu (`01kzzhq7ts`), asked for by
+    // `01m12qxf1r` §5.
+    {
+      key: 'show-neighbourhood',
+      group: 'go',
+      label: 'show neighbourhood',
+      action: { kind: 'show-neighbourhood' },
     },
   ];
 

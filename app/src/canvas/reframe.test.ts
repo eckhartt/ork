@@ -292,13 +292,37 @@ describe('one armer, one raiser', () => {
     expect(count(CANVAS, /raise\(\{\s*kind: 'filter-set-change'/g)).toBe(1);
   });
 
-  it('arms at the rail’s single entry, once — the focus leg moves the tab instead', () => {
-    // `applyFilter` is the whole rail, and its focus-chip leg moves the tab:
-    // a move frames on its own account, and arming it as well would be two
-    // answers to one gesture. The counter itself lives on the tab now
-    // (decision 01m11eymwk), which changes where it is kept and not who may
-    // touch it — still exactly one armer, and it is still here.
-    expect(count(PAGE, /store\.armFilterEdit\(/g)).toBe(1);
+  it('arms once per filter gesture, and only where a gesture is made', () => {
+    // Two armers, and the list is the point: one per SOURCE of filter
+    // gestures, each arming exactly once.
+    //
+    // `applyFilter` is the whole rail — every toggle, chip, keystroke and
+    // clear-all — and its focus-chip leg deliberately does not arm: that leg
+    // moves the tab, a move frames on its own account, and arming it as well
+    // would be two answers to one gesture.
+    //
+    // `showNeighbourhood` is the node menu's **show neighbourhood**
+    // (`01m12qxf1r` §5), which is a filter gesture made somewhere the rail
+    // cannot reach. It arms for the same reason every rail leg does: the
+    // canvas frames what the edit left behind (01m023hm25). It raises no
+    // camera intent beside the arm — `tabs/wiring.test.ts` pins that half.
+    //
+    // A THIRD armer appearing here is what this is watching for. Adding one
+    // means a new place a reader can change what is on the canvas, and it
+    // needs the same two answers these two have: does it arm, and does it
+    // raise. Do not simply bump the number.
+    const armers = [...PAGE.matchAll(/const (\w+) = useCallback\(([\s\S]*?)\n  \);/g)]
+      .filter(([, , body]) => /store\.armFilterEdit\(/.test(body ?? ''))
+      .map(([, name, body]) => [name ?? '', count(body ?? '', /store\.armFilterEdit\(/g)] as const)
+      // By name, so the list says WHO arms rather than what order the page
+      // happens to declare its callbacks in.
+      .sort(([a], [b]) => a.localeCompare(b));
+    expect(armers).toEqual([
+      ['applyFilter', 1],
+      ['showNeighbourhood', 1],
+    ]);
+    // And nothing outside a named gesture arms at all.
+    expect(count(PAGE, /store\.armFilterEdit\(/g)).toBe(armers.length);
   });
 
   it('never watches the filter itself, which is what keeps a broadcast ambient', () => {

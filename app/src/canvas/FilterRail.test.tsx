@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { FilterRail, type FilterRailProps } from './FilterRail.js';
+import { AppliedStrip, FilterRail, type FilterRailProps } from './FilterRail.js';
 import { NO_FILTER } from './filter.js';
 import { NO_FACET_COUNTS } from './rail.js';
 import { DEFAULT_VIEW } from './viewMode.js';
@@ -29,6 +29,7 @@ const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   hiddenDefaults: [],
   resting: restingFilter([]),
   focusTitle: null,
+  anchorTitle: null,
   showing: { shown: 3, total: 3 },
   counts: NO_FACET_COUNTS,
   view: DEFAULT_VIEW,
@@ -158,6 +159,97 @@ describe('the canvas’s maximize toggle', () => {
   });
 });
 
+describe('the anchor chip and its stepper', () => {
+  const near = (hops: 1 | 2 | 3 = 2) => ({
+    ...NO_FILTER,
+    neighbourhood: { anchor: '01M12QXF1RD0VFTF19Q4XY4BSH', hops } as const,
+  });
+
+  /**
+   * The cluster at strip widths. It is not inside the collapsed rail — the
+   * page moves it into a row above the canvas, so a filter is never hidden
+   * behind a popover — which is why the second shape is rendered directly
+   * rather than by passing `collapsed`.
+   */
+  const strip = (over: { state: typeof NO_FILTER; anchorTitle: string | null }) =>
+    renderToStaticMarkup(
+      createElement(AppliedStrip, {
+        onChange: () => {},
+        resting: restingFilter([]),
+        focusTitle: null,
+        ...over,
+      }),
+    );
+
+  it('draws in BOTH placements — a neighbourhood is never hidden behind a popover', () => {
+    // The wide rail's stacked cluster and the strip's row are two renderings
+    // of one derivation, and both go through the same chip renderer — so the
+    // stepper cannot reach one and not the other.
+    for (const markup of [
+      render({ state: near(), anchorTitle: 'The anchor node' }),
+      strip({ state: near(), anchorTitle: 'The anchor node' }),
+    ]) {
+      expect(markup).toContain('The anchor node');
+      expect(markup).toContain('near');
+      expect([...markup.matchAll(/<button\b[^>]*>(\d)<\/button>/g)].map((m) => m[1])).toEqual([
+        '1',
+        '2',
+        '3',
+      ]);
+    }
+  });
+
+  it('names the anchor with the title the canvas passed down', () => {
+    const markup = render({ state: near(), anchorTitle: 'A deeply nested node' });
+    expect(markup).toContain('A deeply nested node');
+    // And not the id, which the reader has no use for while there is a name.
+    expect(markup).not.toContain('01m12qxf');
+  });
+
+  it('falls back to the short id, muted, when the anchor is gone', () => {
+    // Deleted, or pulled out from under the tab by a sync. The axis still
+    // filters — the canvas is empty — so the chip has to stay, and the id
+    // reads as an identifier standing in for a name rather than as a name.
+    const markup = render({ state: near(), anchorTitle: null, showing: { shown: 0, total: 311 } });
+    expect(markup).toContain('01m12qxf');
+    const label = markup.slice(markup.indexOf('01m12qxf') - 120, markup.indexOf('01m12qxf'));
+    expect(label).toContain('text-ink-400');
+  });
+
+  it('offers 1, 2 and 3, with the current reach marked', () => {
+    for (const hops of [1, 2, 3] as const) {
+      const markup = render({ state: near(hops), anchorTitle: 'The anchor node' });
+      const steps = [...markup.matchAll(/<button\b([^>]*)>(\d)<\/button>/g)];
+      expect(steps.map((step) => step[2])).toEqual(['1', '2', '3']);
+      // Exactly one is lit, and it is the one the filter is actually at.
+      const lit = steps.filter((step) => (step[1] ?? '').includes('--color-ink-700'));
+      expect(lit).toHaveLength(1);
+      expect(lit[0]![2]).toBe(String(hops));
+    }
+  });
+
+  it('draws no stepper when nothing is anchored', () => {
+    // There is nothing to be near, so there is no reach to set. Rendered with
+    // the rest of the cluster showing, so this is the absence of the stepper
+    // rather than the absence of a cluster.
+    const markup = render({ state: { ...NO_FILTER, frontier: true }, focusTitle: 'a node' });
+    expect(markup).toContain('applied');
+    expect([...markup.matchAll(/<button\b[^>]*>(\d)<\/button>/g)]).toEqual([]);
+  });
+
+  it('keeps the stepper inside the chip, so the strip’s overflow folds them together', () => {
+    // Past three chips the strip folds the remainder into `+n more`. A stepper
+    // rendered as the chip's sibling would be left behind in the row, pointing
+    // at an anchor that had gone into the popover.
+    const markup = render({ state: near(), anchorTitle: 'The anchor node' });
+    const chip = markup.slice(markup.indexOf('The anchor node'));
+    const step = chip.indexOf('>1</button>');
+    const dismiss = chip.indexOf('✕');
+    expect(step).toBeGreaterThan(0);
+    expect(step).toBeLessThan(dismiss);
+  });
+});
+
 // ── no icon-only button ships without a name ─────────────────────────────
 
 /**
@@ -220,6 +312,24 @@ const STATES: readonly (readonly [string, Partial<FilterRailProps>])[] = [
     },
   ],
   ['nothing matches', { showing: { shown: 0, total: 9 }, state: { ...NO_FILTER, frontier: true } }],
+  // The anchor chip and the three stepper buttons inside it.
+  [
+    'a neighbourhood',
+    {
+      state: { ...NO_FILTER, neighbourhood: { anchor: 'anchor-id', hops: 2 } },
+      anchorTitle: 'The anchor node',
+    },
+  ],
+  // The same, with the anchor gone from the graph: the chip falls back to the
+  // short id, and the canvas behind it is empty.
+  [
+    'an anchor that is no longer in the graph',
+    {
+      state: { ...NO_FILTER, neighbourhood: { anchor: '01M12QXF1RD0VFTF19Q4XY4BSH', hops: 1 } },
+      anchorTitle: null,
+      showing: { shown: 0, total: 311 },
+    },
+  ],
 ];
 
 describe('every icon-only button in the rail names itself', () => {
