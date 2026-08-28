@@ -81,6 +81,32 @@ export type CameraTarget =
   | { kind: 'in-view'; id: string };
 
 /**
+ * The subject a move leaves the camera showing, once it has been made.
+ *
+ * The mapping is one-to-one and always was — the applier has set exactly this
+ * beside each of its three branches since the target existed. It is a function
+ * here because a second caller appeared: a tab spawned at a node arrives with
+ * its move still PENDING, and the canvas has to be able to say what that tab
+ * is going to be showing before anything has been applied. Two copies of a
+ * three-line mapping is two places for the `in-view` case to be got wrong.
+ *
+ * Saying it up front is safe precisely because a region change re-asks rather
+ * than remembers: `region-refit` maps the target straight back to the intent
+ * it came from, so a subject named before the move is made and a subject named
+ * after produce the same answer.
+ */
+export function showingFor(move: CameraMove): CameraTarget {
+  switch (move.kind) {
+    case 'frame-all':
+      return { kind: 'all' };
+    case 'frame-node':
+      return { kind: 'node', id: move.id };
+    case 'bring-into-view':
+      return { kind: 'in-view', id: move.id };
+  }
+}
+
+/**
  * Everything that happens to this canvas that could plausibly move the view.
  *
  * The events the camera answers with `hold` are in here as well as the ones

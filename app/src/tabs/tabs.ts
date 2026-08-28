@@ -366,37 +366,86 @@ export function nextTabId(state: TabsState): TabId {
 }
 
 /**
- * `+` — a second view of what is on screen, which the reader can then drill
- * somewhere else.
+ * Where to open a tab, when something opens one AT a node rather than as a
+ * copy of what is on screen.
  *
- * A copy of the active tab's VIEW, per the ruling: the same location, the same
- * filter predicates, the same camera lock. Two things are deliberately not
- * copied. The pending camera request is a move that was asked for and has not
- * happened yet — one gesture, one frame, and duplicating it would take a frame
- * in a tab nobody asked to move. And `filter.edits` starts at zero because it
- * counts gestures made in THIS tab; a copied counter would be a copied
- * gesture, and the canvas would frame a filter edit the reader made somewhere
- * else.
- *
- * The viewport starts null, which the canvas reads as "stay exactly where you
- * are" — and staying is right, because the new tab is a picture of the same
- * place. Opening a tab moves nothing on screen; that is what makes it feel
- * like a copy rather than a navigation.
+ * A `CanvasLocation` with the two optional halves actually optional, because
+ * every caller so far knows the node and nothing else: the node menu's **open
+ * in new tab** names a card, and `ork zoom --new-tab` names a ref. Spelling
+ * `{ focus: id, sel: null, mode: null }` at each of them would be three facts
+ * where the caller has one, and the two defaults below are not arbitrary —
+ * they are what "a fresh view of this node" means.
  */
-export function openTab(state: TabsState): TabsState {
+export interface TabTarget {
+  /** The node the tab opens on. `ROOT` is the whole graph. */
+  focus: string;
+  /** Selected on arrival, so the panel agrees with the camera. Default none. */
+  sel?: string | null;
+  /**
+   * Default null — the node is where the camera is pointed, not the whole
+   * canvas. Opening a tab is not the strong drill-in, and a caller that means
+   * `subtree` says so.
+   */
+  mode?: CanvasMode | null;
+}
+
+/**
+ * Open a tab, in the two senses anything has ever wanted one.
+ *
+ * **With no argument — `+`.** A second view of what is on screen, which the
+ * reader can then drill somewhere else. A copy of the active tab's VIEW, per
+ * the ruling: the same location, the same filter predicates, the same camera
+ * lock. Two things are deliberately not copied. The pending camera request is
+ * a move that was asked for and has not happened yet — one gesture, one frame,
+ * and duplicating it would take a frame in a tab nobody asked to move. And
+ * `filter.edits` starts at zero because it counts gestures made in THIS tab; a
+ * copied counter would be a copied gesture, and the canvas would frame a
+ * filter edit the reader made somewhere else. The viewport starts null, which
+ * the canvas reads as "stay exactly where you are" — and staying is right,
+ * because the new tab is a picture of the same place. Opening a tab this way
+ * moves nothing on screen; that is what makes it feel like a copy rather than
+ * a navigation.
+ *
+ * **With a target — a FRESH view of one node.** The node menu's **open in new
+ * tab**, and the one path anything else that spawns a tab at a node uses. It
+ * copies nothing: `NO_FILTER`, and the camera lock off. Neither is tidiness.
+ * The interesting case for the filter is a menu action on a node the filter is
+ * currently HIDING — the reader narrowed to `bug`, right-clicked something
+ * through the panel, and asked for it in a tab of its own; a copied filter
+ * opens that tab on an empty canvas. And a copied lock would suppress the very
+ * frame the gesture asked for, which is the one thing the reader unambiguously
+ * wanted. A tab spawned at a node is a new question, not a second view of the
+ * old one.
+ *
+ * Which is also why a targeted tab is born wanting a frame, and `+` is not.
+ * The canvas's focus raiser deliberately stays quiet across a change of tab —
+ * a switch RESTORES the tab you left, and framing its focus would throw away
+ * the viewport it was left at — so nothing downstream will frame this tab on
+ * arrival, and a tab opened on a node the reader cannot see is the whole
+ * gesture failing. The request is raised here, through the same table and the
+ * same `focus-change` event the canvas raises when it first mounts on a
+ * location: a fresh tab at a location is exactly that, so the root case comes
+ * out `frame-all` for free and there is no second framing path.
+ */
+export function openTab(state: TabsState, at?: TabTarget): TabsState {
   const from = activeTab(state);
   const id = nextTabId(state);
-  const opened: Tab = {
-    ...newTab(id, locationOf(from)),
-    camera: { request: null, locked: from.camera.locked },
-    filter: { predicates: from.filter.predicates, edits: 0 },
-  };
-  return {
+  const opened: Tab = at
+    ? newTab(id, { focus: at.focus, sel: at.sel ?? null, mode: at.mode ?? null })
+    : {
+        ...newTab(id, locationOf(from)),
+        camera: { request: null, locked: from.camera.locked },
+        filter: { predicates: from.filter.predicates, edits: 0 },
+      };
+  const next: TabsState = {
     ...state,
     tabs: [...state.tabs, opened],
     activeId: id,
     recent: [state.activeId, ...state.recent.filter((left) => left !== state.activeId)],
   };
+  // The new tab is active by the line above, so this banks on it — the same
+  // reason every other transition here can say "the active tab" and mean it.
+  return at ? raiseCamera(next, { kind: 'focus-change', focusId: opened.focus }) : next;
 }
 
 /**
@@ -586,8 +635,14 @@ export interface TabStore {
    */
   setNeighbourhood: (near: Neighbourhood | null) => void;
   armFilterEdit: () => void;
-  /** `+` — a second view of what is on screen, and it becomes the active one. */
-  openTab: () => void;
+  /**
+   * Open a tab, and show it.
+   *
+   * No argument is `+` — a copy of what is on screen. A `TabTarget` is a fresh
+   * view of one node, framed on arrival: the node menu's **open in new tab**,
+   * and the one spawn path for anything else that wants a tab at a node.
+   */
+  openTab: (at?: TabTarget) => void;
   /** Close one by id. The last tab does not close. */
   closeTab: (id: TabId) => void;
   /** Show a tab that is already open. */
@@ -623,7 +678,7 @@ export function createTabStore(initial: TabsState): TabStore {
     setFilter: (predicates) => commit(setFilter(state, predicates)),
     setNeighbourhood: (near) => commit(setNeighbourhood(state, near)),
     armFilterEdit: () => commit(armFilterEdit(state)),
-    openTab: () => commit(openTab(state)),
+    openTab: (at) => commit(openTab(state, at)),
     closeTab: (id) => commit(closeTab(state, id)),
     setActive: (id) => commit(setActive(state, id)),
     stashViewport: (id, viewport) => commit(stashViewport(state, id, viewport)),

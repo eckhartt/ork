@@ -47,6 +47,7 @@ describe('the ruled order', () => {
       'create-inside',
       'focus',
       'zoom',
+      'open-in-new-tab',
       'collapse-children',
       'collapse-deep',
       'copy-ref',
@@ -79,6 +80,41 @@ describe('the ruled order', () => {
     // A stale selection, or a node a sync pull removed while its panel was
     // open. A menu of actions against nothing is a menu of errors.
     expect(menu('nobody')).toEqual([]);
+  });
+});
+
+describe('open in new tab', () => {
+  // The addition `01m11gjj39` made to the ruled menu, once there were tabs to
+  // open. A sibling of **zoom**, not a replacement for it.
+  it('sits directly under zoom, in the same band', () => {
+    // Both answer "take me to this node"; this is the one that keeps where
+    // you already were. A row that drifted out of the `go` band would draw a
+    // separator between two halves of the same question.
+    const items = menu('child');
+    const zoom = items.findIndex((item) => item.key === 'zoom');
+    expect(items[zoom + 1]!.key).toBe('open-in-new-tab');
+    expect(items[zoom + 1]!.group).toBe('go');
+  });
+
+  it('names no target, like every other row', () => {
+    // The menu opens ON the node, so naming it again says nothing the gesture
+    // has not said — the labelling rule from the menu's own ruling.
+    expect(find(menu('child'), 'open-in-new-tab')!.label).toBe('open in new tab');
+  });
+
+  it('carries no node id — the executor is told which node separately', () => {
+    // Unlike `copy-ref`, whose text is built here. This action is a verb and
+    // nothing else, which is what lets both mounts hand it to `menu.run` with
+    // the id they already hold.
+    expect(find(menu('child'), 'open-in-new-tab')!.action).toEqual({ kind: 'open-in-new-tab' });
+  });
+
+  it('is offered on every node, leaves and roots included', () => {
+    // Nothing about a node makes a view of it impossible, so there is no
+    // visibility rule here — unlike the collapse items or the move out.
+    for (const id of ['parent', 'child', 'grandchild', 'leaf']) {
+      expect(keys(menu(id))).toContain('open-in-new-tab');
+    }
   });
 });
 
