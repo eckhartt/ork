@@ -91,6 +91,7 @@ a window.
 
 ```sh
 ork zoom <ref>             # frame and select this node in the open ork window
+ork zoom <ref> --new-tab   # ... in a new tab, filtered to the node's neighbourhood
 ```
 
 The one command that drives the app instead of printing to you. Use it when
@@ -98,6 +99,15 @@ you are about to talk about a node the person cannot see: they are looking at
 the same canvas, and this puts the node in front of them instead of asking
 them to go and find it. It prints nothing of substance and changes nothing on
 the graph.
+
+Plain `zoom` lands on the tab the reader is in and never opens one. That is
+the polite default, and it has one silent failure: a node their filter is
+hiding has no card to frame, so the panel opens on it and the canvas does not
+move. `--new-tab` is the answer — a tab of its own, showing the node and
+everything within two hops of it, framed and selected there. Reach for it when
+the node may well be filtered out of what they are looking at, or when what
+you are about to discuss is the node *and its surroundings*; reach for plain
+`zoom` the rest of the time, since a tab is theirs to close.
 
 It fails out loud rather than pretending: no app window connected is
 `ORK_NO_UI`, and an unknown ref is `ORK_NOT_FOUND` like anywhere else. A

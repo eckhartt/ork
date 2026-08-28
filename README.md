@@ -125,6 +125,7 @@ ork frontier <ref>       # children takeable now: open, unblocked, unclaimed
 ork log <ref>            # a node's git history
 ork export               # the whole graph as one JSON document
 ork zoom <ref>           # frame and select the node in the open app window
+ork zoom <ref> --new-tab # ... in a new tab, filtered to its neighbourhood
 
 ork create feature "Title" --parent <ref> --body-stdin
 ork status <ref> done

@@ -460,12 +460,26 @@ program
  * the frame reaching N windows — not N windows moving. A locked camera refuses
  * a zoom asked for by name (that is what the lock is for) and the CLI cannot
  * see that from out here.
+ *
+ * `--new-tab` is the answer to the one no-op the plain command cannot report:
+ * a node the reader's filter is hiding has no card to frame, so the camera
+ * holds and the zoom lands nowhere. The flag opens a tab of its own on the
+ * node's neighbourhood instead, which is a view that cannot be filtered out
+ * from under it (decision `01m12qxf1r` §6, amending `01m11eymwk`'s "never
+ * spawns" for this flag alone). It is opt-in because the default must stay
+ * polite: an agent may point at the canvas somebody is reading, not add
+ * windows to it uninvited.
+ *
+ * The flag rides the same op and is not interpreted here. Where the tab is
+ * rooted and how near "near" is are the webview's rulings, and a CLI that
+ * spelled them out would be a second copy of them.
  */
 program
   .command('zoom <ref>')
   .description('frame and select a node in the open ork window')
+  .option('--new-tab', "open a new tab on the node's neighbourhood instead of using the one on screen")
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { json?: boolean }) =>
+  .action(async (ref: string, opts: { newTab?: boolean; json?: boolean }) =>
     withClient(!!opts.json, async ({ client, json }) => {
       // Resolved first, so a typo is a typo whether or not the app is running.
       const node = await client.resolve(ref);
@@ -474,11 +488,15 @@ program
       if (!(client instanceof SocketClient)) {
         fail('no ork daemon is running for this repo — open the app first', json, 'ORK_NO_UI');
       }
-      const response = await post(client.socketPath, { op: 'zoom', args: [node.fm.id] });
+      const newTab = !!opts.newTab;
+      const response = await post(client.socketPath, { op: 'zoom', args: [node.fm.id, newTab] });
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const { delivered } = response.result as ZoomResult;
-      if (json) printJson({ id: node.fm.id, delivered });
-      else process.stdout.write(`zoomed ${shortId(node.fm.id)} — ${node.fm.title}\n`);
+      if (json) printJson({ id: node.fm.id, newTab, delivered });
+      else {
+        const where = newTab ? ' in a new tab' : '';
+        process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
+      }
     }),
   );
 

@@ -2282,12 +2282,75 @@ describe('ork zoom', () => {
     try {
       const result = await ork(['zoom', 'stubbed', '--json'], { env: { ORK_SOCKET: socketPath } });
       expect(result.code, result.stdout + result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, delivered: 2 });
-      expect(posted).toContainEqual({ op: 'zoom', args: [node.id] });
+      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: false, delivered: 2 });
+      // The flag rides the op as a second argument, and a plain zoom says so
+      // rather than omitting it: the daemon should not have to tell "the CLI
+      // did not ask" apart from "the CLI asked for the tab on screen".
+      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, false] });
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('sends --new-tab as the flag on the same op, and reports it back', async () => {
+    // Decision `01m12qxf1r` §6. The CLI does not know what a tab or a
+    // neighbourhood is — where the tab is rooted and how near "near" is are
+    // the webview's rulings — so the whole of its job is carrying the ask.
+    const node = await orkJson(['create', 'feature', 'Stubbed new-tab zoom']);
+    const posted: unknown[] = [];
+    const socketPath = join(await mkdtemp(join(tmpdir(), 'ork-zoom-')), 'd.sock');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
+          op: string;
+          args: unknown[];
+        };
+        posted.push(request);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            request.op === 'resolve'
+              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed new-tab zoom' } } }
+              : { ok: true, result: { delivered: 1 } },
+          ),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const result = await ork(['zoom', 'stubbed-new-tab', '--new-tab', '--json'], {
+        env: { ORK_SOCKET: socketPath },
+      });
+      expect(result.code, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: true, delivered: 1 });
+      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, true] });
+
+      // And the human-readable line says where it went, because "zoomed X" on
+      // a canvas that did not move is the confusion the flag exists to end.
+      const plain = await ork(['zoom', 'stubbed-new-tab', '--new-tab'], {
+        env: { ORK_SOCKET: socketPath },
+      });
+      expect(plain.code, plain.stdout + plain.stderr).toBe(0);
+      expect(plain.stdout).toContain('in a new tab');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('resolves before it inspects the flag — an unknown ref is still ORK_NOT_FOUND', async () => {
+    // The flag changes which canvas answers, never whether the ref is real.
+    const zoomed = await ork(['zoom', 'no-such-node-anywhere', '--new-tab', '--json']);
+    expect(zoomed.code).toBe(1);
+    expect(JSON.parse(zoomed.stdout).error.code).toBe('ORK_NOT_FOUND');
   });
 
   it('surfaces the daemon\'s refusal — a running app is not a connected window', async () => {

@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react';
 import type { ServerEvent } from '@ork/core/types';
+import { ROOT } from '../data/graph.js';
 import type { CameraEvent } from './camera.js';
+import { DEFAULT_HOPS, type Neighbourhood } from './filter.js';
 
 /**
  * `ork zoom` arriving from the daemon — the CLI's one way to move this canvas.
@@ -28,13 +30,70 @@ import type { CameraEvent } from './camera.js';
  * Nothing here reports back. The command's answer is "the frame reached this
  * window", never "this window moved": a locked camera, or a node filtered off
  * the drawing, refuses the move by rules the CLI has no business knowing.
+ *
+ * ## `--new-tab`
+ *
+ * That last refusal is the one worth answering, because it is silent and it is
+ * common: a node the reader's filter is hiding has no card, so `menu-zoom`
+ * finds nothing to frame and the camera holds while the panel opens on the
+ * node anyway. `ork zoom --new-tab` asks for a canvas where that cannot
+ * happen — a tab of its own, filtered to the node's neighbourhood — and this
+ * module is where the whole of what that means lives (decision `01m12qxf1r`
+ * §6). The page performs the action; it does not compose one.
+ *
+ * Three choices are made here rather than at the caller, and each is the
+ * ruling rather than a preference:
+ *
+ * - **Focus at `ROOT`.** A neighbourhood reaches across containers — the
+ *   spec, its tickets and the decisions behind them are rarely siblings — and
+ *   a tab focused on the anchor would scope the canvas to a subtree and cut
+ *   most of the neighbourhood back off. The filter is what narrows this tab;
+ *   the focus stays out of its way.
+ * - **`DEFAULT_HOPS`, never a literal.** How near "near" is belongs to the
+ *   filter module, and a second copy at a caller is a second answer nothing
+ *   would keep in step.
+ * - **No filter edit is armed.** Arming is the rail's camera answer — re-frame
+ *   to whatever the gesture left behind — and this gesture has its own, the
+ *   `menu-zoom` on the anchor. Two raises, and the last one wins: the reader
+ *   would land on the whole neighbourhood instead of the node the agent named.
+ *   The node menu's **show neighbourhood** arms precisely because the re-frame
+ *   IS its answer and it raises nothing else.
  */
 
+/**
+ * The tab `--new-tab` asks for: where it opens, what it selects, what it is
+ * near. A description, not a transition — the store owns what a new tab is
+ * born with, and this says only which node it is about.
+ */
+export interface ZoomTab {
+  /** Where the tab is rooted. `ROOT`, so the neighbourhood is in scope whole. */
+  focus: string;
+  /** Selected on arrival, so the panel agrees with the frame. */
+  sel: string;
+  /** The anchor and depth this tab is filtered to. */
+  near: Neighbourhood;
+}
+
 export interface ZoomAction {
+  /**
+   * A tab to open first, or `null` when the zoom lands where the reader
+   * already is — which is every zoom without `--new-tab`.
+   */
+  open: ZoomTab | null;
   /** The camera event to raise. Always the node menu's, never a new one. */
   event: CameraEvent;
-  /** The node to select, so the panel agrees with the camera. */
-  select: string;
+  /**
+   * The node to select in the tab on screen, or `null` when `open` carries the
+   * selection already.
+   *
+   * Null rather than the id for the spawned arm, and not for tidiness: the
+   * page selects by writing the ACTIVE tab's location, and the focus it would
+   * write is the focus of the tab being left. On a tab that has just been born
+   * at `ROOT` that is not a selection, it is a re-rooting — of a canvas the
+   * reader has not seen yet. A tab opened at a location arrives selected; the
+   * only tab that needs telling is the one that was already there.
+   */
+  select: string | null;
 }
 
 /**
@@ -52,7 +111,16 @@ export function zoomActionFor(
 ): ZoomAction | null {
   if (event.type !== 'zoom') return null;
   if (!knows(event.id)) return null;
-  return { event: { kind: 'menu-zoom', id: event.id }, select: event.id };
+  // One framing path in both arms. The tab differs; the answer to "frame this
+  // node" does not, and a spawned tab that framed its own way would be the
+  // second implementation this event exists to avoid.
+  const frame: CameraEvent = { kind: 'menu-zoom', id: event.id };
+  if (!event.newTab) return { open: null, event: frame, select: event.id };
+  return {
+    open: { focus: ROOT, sel: event.id, near: { anchor: event.id, hops: DEFAULT_HOPS } },
+    event: frame,
+    select: null,
+  };
 }
 
 export interface ZoomHandlers {
@@ -62,6 +130,11 @@ export interface ZoomHandlers {
   raise: (event: CameraEvent) => void;
   /** Select without moving the focus. */
   select: (id: string) => void;
+  /**
+   * Spawn the tab an action describes, and show it — the app's one spawn path
+   * with a third caller, not a fourth path (ticket `01m11gjj39`).
+   */
+  openTab: (at: ZoomTab) => void;
 }
 
 export interface ZoomEventsInput extends ZoomHandlers {
@@ -77,14 +150,21 @@ export interface ZoomEventsInput extends ZoomHandlers {
  * close over the graph and the route, and both have moved on by the time a
  * zoom arrives. Reading them at delivery is what lets the subscription itself
  * be installed once and left alone.
+ *
+ * The tab is opened BEFORE the camera event is raised, and that ordering is
+ * load-bearing: every store method acts on whatever tab is active when it is
+ * called, so the raise lands on the new tab only once the new tab exists. Run
+ * the other way round it would frame the tab the reader is being taken away
+ * from, and leave the one they arrive in pointed at the whole graph.
  */
 export function zoomListener(current: () => ZoomHandlers) {
   return (event: ServerEvent): void => {
-    const { knows, raise, select } = current();
+    const { knows, raise, select, openTab } = current();
     const action = zoomActionFor(event, knows);
     if (!action) return;
+    if (action.open) openTab(action.open);
     raise(action.event);
-    select(action.select);
+    if (action.select !== null) select(action.select);
   };
 }
 

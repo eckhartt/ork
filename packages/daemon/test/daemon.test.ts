@@ -292,11 +292,48 @@ describe('zoom', () => {
   it('broadcasts to the connected webview and reports the count', async () => {
     const ws = await openWebview();
     const zoomEvent = nextEvent(ws, 'zoom');
-    const answer = await rpc('zoom', ['01ZOOMTHISONE00000000000']);
+    const answer = await rpc('zoom', ['01ZOOMTHISONE00000000000', false]);
     expect(answer.ok).toBe(true);
     expect(answer.result).toEqual({ delivered: 1 });
     const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
     expect(event.id).toBe('01ZOOMTHISONE00000000000');
+    expect(event.newTab).toBe(false);
+    await closed(ws);
+  });
+
+  it('forwards --new-tab to the webview, untouched', async () => {
+    // Decision `01m12qxf1r` §6. The daemon knows which windows are connected;
+    // it does not know what a tab or a neighbourhood is. Every argument it
+    // passes through unread is a ruling it cannot fall out of step with.
+    const ws = await openWebview();
+    const zoomEvent = nextEvent(ws, 'zoom');
+    const answer = await rpc('zoom', ['01ZOOMINATABOFITSOWN0000', true]);
+    expect(answer.ok).toBe(true);
+    expect(answer.result).toEqual({ delivered: 1 });
+    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
+    expect(event.id).toBe('01ZOOMINATABOFITSOWN0000');
+    expect(event.newTab).toBe(true);
+    await closed(ws);
+  });
+
+  it('defaults the flag to false when the caller omits it', async () => {
+    // The op shipped before the flag did, so an older CLI posts one argument.
+    // A plain zoom is what it meant, and refusing it would be the daemon
+    // breaking a command that is not wrong. The event still carries the field:
+    // the webview branches on it, and absent would be a third state there.
+    const ws = await openWebview();
+    const zoomEvent = nextEvent(ws, 'zoom');
+    expect((await rpc('zoom', ['01ZOOMWITHNOFLAGATALL000'])).ok).toBe(true);
+    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
+    expect(event.newTab).toBe(false);
+    await closed(ws);
+  });
+
+  it('rejects a new-tab flag that is not a boolean', async () => {
+    const ws = await openWebview();
+    const bad = await rpc('zoom', ['01ZOOMWITHAJUNKFLAG00000', 'yes']);
+    expect(bad.ok).toBe(false);
+    expect(bad.error.code).toBe('ORK_BAD_REQUEST');
     await closed(ws);
   });
 

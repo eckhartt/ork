@@ -67,10 +67,12 @@ describe('the page draws the active tab, not the address bar', () => {
 });
 
 describe('a CLI zoom lands on the active tab', () => {
-  // Decision `01m11eymwk`: a zoom frames and selects in the tab on screen,
-  // never in a new one and never in an inactive one. It holds by CONSTRUCTION
-  // — neither arm of the handler has a way to name a tab — which is a claim
-  // about which values are passed, and so a claim about the source.
+  // Decision `01m11eymwk`: a plain zoom frames and selects in the tab on
+  // screen, never in an inactive one — and, until `01m12qxf1r` §6 granted
+  // `--new-tab` its exception, never in a new one either. What is pinned here
+  // is the arm the amendment did not touch: it holds by CONSTRUCTION, because
+  // the raiser and the move it is handed name no tab at all. The spawned arm
+  // is pinned further down, where the spawn path is.
   const wiring = PAGE.slice(PAGE.indexOf('useZoomEvents({'), PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')));
 
   it('raises on the active tab’s camera channel, not one of its own', () => {
@@ -198,13 +200,55 @@ describe('the node menu opens a tab through the store, and only through it', () 
     expect(refit).toContain('cancelAnimationFrame(second)');
   });
 
-  it('does not let a CLI zoom open one', () => {
-    // Decision `01m11eymwk` §3 again, now that there IS a way to spawn a tab:
-    // a zoom frames and selects in the tab on screen. The handler having no
-    // access to `openTab` is what keeps that true by construction rather than
-    // by the ticket that adds `--new-tab` remembering to keep them apart.
-    const wiring = PAGE.slice(PAGE.indexOf('useZoomEvents({'), PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')));
-    expect(wiring).not.toMatch(/\bopenTab\b/);
+  it('lets a CLI zoom spawn one only through this same path, and only on the flag', () => {
+    // Decision `01m11eymwk` §3 said a zoom never spawns, and `01m12qxf1r` §6
+    // amends that for `--new-tab` ALONE. So the old guard — the zoom wiring
+    // having no access to `openTab` at all — is deliberately relaxed here, and
+    // re-pinned one notch tighter: the wiring reaches a spawn through exactly
+    // ONE named handler, and that handler is fed the `open` field of an action
+    // `canvas/zoom.ts` fills for the flagged arm and leaves null otherwise
+    // (`zoom.test.ts` drives both arms). The plain arm is still spawn-free by
+    // construction: `raise` and `select` are the active tab's channel and the
+    // active tab's move, and neither can reach the store.
+    const zoomWiring = PAGE.slice(
+      PAGE.indexOf('useZoomEvents({'),
+      PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')),
+    );
+    expect(zoomWiring).toContain('openTab: openNeighbourhoodTab,');
+    // One route in, not two: the page must not spawn inline beside the
+    // handler, which would be a second set of answers about the new tab.
+    expect(zoomWiring).not.toMatch(/store\.openTab\(/);
+    expect(zoomWiring.match(/\bopenTab\b/g)).toHaveLength(1);
+  });
+
+  it('spawns the CLI’s tab on the store’s transition, and decides nothing about it', () => {
+    // The root, the depth and the anchor are composed in `canvas/zoom.ts`,
+    // which is where what `--new-tab` MEANS lives. The page performs it. A
+    // `ROOT` or a `DEFAULT_HOPS` spelled out in this callback would be a
+    // second copy of the ruling, drifting the moment the first one moved.
+    const spawn = PAGE.slice(
+      PAGE.indexOf('const openNeighbourhoodTab'),
+      PAGE.indexOf('const showNeighbourhood'),
+    );
+    expect(spawn).toContain('store.openTab({ focus: at.focus, sel: at.sel })');
+    expect(spawn).toContain('store.setNeighbourhood(at.near)');
+    expect(spawn).not.toMatch(/\bROOT\b/);
+    expect(spawn).not.toMatch(/DEFAULT_HOPS|hops:/);
+  });
+
+  it('does NOT arm a filter edit for the CLI’s tab — the frame is its own answer', () => {
+    // The difference between this and the node menu's **show neighbourhood**,
+    // and the one thing about `--new-tab` that is easy to get wrong. The menu
+    // arms because the re-frame IS its camera answer and it raises nothing
+    // else. This gesture already has one waiting — the `menu-zoom` the
+    // listener raises next — and an armed edit would re-frame to the whole
+    // neighbourhood on top of it. Last raise wins, so the reader would land on
+    // the neighbourhood instead of the node the agent named.
+    const spawn = PAGE.slice(
+      PAGE.indexOf('const openNeighbourhoodTab'),
+      PAGE.indexOf('const showNeighbourhood'),
+    );
+    expect(spawn).not.toMatch(/\barmFilterEdit\(/);
   });
 });
 
