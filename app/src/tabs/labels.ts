@@ -12,7 +12,7 @@
  * into and one not, are common enough in this app to be the normal case.
  */
 
-import { shortId } from '../data/graph.js';
+import { ROOT, shortId } from '../data/graph.js';
 import type { Tab, TabId } from './tabs.js';
 
 /** One tab, as the strip draws it. */
@@ -41,16 +41,30 @@ export interface TabLabel {
  * is no node to name) and for a focus the snapshot does not have (a node
  * archived out from under a tab, or a broadcast that has not landed yet).
  */
+/**
+ * The node a tab is *about*, for naming. Normally the focus. A tab focused at
+ * the root but filtered to a neighbourhood is about its anchor: that is how
+ * `ork zoom --new-tab` opens one, and a strip that called every such tab
+ * "all" would hide the one thing that tells them apart.
+ */
+export function subjectOf(tab: Tab): string {
+  const near = tab.filter.predicates.neighbourhood;
+  return tab.focus === ROOT && near ? near.anchor : tab.focus;
+}
+
 export function tabLabels(
   tabs: readonly Tab[],
-  titleOf: (focus: string) => string,
+  titleOf: (subject: string) => string,
 ): TabLabel[] {
-  const named = tabs.map((tab) => ({ id: tab.id, focus: tab.focus, title: titleOf(tab.focus) }));
+  const named = tabs.map((tab) => {
+    const subject = subjectOf(tab);
+    return { id: tab.id, subject, title: titleOf(subject) };
+  });
   return named.map((tab) => ({
     id: tab.id,
     title: tab.title,
-    hint: named.some((other) => other.title === tab.title && other.focus !== tab.focus)
-      ? shortId(tab.focus)
+    hint: named.some((other) => other.title === tab.title && other.subject !== tab.subject)
+      ? shortId(tab.subject)
       : null,
   }));
 }

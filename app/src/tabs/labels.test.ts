@@ -72,3 +72,38 @@ describe('the short id appears exactly when the title stops being enough', () =>
     expect(labels.map((label) => label.id)).toEqual(['tab-1', 'tab-2', 'tab-3']);
   });
 });
+
+describe('a root tab filtered to a neighbourhood is named after its anchor', () => {
+  const near = (anchor: string): Tab => {
+    const tab = newTab('tab-near', at(ROOT));
+    return {
+      ...tab,
+      filter: { ...tab.filter, predicates: { ...tab.filter.predicates, neighbourhood: { anchor, hops: 2 } } },
+    };
+  };
+
+  it('uses the anchor title, not "all" — that is how ork zoom --new-tab opens one', () => {
+    expect(tabLabels([near('01cccccccc33')], titleOf)[0]).toEqual({
+      id: 'tab-near',
+      title: 'the camera',
+      hint: null,
+    });
+  });
+
+  it('disambiguates against a tab focused on the same node by title, not by id', () => {
+    const labels = tabLabels([near('01aaaaaaaa11'), ...tabsAt('01aaaaaaaa11')], titleOf);
+    // Same subject on both: same title, no hint on either.
+    expect(labels.map((l) => l.hint)).toEqual([null, null]);
+  });
+
+  it('hints the short id when the anchor shares a title with another tab\'s node', () => {
+    const labels = tabLabels([near('01aaaaaaaa11'), ...tabsAt('01bbbbbbbb22')], titleOf);
+    expect(labels[0]!.hint).toBe(shortId('01aaaaaaaa11'));
+    expect(labels[1]!.hint).toBe(shortId('01bbbbbbbb22'));
+  });
+
+  it('leaves a focused-away tab alone even with a neighbourhood set', () => {
+    const tab = { ...near('01cccccccc33'), focus: '01aaaaaaaa11' };
+    expect(tabLabels([tab], titleOf)[0]!.title).toBe('tabs T2');
+  });
+});

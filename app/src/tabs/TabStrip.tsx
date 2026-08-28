@@ -15,7 +15,7 @@
 import { useMemo } from 'react';
 import { useOrk } from '../data/connection.js';
 import { ROOT, shortId } from '../data/graph.js';
-import { tabLabels } from './labels.js';
+import { subjectOf, tabLabels } from './labels.js';
 import { useTabStore, useTabsState } from './useTabs.js';
 
 /**
@@ -44,7 +44,7 @@ export function TabStrip() {
    * array's identity changes on every camera raise and every keystroke in the
    * filter box. A space is a safe join — a focus is a ULID or `root`.
    */
-  const focuses = tabs.map((tab) => tab.focus).join(' ');
+  const focuses = tabs.map(subjectOf).join(' ');
   const titles = useMemo(() => {
     const wanted = new Set(focuses.split(' '));
     const found = new Map<string, string>();
