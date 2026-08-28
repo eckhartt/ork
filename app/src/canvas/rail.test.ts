@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { ROOT } from '../data/graph.js';
-import { NO_FILTER, sameFilter, type FilterState } from './filter.js';
+import {
+  DEFAULT_HOPS,
+  NEIGHBOURHOOD_HOPS,
+  NO_FILTER,
+  sameFilter,
+  type FilterState,
+} from './filter.js';
 import { graph, node } from './fixture.js';
 import {
   COLLAPSE_BELOW,
@@ -17,6 +23,7 @@ import {
   overflowChips,
   railCollapsedNext,
   railIsStrip,
+  setHops,
   toggleGroupAll,
 } from './rail.js';
 import { buildTree } from './tree.js';
@@ -76,6 +83,58 @@ describe('appliedChips', () => {
     expect(appliedChips(NO_FILTER, 'a title').map((chip) => chip.kind)).toEqual(['focus']);
   });
 
+  it('draws the anchor chip from the state, named by the canvas', () => {
+    // The same arrangement the focus chip uses, and for the same reason: the
+    // state has an id, and only the canvas has the graph to name it in.
+    const state = filter({ neighbourhood: { anchor: 'anchor-id', hops: 2 } });
+    const chips = appliedChips(state, null, 'The parent node');
+    expect(chips).toEqual([
+      {
+        kind: 'neighbourhood',
+        key: 'neighbourhood',
+        prefix: 'near',
+        label: 'The parent node',
+        muted: false,
+      },
+    ]);
+  });
+
+  it('falls back to a muted short id when the graph has no title to give', () => {
+    // The anchor was deleted, or a sync pull took it out from under the tab.
+    // The axis still filters — N1's walk keeps nothing — so hiding the chip
+    // would leave a reader an empty canvas and no way back to a full one.
+    const state = filter({ neighbourhood: { anchor: '01M12QXF1RD0VFTF19Q4XY4BSH', hops: 1 } });
+    const chip = appliedChips(state, null, null)[0]!;
+    expect(chip.label).toBe('01m12qxf');
+    expect(chip.muted).toBe(true);
+  });
+
+  it('sits after every narrowing and before focus — it is a filter, focus is not', () => {
+    const state = filter({
+      hideArchived: true,
+      frontier: true,
+      statuses: new Set(['active']),
+      text: 'elk',
+      neighbourhood: { anchor: 'a', hops: 3 },
+      root: 'some-node',
+    });
+    expect(appliedChips(state, 'a focused node', 'an anchor').map((chip) => chip.key)).toEqual([
+      'hide-archived',
+      'frontier',
+      'status',
+      'search',
+      'neighbourhood',
+      'focus',
+    ]);
+  });
+
+  it('does not draw one for a title with no anchor behind it', () => {
+    // The state is what decides the chip exists; the title only names it. A
+    // stale title with the axis off would be a chip for a filter that is not
+    // filtering, and its × would clear nothing.
+    expect(appliedChips(NO_FILTER, null, 'a leftover title')).toEqual([]);
+  });
+
   it('is derived, not stored: the same state always projects the same chips', () => {
     const state = filter({ frontier: true, text: 'x' });
     expect(appliedChips(state, null)).toEqual(appliedChips(state, null));
@@ -119,6 +178,56 @@ describe('dismissChip', () => {
     const chip = appliedChips(loaded, 'title').find((c) => c.kind === 'focus')!;
     expect(dismissChip(loaded, chip).root).toBe(ROOT);
   });
+
+  it('dismissing the anchor chip turns the axis off, and moves nothing else', () => {
+    const anchored: FilterState = {
+      ...loaded,
+      neighbourhood: { anchor: 'a', hops: 3 },
+    };
+    const chip = appliedChips(anchored, 'title', 'an anchor').find(
+      (c) => c.kind === 'neighbourhood',
+    )!;
+    const next = dismissChip(anchored, chip);
+    expect(next.neighbourhood).toBeNull();
+    // Every other axis survived — the × on one chip is not a clear-all.
+    expect(sameFilter({ ...next, neighbourhood: anchored.neighbourhood }, anchored)).toBe(true);
+  });
+});
+
+// ── the hops stepper ─────────────────────────────────────────────────────
+
+describe('setHops', () => {
+  const anchored = filter({ neighbourhood: { anchor: 'a', hops: DEFAULT_HOPS } });
+
+  it('changes the reach and keeps the anchor, for every step the ruling allows', () => {
+    for (const hops of NEIGHBOURHOOD_HOPS) {
+      const next = setHops(anchored, hops);
+      expect(next.neighbourhood).toEqual({ anchor: 'a', hops });
+    }
+  });
+
+  it('is a step, not a reset: nothing else on the filter moves', () => {
+    const loaded = filter({
+      statuses: new Set(['active']),
+      text: 'elk',
+      hideArchived: true,
+      neighbourhood: { anchor: 'a', hops: 1 },
+      root: 'r',
+    });
+    const next = setHops(loaded, 3);
+    expect(sameFilter({ ...next, neighbourhood: loaded.neighbourhood }, loaded)).toBe(true);
+  });
+
+  it('does nothing without an anchor — a step has nothing to be near', () => {
+    // The stepper does not draw in that state; this says the same thing rather
+    // than inventing an anchor for a reach to be measured from.
+    expect(setHops(NO_FILTER, 3)).toBe(NO_FILTER);
+  });
+
+  it('round-trips through the chip: a stepped filter still draws one anchor', () => {
+    const chips = appliedChips(setHops(anchored, 3), null, 'an anchor');
+    expect(chips.map((chip) => chip.key)).toEqual(['neighbourhood']);
+  });
 });
 
 // ── clear all vs the resting state ───────────────────────────────────────
@@ -151,6 +260,33 @@ describe('clearAllFilters', () => {
     expect(anythingToClear({ ...resting, frontier: true }, resting)).toBe(true);
     // A dismissed pre-engaged default is a deviation too: clear all re-hides.
     expect(anythingToClear({ ...resting, hiddenTypes: new Set() }, resting)).toBe(true);
+  });
+
+  it('clear all drops the anchor, and the cluster says so before it does', () => {
+    // The gap N1 left, closed from both ends. `anythingToClear` has counted
+    // this axis since the axis existed, so the moment an anchor is set the
+    // cluster offers a clear — and until the chip below existed that clear was
+    // lit with nothing on screen explaining what it would take away.
+    const anchored: FilterState = {
+      ...resting,
+      neighbourhood: { anchor: 'a', hops: DEFAULT_HOPS },
+    };
+    expect(anythingToClear(anchored, resting)).toBe(true);
+    expect(appliedChips(anchored, null, 'an anchor').map((chip) => chip.kind)).toContain(
+      'neighbourhood',
+    );
+    expect(clearAllFilters(anchored, resting).neighbourhood).toBeNull();
+  });
+
+  it('the chip and clear all land in the same place — one anchor, two ways off', () => {
+    const anchored: FilterState = {
+      ...resting,
+      neighbourhood: { anchor: 'a', hops: 3 },
+    };
+    const chip = appliedChips(anchored, null, 'an anchor').find(
+      (c) => c.kind === 'neighbourhood',
+    )!;
+    expect(sameFilter(dismissChip(anchored, chip), clearAllFilters(anchored, resting))).toBe(true);
   });
 });
 

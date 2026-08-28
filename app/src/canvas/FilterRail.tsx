@@ -8,10 +8,12 @@ import {
 } from 'react';
 import type { StatusFacetGroup } from '../data/taxonomy.js';
 import {
+  NEIGHBOURHOOD_HOPS,
   TOUCHED_WINDOWS,
   isNarrowed,
   toggleFacet,
   type FilterState,
+  type NeighbourhoodHops,
   type TouchedWithin,
 } from './filter.js';
 import { CATEGORY_COLOR, typeColor } from './palette.js';
@@ -23,6 +25,7 @@ import {
   dismissChip,
   facetLabel,
   overflowChips,
+  setHops,
   toggleGroupAll,
   type AppliedChip,
   type FacetCounts,
@@ -103,6 +106,12 @@ export interface FilterRailProps {
   resting: FilterState;
   /** The focused node's title, or null when the whole graph is on screen. */
   focusTitle: string | null;
+  /**
+   * The anchor node's title, or null — meaning either no neighbourhood is set
+   * or the graph no longer holds the node it is anchored to. The chip tells
+   * those two apart from the filter state, not from this; see `appliedChips`.
+   */
+  anchorTitle: string | null;
   /** Nodes drawn, and nodes there are — the count anchor's two lines. */
   showing: { shown: number; total: number };
   /** Predictive per-status / per-type counts for the dropdowns. */
@@ -713,22 +722,115 @@ function TypeMenu({
 
 // ── the applied cluster ──────────────────────────────────────────────────
 
-function Chip({ chip, onDismiss }: { chip: AppliedChip; onDismiss: () => void }) {
+/**
+ * `children` is the one thing a chip can carry beyond its own words, and the
+ * anchor chip is the only user of it: the hops stepper rides INSIDE the pill,
+ * between the label and the ×, rather than beside it. Two reasons, and the
+ * second is the load-bearing one — a control that reads "1 2 3" says nothing
+ * on its own, so it has to sit against the name it is measuring from; and the
+ * strip folds chips past the third into `+n more`, so a stepper rendered as a
+ * sibling would be left behind in the row when its chip went into the popover.
+ */
+function Chip({
+  chip,
+  onDismiss,
+  children,
+}: {
+  chip: AppliedChip;
+  onDismiss: () => void;
+  children?: ReactNode;
+}) {
   return (
     <span className="flex h-[22px] items-center justify-between gap-1.5 rounded bg-ink-800 pl-[9px] pr-[5px] text-[11.5px] text-ink-50">
       <span className="flex min-w-0 items-center gap-1">
         {chip.prefix && <span className="shrink-0 text-ink-400">{chip.prefix}</span>}
-        <span className="max-w-40 truncate">{chip.label}</span>
+        <span className={`max-w-40 truncate${chip.muted ? ' text-ink-400' : ''}`}>{chip.label}</span>
       </span>
+      {children}
       <button
         type="button"
         onClick={onDismiss}
-        title={chip.kind === 'focus' ? 'show the whole graph again' : 'remove this filter'}
+        title={DISMISS_TITLE[chip.kind] ?? 'remove this filter'}
         className="text-[11px] text-ink-500 hover:text-ink-50"
       >
         ✕
       </button>
     </span>
+  );
+}
+
+/**
+ * What the × on a chip does, in words, where the generic "remove this filter"
+ * would be wrong. Both exceptions are chips whose dismiss restores something
+ * rather than merely stopping a narrowing.
+ */
+const DISMISS_TITLE: Partial<Record<AppliedChip['kind'], string>> = {
+  focus: 'show the whole graph again',
+  neighbourhood: 'stop showing just this node’s neighbourhood',
+};
+
+/**
+ * How far the neighbourhood reaches: 1, 2 or 3, live.
+ *
+ * The names come from `NEIGHBOURHOOD_HOPS` rather than from a literal here, so
+ * the ruling's depth range is stated once (`filter.ts`) and this cannot drift
+ * from what the walk will accept.
+ */
+function HopsStepper({
+  hops,
+  onPick,
+}: {
+  hops: NeighbourhoodHops;
+  onPick: (next: NeighbourhoodHops) => void;
+}) {
+  return (
+    <span className="flex shrink-0 items-center gap-px rounded-[3px] bg-ink-850 p-px">
+      {NEIGHBOURHOOD_HOPS.map((step) => (
+        <button
+          key={step}
+          type="button"
+          title={`${step} hop${step === 1 ? '' : 's'} from the anchor`}
+          onClick={() => onPick(step)}
+          className="w-[15px] rounded-[2px] text-[10.5px] leading-[15px]"
+          style={{
+            background: step === hops ? 'var(--color-ink-700)' : undefined,
+            color: step === hops ? 'var(--color-ink-50)' : 'var(--color-ink-500)',
+          }}
+        >
+          {step}
+        </button>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * The chips, drawn. ONE renderer for all three placements — the wide rail's
+ * stacked cluster, the strip's row, and the strip's `+n more` popover — so the
+ * stepper cannot end up in two of them and not the third.
+ */
+function Chips({
+  chips,
+  state,
+  onChange,
+}: {
+  chips: readonly AppliedChip[];
+  state: FilterState;
+  onChange: (next: FilterState) => void;
+}) {
+  return (
+    <>
+      {chips.map((chip) => (
+        <Chip key={chip.key} chip={chip} onDismiss={() => onChange(dismissChip(state, chip))}>
+          {chip.kind === 'neighbourhood' && state.neighbourhood && (
+            <HopsStepper
+              hops={state.neighbourhood.hops}
+              onPick={(next) => onChange(setHops(state, next))}
+            />
+          )}
+        </Chip>
+      ))}
+    </>
   );
 }
 
@@ -755,11 +857,13 @@ export function AppliedStrip({
   onChange,
   resting,
   focusTitle,
+  anchorTitle,
 }: {
   state: FilterState;
   onChange: (next: FilterState) => void;
   resting: FilterState;
   focusTitle: string | null;
+  anchorTitle: string | null;
 }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement>(null);
@@ -768,7 +872,7 @@ export function AppliedStrip({
     useCallback(() => setOpen(false), []),
     wrap,
   );
-  const chips = appliedChips(state, focusTitle);
+  const chips = appliedChips(state, focusTitle, anchorTitle);
   const canClear = anythingToClear(state, resting);
   if (chips.length === 0 && !canClear) return null;
   const { lead, rest } = overflowChips(chips);
@@ -781,9 +885,7 @@ export function AppliedStrip({
         <span className="pr-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-500">
           applied
         </span>
-        {lead.map((chip) => (
-          <Chip key={chip.key} chip={chip} onDismiss={() => onChange(dismissChip(state, chip))} />
-        ))}
+        <Chips chips={lead} state={state} onChange={onChange} />
         {rest.length > 0 && (
           <span className="relative">
             <button
@@ -795,13 +897,7 @@ export function AppliedStrip({
             </button>
             {open && (
               <div className="absolute left-0 top-full z-30 mt-1 flex min-w-44 flex-col gap-1 rounded-[7px] border border-ink-700 bg-ink-900 p-1.5 shadow-pop">
-                {rest.map((chip) => (
-                  <Chip
-                    key={chip.key}
-                    chip={chip}
-                    onDismiss={() => onChange(dismissChip(state, chip))}
-                  />
-                ))}
+                <Chips chips={rest} state={state} onChange={onChange} />
               </div>
             )}
           </span>
@@ -829,6 +925,7 @@ export function FilterRail({
   hiddenDefaults,
   resting,
   focusTitle,
+  anchorTitle,
   showing,
   counts,
   view,
@@ -887,7 +984,7 @@ export function FilterRail({
   }, [collapsed]);
 
   const anchor = countAnchor(showing.shown, showing.total, isNarrowed(state));
-  const chips = appliedChips(state, focusTitle);
+  const chips = appliedChips(state, focusTitle, anchorTitle);
   const canClear = anythingToClear(state, resting);
 
   const searchInput = (autoFocus: boolean) => (
@@ -1343,13 +1440,7 @@ export function FilterRail({
         <div className="mt-auto flex flex-col gap-[7px]">
           <span className={GROUP_LABEL}>applied {chips.length}</span>
           <div className="flex flex-col gap-1 rounded-md border border-ink-700 bg-ink-900 p-1.5">
-            {chips.map((chip) => (
-              <Chip
-                key={chip.key}
-                chip={chip}
-                onDismiss={() => onChange(dismissChip(state, chip))}
-              />
-            ))}
+            <Chips chips={chips} state={state} onChange={onChange} />
             {canClear && (
               <ClearAll
                 label="clear all"
