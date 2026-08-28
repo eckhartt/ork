@@ -1163,6 +1163,25 @@ describe('lastActivity', () => {
     expect(rolled).toBe(await activityOf(session.fm.id));
   });
 
+  it('stamps the date the commit actually carries, not the one on our clock', async () => {
+    // Found in the live app: a write made with GIT_AUTHOR_DATE set stamped
+    // "now", and the cache then disagreed with every later full pass — the one
+    // failure a write-through cache must not have.
+    const backdated = '2020-03-04T05:06:07+00:00';
+    process.env.GIT_AUTHOR_DATE = backdated;
+    try {
+      const node = await store.createNode({ type: 'doc', title: 'written long ago' });
+      // The instant, not the text: git normalizes `+00:00` to `Z` on the way
+      // out, and what matters is that the stamp and a full pass agree.
+      const stamped = (await store.lastActivity()).get(node.fm.id);
+      const fresh = (await store.lastActivity(true)).get(node.fm.id);
+      expect(Date.parse(stamped!)).toBe(Date.parse(backdated));
+      expect(Date.parse(fresh!)).toBe(Date.parse(backdated));
+    } finally {
+      delete process.env.GIT_AUTHOR_DATE;
+    }
+  });
+
   it('caches until invalidate, then re-reads the branch', async () => {
     const node = await store.createNode({ type: 'doc', title: 'cached' });
     const first = await store.lastActivity();

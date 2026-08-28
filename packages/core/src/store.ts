@@ -10,6 +10,7 @@ import {
   HISTORY_FORMAT,
   lastActivityByNode,
   parseActivityLog,
+  RECENCY_FORMAT,
 } from './git.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
@@ -434,7 +435,7 @@ export class OrkStore {
     await writeFileAtomic(path, content);
     try {
       const committed = await this.commitAll(message);
-      if (committed) this.stampActivity(file);
+      if (committed) await this.stampActivity(file);
       return committed;
     } catch (err) {
       await this.rollback(file, before);
@@ -449,17 +450,27 @@ export class OrkStore {
    * A commit made a moment ago by this process is, by construction, the newest
    * thing that has ever touched that file — so the cached answer can be
    * corrected in place instead of thrown away and rebuilt over the whole
-   * branch. Our own clock rather than the commit's author date because git
-   * read the same clock microseconds earlier; the difference is smaller than
-   * the field's smallest question by six orders of magnitude.
+   * branch, which on a real branch is the difference between five milliseconds
+   * and a hundred and seventy.
+   *
+   * The date is READ BACK off the commit rather than taken from our own clock.
+   * The two are the same to within a millisecond in normal use, and are not the
+   * same at all when `GIT_AUTHOR_DATE` is in the environment — at which point
+   * the cache would quietly disagree with what the next full pass finds, which
+   * is the one failure a cache like this must not have. One `git log -1` is a
+   * cheap price for never having to reason about that.
    *
    * Only node files: nothing looks up `layout/` or `config.yml`, and a map
    * holding them would answer questions nobody asks. A cold cache is left
    * cold — the next reader builds it, and builds it including this commit.
    */
-  private stampActivity(file: string): void {
+  private async stampActivity(file: string): Promise<void> {
     if (this.cachedActivity === null || !file.startsWith('nodes/')) return;
-    this.cachedActivity.set(activityKeyOf(file), new Date().toISOString());
+    const at = await git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
+    // A date we could not read is one we must not guess at: drop the cache and
+    // let the next reader rebuild it from the branch.
+    if (at === '') this.cachedActivity = null;
+    else this.cachedActivity.set(activityKeyOf(file), at);
   }
 
   /** Undo one writeAndCommit. Best effort: the caller's failure is the news. */
