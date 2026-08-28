@@ -183,3 +183,79 @@ export function ancestorsOf(tree: GraphTree, id: string): string[] {
   }
   return out;
 }
+
+/**
+ * Every node within `hops` steps of `anchor`, the anchor itself included —
+ * the walk the neighbourhood filter axis is a set of (`01m12qxf1r`).
+ *
+ * **The step relation is undirected, and it is every relation the graph has.**
+ * Containment counts: parent ↔ child, in both directions, and the *effective*
+ * parent this tree resolved rather than the one the frontmatter declared, so a
+ * cycle broken above cannot hand the walk a hop the canvas does not draw. On
+ * top of that, every edge on every node, whichever way it points — `a blocks
+ * b` puts each within one hop of the other, because "what is in play around
+ * this node" has no direction in it.
+ *
+ * The ruling lists four edge types by name. They are read here as *all of
+ * them* rather than as a selection from them: those four are exactly the
+ * taxonomy's edge types, the taxonomy is data on the data branch, and a repo
+ * that declared a fifth would otherwise find it silently not a hop. A
+ * hardcoded list of type names is the thing the visibility ruling
+ * (`01kzzjenq0`) turned down, for this reason.
+ *
+ * An anchor that is not in the graph has an **empty** neighbourhood rather
+ * than a whole one. That is the opposite of what a stale focus root gets, and
+ * deliberately: a focus id comes out of the URL and outliving its node is
+ * ordinary, but an anchor is set by a gesture on a node that is on screen, so
+ * an anchor with no node is a node that went away — and answering "everything"
+ * would be the filter quietly switching itself off.
+ *
+ * Distances are honest because the walk is level-synchronous: a node is first
+ * reached at its shortest distance, so `hops` really is a radius and not a
+ * budget along whichever path was tried first.
+ */
+export function withinHops(tree: GraphTree, anchor: string, hops: number): Set<string> {
+  const reached = new Set<string>();
+  if (!tree.byId.has(anchor)) return reached;
+  reached.add(anchor);
+  if (hops <= 0) return reached;
+
+  // One pass, both directions. The reverse half is the whole reason this is an
+  // index rather than a lookup: a node carries the edges it declares and no
+  // record at all of the edges declared at it.
+  const links = new Map<string, string[]>();
+  const link = (from: string, to: string) => {
+    const list = links.get(from);
+    if (list) list.push(to);
+    else links.set(from, [to]);
+  };
+  for (const [id, snap] of tree.byId) {
+    const parent = tree.parentOf.get(id);
+    if (parent !== undefined && parent !== ROOT) {
+      link(id, parent);
+      link(parent, id);
+    }
+    for (const edge of snap.fm.edges ?? []) {
+      // A self-edge is not a hop, and an edge pointing at nothing is a broken
+      // edge rather than a neighbour — the same two exclusions the relation
+      // counts make, for the same reason.
+      if (edge.to === id || !tree.byId.has(edge.to)) continue;
+      link(id, edge.to);
+      link(edge.to, id);
+    }
+  }
+
+  let frontier = [anchor];
+  for (let step = 0; step < hops && frontier.length > 0; step += 1) {
+    const next: string[] = [];
+    for (const id of frontier) {
+      for (const neighbour of links.get(id) ?? []) {
+        if (reached.has(neighbour)) continue;
+        reached.add(neighbour);
+        next.push(neighbour);
+      }
+    }
+    frontier = next;
+  }
+  return reached;
+}

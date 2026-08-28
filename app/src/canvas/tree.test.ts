@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ROOT } from '../data/graph.js';
 import { graph, node } from './fixture.js';
 import {
   ancestorsOf,
@@ -6,6 +7,7 @@ import {
   descendantStatusCounts,
   resolveVisibility,
   subtreeIds,
+  withinHops,
 } from './tree.js';
 
 const ids = (tree: ReturnType<typeof buildTree>) => tree.ordered.map((n) => n.fm.id);
@@ -187,5 +189,142 @@ describe('subtreeIds and ancestorsOf', () => {
   it('walks ancestors nearest first', () => {
     expect(ancestorsOf(tree, 'a1x')).toEqual(['a1', 'a']);
     expect(ancestorsOf(tree, 'a')).toEqual([]);
+  });
+});
+
+// ── the neighbourhood walk ───────────────────────────────────────────────
+
+/**
+ * A chain deep enough to tell a hop from an ancestor, with one node hanging
+ * off the bottom of it by a relation:
+ *
+ *     top ─ mid ─┬─ leaf ── (relates) ── other
+ *                └─ sibling
+ *
+ * `other` and `sibling` are both top-level, so anything that reached one from
+ * the other went through ROOT — which is not a hop.
+ */
+const chain = buildTree(
+  graph(
+    node('top', { type: 'group' }),
+    node('mid', { parent: 'top', type: 'group' }),
+    node('leaf', { parent: 'mid' }),
+    node('sibling', { parent: 'mid' }),
+    node('other', { edges: [{ to: 'leaf', type: 'relates' }] }),
+  ),
+);
+
+const near = (tree: ReturnType<typeof buildTree>, anchor: string, hops: number) =>
+  [...withinHops(tree, anchor, hops)].sort();
+
+describe('withinHops', () => {
+  it('always holds the anchor, even at depth zero', () => {
+    expect(near(chain, 'leaf', 0)).toEqual(['leaf']);
+  });
+
+  it('walks containment in both directions', () => {
+    // Up to the parent and down to the sibling, one hop each way from `mid`.
+    expect(near(chain, 'mid', 1)).toEqual(['leaf', 'mid', 'sibling', 'top']);
+  });
+
+  it('walks a relation edge against its direction', () => {
+    // `other` declares the edge; `leaf` has no record of it at all, and is
+    // still one hop from it.
+    expect(near(chain, 'leaf', 1)).toEqual(['leaf', 'mid', 'other']);
+  });
+
+  it('reaches further with each hop', () => {
+    expect(near(chain, 'other', 1)).toEqual(['leaf', 'other']);
+    expect(near(chain, 'other', 2)).toEqual(['leaf', 'mid', 'other']);
+    expect(near(chain, 'other', 3)).toEqual(['leaf', 'mid', 'other', 'sibling', 'top']);
+  });
+
+  it('does not treat the root as a node two top-level nodes hop through', () => {
+    // `other` and `top` are both top-level. Nothing relates them, and ROOT is
+    // containment's terminator rather than a node — so at any depth the walk
+    // reaches `top` the long way round or not at all.
+    expect(near(chain, 'other', 2)).not.toContain('top');
+  });
+
+  it('counts the shortest path, not the first one tried', () => {
+    // `a` reaches `c` in one hop directly and in two through `b`. Whichever
+    // the walk sees first, `c` is at one — so a depth-one neighbourhood holds
+    // it.
+    const shortcut = buildTree(
+      graph(
+        node('a', {
+          edges: [
+            { to: 'b', type: 'relates' },
+            { to: 'c', type: 'blocks' },
+          ],
+        }),
+        node('b', { edges: [{ to: 'c', type: 'relates' }] }),
+        node('c'),
+      ),
+    );
+    expect(near(shortcut, 'a', 1)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('treats every edge type as a hop', () => {
+    const hub = buildTree(
+      graph(
+        node('hub', {
+          edges: [
+            { to: 'i', type: 'implements' },
+            { to: 'b', type: 'blocks' },
+            { to: 'r', type: 'relates' },
+            { to: 's', type: 'supersedes' },
+          ],
+        }),
+        node('i'),
+        node('b'),
+        node('r'),
+        node('s'),
+        node('away'),
+      ),
+    );
+    expect(near(hub, 'hub', 1)).toEqual(['b', 'hub', 'i', 'r', 's']);
+  });
+
+  it('is empty for an anchor the graph does not have', () => {
+    // Not the whole graph: an anchor with no node is a node that went away,
+    // and answering "everything" would be the filter switching itself off.
+    expect(near(chain, 'gone', 3)).toEqual([]);
+  });
+
+  it('ignores an edge pointing at nothing, and a self-edge', () => {
+    const broken = buildTree(
+      graph(
+        node('a', {
+          edges: [
+            { to: 'nowhere', type: 'relates' },
+            { to: 'a', type: 'blocks' },
+          ],
+        }),
+        node('b'),
+      ),
+    );
+    expect(near(broken, 'a', 3)).toEqual(['a']);
+  });
+
+  it('terminates on a cycle', () => {
+    const loop = buildTree(
+      graph(
+        node('a', { edges: [{ to: 'b', type: 'relates' }] }),
+        node('b', { edges: [{ to: 'c', type: 'relates' }] }),
+        node('c', { edges: [{ to: 'a', type: 'relates' }] }),
+      ),
+    );
+    expect(near(loop, 'a', 3)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('follows the effective parent a broken cycle produced, not the declared one', () => {
+    // `buildTree` re-roots the lowest id of a parent cycle. The walk has to
+    // agree with what the canvas draws, or a hop would cross a containment
+    // line nobody can see.
+    const cyclic = buildTree(graph(node('a', { parent: 'b' }), node('b', { parent: 'a' })));
+    expect(cyclic.parentOf.get('a')).toBe(ROOT);
+    expect(cyclic.parentOf.get('b')).toBe('a');
+    expect(near(cyclic, 'a', 1)).toEqual(['a', 'b']);
   });
 });

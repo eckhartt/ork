@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NO_FILTER, type FilterState } from '../canvas/filter.js';
+import { DEFAULT_HOPS, NO_FILTER, type FilterState } from '../canvas/filter.js';
 import { ROOT } from '../data/graph.js';
 import { readTabs, storeTabs, tabsKey, writeTabs, TABS_KEY } from './persist.js';
 import {
@@ -9,6 +9,7 @@ import {
   openTab,
   setCameraLock,
   setFilter,
+  setNeighbourhood,
   stashViewport,
   armFilterEdit,
   raiseCamera,
@@ -284,5 +285,99 @@ describe('what gets written', () => {
   it('changes when a tab does', () => {
     const state = threeTabs();
     expect(storeTabs(goTo(state, at('01zzz')))).not.toBe(storeTabs(state));
+  });
+});
+
+// ── the neighbourhood ────────────────────────────────────────────────────
+
+const restoredFilter = (state: TabsState) => activeTab(state).filter.predicates;
+
+/** A stored tab list with one tab, whose filter is whatever is handed in. */
+const withFilter = (filter: unknown): string =>
+  JSON.stringify({
+    v: 1,
+    tabs: [{ id: 'tab-1', focus: '01aaa', sel: null, mode: null, viewport: null, filter }],
+    activeId: 'tab-1',
+    recent: [],
+  });
+
+const readOne = (raw: string): TabsState =>
+  readTabs(fakeStore({ [TABS_KEY]: raw }), null, at(ROOT));
+
+describe('a neighbourhood survives the reload', () => {
+  it('comes back with its anchor and its depth', () => {
+    const store = fakeStore();
+    const before = setNeighbourhood(threeTabs(), { anchor: '01anchor', hops: 3 });
+    writeTabs(store, '/repos/ork', before);
+    const after = readTabs(store, '/repos/ork', at(ROOT));
+    expect(restoredFilter(after).neighbourhood).toEqual({ anchor: '01anchor', hops: 3 });
+    // Only the tab that had one. The others are a filter axis apart, not a
+    // window-wide setting.
+    expect(after.tabs.map((tab) => tab.filter.predicates.neighbourhood !== null)).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+
+  it('round-trips through the written string rather than through the object', () => {
+    const written = storeTabs(setNeighbourhood(threeTabs(), { anchor: '01anchor', hops: 1 }));
+    const parsed = JSON.parse(written) as { tabs: { filter: Record<string, unknown> }[] };
+    expect(parsed.tabs[2]!.filter.neighbourhood).toEqual({ anchor: '01anchor', hops: 1 });
+    // Absent rather than `null` when the axis is off, which is what makes a
+    // value written before this field existed indistinguishable from one
+    // written after it by a tab with no neighbourhood.
+    expect('neighbourhood' in parsed.tabs[0]!.filter).toBe(false);
+  });
+
+  it('reads a value from before the axis existed as no neighbourhood', () => {
+    // The whole reason `VERSION` did not have to move: absence has a correct
+    // meaning, so nothing is half-read and nobody loses their open tabs to an
+    // upgrade.
+    const v1 = withFilter({
+      statuses: ['todo'],
+      types: [],
+      needsMe: false,
+      frontier: false,
+      text: 'zoom',
+    });
+    const after = readOne(v1);
+    expect(restoredFilter(after).neighbourhood).toBeNull();
+    // And the rest of that filter still arrives, which is the point.
+    expect(restoredFilter(after).text).toBe('zoom');
+    expect([...restoredFilter(after).statuses]).toEqual(['todo']);
+  });
+
+  it('falls back to the default depth when the stored one is not a step', () => {
+    // The reader asked to be near that node. The default is a better answer to
+    // "how near" than throwing the ask away.
+    for (const hops of [0, 4, 2.5, '2', null, undefined]) {
+      const after = readOne(withFilter({ anchor: 'x', neighbourhood: { anchor: 'x', hops } }));
+      expect(restoredFilter(after).neighbourhood).toEqual({ anchor: 'x', hops: DEFAULT_HOPS });
+    }
+  });
+
+  it('drops the axis entirely when the anchor is unreadable', () => {
+    // Without an anchor there is nothing to be near, so there is no axis.
+    for (const anchor of ['', 42, null, undefined, { id: 'x' }]) {
+      const after = readOne(withFilter({ neighbourhood: { anchor, hops: 2 } }));
+      expect(restoredFilter(after).neighbourhood).toBeNull();
+    }
+    expect(restoredFilter(readOne(withFilter({ neighbourhood: 'x' }))).neighbourhood).toBeNull();
+    expect(restoredFilter(readOne(withFilter({ neighbourhood: [] }))).neighbourhood).toBeNull();
+  });
+
+  it('does not re-validate the anchor against a graph it cannot see', () => {
+    // The graph is not loaded when this runs. An anchor naming a node that has
+    // gone gives an empty canvas the reader can see and clear, which beats a
+    // filter that silently disappeared — the same call `projectTree` makes.
+    const after = readOne(withFilter({ neighbourhood: { anchor: '01gone', hops: 2 } }));
+    expect(restoredFilter(after).neighbourhood).toEqual({ anchor: '01gone', hops: 2 });
+  });
+
+  it('survives a hand-edited value with the rest of the tab intact', () => {
+    const after = readOne(withFilter({ neighbourhood: { anchor: 'x', hops: 3 }, text: 5 }));
+    expect(restoredFilter(after).neighbourhood).toEqual({ anchor: 'x', hops: 3 });
+    expect(restoredFilter(after).text).toBe('');
   });
 });

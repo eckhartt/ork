@@ -26,7 +26,12 @@ import {
   type CameraRequest,
   type CameraViewport,
 } from '../canvas/camera.js';
-import { NO_FILTER, type FilterState } from '../canvas/filter.js';
+import {
+  NO_FILTER,
+  sameNeighbourhood,
+  type FilterState,
+  type Neighbourhood,
+} from '../canvas/filter.js';
 import { ROOT } from '../data/graph.js';
 import { validateCanvasSearch, type CanvasMode } from '../pages/canvasSearch.js';
 
@@ -280,6 +285,40 @@ export function setCameraLock(state: TabsState, on: boolean): TabsState {
 /** The rail handed back a new set of predicates. */
 export function setFilter(state: TabsState, predicates: FilterState): TabsState {
   return updateActive(state, (tab) => ({ ...tab, filter: { ...tab.filter, predicates } }));
+}
+
+/**
+ * Set — or clear — this tab's neighbourhood.
+ *
+ * Its own transition rather than a `setFilter` with a hand-assembled state,
+ * because the two callers the ruling names are not the rail: the node menu's
+ * **show neighbourhood** and `ork zoom --new-tab` both act on a node, from
+ * outside the filter bar, and neither is holding a `FilterState` to spread.
+ * A caller that had to build one would be a caller that could drop an axis by
+ * forgetting a field.
+ *
+ * Identity-preserving like every transition here, so re-anchoring to the node
+ * already anchored is a no-op that re-renders nothing.
+ *
+ * **It does not arm a filter edit.** Arming is the camera's marker for "a
+ * gesture happened in the rail, re-frame to what it left", and these callers
+ * have their own answer about the camera — the menu item wants the re-frame
+ * and raises it, `--new-tab` frames the anchor itself. One gesture, one
+ * camera move; a transition that armed on top of that would be a second.
+ * Whichever caller wants the re-frame calls `armFilterEdit` beside this.
+ */
+export function setNeighbourhood(state: TabsState, near: Neighbourhood | null): TabsState {
+  return updateActive(state, (tab) =>
+    sameNeighbourhood(tab.filter.predicates.neighbourhood, near)
+      ? tab
+      : {
+          ...tab,
+          filter: {
+            ...tab.filter,
+            predicates: { ...tab.filter.predicates, neighbourhood: near },
+          },
+        },
+  );
 }
 
 /**
@@ -541,6 +580,11 @@ export interface TabStore {
   settleCamera: (applied: number) => void;
   setCameraLock: (on: boolean) => void;
   setFilter: (predicates: FilterState) => void;
+  /**
+   * Anchor the active tab's neighbourhood, or clear it with `null`. Does not
+   * arm a filter edit — see the transition.
+   */
+  setNeighbourhood: (near: Neighbourhood | null) => void;
   armFilterEdit: () => void;
   /** `+` — a second view of what is on screen, and it becomes the active one. */
   openTab: () => void;
@@ -577,6 +621,7 @@ export function createTabStore(initial: TabsState): TabStore {
     settleCamera: (applied) => commit(settleCamera(state, applied)),
     setCameraLock: (on) => commit(setCameraLock(state, on)),
     setFilter: (predicates) => commit(setFilter(state, predicates)),
+    setNeighbourhood: (near) => commit(setNeighbourhood(state, near)),
     armFilterEdit: () => commit(armFilterEdit(state)),
     openTab: () => commit(openTab(state)),
     closeTab: (id) => commit(closeTab(state, id)),

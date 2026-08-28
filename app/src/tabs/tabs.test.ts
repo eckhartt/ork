@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NO_FILTER, type FilterState } from '../canvas/filter.js';
+import { DEFAULT_HOPS, NO_FILTER, type FilterState } from '../canvas/filter.js';
 import { ROOT } from '../data/graph.js';
 import {
   activeTab,
@@ -18,6 +18,7 @@ import {
   setActive,
   setCameraLock,
   setFilter,
+  setNeighbourhood,
   settleCamera,
   stashViewport,
   updateActive,
@@ -575,5 +576,101 @@ describe('the store grows the list', () => {
     store.openTab();
     expect(store.openTab).toBe(open);
     expect(store.stashViewport).toBe(stash);
+  });
+});
+
+// ── the neighbourhood ────────────────────────────────────────────────────
+
+const predicatesOf = (state: TabsState) => activeTab(state).filter.predicates;
+
+describe('setNeighbourhood', () => {
+  it('anchors the active tab, and nothing else moves', () => {
+    const before = one(at('n1'));
+    const after = setNeighbourhood(before, { anchor: 'n1', hops: DEFAULT_HOPS });
+    expect(predicatesOf(after).neighbourhood).toEqual({ anchor: 'n1', hops: 2 });
+    // The location, the camera and the rest of the filter are untouched: this
+    // is one axis, not a navigation.
+    expect(locationOf(activeTab(after))).toEqual(locationOf(activeTab(before)));
+    expect(activeTab(after).camera).toEqual(activeTab(before).camera);
+    expect(predicatesOf(after).text).toBe('');
+    expect(predicatesOf(after).statuses.size).toBe(0);
+  });
+
+  it('re-anchors and re-steps in place', () => {
+    let state = setNeighbourhood(one(), { anchor: 'a', hops: 1 });
+    state = setNeighbourhood(state, { anchor: 'a', hops: 3 });
+    expect(predicatesOf(state).neighbourhood).toEqual({ anchor: 'a', hops: 3 });
+    state = setNeighbourhood(state, { anchor: 'b', hops: 3 });
+    expect(predicatesOf(state).neighbourhood).toEqual({ anchor: 'b', hops: 3 });
+  });
+
+  it('clears with null — the × on the anchor chip', () => {
+    const anchored = setNeighbourhood(one(), { anchor: 'a', hops: 2 });
+    expect(predicatesOf(setNeighbourhood(anchored, null)).neighbourhood).toBeNull();
+  });
+
+  it('is a no-op when nothing changes, so a redundant write re-renders nothing', () => {
+    const anchored = setNeighbourhood(one(), { anchor: 'a', hops: 2 });
+    // A fresh object with the same value, which is what a control hands back.
+    expect(setNeighbourhood(anchored, { anchor: 'a', hops: 2 })).toBe(anchored);
+    const plain = one();
+    expect(setNeighbourhood(plain, null)).toBe(plain);
+  });
+
+  it('does not arm a filter edit: the caller owns the camera', () => {
+    // The node menu wants a re-frame and raises one; `--new-tab` frames the
+    // anchor itself. Arming here would make either of those two moves.
+    const state = setNeighbourhood(one(), { anchor: 'a', hops: 2 });
+    expect(activeTab(state).filter.edits).toBe(0);
+    expect(activeTab(armFilterEdit(state)).filter.edits).toBe(1);
+  });
+
+  it('leaves the other tabs alone', () => {
+    const two = openTab(one(at('a')));
+    const state = setNeighbourhood(two, { anchor: 'x', hops: 1 });
+    const [first, second] = state.tabs;
+    expect(first!.filter.predicates.neighbourhood).toBeNull();
+    expect(second!.filter.predicates.neighbourhood).toEqual({ anchor: 'x', hops: 1 });
+  });
+
+  it('is copied by `+`, which copies the whole view', () => {
+    const anchored = setNeighbourhood(one(at('a')), { anchor: 'x', hops: 3 });
+    const copied = openTab(anchored);
+    expect(activeTab(copied).filter.predicates.neighbourhood).toEqual({ anchor: 'x', hops: 3 });
+    // Still the copy rule and not a shared value: re-anchoring one tab leaves
+    // the other where it was.
+    const moved = setNeighbourhood(copied, { anchor: 'y', hops: 1 });
+    expect(moved.tabs[0]!.filter.predicates.neighbourhood).toEqual({ anchor: 'x', hops: 3 });
+  });
+
+  it('survives a `setFilter` that carries it, and is cleared by one that does not', () => {
+    // `setFilter` replaces the predicates wholesale — the rail's contract —
+    // so the caller carries the axis through. CanvasPage's `applyFilter` does.
+    const anchored = setNeighbourhood(one(), { anchor: 'x', hops: 2 });
+    const kept = setFilter(anchored, {
+      ...predicatesOf(anchored),
+      text: 'hello',
+    } satisfies FilterState);
+    expect(predicatesOf(kept).neighbourhood).toEqual({ anchor: 'x', hops: 2 });
+    expect(predicatesOf(setFilter(anchored, NO_FILTER)).neighbourhood).toBeNull();
+  });
+
+  it('reaches the store, and publishes', () => {
+    const store = createTabStore(one());
+    let notified = 0;
+    store.subscribe(() => {
+      notified += 1;
+    });
+    store.setNeighbourhood({ anchor: 'x', hops: 2 });
+    expect(activeTab(store.getState()).filter.predicates.neighbourhood).toEqual({
+      anchor: 'x',
+      hops: 2,
+    });
+    expect(notified).toBe(1);
+    store.setNeighbourhood({ anchor: 'x', hops: 2 });
+    expect(notified).toBe(1);
+    store.setNeighbourhood(null);
+    expect(activeTab(store.getState()).filter.predicates.neighbourhood).toBeNull();
+    expect(notified).toBe(2);
   });
 });

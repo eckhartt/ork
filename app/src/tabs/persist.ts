@@ -35,7 +35,13 @@
  * tabs, and that is one behaviour this ticket had no reason to change.
  */
 
-import { NO_FILTER, type FilterState } from '../canvas/filter.js';
+import {
+  DEFAULT_HOPS,
+  NO_FILTER,
+  type FilterState,
+  type Neighbourhood,
+  type NeighbourhoodHops,
+} from '../canvas/filter.js';
 import { repoScopedKey } from '../launch/repoScope.js';
 import type { CameraViewport } from '../canvas/camera.js';
 import { initialTabs, newTab, type CanvasLocation, type Tab, type TabsState } from './tabs.js';
@@ -61,6 +67,14 @@ export function tabsKey(repo: string | null): string {
  * piece of this that would fail silently rather than loudly if it were
  * forgotten: a filter that came back empty looks exactly like a filter nobody
  * had set.
+ *
+ * **A new field is not on its own a reason to bump this.** The version buys
+ * one thing — refusing a value that would be HALF read — and a field whose
+ * absence has a correct meaning cannot be half read: a v1 tab list has no
+ * `neighbourhood`, `readFilter` gives it `null`, and `null` is exactly what a
+ * session that never set one had. Bumping would throw away the reader's open
+ * tabs on the build that shipped the axis, to arrive at the same tabs. Bump
+ * when an existing field changes shape or meaning; add tolerantly otherwise.
  */
 const VERSION = 1;
 
@@ -70,6 +84,18 @@ interface StoredFilter {
   needsMe: boolean;
   frontier: boolean;
   text: string;
+  /**
+   * Absent when the axis is off, rather than written as `null`: the reader
+   * treats the two the same, and a v1 value is then simply one where it is
+   * always absent.
+   *
+   * The anchor is a node id, so this is the second thing in here that can go
+   * stale while the window is closed — the focus already could. Neither is
+   * re-validated on the way in: the graph is not loaded yet at that point, and
+   * an anchor naming a node that has gone gives an empty canvas the reader can
+   * see and clear, which beats a filter that silently disappeared.
+   */
+  neighbourhood?: { anchor: string; hops: number };
 }
 
 interface StoredTab {
@@ -95,6 +121,14 @@ function storeFilter(predicates: FilterState): StoredFilter {
     needsMe: predicates.needsMe,
     frontier: predicates.frontier,
     text: predicates.text,
+    ...(predicates.neighbourhood
+      ? {
+          neighbourhood: {
+            anchor: predicates.neighbourhood.anchor,
+            hops: predicates.neighbourhood.hops,
+          },
+        }
+      : {}),
   };
 }
 
@@ -139,6 +173,22 @@ function readViewport(value: unknown): CameraViewport | null {
   return { x, y, zoom };
 }
 
+/**
+ * The neighbourhood, or nothing.
+ *
+ * The anchor decides whether there is an axis at all — without one there is
+ * nothing to be near, so a garbled anchor drops the whole thing. A garbled
+ * DEPTH does not: the reader asked to be near that node, and the default is a
+ * better answer to "how near" than throwing the ask away.
+ */
+function readNeighbourhood(value: unknown): Neighbourhood | null {
+  if (!isRecord(value)) return null;
+  const { anchor, hops } = value;
+  if (typeof anchor !== 'string' || anchor === '') return null;
+  const depth: NeighbourhoodHops = hops === 1 || hops === 2 || hops === 3 ? hops : DEFAULT_HOPS;
+  return { anchor, hops: depth };
+}
+
 function readFilter(value: unknown): FilterState {
   if (!isRecord(value)) return NO_FILTER;
   return {
@@ -148,6 +198,7 @@ function readFilter(value: unknown): FilterState {
     needsMe: value.needsMe === true,
     frontier: value.frontier === true,
     text: typeof value.text === 'string' ? value.text : '',
+    neighbourhood: readNeighbourhood(value.neighbourhood),
   };
 }
 
