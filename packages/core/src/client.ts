@@ -59,11 +59,16 @@ export class DirectClient implements OrkClient {
   }
 
   async snapshot(): Promise<GraphSnapshot> {
-    return toSnapshot(await this.store.load(true));
+    // The graph is re-read from disk every time and the recency map is not:
+    // the map is a fact about the branch's commits, and the store drops it the
+    // moment a commit it did not make could have landed. Forcing it here would
+    // put a full `git log` on the path of every read.
+    const [graph, activity] = await Promise.all([this.store.load(true), this.store.lastActivity()]);
+    return toSnapshot(graph, activity);
   }
 
   private async view(id: string): Promise<NodeSnapshot> {
-    const snap = toSnapshot(await this.store.load(true));
+    const snap = await this.snapshot();
     const node = snap.nodes.find((n) => n.fm.id === id);
     if (!node) throw new Error(`node ${id} vanished after write`);
     return node;

@@ -2644,3 +2644,105 @@ describe('ork config add-type / ork migrate --adopt-seed-types', () => {
     await rm(dir, { recursive: true, force: true });
   }, 20_000);
 });
+
+describe('ork ls / search --since', () => {
+  let recent: string;
+  let old: any;
+  let fresh: any;
+  let group: any;
+
+  const cli = (args: string[]) => ork(args, { cwd: recent });
+  const cliJson = async (args: string[], opts: { input?: string; at?: string } = {}) => {
+    const result = await ork([...args, '--json'], {
+      input: opts.input,
+      cwd: recent,
+      // The store's `git commit` inherits this process's environment, so this
+      // is how a test writes a node that was genuinely touched long ago.
+      ...(opts.at ? { env: { GIT_AUTHOR_DATE: opts.at } } : {}),
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+
+  beforeAll(async () => {
+    recent = await mkdtemp(join(tmpdir(), 'ork-since-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: recent });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: recent },
+    );
+    await cliJson(['init']);
+    group = await cliJson(['create', 'group', 'Quiet corner']);
+    old = await cliJson(['create', 'feature', 'Settled long ago', '--parent', group.id], {
+      at: '2020-01-02T00:00:00+00:00',
+    });
+    fresh = await cliJson(['create', 'feature', 'Still moving', '--parent', group.id]);
+  });
+
+  afterAll(async () => {
+    await rm(recent, { recursive: true, force: true });
+  });
+
+  it('carries lastActivity on every node, in ls, show, search and export', async () => {
+    const listed = await cliJson(['ls', group.id]);
+    expect(listed.nodes.every((n: any) => 'lastActivity' in n)).toBe(true);
+    expect((await cliJson(['show', old.id])).lastActivity).toMatch(/^2020-01-02T/);
+    expect((await cliJson(['search', 'Still moving'])).results[0].lastActivity).not.toBeNull();
+    const exported = await cliJson(['export']);
+    expect(exported.nodes.every((n: any) => 'lastActivity' in n)).toBe(true);
+  });
+
+  it('keeps only what a rolling window covers', async () => {
+    const ids = (listed: any) => listed.nodes.map((n: any) => n.id);
+    expect(ids(await cliJson(['ls', group.id, '--since', '7d']))).toEqual([fresh.id]);
+    expect(ids(await cliJson(['ls', group.id]))).toEqual([old.id, fresh.id]);
+  });
+
+  it('reads YYYY-MM-DD as a date', async () => {
+    const ids = (listed: any) => listed.nodes.map((n: any) => n.id);
+    expect(ids(await cliJson(['ls', group.id, '--since', '2019-01-01']))).toEqual([
+      old.id,
+      fresh.id,
+    ]);
+    expect(ids(await cliJson(['ls', group.id, '--since', '2099-01-01']))).toEqual([]);
+  });
+
+  it('filters search on the same field', async () => {
+    const hits = async (since: string) =>
+      (await cliJson(['search', 'o', '--since', since])).results.map((r: any) => r.id);
+    expect(await hits('2019-01-01')).toContain(old.id);
+    expect(await hits('7d')).not.toContain(old.id);
+  });
+
+  it('lets a session close-out bring its ticket back into the window', async () => {
+    const quiet = await cliJson(['create', 'feature', 'Woken by a close-out', '--parent', group.id], {
+      at: '2020-01-02T00:00:00+00:00',
+    });
+    const ids = async () =>
+      (await cliJson(['ls', group.id, '--since', '7d'])).nodes.map((n: any) => n.id);
+    expect(await ids()).not.toContain(quiet.id);
+    await cliJson(['session', 'close', '--node', quiet.id, '--stdin'], {
+      input:
+        '## What changed\n\n- The ticket was worked and closed out.\n\n' +
+        '## Decisions made\n\n- Nothing that binds the next session.\n\n' +
+        '## Open questions\n\n- None outstanding.\n\n' +
+        '## Links\n\n- Commits: none, this is a fixture.\n',
+    });
+    expect(await ids()).toContain(quiet.id);
+  });
+
+  it('refuses a form it does not understand, as a usage error', async () => {
+    for (const bad of ['yesterday', '7', '0d', '-3d', '2026-13-01', '']) {
+      const result = await cli(['ls', '--since', bad, '--json']);
+      expect(result.code, `--since ${bad}`).toBe(1);
+      expect(JSON.parse(result.stdout).error.code, `--since ${bad}`).toBe('ORK_USAGE');
+    }
+  });
+
+  it('reports the same refusal on search', async () => {
+    const result = await cli(['search', 'x', '--since', 'lately', '--json']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stdout).error.code).toBe('ORK_USAGE');
+  });
+});

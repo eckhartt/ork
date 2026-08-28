@@ -1088,3 +1088,96 @@ describe('adding types to an existing branch', () => {
     expect((await client.info()).config.types.diagram).toBeDefined();
   });
 });
+
+describe('lastActivity', () => {
+  const snapshotOf = async (): Promise<ReturnType<typeof toSnapshot>> =>
+    toSnapshot(await store.load(true), await store.lastActivity());
+
+  const activityOf = async (id: string): Promise<string | null> =>
+    (await snapshotOf()).nodes.find((n) => n.fm.id === id)!.derived.lastActivity;
+
+  it('dates every node from one pass over the branch', async () => {
+    const a = await store.createNode({ type: 'doc', title: 'one' });
+    const b = await store.createNode({ type: 'doc', title: 'two' });
+    const snapshot = await snapshotOf();
+    for (const id of [a.fm.id, b.fm.id]) {
+      const at = snapshot.nodes.find((n) => n.fm.id === id)!.derived.lastActivity;
+      expect(at).not.toBeNull();
+      expect(Date.now() - Date.parse(at!)).toBeLessThan(60_000);
+    }
+  });
+
+  it('agrees with a fresh pass after a write it stamped itself', async () => {
+    // A mutation corrects the cached map in place rather than dropping it, so
+    // this is the invariant that keeps the shortcut honest: the stamp and what
+    // `git log` would say next must be the same answer.
+    const node = await store.createNode({ type: 'feature', title: 'ticket', status: 'todo' });
+    await store.setStatus(node.fm.id, 'active');
+    const stamped = (await store.lastActivity()).get(node.fm.id);
+    const fresh = (await store.lastActivity(true)).get(node.fm.id);
+    expect(stamped).toBeDefined();
+    expect(fresh).toBeDefined();
+    expect(Math.abs(Date.parse(stamped!) - Date.parse(fresh!))).toBeLessThan(2000);
+  });
+
+  it("keeps a node's history across a rename, because the key is the ULID", async () => {
+    const node = await store.createNode({ type: 'doc', title: 'original title' });
+    const before = await activityOf(node.fm.id);
+    expect(before).not.toBeNull();
+
+    // A rename is what a slug change does to the file on disk. The ULID
+    // prefix is what makes the commits before it still this node's.
+    const renamed = node.file.replace(/-[^/]+\.md$/, '-a-completely-different-slug.md');
+    await git(store.dataDir, 'mv', node.file, renamed);
+    await git(
+      store.dataDir,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '--quiet',
+      '-m',
+      'rename',
+    );
+    await store.invalidate();
+
+    const map = await store.lastActivity();
+    // One key for this node, not two: the old path and the new one agree.
+    expect([...map.keys()].filter((k) => k === node.fm.id)).toHaveLength(1);
+    expect(await activityOf(node.fm.id)).not.toBeNull();
+  });
+
+  it('lifts a session close-out onto its parent ticket', async () => {
+    const ticket = await store.createNode({ type: 'feature', title: 'ticket', status: 'todo' });
+    const own = await activityOf(ticket.fm.id);
+    const session = await store.createNode({
+      type: 'session',
+      title: 'session: ticket',
+      status: 'closed',
+      parent: ticket.fm.id,
+      body: 'what changed',
+    });
+    const rolled = await activityOf(ticket.fm.id);
+    expect(Date.parse(rolled!)).toBeGreaterThanOrEqual(Date.parse(own!));
+    expect(rolled).toBe(await activityOf(session.fm.id));
+  });
+
+  it('caches until invalidate, then re-reads the branch', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'cached' });
+    const first = await store.lastActivity();
+    expect(await store.lastActivity()).toBe(first);
+    await store.invalidate();
+    const second = await store.lastActivity();
+    expect(second).not.toBe(first);
+    expect(second.get(node.fm.id)).toBeDefined();
+  });
+
+  it('answers empty rather than throwing when the log cannot be read', async () => {
+    // Recency is a field ON the snapshot, not its truth. A data worktree that
+    // went away under us must not turn `ork ls` into an error.
+    await rm(store.dataDir, { recursive: true, force: true });
+    await store.invalidate();
+    expect([...(await store.lastActivity())]).toEqual([]);
+  });
+});
