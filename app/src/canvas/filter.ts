@@ -1,7 +1,43 @@
 import type { GraphSnapshot, NodeSnapshot } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
-import { subtreeIds, type GraphTree, type StatusCounts } from './tree.js';
+import { subtreeIds, withinHops, type GraphTree, type StatusCounts } from './tree.js';
 import { NO_FACETS, type NodeFacets } from './wayfinder.js';
+
+/**
+ * How far a neighbourhood reaches. One, two or three — the rail's stepper, as
+ * a type, so a depth nothing offers cannot be stored.
+ */
+export type NeighbourhoodHops = 1 | 2 | 3;
+
+/** The stepper's own range, for a control that has to draw it. */
+export const NEIGHBOURHOOD_HOPS: readonly NeighbourhoodHops[] = [1, 2, 3];
+
+/**
+ * The depth a neighbourhood starts at. Two, per the ruling: one is the node
+ * and the things touching it, which a reader can already see, and three is
+ * most of a well-connected graph.
+ */
+export const DEFAULT_HOPS: NeighbourhoodHops = 2;
+
+/**
+ * A neighbourhood: one node, and how far around it to look.
+ *
+ * A pair rather than two fields on the filter, because neither half means
+ * anything alone — a depth with no anchor is not a narrowing, and the axis
+ * being on or off is exactly "is there a value here". `null` is off.
+ */
+export interface Neighbourhood {
+  /** The node the neighbourhood is measured from. It is always kept itself. */
+  anchor: string;
+  /** How many steps out, over `withinHops`'s undirected relation. */
+  hops: NeighbourhoodHops;
+}
+
+/** Whether two neighbourhood settings would keep the same nodes. */
+export function sameNeighbourhood(a: Neighbourhood | null, b: Neighbourhood | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.anchor === b.anchor && a.hops === b.hops;
+}
 
 /**
  * What the canvas is currently showing less than everything for. Workspace
@@ -70,6 +106,25 @@ export interface FilterState {
   /** Case-insensitive substring over title, body and id. Blank searches nothing. */
   text: string;
   /**
+   * Keep only what is within `hops` steps of `anchor`, status ignored — the
+   * neighbourhood axis (`01m12qxf1r`). `null` is off, and keeps everything.
+   *
+   * A **predicate**, not a second focus. Focus re-roots the graph and takes
+   * the rest of it off the canvas; this selects inside whatever is in scope
+   * and composes with the other predicates as an intersection, so a
+   * neighbourhood under a focus is the part of that subtree near the anchor,
+   * and a neighbourhood with a status facet is the near nodes in those
+   * statuses. That is also why the anchor need not be in the focused subtree:
+   * distance is a fact about the graph, and the scope is applied to the
+   * result rather than to the walk.
+   *
+   * It survives a reload with the tab list and it is deliberately NOT in the
+   * URL — an `ork zoom --new-tab` sets it and an address bar cannot, which is
+   * the ruling's call and the reason it sits here rather than in
+   * `canvasSearch.ts`.
+   */
+  neighbourhood: Neighbourhood | null;
+  /**
    * The node the graph is re-rooted at: it and its descendants are the whole
    * canvas, and everything else — ancestors included — is absent rather than
    * dimmed. ROOT is the unfocused whole graph.
@@ -85,6 +140,7 @@ export const NO_FILTER: FilterState = {
   frontier: false,
   hideArchived: false,
   text: '',
+  neighbourhood: null,
   root: ROOT,
 };
 
@@ -97,7 +153,8 @@ export function hasPredicates(state: FilterState): boolean {
     state.needsMe ||
     state.frontier ||
     state.hideArchived ||
-    state.text.trim().length > 0
+    state.text.trim().length > 0 ||
+    state.neighbourhood !== null
   );
 }
 
@@ -118,6 +175,7 @@ export function sameFilter(a: FilterState, b: FilterState): boolean {
     a.frontier === b.frontier &&
     a.hideArchived === b.hideArchived &&
     a.text.trim() === b.text.trim() &&
+    sameNeighbourhood(a.neighbourhood, b.neighbourhood) &&
     a.root === b.root
   );
 }
@@ -167,6 +225,7 @@ function matches(
   state: FilterState,
   needle: string,
   facets: ReadonlyMap<string, NodeFacets>,
+  near: ReadonlySet<string> | null,
 ): boolean {
   if (state.statuses.size > 0 && !state.statuses.has(snap.fm.status)) return false;
   if (state.types.size > 0 && !state.types.has(snap.fm.type)) return false;
@@ -175,6 +234,18 @@ function matches(
   // both included and hidden selects nothing, which is what an intersection
   // of contradictory asks honestly is; the reveal toggle is the way out.
   if (state.hiddenTypes.has(snap.fm.type)) return false;
+  // The neighbourhood, as one more clause in the same conjunction. The set is
+  // handed in rather than computed per node because it is the one predicate
+  // that is a property of the WHOLE graph rather than of the node in front of
+  // it — a walk, done once for the scan, and then a membership test as cheap
+  // as every other line here.
+  //
+  // It sits with the set tests rather than after the derived ones because it
+  // is the narrowest thing most filters ask for: a two-hop neighbourhood of a
+  // six-hundred-node graph is a few dozen nodes, so failing here is failing
+  // before a facet map is ever touched. Sessions are not special-cased —
+  // `hiddenTypes` above already dropped them, and the ruling says so.
+  if (near !== null && !near.has(snap.fm.id)) return false;
   // One more clause in the same conjunction rather than a pathway of its own:
   // it composes with the facets above by construction, and the projection below
   // goes on being the only thing that decides what stays on screen.
@@ -223,10 +294,19 @@ export function matchNodes(
   scope: ReadonlySet<string> = new Set(tree.byId.keys()),
 ): Set<string> {
   const needle = state.text.trim().toLowerCase();
+  // Once per scan, over the FULL tree rather than over `scope`: distance is a
+  // fact about the graph, and a walk fenced into the focused subtree would
+  // make the same two nodes one hop apart or five depending on where the
+  // reader happened to be standing. The scope still applies — it is the loop
+  // below — which is the intersection the ruling asks for, in the one place
+  // this file expresses an intersection.
+  const near = state.neighbourhood
+    ? withinHops(tree, state.neighbourhood.anchor, state.neighbourhood.hops)
+    : null;
   const out = new Set<string>();
   for (const id of scope) {
     const snap = tree.byId.get(id);
-    if (snap && matches(snap, state, needle, facets)) out.add(id);
+    if (snap && matches(snap, state, needle, facets, near)) out.add(id);
   }
   return out;
 }
@@ -242,6 +322,13 @@ export function matchNodes(
  *
  * The walk stops at the scope boundary, which is what keeps focus honest: under
  * a focused subtree there are no ancestors above the root to drag in.
+ *
+ * This is also the whole of the neighbourhood's ancestor rule (`01m12qxf1r`
+ * §3): a group four hops above the anchor comes on screen because it is
+ * holding a kept node up, lands in `contextOnly` like any other container, and
+ * is drawn dimmed — and because it arrives HERE rather than from the walk, it
+ * is never expanded from, so it costs no hops and drags nothing else in with
+ * it. Nothing was added for the neighbourhood; the rule was already this one.
  */
 function keepSet(tree: GraphTree, scope: ReadonlySet<string>, matched: ReadonlySet<string>): Set<string> {
   const kept = new Set<string>();

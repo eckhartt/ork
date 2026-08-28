@@ -3,6 +3,8 @@ import type { NodeSnapshot } from '@ork/core/types';
 import { ROOT } from '../data/graph.js';
 import { TEST_CONFIG, graph, node } from './fixture.js';
 import {
+  DEFAULT_HOPS,
+  NEIGHBOURHOOD_HOPS,
   NO_FILTER,
   facetSummary,
   hasPredicates,
@@ -12,6 +14,7 @@ import {
   matchNodes,
   projectTree,
   sameFilter,
+  sameNeighbourhood,
   toggleFacet,
   type FilterState,
 } from './filter.js';
@@ -776,5 +779,251 @@ describe('hiddenRelationCounts', () => {
     );
     const counts = hiddenRelationCounts(many, buildTree(many), new Set(['a']));
     expect(counts.get('a')).toBe(2);
+  });
+});
+
+// ── the neighbourhood axis ───────────────────────────────────────────────
+
+/**
+ * A slice of a real build group, laid out so every rule the ruling states has
+ * something to bite on:
+ *
+ *   map ─┬─ spec  ←(implements)─ n1 ─(blocks)→ n2
+ *        ├─ n1 ─ log            n1 ─(relates)→ ruling
+ *        ├─ n2
+ *        └─ ruling
+ *   away ── unrelated
+ *
+ * `log` is a session under `n1`, so the hidden-by-default axis has a node to
+ * drop. `away` and `unrelated` are a whole component the walk must never
+ * reach — and `away` is top-level like `map`, so anything that found it went
+ * through ROOT.
+ */
+const neighbourhood = buildTree(
+  graph(
+    node('map', { type: 'group', status: 'active', title: 'the map' }),
+    node('spec', { parent: 'map', type: 'doc', status: 'filed', title: 'the spec' }),
+    node('n1', {
+      parent: 'map',
+      type: 'feature',
+      status: 'active',
+      title: 'the axis',
+      edges: [
+        { to: 'spec', type: 'implements' },
+        { to: 'n2', type: 'blocks' },
+        { to: 'ruling', type: 'relates' },
+      ],
+    }),
+    node('n2', { parent: 'map', type: 'feature', status: 'todo', title: 'the rail chip' }),
+    node('ruling', { parent: 'map', type: 'decision', status: 'ruled', title: 'the ruling' }),
+    node('log', { parent: 'n1', type: 'session', status: 'closed', title: 'a session' }),
+    node('away', { type: 'group', status: 'todo', title: 'somewhere else' }),
+    node('unrelated', { parent: 'away', type: 'feature', status: 'todo', title: 'not here' }),
+  ),
+);
+
+const anchored = (anchor: string, hops: 1 | 2 | 3 = DEFAULT_HOPS, over: Partial<FilterState> = {}) =>
+  filter({ neighbourhood: { anchor, hops }, ...over });
+
+describe('the neighbourhood axis', () => {
+  it('is off by default and narrows nothing', () => {
+    expect(NO_FILTER.neighbourhood).toBeNull();
+    expect(hasPredicates(NO_FILTER)).toBe(false);
+    expect(ids(matchNodes(neighbourhood, NO_FILTER))).toHaveLength(8);
+  });
+
+  it('counts as a predicate, so the clear button has something to clear', () => {
+    expect(hasPredicates(anchored('n1'))).toBe(true);
+    expect(isNarrowed(anchored('n1'))).toBe(true);
+  });
+
+  it('compares by anchor and by depth', () => {
+    expect(sameNeighbourhood(null, null)).toBe(true);
+    expect(sameNeighbourhood({ anchor: 'n1', hops: 2 }, { anchor: 'n1', hops: 2 })).toBe(true);
+    expect(sameNeighbourhood({ anchor: 'n1', hops: 2 }, { anchor: 'n1', hops: 3 })).toBe(false);
+    expect(sameNeighbourhood({ anchor: 'n1', hops: 2 }, { anchor: 'n2', hops: 2 })).toBe(false);
+    expect(sameNeighbourhood({ anchor: 'n1', hops: 2 }, null)).toBe(false);
+    expect(sameFilter(anchored('n1'), anchored('n1'))).toBe(true);
+    expect(sameFilter(anchored('n1'), anchored('n1', 3))).toBe(false);
+    expect(sameFilter(anchored('n1'), NO_FILTER)).toBe(false);
+  });
+
+  it('offers exactly the depths the ruling gave the stepper', () => {
+    expect(NEIGHBOURHOOD_HOPS).toEqual([1, 2, 3]);
+    expect(NEIGHBOURHOOD_HOPS).toContain(DEFAULT_HOPS);
+    expect(DEFAULT_HOPS).toBe(2);
+  });
+
+  it('keeps the anchor, its parent and everything it points at, at one hop', () => {
+    // `spec`, `n2` and `ruling` by the three edge types; `map` by containment
+    // upward; `log` by containment downward.
+    expect(ids(matchNodes(neighbourhood, anchored('n1', 1)))).toEqual([
+      'log',
+      'map',
+      'n1',
+      'n2',
+      'ruling',
+      'spec',
+    ]);
+  });
+
+  it('ignores which way an edge points', () => {
+    // `n2` declares nothing. `n1 blocks n2` is the only thing joining them,
+    // and from this end it reads the same.
+    expect(ids(matchNodes(neighbourhood, anchored('n2', 1)))).toEqual(['map', 'n1', 'n2']);
+  });
+
+  it('reaches one ring further per hop, and stops', () => {
+    expect(ids(matchNodes(neighbourhood, anchored('spec', 1)))).toEqual(['map', 'n1', 'spec']);
+    expect(ids(matchNodes(neighbourhood, anchored('spec', 2)))).toEqual([
+      'log',
+      'map',
+      'n1',
+      'n2',
+      'ruling',
+      'spec',
+    ]);
+    // Depth three exhausts this component and still never crosses to `away`:
+    // nothing joins the two, and the root is not a bridge.
+    expect(ids(matchNodes(neighbourhood, anchored('spec', 3)))).toEqual([
+      'log',
+      'map',
+      'n1',
+      'n2',
+      'ruling',
+      'spec',
+    ]);
+  });
+
+  it('intersects with the status facet rather than overriding it', () => {
+    // The whole point of the axis is that status is ignored by IT — not that
+    // it wins over a status the reader also asked for.
+    expect(
+      ids(matchNodes(neighbourhood, anchored('n1', 1, { statuses: new Set(['todo']) }))),
+    ).toEqual(['n2']);
+  });
+
+  it('intersects with the type facet', () => {
+    expect(
+      ids(matchNodes(neighbourhood, anchored('n1', 1, { types: new Set(['doc', 'decision']) }))),
+    ).toEqual(['ruling', 'spec']);
+  });
+
+  it('intersects with the search box', () => {
+    expect(ids(matchNodes(neighbourhood, anchored('n1', 1, { text: 'the ' })))).toEqual([
+      'map',
+      'n1',
+      'n2',
+      'ruling',
+      'spec',
+    ]);
+  });
+
+  it('leaves hidden-by-default types hidden, with no special case of its own', () => {
+    // `log` is a session one hop from the anchor. The config's own axis drops
+    // it, exactly as the ruling says it should — nothing in the neighbourhood
+    // knows what a session is.
+    expect(
+      ids(matchNodes(neighbourhood, anchored('n1', 1, { hiddenTypes: new Set(['session']) }))),
+    ).toEqual(['map', 'n1', 'n2', 'ruling', 'spec']);
+  });
+
+  it('intersects with a focus rather than fighting it, and measures across it', () => {
+    // Focused on `n1`'s subtree, anchored at `ruling` — which is OUTSIDE it.
+    // Distance is a fact about the graph rather than about the view, so the
+    // walk crosses the focus boundary and the SCOPE is what trims the answer:
+    // `n1` is one hop from the anchor and is in scope, `log` is two.
+    const one = projectTree(neighbourhood, anchored('ruling', 1, { root: 'n1' }));
+    expect(one.root).toBe('n1');
+    expect(one.tree.ordered.map((n) => n.fm.id)).toEqual(['n1']);
+    expect(ids(one.contextOnly)).toEqual([]);
+
+    const two = projectTree(neighbourhood, anchored('ruling', 2, { root: 'n1' }));
+    expect(two.tree.ordered.map((n) => n.fm.id)).toEqual(['n1', 'log']);
+
+    // An anchor whose whole neighbourhood is outside the focus is an empty
+    // canvas, not the unfocused graph.
+    const none = projectTree(neighbourhood, anchored('unrelated', 3, { root: 'n1' }));
+    expect(none.tree.ordered).toEqual([]);
+  });
+
+  it('answers an anchor the graph does not have with an empty canvas', () => {
+    // Deliberately unlike a stale FOCUS, which falls back to the whole graph:
+    // a focus id comes out of the URL, and an anchor comes from a gesture on a
+    // node that was on screen. It does not throw, and it does not silently
+    // widen.
+    const projected = projectTree(neighbourhood, anchored('gone'));
+    expect(projected.tree.ordered).toEqual([]);
+    expect(ids(projected.matched)).toEqual([]);
+    expect(ids(projected.contextOnly)).toEqual([]);
+    expect(projected.narrowed).toBe(true);
+    expect(projected.root).toBe(ROOT);
+  });
+});
+
+describe('the neighbourhood’s ancestors', () => {
+  /**
+   *   top ── mid ─┬─ leaf ──(relates)── other
+   *               └─ cousin
+   *
+   * Anchored at `other`, `leaf` is one hop, `mid` two, `cousin` and `top`
+   * three.
+   */
+  const deep = buildTree(
+    graph(
+      node('top', { type: 'group' }),
+      node('mid', { parent: 'top', type: 'group' }),
+      node('leaf', { parent: 'mid' }),
+      node('cousin', { parent: 'mid' }),
+      node('other', { edges: [{ to: 'leaf', type: 'relates' }] }),
+    ),
+  );
+
+  it('drags the chain above a match on screen as context, not as a result', () => {
+    const projected = projectTree(deep, filter({ neighbourhood: { anchor: 'other', hops: 1 } }));
+    expect(ids(projected.matched)).toEqual(['leaf', 'other']);
+    expect(ids(projected.contextOnly)).toEqual(['mid', 'top']);
+    // Present, nested as they were, and drawn dimmed by the same flag the text
+    // filter's containers are drawn by.
+    expect(projected.tree.parentOf.get('leaf')).toBe('mid');
+    expect(projected.tree.parentOf.get('mid')).toBe('top');
+  });
+
+  it('does not expand from a container it only dragged in', () => {
+    // `cousin` is `mid`'s other child. `mid` is on screen — but as a
+    // container, so it costs no hops and it hands out none: at one hop
+    // `cousin` is absent, and it is absent because the ancestor rule is not a
+    // free extra step.
+    const projected = projectTree(deep, filter({ neighbourhood: { anchor: 'other', hops: 1 } }));
+    expect(projected.tree.byId.has('cousin')).toBe(false);
+  });
+
+  it('promotes an ancestor to a result once a hop actually reaches it', () => {
+    const projected = projectTree(deep, filter({ neighbourhood: { anchor: 'other', hops: 2 } }));
+    expect(ids(projected.matched)).toEqual(['leaf', 'mid', 'other']);
+    expect(ids(projected.contextOnly)).toEqual(['top']);
+    expect(projected.tree.byId.has('cousin')).toBe(false);
+  });
+
+  it('holds the containment invariant every projection rests on', () => {
+    for (const hops of NEIGHBOURHOOD_HOPS) {
+      const projected = projectTree(deep, filter({ neighbourhood: { anchor: 'other', hops } }));
+      for (const snap of projected.tree.ordered) {
+        const parent = projected.tree.parentOf.get(snap.fm.id)!;
+        expect(parent === ROOT || projected.tree.byId.has(parent)).toBe(true);
+      }
+    }
+  });
+
+  it('never walks above a focus root to find one', () => {
+    // The scope boundary wins over the ancestor rule, as it does for every
+    // other predicate: focused on `mid`, `top` is not available to hold
+    // anything up.
+    const projected = projectTree(
+      deep,
+      filter({ neighbourhood: { anchor: 'other', hops: 2 }, root: 'mid' }),
+    );
+    expect(projected.tree.byId.has('top')).toBe(false);
+    expect(projected.tree.parentOf.get('mid')).toBe(ROOT);
   });
 });

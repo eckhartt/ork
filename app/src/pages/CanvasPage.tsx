@@ -391,6 +391,12 @@ export function CanvasPage({
         frontier: next.frontier,
         hideArchived: false,
         text: next.text,
+        // Carried through, unlike the two dead axes above: `predicates` is the
+        // neighbourhood's only home — nothing assembles it from config, and
+        // nothing else can supply it — so a rail edit that dropped it here
+        // would clear an anchor the reader set from the node menu every time
+        // they touched a status.
+        neighbourhood: next.neighbourhood,
         root: ROOT,
       });
       setVisibility(deviationsFrom(hiddenDefaults, next.hiddenTypes, next.hideArchived));
