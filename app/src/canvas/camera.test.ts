@@ -13,6 +13,7 @@ import {
   frameRectOf,
   intentFor,
   isMove,
+  showingFor,
   type CameraEvent,
   type CameraEventKind,
   type CameraIntent,
@@ -328,5 +329,32 @@ describe('bringIntoView', () => {
       y: 0,
       zoom: 1,
     });
+  });
+});
+
+describe('showingFor', () => {
+  // The subject a move leaves the camera showing. One mapping, because a tab
+  // spawned at a node needs to name its subject BEFORE the move is applied,
+  // and the applier names the same one after.
+  it('maps each move to the target a region change puts back', () => {
+    expect(showingFor({ kind: 'frame-all' })).toEqual({ kind: 'all' });
+    expect(showingFor({ kind: 'frame-node', id: '01abc' })).toEqual({ kind: 'node', id: '01abc' });
+    expect(showingFor({ kind: 'bring-into-view', id: '01abc' })).toEqual({
+      kind: 'in-view',
+      id: '01abc',
+    });
+  });
+
+  it('round-trips through the region-refit row, so naming it early is safe', () => {
+    // The whole reason a subject may be named before its move is made: a
+    // refit re-asks for the intent the target came from, so the answer is the
+    // same whichever side of the move it was named on.
+    for (const move of [
+      { kind: 'frame-all' },
+      { kind: 'frame-node', id: '01abc' },
+      { kind: 'bring-into-view', id: '01abc' },
+    ] as const) {
+      expect(intentFor({ kind: 'region-refit', showing: showingFor(move) })).toEqual(move);
+    }
   });
 });

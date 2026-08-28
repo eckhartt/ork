@@ -386,6 +386,115 @@ describe('opening a tab', () => {
   });
 });
 
+// ── opening a tab AT a node ──────────────────────────────────────────────
+// The node menu's **open in new tab** (`01m11gjj39`), and the one spawn path
+// for anything else that wants a tab at a named node. The same transition as
+// `+` above, and deliberately not the same behaviour: `+` copies a view, this
+// one opens a fresh one.
+
+describe('opening a tab at a node', () => {
+  it('opens where it was told, not where the active tab was looking', () => {
+    const opened = activeTab(openTab(one(at('01abc', '01def', 'subtree')), { focus: '01xyz' }));
+    expect(locationOf(opened)).toEqual(at('01xyz'));
+  });
+
+  it('defaults the selection to nothing and the mode to null', () => {
+    // A caller with only a node id gets the reading of "a fresh view of this
+    // node" that costs it nothing to spell: the node is where the camera is
+    // pointed, not the whole canvas.
+    const opened = activeTab(openTab(one(at('01abc')), { focus: '01xyz' }));
+    expect(opened.sel).toBeNull();
+    expect(opened.mode).toBeNull();
+  });
+
+  it('carries a selection and a mode when it is given them', () => {
+    const opened = activeTab(
+      openTab(one(at('01abc')), { focus: '01xyz', sel: '01xyz', mode: 'subtree' }),
+    );
+    expect(locationOf(opened)).toEqual(at('01xyz', '01xyz', 'subtree'));
+  });
+
+  it('starts with NO filter, however narrowed the tab it came from was', () => {
+    // The interesting case: a menu action on a node the filter is currently
+    // HIDING. A copied filter would open the tab on an empty canvas — which
+    // is the exact gesture failing, not a tidiness argument.
+    const state = setFilter(one(at('01abc')), { ...NO_FILTER, text: 'zoom' });
+    const opened = activeTab(openTab(state, { focus: '01xyz' }));
+    expect(opened.filter).toEqual({ predicates: NO_FILTER, edits: 0 });
+  });
+
+  it('starts with the camera lock OFF, even from a locked tab', () => {
+    // `+` copies the lock, because it copies a view. This does not: a copied
+    // lock would suppress the very frame the gesture asked for.
+    const state = setCameraLock(one(at('01abc')), true);
+    expect(activeTab(openTab(state)).camera.locked).toBe(true);
+    expect(activeTab(openTab(state, { focus: '01xyz' })).camera.locked).toBe(false);
+  });
+
+  it('is born wanting a frame of the node it opened on', () => {
+    // Nothing downstream will frame it otherwise: the canvas's focus raiser
+    // stays quiet across a change of tab, because a switch RESTORES the tab
+    // you left. A tab opened on a node the reader cannot see is the whole
+    // gesture failing.
+    const opened = activeTab(openTab(one(at('01abc')), { focus: '01xyz' }));
+    expect(opened.camera.request?.intent).toEqual({ kind: 'frame-node', id: '01xyz' });
+  });
+
+  it('frames the whole graph when the node it opened on is the root', () => {
+    // Straight out of the camera's own table — the same `focus-change` event
+    // the canvas raises when it mounts on a location, so there is no second
+    // framing path to keep in step with the first.
+    const opened = activeTab(openTab(one(at('01abc')), { focus: ROOT }));
+    expect(opened.camera.request?.intent).toEqual({ kind: 'frame-all' });
+  });
+
+  it('takes its frame’s serial from the window’s counter', () => {
+    const state = one(at('01abc'));
+    const opened = openTab(state, { focus: '01xyz' });
+    expect(opened.seq).toBe(state.seq + 1);
+    expect(activeTab(opened).camera.request?.seq).toBe(opened.seq);
+  });
+
+  it('becomes the tab on screen, and stacks the one it left', () => {
+    const state = three();
+    const opened = openTab(state, { focus: '01xyz' });
+    expect(opened.tabs).toHaveLength(4);
+    expect(opened.activeId).toBe(opened.tabs[3]!.id);
+    expect(opened.recent[0]).toBe(state.activeId);
+  });
+
+  it('leaves every other tab untouched, framing included', () => {
+    // The request is banked on the ARRIVING tab. Raising it on the tab being
+    // left would frame a canvas the reader is walking away from.
+    const state = three();
+    const opened = openTab(state, { focus: '01xyz' });
+    for (const [index, tab] of state.tabs.entries()) expect(opened.tabs[index]).toBe(tab);
+  });
+
+  it('starts with no viewport, like every tab that has never been left', () => {
+    expect(activeTab(openTab(one(at('01abc')), { focus: '01xyz' })).viewport).toBeNull();
+  });
+
+  it('reaches the store as one optional argument', () => {
+    // The whole of the API `ork zoom --new-tab` inherits: no argument is `+`,
+    // a target is a fresh view. One spawn path, two callers.
+    const store = createTabStore(one(at('01abc')));
+    store.openTab({ focus: '01xyz', sel: '01xyz' });
+    expect(locationOf(activeTab(store.getState()))).toEqual(at('01xyz', '01xyz'));
+    expect(store.getState().tabs).toHaveLength(2);
+  });
+
+  it('keeps the method stable in identity, argument or not', () => {
+    // Same rule as every other store method: bound to the active tab at CALL
+    // time, so an effect holding one never re-runs because a tab changed.
+    const store = createTabStore(one(at('01abc')));
+    const open = store.openTab;
+    store.openTab({ focus: '01xyz' });
+    store.openTab();
+    expect(store.openTab).toBe(open);
+  });
+});
+
 describe('switching tabs', () => {
   it('shows the one that was asked for', () => {
     const state = three();

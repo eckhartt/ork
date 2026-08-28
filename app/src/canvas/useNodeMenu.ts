@@ -42,6 +42,12 @@ export interface NodeMenuHostInput {
   camera: CameraChannel;
   /** Make this node the whole canvas. One navigation: focus and mode together. */
   onFocus: (id: string) => void;
+  /**
+   * Open a new tab on this node and show it — the tab store's spawn, reached
+   * through the page for the same reason everything else here is: the store
+   * lives above the outlet and neither mount can see it.
+   */
+  onOpenInNewTab: (id: string) => void;
   /** A node was just created: select it, without moving the focus. */
   onCreated: (id: string) => void;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
@@ -67,6 +73,7 @@ export function useNodeMenu({
   config,
   camera,
   onFocus,
+  onOpenInNewTab,
   onCreated,
   rpc,
 }: NodeMenuHostInput): NodeMenuHost {
@@ -103,6 +110,13 @@ export function useNodeMenu({
         case 'zoom':
           raise({ kind: 'menu-zoom', id });
           return null;
+        // No camera event here, unlike its neighbour. The tab is born wanting
+        // a frame and the store banks that itself, because the canvas's own
+        // focus raiser stays quiet across a change of tab — see `openTab`.
+        // Raising on THIS tab's channel would frame the tab being left.
+        case 'open-in-new-tab':
+          onOpenInNewTab(id);
+          return null;
         case 'collapse':
           setCollapsed((previous) => collapseNext(previous, tree, id, action));
           return null;
@@ -125,7 +139,7 @@ export function useNodeMenu({
         }
       }
     },
-    [onFocus, raise, setCollapsed, tree, send],
+    [onFocus, onOpenInNewTab, raise, setCollapsed, tree, send],
   );
 
   const create = useCallback(

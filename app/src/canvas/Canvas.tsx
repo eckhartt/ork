@@ -41,6 +41,7 @@ import {
   PAN_OPTIONS,
   bringIntoView,
   frameRectOf,
+  showingFor,
   type CameraChannel,
   type CameraTarget,
   type CameraViewport,
@@ -684,15 +685,37 @@ function CanvasBody({
   /**
    * The canvas's region changed shape — the divider was released, the panel
    * opened or closed, the rail collapsed to its strip, the drawer appeared.
-   * Deferred a frame rather than raised inline: xyflow measures its container
-   * with a ResizeObserver, which fires around the paint this same commit
-   * causes, so a frame taken now could still be against the old width.
+   * Deferred rather than raised inline: xyflow measures its container with a
+   * ResizeObserver, and `fitBounds` frames against that MEASUREMENT rather
+   * than against the DOM, so a frame taken before it has run is a frame for
+   * the region as it was.
+   *
+   * **Two frames, not one.** A ResizeObserver is delivered after layout, which
+   * is after this frame's animation callbacks have already run — so a single
+   * `requestAnimationFrame` is still ahead of the measurement it is waiting
+   * for, and the refit re-frames against the same stale size it was raised to
+   * correct. The second frame is the first one that is unambiguously after it.
+   *
+   * The bug that found this: opening a node in a new tab from a window whose
+   * panel is CLOSED. The new tab arrives selected, so the panel opens in the
+   * same beat as the frame, and both the frame and the refit meant to fix it
+   * were computed for the full width — landing the node half a panel to the
+   * right, underneath the panel that had just opened. It is not specific to
+   * tabs; any frame raised in the same commit as a region change had it, and
+   * one animation frame was simply enough to hide it in the flows that pay a
+   * layout round trip before they can be applied.
    */
   useEffect(() => {
-    const id = requestAnimationFrame(() =>
-      raise({ kind: 'region-refit', showing: showingRef.current }),
-    );
-    return () => cancelAnimationFrame(id);
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() =>
+        raise({ kind: 'region-refit', showing: showingRef.current }),
+      );
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
   }, [refit, raise]);
 
   /**
@@ -786,6 +809,30 @@ function CanvasBody({
     // resolve against the drawing of the tab being arrived in, and frame a
     // canvas nobody filtered.
     setReframe(null);
+    // A tab that arrives with a request already banked has asked to be
+    // somewhere it is not yet: a tab spawned AT a node (`openTab` with a
+    // target), which is born wanting a frame because the focus raiser above
+    // deliberately stays quiet across a change of tab.
+    //
+    // `showingRef` still describes the tab being LEFT, and a region change in
+    // the same beat answers with that — which is not a hypothetical here, it
+    // is the ordinary case: the new tab arrives with a selection, the panel
+    // opens for it, and `refit` changes on the very next commit. Last raise
+    // wins, so the outgoing tab's framing would quietly replace the frame this
+    // tab was opened for, and the reader would land on the whole graph instead
+    // of the node they right-clicked.
+    //
+    // Named from the pending move rather than nulled, because the refit is not
+    // noise to be silenced — it is the correction that makes this frame land.
+    // `fitBounds` frames against the size xyflow has MEASURED, and xyflow
+    // measures with a ResizeObserver that has not seen the panel open yet, so
+    // the frame taken in a moment is computed for the region as it was. The
+    // refit is what re-takes it in the region that now exists; a null here
+    // holds instead, and the node ends up sitting under the panel.
+    //
+    // Not done for `+`, which banks nothing: that tab is a copy of the view
+    // already on screen, so the outgoing description is still a true one.
+    if (cameraRequest) showingRef.current = showingFor(cameraRequest.intent);
     // A tab that has never been left has nothing to put back, and staying
     // exactly where we are is the right answer for it: that is what a tab
     // opened with `+` is — a copy of this view, which is already on screen.
@@ -852,7 +899,7 @@ function CanvasBody({
       const whole = boundsOf(nodes.map((n) => ({ ...absolute.get(n.id)!, ...sizes.get(n.id)! })));
       if (whole) {
         fitBounds(whole, FRAME_ALL_FIT);
-        showingRef.current = { kind: 'all' };
+        showingRef.current = showingFor(intent);
       }
       settle(seq);
       return;
@@ -868,7 +915,7 @@ function CanvasBody({
 
     if (intent.kind === 'frame-node') {
       fitBounds(frameRectOf(rect), FRAME_NODE_FIT);
-      showingRef.current = { kind: 'node', id: intent.id };
+      showingRef.current = showingFor(intent);
       settle(seq);
       return;
     }
@@ -886,7 +933,7 @@ function CanvasBody({
     // back. One that did move becomes the subject — see `CameraTarget`.
     if (next) {
       setViewport(next, PAN_OPTIONS);
-      showingRef.current = { kind: 'in-view', id: intent.id };
+      showingRef.current = showingFor(intent);
     }
     settle(seq);
     // `refit` is in here for the region guard above and for nothing else: a

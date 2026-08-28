@@ -155,6 +155,23 @@ export function CanvasPage({
   /** A node was just created, anywhere: select it without moving the focus. */
   const selectNode = useCallback((id: string) => go(focusId, id), [go, focusId]);
   /**
+   * The node menu's **open in new tab** — a fresh view of one node, and it
+   * becomes the tab on screen.
+   *
+   * The one spawn path: `openTab` with a target does the whole of it, filter
+   * and lock and framing included, so nothing here decides anything but WHICH
+   * node. The selection rides along for the reason `ork zoom`'s does — the
+   * panel should be showing what the new tab is looking at — and the mode does
+   * not, because opening a tab on a node is not the strong drill-in that makes
+   * it the whole canvas.
+   *
+   * Depends on the store alone, so it is stable for the life of the window.
+   */
+  const openInNewTab = useCallback(
+    (id: string) => store.openTab({ focus: id, sel: id }),
+    [store],
+  );
+  /**
    * The single writer of the `layout/` document lives at the page, not in
    * the canvas: the split width is a layout key too, and a second hook
    * instance would carry its own copy of "the rest of the file" and clobber
@@ -549,6 +566,7 @@ export function CanvasPage({
     config: info?.config ?? null,
     camera,
     onFocus: focusSubtree,
+    onOpenInNewTab: openInNewTab,
     onCreated: selectNode,
     rpc,
   });

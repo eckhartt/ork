@@ -21,6 +21,7 @@ const BINDING = read('./useTabs.tsx');
 const PAGE = read('../pages/CanvasPage.tsx');
 const ROUTES = read('../routes.tsx');
 const PERSIST = read('./persist.ts');
+const MENU_HOST = read('../canvas/useNodeMenu.ts');
 
 describe('the store is testable without a DOM', () => {
   it('imports no React at all', () => {
@@ -98,6 +99,112 @@ describe('a CLI zoom lands on the active tab', () => {
     // must never do is build one, because that is the second framing path the
     // ruling forbids.
     expect(PAGE).not.toMatch(/kind:\s*'menu-zoom'/);
+  });
+});
+
+describe('the node menu opens a tab through the store, and only through it', () => {
+  // Ticket `01m11gjj39`. Like the zoom above, what matters is which values are
+  // passed to what — a claim about the source, because the alternative needs a
+  // canvas, a daemon and a router to say something weaker.
+
+  it('spawns with the store’s own transition, not a tab the page built', () => {
+    expect(PAGE).toContain('store.openTab({ focus: id, sel: id })');
+    // The page has no business assembling a `Tab`: the filter, the lock and
+    // the frame a spawned tab is born with are all decided in `tabs.ts`, and a
+    // second assembler is a second set of answers to them.
+    expect(PAGE).not.toMatch(/\bnewTab\(/);
+  });
+
+  it('selects the node it opens on, and does not re-root the new tab', () => {
+    // `sel` so the panel agrees with what the tab is looking at — the same
+    // pairing `ork zoom` makes. No `mode`, because opening a tab on a node is
+    // not the strong drill-in that makes it the whole canvas.
+    const opener = PAGE.slice(PAGE.indexOf('const openInNewTab'), PAGE.indexOf('[store],'));
+    expect(opener).toContain('{ focus: id, sel: id }');
+    expect(opener).not.toContain("'subtree'");
+  });
+
+  it('reaches the store through the page, never from the menu host', () => {
+    // The host performs every menu action, but the tab store lives above the
+    // outlet where neither it nor either mount can see it — so this action
+    // arrives the way `focus` does, as a callback the page supplies.
+    expect(MENU_HOST).toContain('onOpenInNewTab(id)');
+    expect(MENU_HOST).not.toContain('useTabStore');
+    // It may NAME the transition in prose — it does, to say where the framing
+    // went — but reaching the store to call one would be the second route to
+    // a tab that the callback exists to prevent.
+    expect(MENU_HOST).not.toMatch(/\bopenTab\(/);
+  });
+
+  it('raises no camera event of its own — the new tab is born wanting one', () => {
+    // The channel the host holds is the ACTIVE tab's, and the active tab is
+    // the one being left. A raise here would frame the canvas the reader is
+    // walking away from, so the framing belongs in `openTab` and nowhere else.
+    const arm = MENU_HOST.slice(
+      MENU_HOST.indexOf("case 'open-in-new-tab':"),
+      MENU_HOST.indexOf("case 'collapse':"),
+    );
+    expect(arm).not.toMatch(/\braise\(/);
+    expect(STORE).toContain("raiseCamera(next, { kind: 'focus-change', focusId: opened.focus })");
+  });
+
+  it('is the same transition the strip’s `+` calls, with an argument', () => {
+    // One spawn path, two callers — and the third, `ork zoom --new-tab`
+    // (`01m12rhw2d`), inherits it rather than adding a fourth.
+    expect(STRIP).toContain('store.openTab()');
+    expect(STORE).toContain('openTab: (at) => commit(openTab(state, at)),');
+  });
+
+  it('does not let a region change answer for the frame the new tab is owed', () => {
+    // The one thing that had to move in the canvas for this to work. A tab
+    // spawned at a node arrives with a selection, so the panel opens, so
+    // `refit` changes on the next commit and a `region-refit` goes up —
+    // carrying `showingRef`, which still describes the tab being LEFT. Last
+    // raise wins, so that would replace the frame with the outgoing tab's
+    // framing, and the reader would land on the whole graph instead of the
+    // node they picked. Cleared only when a request is banked: `+` copies the
+    // view on screen, and there the outgoing description is still true.
+    const CANVAS = read('../canvas/Canvas.tsx');
+    const swap = CANVAS.slice(
+      CANVAS.indexOf('const shownTabRef'),
+      CANVAS.indexOf('Applying the pending intent'),
+    );
+    // Named from the pending move rather than nulled: the refit is the
+    // correction that makes the frame land, because `fitBounds` frames against
+    // the size xyflow has MEASURED and its ResizeObserver has not seen the
+    // panel open yet. Silencing it leaves the node sitting under the panel.
+    const guard = 'if (cameraRequest) showingRef.current = showingFor(cameraRequest.intent);';
+    expect(swap).toContain(guard);
+    expect(swap.indexOf(guard)).toBeLessThan(swap.indexOf('if (!tabViewport) return;'));
+  });
+
+  it('waits two animation frames before re-framing for the new region', () => {
+    // The other half of the same bug. `fitBounds` frames against the size
+    // xyflow has MEASURED, and a ResizeObserver is delivered after layout —
+    // which is after this frame's animation callbacks. One rAF is still ahead
+    // of the measurement, so the refit re-framed against the very size it was
+    // raised to correct, and the node landed half a panel to the right, under
+    // the panel that had just opened.
+    const CANVAS = read('../canvas/Canvas.tsx');
+    const refit = CANVAS.slice(
+      CANVAS.indexOf("The canvas's region changed shape"),
+      CANVAS.indexOf('}, [refit, raise]);'),
+    );
+    expect(refit.match(/requestAnimationFrame\(/g)).toHaveLength(2);
+    expect(refit).toContain("raise({ kind: 'region-refit', showing: showingRef.current })");
+    // Both are cancelled, or a switch away mid-defer leaves one to fire into a
+    // canvas that has moved on.
+    expect(refit).toContain('cancelAnimationFrame(first)');
+    expect(refit).toContain('cancelAnimationFrame(second)');
+  });
+
+  it('does not let a CLI zoom open one', () => {
+    // Decision `01m11eymwk` §3 again, now that there IS a way to spawn a tab:
+    // a zoom frames and selects in the tab on screen. The handler having no
+    // access to `openTab` is what keeps that true by construction rather than
+    // by the ticket that adds `--new-tab` remembering to keep them apart.
+    const wiring = PAGE.slice(PAGE.indexOf('useZoomEvents({'), PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')));
+    expect(wiring).not.toMatch(/\bopenTab\b/);
   });
 });
 

@@ -37,6 +37,12 @@ export type NodeMenuAction =
   /** Frame it. Focus and selection untouched; the camera lock still rules. */
   | { kind: 'zoom' }
   /**
+   * Open a new tab on this node and show it. A fresh view — no filter, no
+   * lock — which is what makes it a sibling of `zoom` rather than a variant:
+   * zoom moves the camera you are looking through, this hands you another one.
+   */
+  | { kind: 'open-in-new-tab' }
+  /**
    * Collapse or expand what is under it. `deep` is the recursive variant;
    * `expand` is the direction, decided by the builder from the node's current
    * state so the mounts never have to work out which verb they are showing.
@@ -124,6 +130,19 @@ export function nodeMenuItems({ id, tree, collapsed, config }: NodeMenuInput): N
     // The camera, by name. Focus does this too, but focus also re-roots the
     // canvas; this is the one that only moves the view.
     { key: 'zoom', group: 'go', label: 'zoom', action: { kind: 'zoom' } },
+    // Beside zoom rather than instead of it, and in the same band: all three
+    // rows above answer "take me to this node", and this is the one that
+    // keeps where you already were. An addition to the ruled menu
+    // (`01kzzhq7ts`), asked for by `01m11gjj39` once tabs existed to open.
+    //
+    // No target in the label, like every other row — the menu opens ON the
+    // node, so naming it again says nothing the gesture has not said.
+    {
+      key: 'open-in-new-tab',
+      group: 'go',
+      label: 'open in new tab',
+      action: { kind: 'open-in-new-tab' },
+    },
   ];
 
   // ONE item per collapse gesture, not two. A menu offering both verbs makes
