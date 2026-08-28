@@ -107,13 +107,27 @@ export type ServerEvent =
    * Point the window at a node: frame it and select it. Raised by `ork zoom`,
    * so an agent holding a ref can put it in front of whoever is watching.
    *
-   * It carries an id and nothing else on purpose. HOW a node gets framed is
-   * the canvas's own ruling — the `menu-zoom` camera event — and this event
-   * asks for that same move rather than describing one of its own. It is
-   * addressed to webviews only; the daemon does not send it down the unix
-   * socket, where nothing draws.
+   * It carries an id and a flag, and no description of a camera move. HOW a
+   * node gets framed is the canvas's own ruling — the `menu-zoom` camera
+   * event — and this event asks for that same move rather than inventing one.
+   * It is addressed to webviews only; the daemon does not send it down the
+   * unix socket, where nothing draws.
+   *
+   * `newTab` is `ork zoom --new-tab`: open a fresh tab on the node's
+   * neighbourhood and frame it THERE, rather than in the tab on screen
+   * (decision `01m12qxf1r` §6). It is here rather than in a second event type
+   * because both are the same request — *put this node in front of the
+   * reader* — differing only in which canvas answers it, and a daemon that
+   * had to choose between two event names would be deciding something that is
+   * the webview's to decide. What a neighbourhood is, how deep it goes and
+   * where the new tab is rooted are all app-side; the wire carries the ask.
+   *
+   * Always present, never optional: the flag is what the webview branches on,
+   * and an absent one would make "the CLI did not say" indistinguishable from
+   * "the CLI said no" at the exact place that distinction stops mattering.
+   * The daemon supplies `false` for a caller that omitted it.
    */
-  | { type: 'zoom'; id: string }
+  | { type: 'zoom'; id: string; newTab: boolean }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */

@@ -59,7 +59,7 @@ import { currentRepo } from '../launch/repoScope.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
-import { useZoomEvents } from '../canvas/zoom.js';
+import { useZoomEvents, type ZoomTab } from '../canvas/zoom.js';
 import {
   deviationsFrom,
   hiddenTypesFor,
@@ -169,6 +169,32 @@ export function CanvasPage({
    */
   const openInNewTab = useCallback(
     (id: string) => store.openTab({ focus: id, sel: id }),
+    [store],
+  );
+  /**
+   * `ork zoom --new-tab` — the third caller of the one spawn path, and the
+   * only one that arrives from outside the window.
+   *
+   * It performs an action `canvas/zoom.ts` composed; it decides nothing. The
+   * root, the depth and the anchor are all in the `ZoomTab` by the time this
+   * runs, because what `--new-tab` MEANS is that module's (ruling
+   * `01m12qxf1r` §6) and a page that spelled any of it out again would be a
+   * second answer to the same question.
+   *
+   * Two store calls rather than a richer `TabTarget`: `openTab` is untouched
+   * and stays the one spawn path, and `setNeighbourhood` lands on the tab the
+   * line above has just made active. **No `armFilterEdit` beside it** — unlike
+   * the node menu's **show neighbourhood**, this gesture has its own camera
+   * answer waiting (the `menu-zoom` the listener raises next), and an armed
+   * edit would re-frame to the whole neighbourhood on top of it.
+   *
+   * Depends on the store alone, so it is stable for the life of the window.
+   */
+  const openNeighbourhoodTab = useCallback(
+    (at: ZoomTab) => {
+      store.openTab({ focus: at.focus, sel: at.sel });
+      store.setNeighbourhood(at.near);
+    },
     [store],
   );
   /**
@@ -608,17 +634,25 @@ export function CanvasPage({
    * suppresses an agent's zoom exactly as it suppresses a reader's. See
    * `canvas/zoom.ts` for the whole of the reasoning.
    *
-   * **It lands on the ACTIVE TAB, and only there** — decision `01m11eymwk`,
-   * and by construction rather than by a lookup. `camera.raise` is the active
-   * tab's channel and `go` writes the active tab, so neither arm has a way to
-   * name an inactive one. `focusId` is that tab's own focus, which is what
-   * keeps a zoom from re-rooting somebody's canvas from the command line.
+   * **A plain zoom lands on the ACTIVE TAB, and only there** — decision
+   * `01m11eymwk`, and by construction rather than by a lookup. `camera.raise`
+   * is the active tab's channel and `go` writes the active tab, so that arm
+   * has no way to name an inactive one. `focusId` is that tab's own focus,
+   * which is what keeps a zoom from re-rooting somebody's canvas from the
+   * command line.
+   *
+   * **`--new-tab` is the one exception the ruling grants** (`01m12qxf1r` §6):
+   * it opens a tab of its own so a node the reader's filter hides still gets
+   * framed somewhere. It arrives as `openTab` and nowhere else — the plain arm
+   * has no route to a spawn, which is what keeps the default polite by
+   * construction rather than by remembering to.
    */
   useZoomEvents({
     subscribe,
     knows: (id) => byId.has(id),
     raise: camera.raise,
     select: (id) => go(focusId, id),
+    openTab: openNeighbourhoodTab,
   });
 
   /** What is on screen, not what exists: the buttons sit beside the filter. */

@@ -263,6 +263,11 @@ export class OrkDaemon {
   /**
    * The ops with no store behind them. One so far: `zoom`.
    *
+   * What it carries beyond the id is passed through rather than acted on. The
+   * daemon knows which windows are connected; it does not know what a tab or a
+   * neighbourhood is, and every argument it forwards untouched is a rule it
+   * cannot fall out of step with.
+   *
    * Synchronous, and deliberately so — a broadcast is a `send` per socket and
    * there is nothing to await. Delivery is not confirmed either: the answer is
    * "the frame went to N windows", never "N windows moved". A window with its
@@ -273,14 +278,25 @@ export class OrkDaemon {
   private handleDaemonOp(op: DaemonOp, args: unknown[]): RpcResponse {
     switch (op) {
       case 'zoom': {
-        const id = args[0];
+        const [id, newTab] = args;
         if (typeof id !== 'string' || id.length === 0) {
           return {
             ok: false,
             error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a node id' },
           };
         }
-        const delivered = this.broadcastUi({ type: 'zoom', id });
+        // `--new-tab`, forwarded and not interpreted: what a new tab is opened
+        // on is the webview's ruling, and a daemon with an opinion about it
+        // would be a second place to change when that ruling moves. Absent is
+        // `false` — the flag arrived after the op did, and an older CLI asking
+        // for a plain zoom should get one rather than a bad request.
+        if (newTab !== undefined && typeof newTab !== 'boolean') {
+          return {
+            ok: false,
+            error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a boolean new-tab flag' },
+          };
+        }
+        const delivered = this.broadcastUi({ type: 'zoom', id, newTab: newTab === true });
         if (delivered === 0) {
           return {
             ok: false,
