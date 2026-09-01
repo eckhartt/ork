@@ -114,6 +114,43 @@ It fails out loud rather than pretending: no app window connected is
 reader who has locked the camera has locked out your zoom too — that is what
 the lock is for, and the command cannot tell.
 
+## Sessions on nodes: tethers
+
+When agent sessions run under **atc**, a session can declare which node it is
+working on — a **tether**. The ork app then raises that node's tab when the
+user attaches to the session in atc, and shows the session's live state on the
+node. A tether is machine-local daemon state, never written to node files, and
+distinct from a **binding** (repo-truth `pr`/`branch`).
+
+```sh
+ork tether <ref>                    # tether the calling session ($ATC_SESSION_ID) to a node
+ork tether <ref> --session <atc-id> # orchestrator fallback: tether a spawned session by atc id
+ork tether <ref> --retether         # the only way to move an existing tether to a different node
+ork untether <ref>                  # clear that node's tether, whoever holds it — idempotent
+ork tethers                         # list live tethers with session state
+```
+
+A session already tethered to a *different* node is refused with
+`ORK_TETHERED` (the message names the held node and the `--retether`
+escape) — that guard is what stops a subagent's inherited `$ATC_SESSION_ID`
+from silently re-pointing its parent's tether. Tethering the same node again
+is a no-op success. Every tether command needs a live ork daemon
+(`ORK_NO_DAEMON` otherwise); `ork tether` additionally needs the daemon's
+atc connection (`ORK_NO_ATC`), a usable atc session (`ORK_NO_ATC_SESSION`)
+and resolution inside the polling deadline (`ORK_ATC_TIMEOUT`). Tethers are
+cleared automatically when the session exits.
+
+### Spawning a worker (the orchestrator recipe)
+
+Spawn through atc's MCP tool `atc_session_spawn` — `cwd` required;
+`name`, `prompt`, `agent` optional — passing the build command as the first
+prompt, e.g. the `ork-implement` invocation with the ticket ref. atc injects `$ATC_SESSION_ID` into the worker's environment, and the
+**worker tethers itself** as its first act — no polling, no coordination from
+you. Do not tether on the worker's behalf; `ork tether <ref> --session` is
+the manual fallback for a session that cannot do it itself. No tab appears at
+spawn: the node's tab is raised (or spawned) on the user's first attach to the
+session, so fanning out five workers adds zero tabs until the user looks.
+
 ## Recording work
 
 ```sh
