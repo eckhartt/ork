@@ -25,7 +25,8 @@ import { DEFAULT_HOPS, projectTree, type FilterState } from '../canvas/filter.js
 import { facetCounts, railCollapsedNext, railIsStrip } from '../canvas/rail.js';
 import { toggleRailMode } from '../canvas/railPrefs.js';
 import { useActiveTab, useTabCamera, useTabStore, useUrlMirror } from '../tabs/useTabs.js';
-import type { CanvasLocation } from '../tabs/tabs.js';
+import { followStep, type CanvasLocation } from '../tabs/tabs.js';
+import { readFollowEnabled, useFollowEvents, writeFollowEnabled } from '../canvas/follow.js';
 import {
   DEFAULT_PANEL_WIDTH,
   MIN_CANVAS_WIDTH,
@@ -299,6 +300,21 @@ export function CanvasPage({
   const [terminalOpen, setTerminalOpen] = useState(() =>
     readTerminalOpen(globalThis.sessionStorage, currentRepo()),
   );
+  /**
+   * Whether this window follows atc — the one control that stops atc moving
+   * the view. Default ON; per repo, in its own sessionStorage key OUTSIDE the
+   * versioned tab store, because the toggle is about the window, not about
+   * any tab, and a tab-store version bump must not eat it. Only a deliberate
+   * OFF is ever persisted (see `canvas/follow.ts`), so a stale value cannot
+   * make a window mysteriously start following.
+   */
+  const [followEnabled, setFollowEnabled] = useState(() =>
+    readFollowEnabled(globalThis.sessionStorage, currentRepo()),
+  );
+  const setFollow = useCallback((on: boolean) => {
+    setFollowEnabled(on);
+    writeFollowEnabled(globalThis.sessionStorage, currentRepo(), on);
+  }, []);
   /**
    * Which region has the whole workspace, if any — the split row and the
    * activity drawer's strip of it together.
@@ -655,6 +671,29 @@ export function CanvasPage({
     openTab: openNeighbourhoodTab,
   });
 
+  /**
+   * atc follow, on the same channel — the user attached to a tethered session
+   * and this window should show that node's tab.
+   *
+   * The event reaches exactly one transition: `followStep` over the live tab
+   * state decides raise-or-spawn (`tabs.ts`), `setActive` performs a raise —
+   * no camera event anywhere on that arm, so an existing tab's view is never
+   * touched — and a miss spawns through `openNeighbourhoodTab`, the SAME
+   * handler `--new-tab` uses, with the anchor frame raised after it by the
+   * listener (`canvas/follow.ts`, where the ordering is argued). The toggle
+   * is read at delivery, so flipping it needs no resubscription; the camera
+   * lock is deliberately absent here — follow never consults it.
+   */
+  useFollowEvents({
+    subscribe,
+    enabled: () => followEnabled,
+    knows: (id) => byId.has(id),
+    step: (anchor) => followStep(store.getState(), anchor),
+    activate: store.setActive,
+    openTab: openNeighbourhoodTab,
+    raise: camera.raise,
+  });
+
   /** What is on screen, not what exists: the buttons sit beside the filter. */
   const collapseAll = useCallback(() => {
     const t = projection.tree;
@@ -738,6 +777,8 @@ export function CanvasPage({
         onToggleTerminal={() => showTerminal(!terminalOpen)}
         cameraLocked={camera.locked}
         onToggleCameraLock={() => camera.setLocked(!camera.locked)}
+        followEnabled={followEnabled}
+        onToggleFollow={() => setFollow(!followEnabled)}
         // The canvas's maximize, in the view group: it is the one of the four
         // regions with no header of its own to carry it, and the rail is the
         // one surface that stays put while anything is maximized.

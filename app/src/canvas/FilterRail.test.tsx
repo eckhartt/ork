@@ -42,6 +42,8 @@ const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   onToggleTerminal: () => {},
   cameraLocked: false,
   onToggleCameraLock: () => {},
+  followEnabled: true,
+  onToggleFollow: () => {},
   canvasMaximized: false,
   onToggleCanvasMaximize: () => {},
   ...over,
@@ -79,6 +81,47 @@ describe('the camera lock in the rail', () => {
     // The cluster is there to be checked — a narrowed filter always draws one.
     expect(cluster).toBeGreaterThan(0);
     expect(locked.slice(cluster)).not.toContain('camera');
+  });
+});
+
+describe('the follow toggle in the rail', () => {
+  // Spec `01m1ed8t8t`, section "Follow": beside the camera lock, in BOTH
+  // renderings, reading its state back. Default ON is the page's business
+  // (`canvas/follow.ts`); what the rail owes is that the control is there and
+  // legible in every shape the rail can take.
+
+  it('is on the wide rail, beside the camera lock, reading its state back', () => {
+    const wide = render();
+    expect(wide).toContain('following atc');
+    expect(render({ followEnabled: false })).toContain('follow atc off');
+    // Beside the lock: the two controls over what may move the view, together.
+    const lock = wide.indexOf('camera lock');
+    const follow = wide.indexOf('following atc');
+    expect(lock).toBeGreaterThan(0);
+    expect(follow).toBeGreaterThan(lock);
+  });
+
+  it('is on the collapsed strip too, not hidden behind a popover', () => {
+    expect(render({ collapsed: true })).toContain('following atc');
+    expect(render({ collapsed: true, followEnabled: false })).toContain('follow atc off');
+  });
+
+  it('says what following does, in both shapes', () => {
+    for (const collapsed of [false, true]) {
+      expect(render({ collapsed })).toContain('switches this window’s tab');
+      expect(render({ collapsed, followEnabled: false })).toContain(
+        'atc never changes this window’s tabs',
+      );
+    }
+  });
+
+  it('is not a filter: it never appears in the applied cluster', () => {
+    // Same rule as the camera lock: `clear all filters` must not silently
+    // start or stop following, and a chip would say that it does.
+    const off = render({ followEnabled: false, state: { ...NO_FILTER, frontier: true } });
+    const cluster = off.indexOf('applied');
+    expect(cluster).toBeGreaterThan(0);
+    expect(off.slice(cluster)).not.toContain('follow');
   });
 });
 
@@ -300,6 +343,7 @@ const STATES: readonly (readonly [string, Partial<FilterRailProps>])[] = [
   // one control whose label is a glyph rather than a word.
   ['tree mode', { view: { mode: 'tree', direction: 'RIGHT' } }],
   ['camera locked', { cameraLocked: true }],
+  ['follow off', { followEnabled: false }],
   ['the canvas maximized', { canvasMaximized: true }],
   ['the panes open', { activityOpen: true, terminalOpen: true }],
   // Chips, their dismiss buttons and the clear-all.

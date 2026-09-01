@@ -35,6 +35,7 @@ import {
   ActivityIcon,
   CollapseIcon,
   FilterIcon,
+  FollowIcon,
   FrontierIcon,
   LayoutIcon,
   LockIcon,
@@ -143,6 +144,17 @@ export interface FilterRailProps {
   cameraLocked: boolean;
   onToggleCameraLock: () => void;
   /**
+   * Whether this window follows atc: on, attaching to a tethered session in
+   * atc raises (or spawns) that node's tab here. It sits beside the camera
+   * lock because the two are the same kind of control — how much of your view
+   * something else may move — but they never overlap: a follow raises tabs
+   * and frames only a freshly spawned one, and the camera lock is never
+   * consulted by it. Default ON; the page persists a deliberate OFF per repo,
+   * outside the tab store, and this reads the state back like the lock does.
+   */
+  followEnabled: boolean;
+  onToggleFollow: () => void;
+  /**
    * Whether the canvas has the whole workspace — the terminal, the node panel
    * and the activity feed stepped aside.
    *
@@ -170,6 +182,11 @@ const DIRECTION_TITLE: Record<TreeDirection, string> = {
   RIGHT: 'grow left to right — siblings stack down the screen',
   DOWN: 'grow top to bottom — siblings spread across it',
 };
+
+const FOLLOW_TITLE = {
+  on: 'following atc — switching sessions there switches this window’s tab; click to stop',
+  off: 'follow atc off — atc never changes this window’s tabs; click to follow again',
+} as const;
 
 const LOCK_TITLE = {
   off: 'camera lock — hold the view still: focus, drill-in, links and layout changes stop moving it',
@@ -938,6 +955,8 @@ export function FilterRail({
   onToggleTerminal,
   cameraLocked,
   onToggleCameraLock,
+  followEnabled,
+  onToggleFollow,
   canvasMaximized,
   onToggleCanvasMaximize,
 }: FilterRailProps) {
@@ -1100,6 +1119,29 @@ export function FilterRail({
   );
 
   /**
+   * The follow toggle, beside the camera lock: the two controls over what may
+   * move this window's view, together. Reads its state back the same way, and
+   * the title says what following DOES rather than what the state is called —
+   * the reader whose tabs started switching on their own is asking why.
+   */
+  const followToggle = (
+    <button
+      type="button"
+      onClick={onToggleFollow}
+      title={followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off}
+      className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
+      style={{
+        borderColor: followEnabled ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+        background: followEnabled ? 'var(--color-ink-800)' : undefined,
+        color: followEnabled ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+      }}
+    >
+      <FollowIcon on={followEnabled} />
+      {followEnabled ? 'following atc' : 'follow atc'}
+    </button>
+  );
+
+  /**
    * The canvas's maximize, the fourth of a set of four. The other three sit in
    * their panes' own headers; the canvas has no header, so it sits here — and
    * the title comes from the same table theirs do, so the four cannot come to
@@ -1253,6 +1295,17 @@ export function FilterRail({
           >
             <LockIcon locked={cameraLocked} />
           </StripButton>
+          {/* Beside the lock on the strip too, not behind the popover, for
+              the lock's own reason: a window that stopped following atc — or
+              never did — is a mode, and it has to be visible where the
+              toggle for it is reachable. */}
+          <StripButton
+            title={followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off}
+            active={followEnabled}
+            onClick={onToggleFollow}
+          >
+            <FollowIcon on={followEnabled} />
+          </StripButton>
           {/* And on the strip too, for the strongest form of that reason: a
               maximized canvas has swallowed the panes, and this button is the
               only way back to them. */}
@@ -1404,6 +1457,7 @@ export function FilterRail({
         {activityToggle}
         {terminalToggle}
         {cameraLockToggle}
+        {followToggle}
         {canvasMaximizeToggle}
       </div>
 
