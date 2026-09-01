@@ -61,8 +61,54 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
  * split is the point: this list is "things only a daemon can do".
  */
-export const DAEMON_OPS = ['zoom'] as const;
+export const DAEMON_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
+
+/**
+ * The atc connection as a daemon-lifetime fact: `lost` means atc was here and
+ * went away; `never` means it has not been seen this daemon run. Spelled here
+ * because it rides the wire in `TethersResult` (and later the presence event);
+ * the daemon's listener carries the same union.
+ */
+export type AtcWireState = 'never' | 'connected' | 'lost';
+
+/**
+ * What `tether` answers with. `noop` is the re-tether of the node already
+ * held — a success, so worker restarts are safe; `moved` is an explicit
+ * `--retether` that re-pointed an existing tether.
+ */
+export interface TetherResult {
+  node: string;
+  agentSessionID: string;
+  moved: boolean;
+  noop: boolean;
+}
+
+/** What `untether` answers with: how many tethers the node held (0 or 1). */
+export interface UntetherResult {
+  node: string;
+  cleared: number;
+}
+
+/**
+ * One row of `ork tethers`. `state`/`lastMsg` are joined live from the atc
+ * session map; both are null — and `verified` false — while the daemon's atc
+ * connection is down, because a table nobody can check is kept, not trusted.
+ */
+export interface TetherListEntry {
+  node: string;
+  agentSessionID: string;
+  createdAt: string;
+  state: string | null;
+  lastMsg: string | null;
+  verified: boolean;
+}
+
+/** What `tethers` answers with: the whole table, plus the connection it was read under. */
+export interface TethersResult {
+  atc: AtcWireState;
+  tethers: TetherListEntry[];
+}
 
 /** Anything nameable in an `RpcRequest` — the store's ops plus the daemon's own. */
 export type RpcOp = ClientOp | DaemonOp;

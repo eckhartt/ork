@@ -19,6 +19,7 @@ import {
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
 import { AtcListener, atcEventsSocketPath } from './atc.js';
+import { TetherTable, TetheredError } from './tethers.js';
 
 export interface DaemonOptions {
   repoRoot: string;
@@ -31,7 +32,26 @@ export interface DaemonOptions {
    * NOT the deferred read-only share listener.
    */
   ui?: boolean;
+  /**
+   * Test seams for tether resolution polling (see the `tether` op). Production
+   * keeps the spec's numbers: poll atc every 500ms for up to 15s waiting for a
+   * known session's `agentSessionID` to be reported by its SessionStart hook.
+   */
+  atcResolvePollMs?: number;
+  atcResolveDeadlineMs?: number;
 }
+
+/** Resolution polling defaults — the spec's numbers. */
+export const ATC_RESOLVE_POLL_MS = 500;
+export const ATC_RESOLVE_DEADLINE_MS = 15_000;
+
+/**
+ * How long a settled atc 'change' burst is before tethers are reconciled
+ * against the session map. The snapshot replay has no boundary marker, so
+ * reconciling on the first upsert of a fresh connection would judge tethers
+ * against a half-replayed fleet; a short quiet delay is the settle.
+ */
+export const TETHER_RECONCILE_DELAY_MS = 250;
 
 export interface UiEndpoint {
   port: number;
@@ -92,6 +112,15 @@ export class OrkDaemon {
    * on it.
    */
   readonly atc: AtcListener;
+  /**
+   * The tether table — which atc session works on which node. Persisted in
+   * `tethers.json` beside the socket (machine-local, never the data branch)
+   * and reconciled against the atc session map after each settled snapshot.
+   */
+  readonly tethers: TetherTable;
+  private tetherReconcileTimer: NodeJS.Timeout | null = null;
+  private readonly atcResolvePollMs: number;
+  private readonly atcResolveDeadlineMs: number;
 
   private constructor(
     readonly store: OrkStore,
@@ -99,10 +128,14 @@ export class OrkDaemon {
     readonly socketPath: string,
     private unixServer: http.Server,
     private uiServer: http.Server | null,
+    opts?: DaemonOptions,
   ) {
     // The path is resolved once, at construction: ORK_ATC_EVENTS_SOCKET
     // trumps atc's own rule, and the fallback chain lives in atc.ts.
     this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
+    this.tethers = new TetherTable(join(dirname(socketPath), 'tethers.json'));
+    this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
+    this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
@@ -120,7 +153,12 @@ export class OrkDaemon {
       socketPath,
       http.createServer((req, res) => daemon.handleHttp(req, res, false)),
       opts.ui ? http.createServer((req, res) => daemon.handleHttp(req, res, true)) : null,
+      opts,
     );
+
+    // Before the socket serves: a `tethers` op must never answer from an
+    // empty table a restart is about to refill.
+    await daemon.tethers.load();
 
     // Takes the name over from a daemon that died without cleaning up, and
     // refuses if one is still serving it. See claim.ts for why this is not
@@ -141,6 +179,7 @@ export class OrkDaemon {
     }
 
     daemon.watch();
+    daemon.atc.on('change', () => daemon.scheduleTetherReconcile());
     daemon.atc.start();
     return daemon;
   }
@@ -274,7 +313,7 @@ export class OrkDaemon {
   }
 
   /**
-   * The ops with no store behind them. One so far: `zoom`.
+   * The ops with no store behind them: `zoom`, and the tether surface.
    *
    * What it carries beyond the id is passed through rather than acted on. The
    * daemon knows which windows are connected; it does not know what a tab or a
@@ -288,8 +327,45 @@ export class OrkDaemon {
    * move by its own rules and the CLI cannot see that from here. Reporting
    * how many were told is honest; reporting how many obeyed would not be.
    */
-  private handleDaemonOp(op: DaemonOp, args: unknown[]): RpcResponse {
+  private async handleDaemonOp(op: DaemonOp, args: unknown[]): Promise<RpcResponse> {
     switch (op) {
+      case 'tether': {
+        const [node, atcId, retether] = args;
+        if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
+          return {
+            ok: false,
+            error: { code: 'ORK_BAD_REQUEST', message: 'tether takes a node id and an atc session id' },
+          };
+        }
+        return this.tetherOp(node, atcId, retether === true);
+      }
+      case 'untether': {
+        const [node] = args;
+        if (typeof node !== 'string' || node.length === 0) {
+          return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'untether takes a node id' } };
+        }
+        const cleared = await this.tethers.untether(node);
+        return { ok: true, result: { node, cleared } };
+      }
+      case 'tethers': {
+        // The table is transmitted whatever the connection state; `verified`
+        // is the reader's cue that nothing could check it right now. state and
+        // lastMsg are withheld while unverified — stale liveness shown as live
+        // is worse than none.
+        const verified = this.atc.connection === 'connected';
+        const entries = this.tethers.list().map((tether) => {
+          const session = this.atc.agentSessions.get(tether.agentSessionID);
+          return {
+            node: tether.node,
+            agentSessionID: tether.agentSessionID,
+            createdAt: tether.createdAt,
+            state: verified && session ? session.state : null,
+            lastMsg: verified && session ? session.lastMsg : null,
+            verified: verified && session !== undefined,
+          };
+        });
+        return { ok: true, result: { atc: this.atc.connection, tethers: entries } };
+      }
       case 'zoom': {
         const [id, newTab] = args;
         if (typeof id !== 'string' || id.length === 0) {
@@ -322,6 +398,109 @@ export class OrkDaemon {
         return { ok: true, result: { delivered } };
       }
     }
+  }
+
+  /**
+   * `ork tether`: resolve the caller's atc session id to its durable
+   * `agentSessionID`, then apply the tether under the table's rules.
+   *
+   * The error codes are the contract — the ork-implement skill branches on
+   * them, so each distinct situation gets a distinct code:
+   * - no atc connection at all → ORK_NO_ATC
+   * - an id atc does not know → ORK_NO_ATC_SESSION, immediately: after an atc
+   *   restart every revived session was minted a NEW id, so a stale one can
+   *   never become resolvable by waiting
+   * - a known session whose SessionStart hook has not reported its
+   *   `agentSessionID` yet → poll, then ORK_ATC_TIMEOUT at the deadline
+   * - already tethered elsewhere without --retether → ORK_TETHERED, naming
+   *   the held node so the refusal can be resolved deliberately
+   */
+  private async tetherOp(node: string, atcId: string, retether: boolean): Promise<RpcResponse> {
+    if (this.atc.connection !== 'connected') {
+      return {
+        ok: false,
+        error: {
+          code: 'ORK_NO_ATC',
+          message: 'the ork daemon holds no atc connection — is atc running?',
+        },
+      };
+    }
+    const staleId: RpcResponse = {
+      ok: false,
+      error: {
+        code: 'ORK_NO_ATC_SESSION',
+        message: `atc does not know session '${atcId}' — stale id? atc mints fresh ids on every restart`,
+      },
+    };
+    let session = this.atc.sessions.get(atcId);
+    if (!session) return staleId;
+    const deadline = Date.now() + this.atcResolveDeadlineMs;
+    while (!session.agentSessionID) {
+      if (Date.now() >= deadline) {
+        return {
+          ok: false,
+          error: {
+            code: 'ORK_ATC_TIMEOUT',
+            message:
+              `atc session '${atcId}' did not report its agent session id within ` +
+              `${Math.round(this.atcResolveDeadlineMs / 1000)}s — has its SessionStart hook run?`,
+          },
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.atcResolvePollMs));
+      session = this.atc.sessions.get(atcId);
+      if (!session) return staleId;
+    }
+    try {
+      const applied = await this.tethers.tether(session.agentSessionID, node, retether);
+      return {
+        ok: true,
+        result: {
+          node,
+          agentSessionID: session.agentSessionID,
+          moved: applied.moved,
+          noop: applied.noop,
+        },
+      };
+    } catch (err) {
+      if (err instanceof TetheredError) {
+        // Name the held node the way a human reads it — title beside id —
+        // best-effort: the id alone still names it if the resolve fails.
+        let held = err.heldNode;
+        try {
+          const heldNode = await this.client.resolve(err.heldNode);
+          held = `${err.heldNode.slice(0, 10).toLowerCase()} — ${heldNode.fm.title}`;
+        } catch {
+          /* the bare id it is */
+        }
+        return {
+          ok: false,
+          error: {
+            code: 'ORK_TETHERED',
+            message: `this session is already tethered to ${held}; pass --retether to move it`,
+          },
+        };
+      }
+      const e = err as Error & { code?: string };
+      return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+    }
+  }
+
+  /**
+   * Reconcile tethers a short quiet moment after atc traffic: sessions absent
+   * from or exited in the settled map lose their tether. Scheduled, not
+   * sliding — a fleet chatty enough to never go quiet must not starve the
+   * reconcile — and skipped entirely while disconnected, where the table is
+   * kept-but-unverified by rule.
+   */
+  private scheduleTetherReconcile(): void {
+    if (this.tetherReconcileTimer) return;
+    this.tetherReconcileTimer = setTimeout(() => {
+      this.tetherReconcileTimer = null;
+      if (this.atc.connection !== 'connected') return;
+      void this.tethers.reconcile(this.atc.agentSessions);
+    }, TETHER_RECONCILE_DELAY_MS);
+    this.tetherReconcileTimer.unref?.();
   }
 
   // ── websocket pub/sub ───────────────────────────────────────────────
@@ -425,6 +604,7 @@ export class OrkDaemon {
 
   async stop(): Promise<void> {
     this.atc.stop();
+    if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
     if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
     await this.watcher?.close();
     for (const ws of this.sockets) ws.terminate();
