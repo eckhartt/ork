@@ -105,7 +105,7 @@ export class TetherTable {
   async tether(
     agentSessionID: string,
     node: string,
-    retether: boolean,
+    retether = false,
   ): Promise<{ tether: Tether; moved: boolean; noop: boolean }> {
     const existing = this.byAgent.get(agentSessionID);
     if (existing && existing.node === node) {
@@ -165,11 +165,16 @@ export class TetherTable {
   private persist(): Promise<void> {
     const doc = { v: TETHERS_FILE_V, tethers: this.list() };
     const text = JSON.stringify(doc, null, 2) + '\n';
-    this.writing = this.writing.then(async () => {
+    const write = this.writing.then(async () => {
       const tmp = this.path + '.tmp';
       await writeFile(tmp, text, 'utf8');
       await rename(tmp, this.path);
     });
-    return this.writing;
+    // A failed write fails ITS caller and nobody after it: the stored chain
+    // swallows the rejection, so one transient FS error cannot poison every
+    // persist for the rest of the daemon's life — the next write starts clean
+    // and rewrites the whole document anyway.
+    this.writing = write.catch(() => {});
+    return write;
   }
 }

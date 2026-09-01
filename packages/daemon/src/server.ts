@@ -489,6 +489,17 @@ export class OrkDaemon {
         };
       }
       await new Promise((resolve) => setTimeout(resolve, this.atcResolvePollMs));
+      // atc dropping mid-poll empties the session map with the connection —
+      // report THAT, not a "stale id" the caller would misread.
+      if (this.atc.connection !== 'connected') {
+        return {
+          ok: false,
+          error: {
+            code: 'ORK_NO_ATC',
+            message: 'the atc connection was lost while resolving the session — is atc still running?',
+          },
+        };
+      }
       session = this.atc.sessions.get(atcId);
       if (!session) return staleId;
     }
@@ -543,10 +554,13 @@ export class OrkDaemon {
       this.tetherReconcileTimer = null;
       if (this.atc.connection !== 'connected') return;
       // Reconciliation can drop tethers, which is a presence change of its
-      // own — an exited worker's dot leaves on this broadcast.
+      // own — an exited worker's dot leaves on this broadcast. Swallow a
+      // persist failure: an unhandled rejection here would take the whole
+      // daemon down, and the table rewrites itself whole on the next change.
       void this.tethers
         .reconcile(this.atc.agentSessions)
-        .then(() => this.schedulePresenceBroadcast());
+        .then(() => this.schedulePresenceBroadcast())
+        .catch(() => {});
     }, TETHER_RECONCILE_DELAY_MS);
     this.tetherReconcileTimer.unref?.();
   }

@@ -2,6 +2,7 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { AtcWireState } from '@ork/core';
 
 /**
  * The atc events listener: the ork daemon's one outbound socket client.
@@ -75,8 +76,11 @@ export interface AtcSession {
  * `connected` / `lost` is a daemon-lifetime fact: `lost` means atc was here
  * and went away; `never` means it has not been seen this daemon run. A user
  * who does not run atc lives in `never` and is warned about nothing.
+ *
+ * An alias of the wire union on purpose: this state rides `TethersResult`
+ * and the `presence` event verbatim, and two hand-kept copies could drift.
  */
-export type AtcConnectionState = 'never' | 'connected' | 'lost';
+export type AtcConnectionState = AtcWireState;
 
 export interface AtcListenerOptions {
   socketPath: string;
