@@ -41,6 +41,8 @@ export interface DaemonOptions {
   atcResolveDeadlineMs?: number;
   /** Test seam for the follow debounce window; production keeps ~300ms. */
   followDebounceMs?: number;
+  /** Test seam for the presence broadcast throttle; production keeps 250ms. */
+  presenceThrottleMs?: number;
 }
 
 /** Resolution polling defaults — the spec's numbers. */
@@ -55,6 +57,17 @@ export const ATC_RESOLVE_DEADLINE_MS = 15_000;
  * enough to swallow a quick flick through the fleet.
  */
 export const FOLLOW_DEBOUNCE_MS = 300;
+
+/**
+ * The presence throttle: at most one `presence` broadcast per window. atc
+ * emits `SessionState` on every lastMsg update and beside every attach, so a
+ * chatty session would otherwise turn into a broadcast per keystroke of
+ * output. Leading edge sends immediately — a state change the reader is
+ * waiting on should not wait a quarter second — and anything that changed
+ * inside the window goes out once, at its close, so the latest picture always
+ * lands.
+ */
+export const PRESENCE_THROTTLE_MS = 250;
 
 /**
  * How long a settled atc 'change' burst is before tethers are reconciled
@@ -136,6 +149,11 @@ export class OrkDaemon {
   /** The follow debounce in flight: the timer, and the node it will name. */
   private followTimer: NodeJS.Timeout | null = null;
   private followNode: string | null = null;
+  private readonly presenceThrottleMs: number;
+  /** The presence throttle: quiet until the timer clears; dirty means a
+   *  change arrived inside the window and the close must send once more. */
+  private presenceTimer: NodeJS.Timeout | null = null;
+  private presenceDirty = false;
 
   private constructor(
     readonly store: OrkStore,
@@ -152,6 +170,7 @@ export class OrkDaemon {
     this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
     this.followDebounceMs = opts?.followDebounceMs ?? FOLLOW_DEBOUNCE_MS;
+    this.presenceThrottleMs = opts?.presenceThrottleMs ?? PRESENCE_THROTTLE_MS;
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
@@ -195,7 +214,10 @@ export class OrkDaemon {
     }
 
     daemon.watch();
-    daemon.atc.on('change', () => daemon.scheduleTetherReconcile());
+    daemon.atc.on('change', () => {
+      daemon.scheduleTetherReconcile();
+      daemon.schedulePresenceBroadcast();
+    });
     daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
     daemon.atc.start();
     return daemon;
@@ -362,6 +384,8 @@ export class OrkDaemon {
           return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'untether takes a node id' } };
         }
         const cleared = await this.tethers.untether(node);
+        // The table changed without atc traffic; the windows still hear it.
+        if (cleared > 0) this.schedulePresenceBroadcast();
         return { ok: true, result: { node, cleared } };
       }
       case 'tethers': {
@@ -470,6 +494,9 @@ export class OrkDaemon {
     }
     try {
       const applied = await this.tethers.tether(session.agentSessionID, node, retether);
+      // A tether is a presence fact the moment it exists — no atc event
+      // accompanies it, so the broadcast is scheduled here.
+      this.schedulePresenceBroadcast();
       return {
         ok: true,
         result: {
@@ -515,9 +542,63 @@ export class OrkDaemon {
     this.tetherReconcileTimer = setTimeout(() => {
       this.tetherReconcileTimer = null;
       if (this.atc.connection !== 'connected') return;
-      void this.tethers.reconcile(this.atc.agentSessions);
+      // Reconciliation can drop tethers, which is a presence change of its
+      // own — an exited worker's dot leaves on this broadcast.
+      void this.tethers
+        .reconcile(this.atc.agentSessions)
+        .then(() => this.schedulePresenceBroadcast());
     }, TETHER_RECONCILE_DELAY_MS);
     this.tetherReconcileTimer.unref?.();
+  }
+
+  /**
+   * The whole presence picture, as one event: tri-state atc health plus the
+   * full tether table joined against the session map. Always the full table —
+   * it is tiny — and built in every connection state: the window decides what
+   * renders, and while disconnected it renders nothing by rule.
+   *
+   * A tether whose session reads `exited` is omitted rather than sent: exited
+   * sessions auto-untether (the reconcile a moment behind this broadcast) and
+   * never render, so a row for one would only be a dot flickering on its way
+   * out. A tether whose session the map cannot answer for — disconnected, or
+   * a snapshot gap — rides with `state: 'unknown'`, which the window's
+   * three-way collapse reads as idle if it ever renders it at all.
+   */
+  private presenceEvent(): ServerEvent {
+    const tethers = [];
+    for (const tether of this.tethers.list()) {
+      const session = this.atc.agentSessions.get(tether.agentSessionID);
+      if (session?.state === 'exited') continue;
+      tethers.push({
+        node: tether.node,
+        state: session?.state ?? 'unknown',
+        lastMsg: session?.lastMsg ?? '',
+      });
+    }
+    return { type: 'presence', atc: this.atc.connection, tethers };
+  }
+
+  /**
+   * Broadcast presence, at most once per throttle window: the leading change
+   * goes out immediately, changes inside the window coalesce, and a dirty
+   * window sends the settled picture once at its close. The event is built at
+   * send time, never at schedule time, so what leaves is always the current
+   * table rather than the one the first change saw.
+   */
+  private schedulePresenceBroadcast(): void {
+    if (this.presenceTimer) {
+      this.presenceDirty = true;
+      return;
+    }
+    this.broadcastUi(this.presenceEvent());
+    this.presenceTimer = setTimeout(() => {
+      this.presenceTimer = null;
+      if (this.presenceDirty) {
+        this.presenceDirty = false;
+        this.schedulePresenceBroadcast();
+      }
+    }, this.presenceThrottleMs);
+    this.presenceTimer.unref?.();
   }
 
   /**
@@ -581,12 +662,12 @@ export class OrkDaemon {
         };
         ws.on('close', drop);
         ws.on('error', drop);
-        void this.hello(ws);
+        void this.hello(ws, ui);
       });
     });
   }
 
-  private async hello(ws: WebSocket): Promise<void> {
+  private async hello(ws: WebSocket, ui: boolean): Promise<void> {
     try {
       const event: ServerEvent = {
         type: 'hello',
@@ -594,6 +675,12 @@ export class OrkDaemon {
         snapshot: await this.client.snapshot(),
       };
       ws.send(JSON.stringify(event));
+      // A window connecting mid-flight starts current: the presence snapshot
+      // rides right behind the hello, in every atc state — `never` included,
+      // which is exactly what tells a non-atc window there is nothing to
+      // warn about. Webviews only, like every presence broadcast: nothing
+      // draws on the unix socket.
+      if (ui) ws.send(JSON.stringify(this.presenceEvent()));
     } catch {
       ws.close();
     }
@@ -658,6 +745,7 @@ export class OrkDaemon {
   async stop(): Promise<void> {
     this.atc.stop();
     if (this.followTimer) clearTimeout(this.followTimer);
+    if (this.presenceTimer) clearTimeout(this.presenceTimer);
     if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
     if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
     await this.watcher?.close();

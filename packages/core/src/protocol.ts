@@ -110,6 +110,21 @@ export interface TethersResult {
   tethers: TetherListEntry[];
 }
 
+/**
+ * One row of the `presence` server event: a tethered node and the live state
+ * of the session working it. `state` is atc's raw vocabulary
+ * (`running | needs_you | done | …`), passed through rather than collapsed —
+ * the three-way display collapse is the window's ruling, and a daemon that
+ * pre-collapsed would be a second place to change when it moves. `lastMsg` is
+ * the session's last message line, verbatim from atc; both are shown as text
+ * only in the node menu's chip.
+ */
+export interface PresenceTether {
+  node: string;
+  state: string;
+  lastMsg: string;
+}
+
 /** Anything nameable in an `RpcRequest` — the store's ops plus the daemon's own. */
 export type RpcOp = ClientOp | DaemonOp;
 
@@ -192,6 +207,22 @@ export type ServerEvent =
    * follow toggle, which is why the event carries no opinion about it.
    */
   | { type: 'follow'; id: string }
+  /**
+   * The whole presence picture: tri-state atc health plus the full tether
+   * table. Always the full table, never deltas — it is tiny — and it is
+   * transmitted in EVERY state, disconnection included: the window, not the
+   * daemon, decides what renders (nothing while `atc` is not `connected`,
+   * because a table nobody can check is kept, not trusted).
+   *
+   * `atc` is a daemon-lifetime fact the windows cannot derive for themselves:
+   * `lost` means atc was here and went away, `never` that it has not been
+   * seen this daemon run — which is what lets a user who does not run atc see
+   * no warning, ever. Broadcast on change, throttled (atc emits
+   * `SessionState` on every lastMsg update), and sent once to each window on
+   * connect so a late window starts current. Never a graph mutation; nothing
+   * about presence ever lands in node files.
+   */
+  | { type: 'presence'; atc: AtcWireState; tethers: PresenceTether[] }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */
