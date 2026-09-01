@@ -174,6 +174,24 @@ export type ServerEvent =
    * The daemon supplies `false` for a caller that omitted it.
    */
   | { type: 'zoom'; id: string; newTab: boolean }
+  /**
+   * atc-driven follow: the user attached to a tethered session in atc, and
+   * every window should show the tab anchored at that session's node —
+   * raising it if it exists, spawning it if not.
+   *
+   * A sibling of `zoom`, not a reuse of it, because the two ask for different
+   * things: `zoom` is *frame this node where the reader is* (or in a tab of
+   * its own, on the flag), and a follow must NOT frame an existing tab — the
+   * reader's camera stays exactly where they left it, and only a freshly
+   * spawned tab gets framed. The zoom event cannot express frame-only-if-new,
+   * and a flag bent to mean it would make one event carry two contracts.
+   *
+   * The daemon debounces attaches (filter-then-debounce, trailing) before
+   * broadcasting, so a burst of session-cycling lands as one of these. Like
+   * `zoom` it is addressed to webviews only; each window applies its own
+   * follow toggle, which is why the event carries no opinion about it.
+   */
+  | { type: 'follow'; id: string }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */

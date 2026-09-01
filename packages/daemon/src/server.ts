@@ -18,7 +18,7 @@ import {
   type ServerEvent,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
-import { AtcListener, atcEventsSocketPath } from './atc.js';
+import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { TetherTable, TetheredError } from './tethers.js';
 
 export interface DaemonOptions {
@@ -39,11 +39,22 @@ export interface DaemonOptions {
    */
   atcResolvePollMs?: number;
   atcResolveDeadlineMs?: number;
+  /** Test seam for the follow debounce window; production keeps ~300ms. */
+  followDebounceMs?: number;
 }
 
 /** Resolution polling defaults — the spec's numbers. */
 export const ATC_RESOLVE_POLL_MS = 500;
 export const ATC_RESOLVE_DEADLINE_MS = 15_000;
+
+/**
+ * The follow debounce: how long after the last tethered attach the `follow`
+ * broadcast goes out. Trailing, and sliding — cycling through sessions in atc
+ * lands exactly one tab change, on the last tethered session touched. ~300ms
+ * per the follow ruling (`01m1e7p344`): short enough to feel immediate, long
+ * enough to swallow a quick flick through the fleet.
+ */
+export const FOLLOW_DEBOUNCE_MS = 300;
 
 /**
  * How long a settled atc 'change' burst is before tethers are reconciled
@@ -121,6 +132,10 @@ export class OrkDaemon {
   private tetherReconcileTimer: NodeJS.Timeout | null = null;
   private readonly atcResolvePollMs: number;
   private readonly atcResolveDeadlineMs: number;
+  private readonly followDebounceMs: number;
+  /** The follow debounce in flight: the timer, and the node it will name. */
+  private followTimer: NodeJS.Timeout | null = null;
+  private followNode: string | null = null;
 
   private constructor(
     readonly store: OrkStore,
@@ -136,6 +151,7 @@ export class OrkDaemon {
     this.tethers = new TetherTable(join(dirname(socketPath), 'tethers.json'));
     this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
+    this.followDebounceMs = opts?.followDebounceMs ?? FOLLOW_DEBOUNCE_MS;
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
@@ -180,6 +196,7 @@ export class OrkDaemon {
 
     daemon.watch();
     daemon.atc.on('change', () => daemon.scheduleTetherReconcile());
+    daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
     daemon.atc.start();
     return daemon;
   }
@@ -503,6 +520,42 @@ export class OrkDaemon {
     this.tetherReconcileTimer.unref?.();
   }
 
+  /**
+   * A real `SessionAttached` arrived from atc: turn attaches of tethered
+   * sessions into one debounced `follow` broadcast.
+   *
+   * Filter-then-debounce, per the spec's Follow section: an attach of a
+   * session with no tether is discarded HERE, before the window — it neither
+   * opens nor extends the debounce, so flicking past untethered sessions
+   * costs nothing and cannot delay the follow the reader is owed. What
+   * remains coalesces on a trailing, sliding window: the last tethered
+   * session touched is the one whose node goes out.
+   *
+   * The attach-before-tether case falls out of the filter: the tether table
+   * is consulted at attach time, so a session tethered a moment later simply
+   * follows on its NEXT attach. Nothing is synthesized — not from the
+   * snapshot, not from a tether appearing — because the listener never
+   * synthesizes attaches either (`atc.ts`).
+   *
+   * Broadcast to webviews only, like `zoom`: nothing draws on the unix
+   * socket. Zero windows is fine — a follow is fire-and-forget, and unlike
+   * `ork zoom` there is no caller waiting to hear it landed.
+   */
+  private onAtcAttach(session: AtcSession): void {
+    if (!session.agentSessionID) return;
+    const tether = this.tethers.get(session.agentSessionID);
+    if (!tether) return;
+    this.followNode = tether.node;
+    if (this.followTimer) clearTimeout(this.followTimer);
+    this.followTimer = setTimeout(() => {
+      this.followTimer = null;
+      const node = this.followNode;
+      this.followNode = null;
+      if (node !== null) this.broadcastUi({ type: 'follow', id: node });
+    }, this.followDebounceMs);
+    this.followTimer.unref?.();
+  }
+
   // ── websocket pub/sub ───────────────────────────────────────────────
 
   private attachWs(server: http.Server, ui: boolean): void {
@@ -604,6 +657,7 @@ export class OrkDaemon {
 
   async stop(): Promise<void> {
     this.atc.stop();
+    if (this.followTimer) clearTimeout(this.followTimer);
     if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
     if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
     await this.watcher?.close();
