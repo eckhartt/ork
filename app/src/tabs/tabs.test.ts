@@ -18,6 +18,7 @@ import {
   setActive,
   setCameraLock,
   setFilter,
+  followStep,
   setNeighbourhood,
   settleCamera,
   stashViewport,
@@ -781,5 +782,89 @@ describe('setNeighbourhood', () => {
     store.setNeighbourhood(null);
     expect(activeTab(store.getState()).filter.predicates.neighbourhood).toBeNull();
     expect(notified).toBe(2);
+  });
+});
+
+// ── follow: raise-or-spawn, as pure tab state ────────────────────────────
+
+describe('followStep', () => {
+  // Spec `01m1ed8t8t`, section "Follow". Anchor equality alone decides which
+  // tab a follow lands on; the transition performed on a hit is `setActive`,
+  // so the camera claims below are claims about the composition the page
+  // actually runs.
+
+  /** A second tab anchored at `anchor`, opened off the active one. */
+  const withAnchoredTab = (state: TabsState, anchor: string): TabsState =>
+    setNeighbourhood(openTab(state, { focus: ROOT, sel: anchor }), {
+      anchor,
+      hops: DEFAULT_HOPS,
+    });
+
+  it('finds the tab whose anchor equals the node — a raise', () => {
+    let state = withAnchoredTab(one(at('home')), 'n1');
+    const anchored = state.activeId;
+    state = setActive(state, state.tabs[0]!.id); // walk away from it
+    expect(followStep(state, 'n1')).toEqual({ kind: 'raise', id: anchored });
+  });
+
+  it('is a no-op when that tab is already on screen', () => {
+    const state = withAnchoredTab(one(at('home')), 'n1');
+    expect(followStep(state, 'n1')).toEqual({ kind: 'none' });
+  });
+
+  it('spawns when no tab holds the anchor — hops and focus are not consulted', () => {
+    // The first tab FOCUSES n1 and even selects it; without the anchor it is
+    // not n1's tab. Targeting is by neighbourhood anchor alone.
+    const state = one(at('n1', 'n1'));
+    expect(followStep(state, 'n1')).toEqual({ kind: 'spawn' });
+  });
+
+  it('ignores the hops: a re-stepped neighbourhood is still the anchor’s tab', () => {
+    let state = withAnchoredTab(one(at('home')), 'n1');
+    state = setNeighbourhood(state, { anchor: 'n1', hops: 3 });
+    const anchored = state.activeId;
+    state = setActive(state, state.tabs[0]!.id);
+    expect(followStep(state, 'n1')).toEqual({ kind: 'raise', id: anchored });
+  });
+
+  it('breaks a shared anchor by strip order: the first match wins', () => {
+    let state = withAnchoredTab(one(at('home')), 'n1');
+    const first = state.activeId;
+    state = withAnchoredTab(state, 'n1'); // a second tab, same anchor
+    state = setActive(state, state.tabs[0]!.id);
+    expect(followStep(state, 'n1')).toEqual({ kind: 'raise', id: first });
+  });
+
+  it('a raise leaves the camera exactly where the reader left it', () => {
+    // The raise arm is `setActive`, and `setActive` is not a camera
+    // transition: no request is raised, no request is cleared, the stashed
+    // viewport survives, and the lock is not consulted — there is nothing
+    // for it to veto.
+    let state = withAnchoredTab(one(at('home')), 'n1');
+    const anchored = state.activeId;
+    // The spawn's own frame was applied long ago; the tab is at rest.
+    state = settleCamera(state, state.seq);
+    state = stashViewport(state, anchored, { x: 40, y: -12, zoom: 1.5 });
+    state = setActive(state, state.tabs[0]!.id);
+    state = raiseCamera(state, { kind: 'drill-in', id: 'elsewhere' });
+    const pendingOnFirst = activeTab(state).camera.request;
+    expect(pendingOnFirst).not.toBeNull();
+
+    const step = followStep(state, 'n1');
+    expect(step).toEqual({ kind: 'raise', id: anchored });
+    const raised = setActive(state, anchored);
+    const tab = activeTab(raised);
+    expect(tab.camera.request).toBeNull(); // no frame was raised on it
+    expect(tab.viewport).toEqual({ x: 40, y: -12, zoom: 1.5 });
+    // And the tab that was left keeps its own pending request untouched.
+    expect(raised.tabs[0]!.camera.request).toBe(pendingOnFirst);
+  });
+
+  it('a closed tab is simply missed, and respawned by the spawn arm', () => {
+    let state = withAnchoredTab(one(at('home')), 'n1');
+    const anchored = state.activeId;
+    state = setActive(state, state.tabs[0]!.id);
+    state = closeTab(state, anchored);
+    expect(followStep(state, 'n1')).toEqual({ kind: 'spawn' });
   });
 });

@@ -97,6 +97,11 @@ function nextEvent(ws: WebSocket, type: string, timeoutMs = 5000): Promise<Serve
 
 beforeAll(async () => {
   repo = await mkdtemp(join(tmpdir(), 'ork-daemon-'));
+  // Point this suite's daemon at an atc socket nothing serves: on a developer
+  // machine running atc, the default path connects to the REAL fleet from
+  // inside the test, and live event traffic under full-sweep load has tipped
+  // timing-sensitive assertions here. Same hermeticity rule as lifecycle.test.
+  process.env.ORK_ATC_EVENTS_SOCKET = join(repo, 'no-atc.sock');
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
   await execFileP(
     'git',
@@ -119,7 +124,7 @@ describe('OrkDaemon', () => {
 
   it('serves the full client surface over the unix socket', async () => {
     const created = await rpc('create', [{ type: 'feature', title: 'From socket', status: 'active' }]);
-    expect(created.ok).toBe(true);
+    expect(created.ok, JSON.stringify(created)).toBe(true);
     const snap = await rpc('snapshot');
     expect(snap.result.nodes.map((n: any) => n.fm.id)).toContain(created.result.fm.id);
     const err = await rpc('setStatus', [created.result.fm.id, 'bogus']);
@@ -143,7 +148,7 @@ describe('OrkDaemon', () => {
         body: 'Closed out over RPC.',
       },
     ]);
-    expect(record.ok).toBe(true);
+    expect(record.ok, JSON.stringify(record)).toBe(true);
     const id = record.result.fm.id;
 
     const rewrites: [string, unknown[]][] = [
@@ -188,7 +193,7 @@ describe('OrkDaemon', () => {
    */
   it('serves the bounded activity log over /rpc', async () => {
     const made = await rpc('create', [{ type: 'feature', title: 'Feed fodder' }]);
-    expect(made.ok).toBe(true);
+    expect(made.ok, JSON.stringify(made)).toBe(true);
 
     const log = await rpc('activityLog', [10]);
     expect(log.ok).toBe(true);

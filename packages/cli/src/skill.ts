@@ -230,6 +230,47 @@ It fails out loud rather than pretending: no app window connected is
 reader who has locked the camera has locked out your zoom too — that is what
 the lock is for, and the command cannot tell.
 
+## Sessions on nodes: tethers
+
+When agent sessions run under **atc**, a session can declare which node it is
+working on — a **tether**. The ork app then raises that node's tab when the
+user attaches to the session in atc, and shows the session's live state on the
+node. A tether is machine-local daemon state, never written to node files, and
+distinct from a **binding** (repo-truth \`pr\`/\`branch\`).
+
+\`\`\`sh
+ork tether <ref>                    # tether the calling session ($ATC_SESSION_ID) to a node
+ork tether <ref> --session <atc-id> # orchestrator fallback: tether a spawned session by atc id
+ork tether <ref> --retether         # the only way to move an existing tether to a different node
+ork untether <ref>                  # clear that node's tether, whoever holds it — idempotent
+ork tethers                         # list live tethers with session state
+\`\`\`
+
+A session already tethered to a *different* node is refused with
+\`ORK_TETHERED\` (the message names the held node and the \`--retether\`
+escape) — that guard is what stops a subagent's inherited \`$ATC_SESSION_ID\`
+from silently re-pointing its parent's tether. Tethering the same node again
+is a no-op success. Every tether command needs a live ork daemon
+(\`ORK_NO_DAEMON\` otherwise); \`ork tether\` additionally needs the daemon's
+atc connection (\`ORK_NO_ATC\`), a usable atc session (\`ORK_NO_ATC_SESSION\`)
+and resolution inside the polling deadline (\`ORK_ATC_TIMEOUT\`). Tethers are
+cleared automatically when the session exits.
+
+### Spawning a worker (the orchestrator recipe)
+
+Spawn through atc's MCP tool \`atc_session_spawn\` — \`cwd\` required;
+\`name\`, \`prompt\`, \`agent\` optional — passing the build command as the first
+prompt${
+    ticketsTaxonomy(config)
+      ? ', e.g. the `ork-implement` invocation with the ticket ref'
+      : ''
+  }. atc injects \`$ATC_SESSION_ID\` into the worker's environment, and the
+**worker tethers itself** as its first act — no polling, no coordination from
+you. Do not tether on the worker's behalf; \`ork tether <ref> --session\` is
+the manual fallback for a session that cannot do it itself. No tab appears at
+spawn: the node's tab is raised (or spawned) on the user's first attach to the
+session, so fanning out five workers adds zero tabs until the user looks.
+
 ## Recording work
 
 \`\`\`sh
@@ -1892,6 +1933,36 @@ listing that somebody is on it. Neither substitutes for the other.
 Claim **before** the reading, not after. Reading is the expensive part, and a
 ticket claimed at the end of it is a ticket two sessions may both have read.
 
+## Tether your session
+
+Beside the claim, if you are running under atc — \`$ATC_SESSION_ID\` is in your
+environment — declare which node your session is on:
+
+\`\`\`sh
+ork tether <ticket>
+\`\`\`
+
+The tether is machine-local daemon state, never part of the graph: it is what
+lets the ork app raise this ticket's tab when the user attaches to your
+session, and show your session's live state on the node. It is not the claim
+and substitutes for nothing above.
+
+Two failure rules, and only two:
+
+- **\`ORK_TETHERED\`** — this session already holds a tether to a *different*
+  node. **Stop and report.** You are inside a session that already owns other
+  work — most likely a subagent that inherited its parent's
+  \`$ATC_SESSION_ID\` — and re-pointing that tether would corrupt the fleet
+  view. The error names the node currently held and the \`--retether\` escape;
+  using that escape is a deliberate human or orchestrator call, not yours.
+- **Any other failure** (\`ORK_NO_DAEMON\`, \`ORK_NO_ATC\`,
+  \`ORK_NO_ATC_SESSION\`, \`ORK_ATC_TIMEOUT\`, anything else) — log it and
+  proceed untethered. **No retry loop.** The work still lands on the graph;
+  only tab-follow is lost.
+
+Tethering the ticket you already hold is a no-op success, so a restarted
+session runs the same step again safely.
+
 ## Brief yourself from the graph
 
 Read these in order — each one is the context the next is read against.
@@ -1935,6 +2006,7 @@ If you cannot finish, **release it** rather than sit on it:
 \`\`\`sh
 ork meta <ticket> claimed=          # the empty value deletes the key
 ork status <ticket> ${todo}
+ork untether <ticket>               # if you tethered — idempotent, safe blind
 \`\`\`
 
 Then close out anyway. A released ticket with a close-out behind it is a head
@@ -1957,6 +2029,16 @@ checked, or it is not and this ticket is not \`${built}\` yet — an unticked bo
 under a closed ticket is a claim the next reader has no way to check.
 
 ${finish}
+
+If you tethered, release the tether here, beside the claim you are done with:
+
+\`\`\`sh
+ork untether <ticket>
+\`\`\`
+
+It is idempotent and needs no atc connection, so run it even when the tether
+may already be gone. A finished worker that stays alive without untethering
+leaves an idle presence dot on the ticket for as long as the session lives.
 
 Then the close-out, which is the other half of what you were sent to produce.
 \`ork prompt close.md\` prints the shape; fill every section as a markdown

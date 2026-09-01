@@ -175,6 +175,22 @@ export function MaximizeIcon({ maximized }: { maximized: boolean }) {
   );
 }
 
+/**
+ * A compass needle: the follow-atc toggle. Slashed when follow is off, for
+ * the reason `LockIcon` draws its shackle open — a window that stopped
+ * following the fleet is a mode, and a mode has to be visible at 14px even
+ * where the fill treatment is hard to read.
+ */
+export function FollowIcon({ on }: { on: boolean }) {
+  return (
+    <Svg label={on ? 'following atc' : 'follow atc off'}>
+      <circle cx="8" cy="8" r="6.5" />
+      <path d="M10.6 5.4 L9.2 9.2 L5.4 10.6 L6.8 6.8 Z" />
+      {!on && <path d="M3.2 12.8 L12.8 3.2" />}
+    </Svg>
+  );
+}
+
 /** A prompt and a cursor rule: the terminal pane's toggle. */
 export function TerminalIcon() {
   return (

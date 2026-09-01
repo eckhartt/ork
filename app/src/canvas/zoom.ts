@@ -97,6 +97,26 @@ export interface ZoomAction {
 }
 
 /**
+ * The tab this app spawns AT a node's neighbourhood — `ork zoom --new-tab`'s
+ * composition, stated once. Follow's spawn arm (`follow.ts`) opens exactly
+ * this same tab, by calling exactly this: the spec pins follow to "the same
+ * focus/selection/neighbourhood pairing and default hops that `--new-tab`
+ * uses today", and one function is how the two cannot drift.
+ */
+export function neighbourhoodTab(id: string): ZoomTab {
+  return { focus: ROOT, sel: id, near: { anchor: id, hops: DEFAULT_HOPS } };
+}
+
+/**
+ * The one answer to "frame this node": the node menu's own camera event.
+ * Constructed here and in no consumer, so a second framing path cannot grow
+ * at a caller — `follow.ts` raises this same event on a freshly spawned tab.
+ */
+export function frameNode(id: string): CameraEvent {
+  return { kind: 'menu-zoom', id };
+}
+
+/**
  * What a server event asks this canvas to do, or null for the ones it does not
  * concern — which is all of them but `zoom`.
  *
@@ -114,13 +134,9 @@ export function zoomActionFor(
   // One framing path in both arms. The tab differs; the answer to "frame this
   // node" does not, and a spawned tab that framed its own way would be the
   // second implementation this event exists to avoid.
-  const frame: CameraEvent = { kind: 'menu-zoom', id: event.id };
+  const frame = frameNode(event.id);
   if (!event.newTab) return { open: null, event: frame, select: event.id };
-  return {
-    open: { focus: ROOT, sel: event.id, near: { anchor: event.id, hops: DEFAULT_HOPS } },
-    event: frame,
-    select: null,
-  };
+  return { open: neighbourhoodTab(event.id), event: frame, select: null };
 }
 
 export interface ZoomHandlers {

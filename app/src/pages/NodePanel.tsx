@@ -360,6 +360,7 @@ export function NodePanel({
                 <NodeMenuBody
                   items={menu.itemsFor(node.fm.id)}
                   onPick={(action) => void pick(action)}
+                  presenceId={node.fm.id}
                 />
               )}
             </div>

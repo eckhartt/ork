@@ -4,7 +4,17 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { parseConfig } from '@ork/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  renderImplementSkill,
+  renderInterviewSkill,
+  renderSkill,
+  renderSpecSkill,
+  renderTicketsSkill,
+  renderWayfinderSkill,
+} from '../src/skill.js';
 
 const execFileP = promisify(execFile);
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
@@ -2807,5 +2817,47 @@ describe('ork ls / search --since', () => {
     const result = await cli(['search', 'x', '--since', 'lately', '--json']);
     expect(result.code).toBe(1);
     expect(JSON.parse(result.stdout).error.code).toBe('ORK_USAGE');
+  });
+});
+
+/**
+ * The skills under .claude/skills are GENERATED — `ork write-skill` renders
+ * them from the live taxonomy — and an edit made only to a checked-in copy is
+ * silently reverted by the next regeneration. This guard makes that drift
+ * loud: it renders every generated skill from this repo's own data branch and
+ * demands the checked-in copies match byte for byte. When it fails, the fix
+ * is always `npx tsc -b packages/cli && node packages/cli/dist/main.js
+ * write-skill` after changing the generator — never editing SKILL.md by hand.
+ */
+describe('checked-in skills track the generator', () => {
+  it('.claude/skills matches a regeneration from the live taxonomy', async () => {
+    const repoRoot = join(import.meta.dirname, '..', '..', '..');
+    let configYml: string;
+    try {
+      ({ stdout: configYml } = await execFileP('git', ['show', 'orchestrator:config.yml'], {
+        cwd: repoRoot,
+      }));
+    } catch {
+      // No data branch here (a bare checkout of the sources, say) — then
+      // there is no live taxonomy to regenerate from and nothing to guard.
+      return;
+    }
+    const config = parseConfig(configYml);
+    const skills: Record<string, string | null> = {
+      ork: renderSkill(config),
+      'ork-wayfinder': renderWayfinderSkill(config),
+      'ork-interview': renderInterviewSkill(config),
+      'ork-spec': renderSpecSkill(config),
+      'ork-tickets': renderTicketsSkill(config),
+      'ork-implement': renderImplementSkill(config),
+    };
+    for (const [name, expected] of Object.entries(skills)) {
+      if (expected === null) continue; // taxonomy cannot express it — not generated
+      const checked = await readFile(join(repoRoot, '.claude', 'skills', name, 'SKILL.md'), 'utf8');
+      expect(
+        checked,
+        `${name}/SKILL.md drifted from the generator — regenerate with ork write-skill`,
+      ).toBe(expected);
+    }
   });
 });

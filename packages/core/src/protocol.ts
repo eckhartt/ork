@@ -61,8 +61,69 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
  * split is the point: this list is "things only a daemon can do".
  */
-export const DAEMON_OPS = ['zoom'] as const;
+export const DAEMON_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
+
+/**
+ * The atc connection as a daemon-lifetime fact: `lost` means atc was here and
+ * went away; `never` means it has not been seen this daemon run. Spelled here
+ * because it rides the wire in `TethersResult` (and later the presence event);
+ * the daemon's listener carries the same union.
+ */
+export type AtcWireState = 'never' | 'connected' | 'lost';
+
+/**
+ * What `tether` answers with. `noop` is the re-tether of the node already
+ * held — a success, so worker restarts are safe; `moved` is an explicit
+ * `--retether` that re-pointed an existing tether.
+ */
+export interface TetherResult {
+  node: string;
+  agentSessionID: string;
+  moved: boolean;
+  noop: boolean;
+}
+
+/** What `untether` answers with: how many tethers the node held (0 or 1). */
+export interface UntetherResult {
+  node: string;
+  cleared: number;
+}
+
+/**
+ * One row of `ork tethers`. `state`/`lastMsg` are joined live from the atc
+ * session map; both are null — and `verified` false — while the daemon's atc
+ * connection is down, because a table nobody can check is kept, not trusted.
+ */
+export interface TetherListEntry {
+  node: string;
+  agentSessionID: string;
+  createdAt: string;
+  state: string | null;
+  lastMsg: string | null;
+  verified: boolean;
+}
+
+/** What `tethers` answers with: the whole table, plus the connection it was read under. */
+export interface TethersResult {
+  atc: AtcWireState;
+  tethers: TetherListEntry[];
+}
+
+/**
+ * One row of the `presence` server event: a tethered node and the live state
+ * of the session working it. `state` is atc's raw vocabulary
+ * (`running | needs_you | done | …`), passed through rather than collapsed —
+ * the three-way display collapse is the window's ruling, and a daemon that
+ * pre-collapsed would be a second place to change when it moves. `lastMsg` is
+ * the session's last message line, verbatim from atc; both are shown as text
+ * only in the node menu's chip.
+ */
+export interface PresenceTether {
+  node: string;
+  state: string;
+  lastMsg: string;
+}
 
 /** Anything nameable in an `RpcRequest` — the store's ops plus the daemon's own. */
 export type RpcOp = ClientOp | DaemonOp;
@@ -128,6 +189,40 @@ export type ServerEvent =
    * The daemon supplies `false` for a caller that omitted it.
    */
   | { type: 'zoom'; id: string; newTab: boolean }
+  /**
+   * atc-driven follow: the user attached to a tethered session in atc, and
+   * every window should show the tab anchored at that session's node —
+   * raising it if it exists, spawning it if not.
+   *
+   * A sibling of `zoom`, not a reuse of it, because the two ask for different
+   * things: `zoom` is *frame this node where the reader is* (or in a tab of
+   * its own, on the flag), and a follow must NOT frame an existing tab — the
+   * reader's camera stays exactly where they left it, and only a freshly
+   * spawned tab gets framed. The zoom event cannot express frame-only-if-new,
+   * and a flag bent to mean it would make one event carry two contracts.
+   *
+   * The daemon debounces attaches (filter-then-debounce, trailing) before
+   * broadcasting, so a burst of session-cycling lands as one of these. Like
+   * `zoom` it is addressed to webviews only; each window applies its own
+   * follow toggle, which is why the event carries no opinion about it.
+   */
+  | { type: 'follow'; id: string }
+  /**
+   * The whole presence picture: tri-state atc health plus the full tether
+   * table. Always the full table, never deltas — it is tiny — and it is
+   * transmitted in EVERY state, disconnection included: the window, not the
+   * daemon, decides what renders (nothing while `atc` is not `connected`,
+   * because a table nobody can check is kept, not trusted).
+   *
+   * `atc` is a daemon-lifetime fact the windows cannot derive for themselves:
+   * `lost` means atc was here and went away, `never` that it has not been
+   * seen this daemon run — which is what lets a user who does not run atc see
+   * no warning, ever. Broadcast on change, throttled (atc emits
+   * `SessionState` on every lastMsg update), and sent once to each window on
+   * connect so a late window starts current. Never a graph mutation; nothing
+   * about presence ever lands in node files.
+   */
+  | { type: 'presence'; atc: AtcWireState; tethers: PresenceTether[] }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */

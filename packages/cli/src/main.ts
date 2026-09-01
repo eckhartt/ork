@@ -23,6 +23,9 @@ import {
   type OrkClient,
   type OrkConfig,
   type StatusCategory,
+  type TetherResult,
+  type TethersResult,
+  type UntetherResult,
   type ZoomResult,
 } from '@ork/core';
 import { openClient } from './open.js';
@@ -496,6 +499,136 @@ program
       else {
         const where = newTab ? ' in a new tab' : '';
         process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
+      }
+    }),
+  );
+
+/**
+ * The tether surface — a worker session declaring the node it is working on.
+ *
+ * A tether is daemon state, machine-local by design (the ork daemon persists
+ * it beside its socket, never in node files), so all three commands refuse
+ * without a live daemon: `ORK_NO_DAEMON`, and no direct-client path exists on
+ * purpose — a CLI that wrote its own tether file would be a second writer of
+ * session state nobody reconciles.
+ *
+ * The session is named by `$ATC_SESSION_ID` (atc injects it at spawn) or by
+ * `--session` from an orchestrator; the daemon resolves it to the durable
+ * agent session UUID, polling atc while a known session's hook has not
+ * reported in. The error codes are a contract the ork-implement skill
+ * branches on: ORK_NO_DAEMON, ORK_NO_ATC, ORK_NO_ATC_SESSION,
+ * ORK_ATC_TIMEOUT, ORK_TETHERED — the last is the only one that means
+ * "already bound; --retether if you mean it".
+ *
+ * The daemon's resolution polling runs up to 15s; the CLI's 30s default op
+ * timeout sits comfortably above that deadline, so the daemon's verdict —
+ * not a transport hangup — is always the answer the caller sees.
+ */
+function requireDaemon(client: OrkClient, json: boolean): asserts client is SocketClient {
+  if (!(client instanceof SocketClient)) {
+    fail(
+      'no ork daemon is running for this repo — a tether is daemon state; open the app or start the daemon first',
+      json,
+      'ORK_NO_DAEMON',
+    );
+  }
+}
+
+program
+  .command('tether <ref>')
+  .description('tether the calling atc session to a node — its work, declared')
+  .option('--session <atc-id>', 'tether on behalf of another atc session (orchestrator fallback)')
+  .option('--retether', 'move an existing tether to this node')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { session?: string; retether?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      // Resolved first, so a typo is a typo whether or not a daemon is up.
+      const node = await client.resolve(ref);
+      requireDaemon(client, json);
+      // Empty counts as absent: an emptied-out inherited variable names nothing.
+      const sessionId = opts.session ?? (process.env.ATC_SESSION_ID || undefined);
+      if (!sessionId) {
+        fail(
+          'no atc session to tether — $ATC_SESSION_ID is not set and --session was not given',
+          json,
+          'ORK_NO_ATC_SESSION',
+        );
+      }
+      const response = await post(client.socketPath, {
+        op: 'tether',
+        args: [node.fm.id, sessionId, !!opts.retether],
+      });
+      if (!response.ok) fail(response.error.message, json, response.error.code);
+      const result = response.result as TetherResult;
+      if (json) printJson({ ...result, title: node.fm.title });
+      else {
+        const verb = result.noop ? 'already tethered to' : result.moved ? 'retethered to' : 'tethered';
+        process.stdout.write(`${verb} ${shortId(node.fm.id)} — ${node.fm.title}\n`);
+      }
+    }),
+  );
+
+program
+  .command('untether <ref>')
+  .description("clear a node's tether, whoever holds it — the close-out step")
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      requireDaemon(client, json);
+      const response = await post(client.socketPath, { op: 'untether', args: [node.fm.id] });
+      if (!response.ok) fail(response.error.message, json, response.error.code);
+      const result = response.result as UntetherResult;
+      if (json) printJson({ ...result, title: node.fm.title });
+      else if (result.cleared > 0) {
+        process.stdout.write(`untethered ${shortId(node.fm.id)} — ${node.fm.title}\n`);
+      } else {
+        // Idempotent by design: a close-out step must be safe to run twice.
+        process.stdout.write(`no tether on ${shortId(node.fm.id)} — ${node.fm.title}\n`);
+      }
+    }),
+  );
+
+program
+  .command('tethers')
+  .description('list live tethers — which atc session works on which node')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      requireDaemon(client, json);
+      const response = await post(client.socketPath, { op: 'tethers', args: [] });
+      if (!response.ok) fail(response.error.message, json, response.error.code);
+      const result = response.result as TethersResult;
+      // Titles are joined here, not in the daemon: the CLI already owns how a
+      // node is named to a human, and a tether to a vanished node still lists
+      // under its bare id rather than erroring the whole table.
+      const rows = await Promise.all(
+        result.tethers.map(async (entry) => {
+          let title: string | null = null;
+          try {
+            title = (await client.resolve(entry.node)).fm.title;
+          } catch {
+            /* archived or gone: the id alone names it */
+          }
+          return { ...entry, title };
+        }),
+      );
+      if (json) {
+        printJson({ atc: result.atc, count: rows.length, tethers: rows });
+        return;
+      }
+      if (result.atc !== 'connected') {
+        process.stderr.write(`ork: atc is not connected (${result.atc}) — tethers are unverified\n`);
+      }
+      if (rows.length === 0) {
+        process.stdout.write('(no tethers)\n');
+        return;
+      }
+      for (const row of rows) {
+        const state = row.verified ? (row.state ?? 'unknown') : 'unverified';
+        const name = row.title ?? row.node;
+        const tail = row.verified && row.lastMsg ? `  ${row.lastMsg}` : '';
+        process.stdout.write(`${shortId(row.node)}  ${state.padEnd(10)}  ${name}${tail}\n`);
       }
     }),
   );
