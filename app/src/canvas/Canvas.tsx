@@ -1273,6 +1273,7 @@ function CanvasBody({
                 <NodeMenuBody
                   items={menu.itemsFor(prompt.id)}
                   onPick={(action) => onMenuPick(prompt.id, prompt.at, action)}
+                  presenceId={prompt.id}
                 />
               </PromptShell>
             )}

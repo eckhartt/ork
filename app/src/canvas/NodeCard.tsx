@@ -4,6 +4,13 @@ import { useCanvasActions, useConnectingFrom, useDropTarget, useSpotlight } from
 import type { OrkCardNode, OrkGroupNode, OrkNodeData } from './compose.js';
 import { CHIP_MAX_WIDTH, chipLayout, containerHeaderHeight } from './geometry.js';
 import { SPOTLIGHT_DIM } from './overlay.js';
+import {
+  PRESENCE_DOT_CLASS,
+  PRESENCE_DOT_COLOR,
+  PRESENCE_DOT_TITLE,
+  collapseState,
+  useNodePresence,
+} from './presence.js';
 import { ARCHIVED_COLOR, CATEGORY_COLOR, CATEGORY_ORDER, TYPE_COLOR, categoryColor } from './palette.js';
 import type { StatusCounts } from './tree.js';
 import type { MetaChip, NodeFacets } from './wayfinder.js';
@@ -331,6 +338,35 @@ function NeedsMeChip() {
 }
 
 /**
+ * The live-session dot: an atc worker is on this node, and this is its state.
+ *
+ * On the card's top-right corner, outside the flow, so it costs the size
+ * estimate nothing — presence changes must never re-lay the canvas out. The
+ * colour is the whole signal and it is STATIC: no pulse, no transition, per
+ * the standing rule that nothing on this canvas animates (the WKWebView
+ * spike). Three classes only — working, needs-attention, idle — because raw
+ * state pass-through was ruled out (`01m1eb007s`): it couples the canvas to
+ * atc's vocabulary and reads noisy at canvas scale. The raw string and the
+ * session's lastMsg live in the node menu's chip, where the reader asked.
+ *
+ * Renders nothing for an untethered node — and for EVERY node while the
+ * daemon's atc connection is down, which is the store's rule, not this one's:
+ * an unverified table draws no dots.
+ */
+function PresenceDot({ id }: { id: string }) {
+  const presence = useNodePresence(id);
+  if (!presence) return null;
+  const cls = collapseState(presence.state);
+  return (
+    <span
+      className={PRESENCE_DOT_CLASS}
+      title={PRESENCE_DOT_TITLE[cls]}
+      style={{ background: PRESENCE_DOT_COLOR[cls] }}
+    />
+  );
+}
+
+/**
  * How much of a blocked card is left. Dimmer than an ordinary card and brighter
  * than an archived one (0.55), because blocked is a state the graph can leave
  * on its own — the moment the blocker closes — and archived is not.
@@ -442,6 +478,7 @@ export function NodeCard({ id, data, selected }: NodeProps<OrkCardNode>) {
           }}
         />
       )}
+      <PresenceDot id={id} />
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
       <div className="flex items-center gap-2 text-[10px] uppercase tracking-wide text-ink-400">
@@ -558,6 +595,7 @@ export function GroupCard({ id, data, selected }: NodeProps<OrkGroupNode>) {
           }}
         />
       )}
+      <PresenceDot id={id} />
       <Handle type="target" position={Position.Top} className={anchorClass} />
       <DropTarget id={id} />
       <div

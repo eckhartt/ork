@@ -44,6 +44,7 @@ const props = (over: Partial<FilterRailProps> = {}): FilterRailProps => ({
   onToggleCameraLock: () => {},
   followEnabled: true,
   onToggleFollow: () => {},
+  atcHealth: 'connected',
   canvasMaximized: false,
   onToggleCanvasMaximize: () => {},
   ...over,
@@ -122,6 +123,46 @@ describe('the follow toggle in the rail', () => {
     const cluster = off.indexOf('applied');
     expect(cluster).toBeGreaterThan(0);
     expect(off.slice(cluster)).not.toContain('follow');
+  });
+});
+
+describe('the follow control doubles as the atc health indicator', () => {
+  // Ruling `01m1eb007s`: no new chrome — the follow control carries the
+  // health. Dimmed/warn on `lost`, plain neutral on `never`, and a user who
+  // has never run atc sees no warning, anywhere, ever.
+
+  it('warns when the connection was lost, in both shapes', () => {
+    for (const collapsed of [false, true]) {
+      const markup = render({ collapsed, atcHealth: 'lost' });
+      expect(markup).toContain('the connection to atc was lost');
+      expect(markup).toContain('var(--color-danger)');
+    }
+  });
+
+  it('renders plain and neutral for a user who has never run atc — no warning, ever', () => {
+    for (const collapsed of [false, true]) {
+      const markup = render({ collapsed, atcHealth: 'never' });
+      expect(markup).toContain('atc has not been seen');
+      expect(markup).not.toContain('lost');
+      expect(markup).not.toContain('var(--color-danger)');
+    }
+  });
+
+  it('never takes the filled active treatment on never — neutral even with follow ON', () => {
+    const markup = render({ collapsed: true, atcHealth: 'never', followEnabled: true });
+    // The follow strip button is the one titled with the follow words; on
+    // `never` it must not carry the active fill the toggle alone would give.
+    const button = markup
+      .split('<button')
+      .find((chunk) => chunk.includes('switching sessions there'));
+    expect(button).toBeDefined();
+    expect(button).not.toContain('background:var(--color-ink-800)');
+  });
+
+  it('says nothing about health while connected', () => {
+    const markup = render({ atcHealth: 'connected' });
+    expect(markup).not.toContain('atc has not been seen');
+    expect(markup).not.toContain('the connection to atc was lost');
   });
 });
 

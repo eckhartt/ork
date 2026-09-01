@@ -3,9 +3,11 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
   type RefObject,
 } from 'react';
+import type { AtcWireState } from '@ork/core/types';
 import type { StatusFacetGroup } from '../data/taxonomy.js';
 import {
   NEIGHBOURHOOD_HOPS,
@@ -155,6 +157,18 @@ export interface FilterRailProps {
   followEnabled: boolean;
   onToggleFollow: () => void;
   /**
+   * The daemon's atc connection, riding the `presence` event — the follow
+   * control doubles as the health indicator (`01m1eb007s`): no new chrome.
+   * `connected` draws the control exactly as the toggle alone would;
+   * `lost` dims it and turns it warning-coloured, because atc was here and
+   * went away — a quiet integration failure must not be invisible; `never`
+   * draws it plain and neutral, never filled and never warning — a user who
+   * does not run atc sees nothing to worry about, ever. A daemon-lifetime
+   * fact the window cannot derive, which is why it arrives as a prop rather
+   * than being computed here.
+   */
+  atcHealth: AtcWireState;
+  /**
    * Whether the canvas has the whole workspace — the terminal, the node panel
    * and the activity feed stepped aside.
    *
@@ -186,6 +200,17 @@ const DIRECTION_TITLE: Record<TreeDirection, string> = {
 const FOLLOW_TITLE = {
   on: 'following atc — switching sessions there switches this window’s tab; click to stop',
   off: 'follow atc off — atc never changes this window’s tabs; click to follow again',
+} as const;
+
+/**
+ * What the health adds to the follow control's title. `lost` is the warning
+ * — atc was here and went away, and the reader whose dots vanished is owed
+ * the why. `never` is deliberately not a warning: it says when the control
+ * would come alive, and nothing is wrong.
+ */
+const FOLLOW_HEALTH_TITLE = {
+  lost: ' — the connection to atc was lost; presence and follows return when it does',
+  never: ' — atc has not been seen on this machine; following engages when it runs',
 } as const;
 
 const LOCK_TITLE = {
@@ -529,16 +554,19 @@ function IconButton({
   );
 }
 
-/** A 30px square button on the collapsed strip. */
+/** A 30px square button on the collapsed strip. `style` wins over the active
+ *  treatment — the follow toggle's health tint rides through it. */
 function StripButton({
   onClick,
   title,
   active,
+  style,
   children,
 }: {
   onClick: () => void;
   title: string;
   active?: boolean;
+  style?: CSSProperties;
   children: ReactNode;
 }) {
   return (
@@ -551,6 +579,7 @@ function StripButton({
         borderColor: active ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
         background: active ? 'var(--color-ink-800)' : undefined,
         color: active ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+        ...style,
       }}
     >
       {children}
@@ -957,6 +986,7 @@ export function FilterRail({
   onToggleCameraLock,
   followEnabled,
   onToggleFollow,
+  atcHealth,
   canvasMaximized,
   onToggleCanvasMaximize,
 }: FilterRailProps) {
@@ -1123,18 +1153,44 @@ export function FilterRail({
    * move this window's view, together. Reads its state back the same way, and
    * the title says what following DOES rather than what the state is called —
    * the reader whose tabs started switching on their own is asking why.
+   *
+   * It doubles as the atc health indicator (`01m1eb007s`) — see `atcHealth`
+   * on the props. `lost` tints it warning-coloured and dims it, in both
+   * shapes; `never` holds it plain and neutral, never filled — the toggle
+   * still works (a deliberate OFF is remembered for the day atc appears),
+   * but nothing about it warns.
    */
+  const followTitle =
+    (followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off) +
+    (atcHealth === 'connected' ? '' : FOLLOW_HEALTH_TITLE[atcHealth]);
+  const followHealthStyle: CSSProperties | null =
+    atcHealth === 'lost'
+      ? {
+          borderColor: 'var(--color-danger)',
+          background: undefined,
+          color: 'var(--color-danger)',
+          opacity: 0.75,
+        }
+      : atcHealth === 'never'
+        ? {
+            borderColor: 'var(--color-ink-800)',
+            background: undefined,
+            color: 'var(--color-ink-500)',
+          }
+        : null;
   const followToggle = (
     <button
       type="button"
       onClick={onToggleFollow}
-      title={followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off}
+      title={followTitle}
       className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
-      style={{
-        borderColor: followEnabled ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
-        background: followEnabled ? 'var(--color-ink-800)' : undefined,
-        color: followEnabled ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
-      }}
+      style={
+        followHealthStyle ?? {
+          borderColor: followEnabled ? 'var(--color-ink-700)' : 'var(--color-ink-800)',
+          background: followEnabled ? 'var(--color-ink-800)' : undefined,
+          color: followEnabled ? 'var(--color-ink-50)' : 'var(--color-ink-400)',
+        }
+      }
     >
       <FollowIcon on={followEnabled} />
       {followEnabled ? 'following atc' : 'follow atc'}
@@ -1300,8 +1356,9 @@ export function FilterRail({
               never did — is a mode, and it has to be visible where the
               toggle for it is reachable. */}
           <StripButton
-            title={followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off}
-            active={followEnabled}
+            title={followTitle}
+            active={followEnabled && followHealthStyle === null}
+            style={followHealthStyle ?? undefined}
             onClick={onToggleFollow}
           >
             <FollowIcon on={followEnabled} />

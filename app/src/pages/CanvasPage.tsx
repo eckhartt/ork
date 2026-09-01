@@ -28,6 +28,12 @@ import { useActiveTab, useTabCamera, useTabStore, useUrlMirror } from '../tabs/u
 import { followStep, type CanvasLocation } from '../tabs/tabs.js';
 import { readFollowEnabled, useFollowEvents, writeFollowEnabled } from '../canvas/follow.js';
 import {
+  PresenceContext,
+  PresenceStore,
+  usePresenceEvents,
+  usePresenceHealth,
+} from '../canvas/presence.js';
+import {
   DEFAULT_PANEL_WIDTH,
   MIN_CANVAS_WIDTH,
   MIN_PANEL_WIDTH,
@@ -694,6 +700,19 @@ export function CanvasPage({
     raise: camera.raise,
   });
 
+  /**
+   * Presence, on the same channel — the fleet's live picture, held OUTSIDE
+   * React state on purpose: it can tick every quarter second while workers
+   * chatter, and routing it through page state would re-render everything
+   * below on each tick. The store fans out through `PresenceContext` and
+   * `useSyncExternalStore` instead, so a lastMsg change re-renders exactly
+   * the cards it touches; the one page-level read is the atc health the
+   * follow control doubles as the indicator for.
+   */
+  const [presence] = useState(() => new PresenceStore());
+  usePresenceEvents({ subscribe, store: presence });
+  const atcHealth = usePresenceHealth(presence);
+
   /** What is on screen, not what exists: the buttons sit beside the filter. */
   const collapseAll = useCallback(() => {
     const t = projection.tree;
@@ -749,6 +768,9 @@ export function CanvasPage({
   const showing = { shown: projection.tree.ordered.length, total: tree.ordered.length };
 
   return (
+    /* Presence reaches the canvas's cards and the node menu's chip through
+       context rather than through xyflow node data — see the store above. */
+    <PresenceContext.Provider value={presence}>
     <div className="flex h-full">
       {/* The rail replaces the old filter bar and view bar both: count anchor,
           search, view group, filters group, applied cluster. Left of the
@@ -779,6 +801,7 @@ export function CanvasPage({
         onToggleCameraLock={() => camera.setLocked(!camera.locked)}
         followEnabled={followEnabled}
         onToggleFollow={() => setFollow(!followEnabled)}
+        atcHealth={atcHealth}
         // The canvas's maximize, in the view group: it is the one of the four
         // regions with no header of its own to carry it, and the rail is the
         // one surface that stays put while anything is maximized.
@@ -1061,6 +1084,7 @@ export function CanvasPage({
         </div>
       </div>
     </div>
+    </PresenceContext.Provider>
   );
 }
 
