@@ -18,6 +18,7 @@ import {
   type ServerEvent,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
+import { AtcListener, atcEventsSocketPath } from './atc.js';
 
 export interface DaemonOptions {
   repoRoot: string;
@@ -84,6 +85,13 @@ export class OrkDaemon {
   /** The inode we published at socketPath; what makes our unlink on the way out ours. */
   private socketIno = 0;
   uiEndpoint: UiEndpoint | null = null;
+  /**
+   * The atc fleet, continuously known. Always on: with atc absent the
+   * listener retries quietly and the daemon serves everything else exactly
+   * as it does today. Consumers read its session map; nothing here blocks
+   * on it.
+   */
+  readonly atc: AtcListener;
 
   private constructor(
     readonly store: OrkStore,
@@ -91,7 +99,11 @@ export class OrkDaemon {
     readonly socketPath: string,
     private unixServer: http.Server,
     private uiServer: http.Server | null,
-  ) {}
+  ) {
+    // The path is resolved once, at construction: ORK_ATC_EVENTS_SOCKET
+    // trumps atc's own rule, and the fallback chain lives in atc.ts.
+    this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
+  }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
     const store = await OrkStore.open(opts.repoRoot);
@@ -129,6 +141,7 @@ export class OrkDaemon {
     }
 
     daemon.watch();
+    daemon.atc.start();
     return daemon;
   }
 
@@ -411,6 +424,7 @@ export class OrkDaemon {
   // ── lifecycle ───────────────────────────────────────────────────────
 
   async stop(): Promise<void> {
+    this.atc.stop();
     if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
     await this.watcher?.close();
     for (const ws of this.sockets) ws.terminate();
