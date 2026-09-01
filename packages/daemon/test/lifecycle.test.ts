@@ -77,6 +77,10 @@ beforeAll(async () => {
   // Resolved, too: the daemon reports its socket by real path and /var/folders
   // is a symlink, so an unresolved repo path fails every path assertion below.
   box = await realpath(await mkdtemp(join(tmpdir(), 'orkl')));
+  // Point every daemon this suite spawns (they inherit this env) at an atc
+  // socket nothing serves: the takeover tests assert clean stderr, and a
+  // developer's real atc would log a connect line into it.
+  process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');
   repo = join(box, 'r');
   await mkdir(repo);
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
@@ -124,6 +128,7 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+  delete process.env.ORK_ATC_EVENTS_SOCKET;
   await rm(box, { recursive: true, force: true });
 });
 

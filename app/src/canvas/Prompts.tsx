@@ -1,6 +1,11 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { XY } from './geometry.js';
 import type { NodeMenuAction, NodeMenuItem } from './nodeMenu.js';
+import {
+  PRESENCE_DOT_COLOR,
+  collapseState,
+  useNodePresence,
+} from './presence.js';
 
 /**
  * The canvas asks its questions where the gesture happened — which type, which
@@ -148,18 +153,58 @@ export function MenuBody({ items }: { items: readonly MenuItem[] }) {
  * component exists to prevent. Expanding in place needs none — both chromes
  * are already a box that grows downward.
  */
+/**
+ * The presence chip: the raw atc state string plus the session's lastMsg,
+ * for the node the menu opened on. This is the ONE place the raw vocabulary
+ * appears — the canvas's dot carries only the three-way collapse — and it
+ * sits at the top of the menu because the menu is where the reader asked
+ * about this node by name.
+ *
+ * Reads through the same store the dot does, so the two can never disagree:
+ * no tether, or an atc connection that is down, and this renders nothing at
+ * all — an unverified table shows no liveness anywhere.
+ */
+function PresenceMenuChip({ id }: { id: string | null }) {
+  const presence = useNodePresence(id);
+  if (!presence) return null;
+  return (
+    <div className="mb-1 flex items-center gap-1.5 rounded bg-ink-800 px-1.5 py-1 text-[11px]">
+      <span
+        aria-hidden
+        className="h-1.5 w-1.5 shrink-0 rounded-full"
+        style={{ background: PRESENCE_DOT_COLOR[collapseState(presence.state)] }}
+      />
+      <span className="shrink-0 text-ink-200">{presence.state}</span>
+      {presence.lastMsg && (
+        <span className="truncate text-ink-400" title={presence.lastMsg}>
+          {presence.lastMsg}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function NodeMenuBody({
   items,
   onPick,
+  presenceId = null,
 }: {
   items: readonly NodeMenuItem[];
   onPick: (action: NodeMenuAction) => void;
+  /**
+   * The node whose live-session chip to draw above the rows, when it has
+   * one. Optional so a mount with no presence to show costs nothing; both
+   * real mounts pass the same id they built the items from, and the chip
+   * itself renders identically by construction — it lives only here.
+   */
+  presenceId?: string | null;
 }) {
   /** The open submenu, by item key. One at a time; nothing is open at rest. */
   const [open, setOpen] = useState<string | null>(null);
 
   return (
     <div className="flex flex-col">
+      <PresenceMenuChip id={presenceId} />
       {items.map((item, index) => (
         <Fragment key={item.key}>
           {/* The ruled grouping, drawn wherever the band changes. Read off the

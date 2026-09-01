@@ -104,6 +104,66 @@ describe('a CLI zoom lands on the active tab', () => {
   });
 });
 
+describe('an atc follow reaches the raise-or-spawn transition, and nothing else', () => {
+  // Spec `01m1ed8t8t`, section "Follow". Like the zoom above, a claim about
+  // which values reach what, made against the source: driving it would need a
+  // daemon, atc and a router. The transition itself is pure and lives in
+  // `tabs.ts` (`followStep`), tested in `tabs.test.ts`; the listener's rules
+  // and ordering are driven in `canvas/follow.test.ts`. What is pinned here
+  // is that the page hands the event to exactly that machinery.
+  const wiring = PAGE.slice(
+    PAGE.indexOf('useFollowEvents({'),
+    PAGE.indexOf('});', PAGE.indexOf('useFollowEvents({')),
+  );
+
+  it('decides with the store’s own pure transition, over the LIVE tab state', () => {
+    expect(wiring).toContain('step: (anchor) => followStep(store.getState(), anchor)');
+    expect(STORE).toContain('export function followStep(');
+  });
+
+  it('raises an existing tab through `setActive` — no camera event on that arm', () => {
+    // The whole no-steal rule: `setActive` is not a camera transition, so a
+    // raised tab keeps its viewport exactly where the reader left it.
+    expect(wiring).toContain('activate: store.setActive');
+  });
+
+  it('spawns through the SAME handler `--new-tab` uses — one spawn path, a fourth caller', () => {
+    expect(wiring).toContain('openTab: openNeighbourhoodTab');
+    expect(wiring).not.toMatch(/store\.openTab\(/);
+  });
+
+  it('gates on the follow toggle, read at delivery', () => {
+    expect(wiring).toContain('enabled: () => followEnabled');
+  });
+
+  it('never consults the camera lock', () => {
+    // The one control that stops atc moving the view is the follow toggle;
+    // the lock covers camera intents, and a raise carries none.
+    expect(wiring).not.toMatch(/\block(ed)?\b/i);
+  });
+
+  it('persists the toggle per repo, in its own key OUTSIDE the tab store', () => {
+    expect(PAGE).toContain('readFollowEnabled(globalThis.sessionStorage, currentRepo())');
+    expect(PAGE).toContain('writeFollowEnabled(globalThis.sessionStorage, currentRepo(), on)');
+    // Not a field of the persisted tab list: the tab store's versioning must
+    // not eat it, and a tab is not where a window-wide control lives.
+    expect(PERSIST).not.toMatch(/followEnabled|FOLLOW_KEY|'follow'/);
+  });
+
+  it('builds no camera intent of its own — the frame comes composed from `canvas/zoom.ts`', () => {
+    // Same rule as the zoom wiring: `menu-zoom` is constructed in the canvas
+    // modules (`frameNode`), and a page that built one would be the second
+    // framing path the ruling forbids. The listener raises it AFTER the spawn
+    // — the ordering is asserted where the listener is driven.
+    const FOLLOW = read('../canvas/follow.ts');
+    expect(FOLLOW).toContain('openTab(neighbourhoodTab(event.id));');
+    expect(FOLLOW).toContain('raise(frameNode(event.id));');
+    expect(FOLLOW.indexOf('openTab(neighbourhoodTab(event.id));')).toBeLessThan(
+      FOLLOW.indexOf('raise(frameNode(event.id));'),
+    );
+  });
+});
+
 describe('the node menu opens a tab through the store, and only through it', () => {
   // Ticket `01m11gjj39`. Like the zoom above, what matters is which values are
   // passed to what — a claim about the source, because the alternative needs a

@@ -503,6 +503,44 @@ export function closeTab(state: TabsState, id: TabId): TabsState {
 }
 
 /**
+ * What an atc follow should do to this tab list — the raise-or-spawn
+ * decision, as pure data (spec `01m1ed8t8t`, section "Follow").
+ *
+ * - `none` — the anchor's tab is already on screen; the event is a no-op.
+ * - `raise` — a tab holds the anchor: activate it, frame NOTHING. The tab
+ *   keeps its camera exactly where the reader left it, which is why the raise
+ *   arm is `setActive` and only `setActive` — there is no camera intent for a
+ *   lock to veto, and camera lock is never consulted by follow.
+ * - `spawn` — no tab holds the anchor: open one through the existing
+ *   open-tab pathway, then frame the anchor. The composition of that tab and
+ *   the ordering of the frame live in `canvas/follow.ts`; this store only
+ *   answers WHICH of the three cases the list is in.
+ */
+export type FollowStep =
+  | { kind: 'none' }
+  | { kind: 'raise'; id: TabId }
+  | { kind: 'spawn' };
+
+/**
+ * The raise-or-spawn decision for a follow on `anchor`.
+ *
+ * Targeting is by neighbourhood **anchor equality alone** — hops and the
+ * tab's focus are ignored, so a tab the reader re-rooted or deepened is still
+ * that node's tab, and renames are non-events because no name is consulted.
+ * When several tabs share the anchor the FIRST in strip order wins: `tabs` is
+ * the strip, and the leftmost is the one the reader can predict. A closed tab
+ * is simply missed here and respawned by the spawn arm.
+ */
+export function followStep(state: TabsState, anchor: string): FollowStep {
+  const tab = state.tabs.find(
+    (candidate) => candidate.filter.predicates.neighbourhood?.anchor === anchor,
+  );
+  if (!tab) return { kind: 'spawn' };
+  if (tab.id === state.activeId) return { kind: 'none' };
+  return { kind: 'raise', id: tab.id };
+}
+
+/**
  * Remember where a tab's viewport was, by id.
  *
  * The one transition that names a tab instead of acting on the active one, and

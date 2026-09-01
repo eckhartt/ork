@@ -45,6 +45,9 @@ describe('zoomActionFor', () => {
   it('ignores every other server event', () => {
     const others: ServerEvent[] = [
       { type: 'graph', snapshot: { nodes: [], problems: [] } },
+      // A follow is the zoom's sibling, not its business: it has its own
+      // listener with its own rules (no frame on an existing tab).
+      { type: 'follow', id: KNOWN },
       { type: 'session', sessionId: 's', event: null },
       { type: 'pty', ptyId: 'p', data: 'x' },
       { type: 'pty-exit', ptyId: 'p', exitCode: 0 },

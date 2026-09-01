@@ -83,6 +83,36 @@ listing that somebody is on it. Neither substitutes for the other.
 Claim **before** the reading, not after. Reading is the expensive part, and a
 ticket claimed at the end of it is a ticket two sessions may both have read.
 
+## Tether your session
+
+Beside the claim, if you are running under atc — `$ATC_SESSION_ID` is in your
+environment — declare which node your session is on:
+
+```sh
+ork tether <ticket>
+```
+
+The tether is machine-local daemon state, never part of the graph: it is what
+lets the ork app raise this ticket's tab when the user attaches to your
+session, and show your session's live state on the node. It is not the claim
+and substitutes for nothing above.
+
+Two failure rules, and only two:
+
+- **`ORK_TETHERED`** — this session already holds a tether to a *different*
+  node. **Stop and report.** You are inside a session that already owns other
+  work — most likely a subagent that inherited its parent's
+  `$ATC_SESSION_ID` — and re-pointing that tether would corrupt the fleet
+  view. The error names the node currently held and the `--retether` escape;
+  using that escape is a deliberate human or orchestrator call, not yours.
+- **Any other failure** (`ORK_NO_DAEMON`, `ORK_NO_ATC`,
+  `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, anything else) — log it and
+  proceed untethered. **No retry loop.** The work still lands on the graph;
+  only tab-follow is lost.
+
+Tethering the ticket you already hold is a no-op success, so a restarted
+session runs the same step again safely.
+
 ## Brief yourself from the graph
 
 Read these in order — each one is the context the next is read against.
@@ -134,6 +164,7 @@ If you cannot finish, **release it** rather than sit on it:
 ```sh
 ork meta <ticket> claimed=          # the empty value deletes the key
 ork status <ticket> todo
+ork untether <ticket>               # if you tethered — idempotent, safe blind
 ```
 
 Then close out anyway. A released ticket with a close-out behind it is a head
@@ -159,6 +190,16 @@ under a closed ticket is a claim the next reader has no way to check.
 ork bind <ticket> --pr 142 --branch feat/x
 ork status <ticket> done
 ```
+
+If you tethered, release the tether here, beside the claim you are done with:
+
+```sh
+ork untether <ticket>
+```
+
+It is idempotent and needs no atc connection, so run it even when the tether
+may already be gone. A finished worker that stays alive without untethering
+leaves an idle presence dot on the ticket for as long as the session lives.
 
 Then the close-out, which is the other half of what you were sent to produce.
 `ork prompt close.md` prints the shape; fill every section as a markdown
