@@ -2,6 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import {
+  ALL_OPS,
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
   MIGRATION_RECORD_FILE,
@@ -28,8 +29,8 @@ import {
   type UntetherResult,
   type ZoomResult,
 } from '@ork/core';
-import { openClient } from './open.js';
-import { SocketClient, post } from './socket-client.js';
+import { daemonSocketPath, openClient } from './open.js';
+import { SocketClient, StaleDaemonError, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
 import {
@@ -83,6 +84,13 @@ async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Prom
     client = await openClient(process.cwd());
     await run({ client, json });
   } catch (err) {
+    // The stale-daemon verdict carries both builds and both script paths, and
+    // a --json caller needs all of them: fail() can only carry code+message.
+    if (err instanceof StaleDaemonError) {
+      if (json) printJson({ error: err.toJSON() });
+      else process.stderr.write(`ork: ${err.message}\n`);
+      process.exit(1);
+    }
     fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
   } finally {
     await client?.close().catch(() => {});
@@ -294,6 +302,81 @@ program
     }
   });
 
+/**
+ * `ork version` — which CLI is talking to which daemon, and whether they agree.
+ *
+ * Deliberately daemon-optional and store-free: it resolves the socket path
+ * directly rather than through `openClient`, because falling back to a
+ * DirectClient would open the store, and a version check that needs the store
+ * cannot run in the situations it exists for.
+ *
+ * The verdict is computed from the advertised op list, not from a protocol
+ * number. A daemon missing ops this CLI knows is stale — the failure mode this
+ * whole feature is named after. A daemon that knows *more* ops is not an
+ * error: every op the CLI can name still works, so it is reported as a note.
+ */
+program
+  .command('version')
+  .description('build stamps for this CLI and the daemon serving this repo')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) => {
+    const json = !!opts.json;
+    const cli = cliIdentity();
+    // argv[1] before realpath: the symlink on PATH is what the user typed,
+    // and the bundle it lands in is what they have to replace.
+    const invoked = process.argv[1] ?? '';
+    const socketPath = await daemonSocketPath(process.cwd());
+    const client = socketPath ? await SocketClient.connect(socketPath) : null;
+    const daemon = client?.daemon ?? null;
+    await client?.close();
+    const known = daemon?.ops;
+    const missingOps = known ? ALL_OPS.filter((op) => !known.includes(op)) : [];
+    const extraOps = known
+      ? known.filter((op) => !(ALL_OPS as readonly string[]).includes(op))
+      : [];
+    // A pre-handshake daemon cannot say what it speaks, and that silence is
+    // itself the finding: it is older than the feature that would have told us.
+    const preHandshake = daemon !== null && known === undefined;
+    const stale = preHandshake || missingOps.length > 0;
+    if (json) {
+      printJson({
+        cli: { build: cli.build, invoked, script: cli.script },
+        daemon: daemon && {
+          build: daemon.build,
+          script: daemon.script,
+          pid: daemon.pid,
+          ops: known ?? null,
+        },
+        stale,
+        preHandshake,
+        missingOps,
+        extraOps,
+      });
+      return;
+    }
+    const link = invoked && invoked !== cli.script ? `${invoked} -> ${cli.script}` : cli.script;
+    process.stdout.write(`cli     ${cli.build}  ${link}\n`);
+    if (!daemon) {
+      process.stdout.write('daemon  none running for this repo\n');
+      return;
+    }
+    const pid = daemon.pid === null ? '' : `  (pid ${daemon.pid})`;
+    const build = daemon.build ?? 'unknown (pre-handshake build)';
+    process.stdout.write(`daemon  ${build}  ${daemon.script ?? 'unknown script'}${pid}\n`);
+    if (preHandshake) {
+      process.stdout.write(
+        'stale daemon: pre-handshake build — it does not advertise the ops it speaks\n',
+      );
+    } else if (missingOps.length > 0) {
+      process.stdout.write(`stale daemon: missing ops ${missingOps.join(', ')}\n`);
+    }
+    if (extraOps.length > 0) {
+      // Not a failure: an older CLI on a newer daemon works for every op it
+      // can name. Worth saying, because it means the app moved and this did not.
+      process.stdout.write(`note: the daemon speaks ops this CLI does not: ${extraOps.join(', ')}\n`);
+    }
+  });
+
 program
   .command('info')
   .description('where the data lives and what the taxonomy is')
@@ -492,7 +575,7 @@ program
         fail('no ork daemon is running for this repo — open the app first', json, 'ORK_NO_UI');
       }
       const newTab = !!opts.newTab;
-      const response = await post(client.socketPath, { op: 'zoom', args: [node.fm.id, newTab] });
+      const response = await client.send('zoom', [node.fm.id, newTab]);
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const { delivered } = response.result as ZoomResult;
       if (json) printJson({ id: node.fm.id, newTab, delivered });
@@ -554,10 +637,7 @@ program
           'ORK_NO_ATC_SESSION',
         );
       }
-      const response = await post(client.socketPath, {
-        op: 'tether',
-        args: [node.fm.id, sessionId, !!opts.retether],
-      });
+      const response = await client.send('tether', [node.fm.id, sessionId, !!opts.retether]);
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const result = response.result as TetherResult;
       if (json) printJson({ ...result, title: node.fm.title });
@@ -576,7 +656,7 @@ program
     withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
       requireDaemon(client, json);
-      const response = await post(client.socketPath, { op: 'untether', args: [node.fm.id] });
+      const response = await client.send('untether', [node.fm.id]);
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const result = response.result as UntetherResult;
       if (json) printJson({ ...result, title: node.fm.title });
@@ -596,7 +676,7 @@ program
   .action(async (opts: { json?: boolean }) =>
     withClient(!!opts.json, async ({ client, json }) => {
       requireDaemon(client, json);
-      const response = await post(client.socketPath, { op: 'tethers', args: [] });
+      const response = await client.send('tethers', []);
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const result = response.result as TethersResult;
       // Titles are joined here, not in the daemon: the CLI already owns how a

@@ -2821,6 +2821,31 @@ describe('ork ls / search --since', () => {
 });
 
 /**
+ * `ork version` is the handshake made legible: which CLI, which daemon, and
+ * whether they agree. It must answer with no daemon and without opening the
+ * store, because that is exactly the situation it exists to diagnose.
+ */
+describe('ork version', () => {
+  it('names this CLI and reports no daemon for a repo with none', async () => {
+    const report = await orkJson(['version'], {});
+    // 'dev' is the honest answer from a tsc build; bundle-resources injects
+    // the real stamp, which scripts/smoke-resources.mjs checks on the artifact.
+    expect(report.cli.build).toBe('dev');
+    expect(report.cli.script).toContain('main.js');
+    expect(report.daemon).toBeNull();
+    expect(report.stale).toBe(false);
+    expect(report.missingOps).toEqual([]);
+  });
+
+  it('prints two columns and exits 0 without a daemon', async () => {
+    const result = await ork(['version']);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toMatch(/^cli {5}dev {2}\S+/m);
+    expect(result.stdout).toContain('daemon  none running for this repo');
+  });
+});
+
+/**
  * The skills under .claude/skills are GENERATED — `ork write-skill` renders
  * them from the live taxonomy — and an edit made only to a checked-in copy is
  * silently reverted by the next regeneration. This guard makes that drift

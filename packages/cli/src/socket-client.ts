@@ -1,7 +1,10 @@
 import http from 'node:http';
+import { realpathSync } from 'node:fs';
 import {
   CLIENT_OPS,
+  ORK_BUILD,
   type ClientOp,
+  type HealthInfo,
   type OrkClient,
   type RpcOp,
   type RpcRequest,
@@ -16,6 +19,89 @@ class RpcError extends Error {
     super(message);
     this.name = 'RpcError';
   }
+}
+
+/** What a daemon says about itself on `/health`, as far as this CLI got. */
+export interface DaemonIdentity {
+  pid: number | null;
+  /** `null` when the daemon predates the build stamp. */
+  build: string | null;
+  /** `null` when the daemon predates the handshake. */
+  script: string | null;
+  /**
+   * The op names the daemon advertised, or `undefined` for a daemon built
+   * before `/health` carried them. The distinction is load-bearing: undefined
+   * means "cannot be checked in advance", which is what turns a later
+   * `unknown op` reply into a stale-daemon verdict rather than a bad request.
+   */
+  ops?: string[];
+}
+
+/** How this CLI names itself in a mismatch report. */
+export function cliIdentity(): { build: string; script: string } {
+  const script = process.argv[1] ?? '';
+  let resolved = script;
+  try {
+    resolved = realpathSync(script);
+  } catch {
+    /* argv[1] may be gone or unreadable; the literal path still names it */
+  }
+  return { build: ORK_BUILD, script: resolved };
+}
+
+/**
+ * The daemon serving this repo is older than this CLI, and the op just asked
+ * for is one it has never heard of.
+ *
+ * This exists because the honest answer — `ORK_BAD_REQUEST unknown op
+ * 'tether'` — told the reader nothing about *which side* was stale, and a
+ * worker session that hit it invented a "guard wrapper" to explain it. The
+ * message names both builds and both script paths, because the two app copies
+ * on one machine (a dev bundle and `/Applications/ork.app`) are the whole of
+ * the problem and the script path is what distinguishes them.
+ */
+export class StaleDaemonError extends Error {
+  readonly code = 'ORK_STALE_DAEMON';
+  constructor(
+    readonly op: string,
+    readonly daemon: DaemonIdentity,
+    readonly cli = cliIdentity(),
+  ) {
+    super(staleMessage(op, daemon, cli));
+    this.name = 'StaleDaemonError';
+  }
+
+  /** The `--json` payload: the same facts, unformatted. */
+  toJSON(): Record<string, unknown> {
+    return {
+      code: this.code,
+      message: this.message,
+      daemon: { build: this.daemon.build, script: this.daemon.script, pid: this.daemon.pid },
+      cli: this.cli,
+    };
+  }
+}
+
+/** `unknown (pre-handshake build)` is a fact, not a blank: say which it is. */
+const PRE_HANDSHAKE = 'unknown (pre-handshake build)';
+
+function staleMessage(
+  op: string,
+  daemon: DaemonIdentity,
+  cli: { build: string; script: string },
+): string {
+  const pid = daemon.pid === null ? '' : `  (pid ${daemon.pid})`;
+  return (
+    `the daemon serving this repo does not know '${op}' — it is older than this CLI\n` +
+    `  daemon  ${daemon.build ?? PRE_HANDSHAKE}  ${daemon.script ?? 'unknown script'}${pid}\n` +
+    `  cli     ${cli.build}  ${cli.script}\n` +
+    'quit the ork app that spawned the daemon and relaunch the one this CLI ships with'
+  );
+}
+
+/** Did the daemon answer with the pre-handshake "unknown op" refusal? */
+function isUnknownOpReply(res: RpcResponse): boolean {
+  return !res.ok && res.error.code === 'ORK_BAD_REQUEST' && /^unknown op '/.test(res.error.message);
 }
 
 /**
@@ -97,31 +183,81 @@ export class SocketClient implements OrkClient {
    * is already talking to rather than opening a second one, and "is this a
    * SocketClient?" is how the CLI learns a daemon is there at all.
    */
-  private constructor(readonly socketPath: string) {}
+  private constructor(
+    readonly socketPath: string,
+    /** What the connect-time `/health` said about the daemon on the far end. */
+    readonly daemon: DaemonIdentity,
+  ) {}
 
   /** Returns null when no live daemon answers on the socket. */
   static async connect(socketPath: string): Promise<SocketClient | null> {
     try {
-      const res = await new Promise<boolean>((resolve) => {
-        const req = http.request(
-          { socketPath, path: '/health', method: 'GET', timeout: 500 },
-          (r) => resolve(r.statusCode === 200),
-        );
-        req.on('error', () => resolve(false));
+      // The health body is read, not just the status code: it carries the
+      // version handshake, and this call already happens on every connect.
+      const health = await new Promise<Partial<HealthInfo> | null>((resolve) => {
+        const req = http.request({ socketPath, path: '/health', method: 'GET', timeout: 500 }, (r) => {
+          if (r.statusCode !== 200) {
+            r.resume();
+            resolve(null);
+            return;
+          }
+          const chunks: Buffer[] = [];
+          r.on('data', (c: Buffer) => chunks.push(c));
+          r.on('end', () => {
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Partial<HealthInfo>);
+            } catch {
+              // A 200 from something that is not this daemon's /health still
+              // means something is listening; treat it as an unknown build.
+              resolve({});
+            }
+          });
+        });
+        req.on('error', () => resolve(null));
         req.on('timeout', () => {
           req.destroy();
-          resolve(false);
+          resolve(null);
         });
         req.end();
       });
-      return res ? new SocketClient(socketPath) : null;
+      if (!health) return null;
+      return new SocketClient(socketPath, {
+        pid: typeof health.pid === 'number' ? health.pid : null,
+        build: typeof health.build === 'string' ? health.build : null,
+        script: typeof health.script === 'string' ? health.script : null,
+        ops: Array.isArray(health.ops) ? health.ops.map(String) : undefined,
+      });
     } catch {
       return null;
     }
   }
 
-  private async call<T>(op: ClientOp, args: unknown[]): Promise<T> {
+  /** Does this daemon speak the op — as far as it was willing to say? */
+  speaks(op: RpcOp): boolean {
+    return this.daemon.ops === undefined || this.daemon.ops.includes(op);
+  }
+
+  /**
+   * The one way an op reaches this daemon, client ops and daemon ops alike.
+   *
+   * Two guards, and they cover the two kinds of stale daemon. A daemon that
+   * advertised its ops is checked *before* the send, so nothing crosses the
+   * socket that cannot land. A daemon that advertised none is pre-handshake,
+   * so its `unknown op` reply is the only evidence there will ever be — and
+   * that reply is translated rather than passed through, which is what makes
+   * today's stale daemon nameable without upgrading it first.
+   */
+  async send(op: RpcOp, args: unknown[]): Promise<RpcResponse> {
+    if (!this.speaks(op)) throw new StaleDaemonError(op, this.daemon);
     const res = await post(this.socketPath, { op, args });
+    if (this.daemon.ops === undefined && isUnknownOpReply(res)) {
+      throw new StaleDaemonError(op, this.daemon);
+    }
+    return res;
+  }
+
+  private async call<T>(op: ClientOp, args: unknown[]): Promise<T> {
+    const res = await this.send(op, args);
     if (!res.ok) throw new RpcError(res.error.message, res.error.code);
     return res.result as T;
   }
