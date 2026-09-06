@@ -6,7 +6,18 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { OrkStore, serializeNodeFile, newUlid, type ServerEvent, type GraphSnapshot } from '@ork/core';
+import {
+  ALL_OPS,
+  CLIENT_OPS,
+  DAEMON_OPS,
+  ORK_BUILD,
+  OrkStore,
+  serializeNodeFile,
+  newUlid,
+  type GraphSnapshot,
+  type HealthInfo,
+  type ServerEvent,
+} from '@ork/core';
 import { MAX_RPC_BODY_BYTES, OrkDaemon } from '../src/server.js';
 
 const execFileP = promisify(execFile);
@@ -226,6 +237,9 @@ describe('OrkDaemon', () => {
     const ws = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
     const hello = (await nextEvent(ws, 'hello')) as Extract<ServerEvent, { type: 'hello' }>;
     expect(hello.info.branch).toBe('orchestrator');
+    // The same stamp /health carries, so a webview can reach the stale-daemon
+    // verdict from its first frame rather than a second call.
+    expect(hello.build).toBe(ORK_BUILD);
     const graphEvent = nextEvent(ws, 'graph');
     await rpc('create', [{ type: 'doc', title: 'Broadcast me' }]);
     const event = (await graphEvent) as Extract<ServerEvent, { type: 'graph' }>;
@@ -381,6 +395,26 @@ describe('/health', () => {
     });
     expect(authorized.status).toBe(200);
     expect(((await authorized.json()) as any).branch).toBe('orchestrator');
+  });
+
+  /**
+   * The version handshake. `ops` is the daemon's own op tables rather than a
+   * protocol number precisely so this test cannot go stale: adding an op to
+   * core adds it here, and a CLI computes the mismatch instead of trusting a
+   * number somebody has to remember to bump.
+   */
+  it('advertises the build, the script that spawned it, and every op it speaks', async () => {
+    const { port, token } = daemon.uiEndpoint!;
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const health = (await res.json()) as HealthInfo;
+    expect(health.build).toBe(ORK_BUILD);
+    // Under vitest argv[1] is the runner, not main.js — the contract is that
+    // the daemon reports the script it is running, whatever that is.
+    expect(health.script).toBe(process.argv[1]);
+    expect(health.ops).toEqual([...ALL_OPS]);
+    for (const op of [...CLIENT_OPS, ...DAEMON_OPS]) expect(health.ops).toContain(op);
   });
 
   it('still answers a CORS preflight without auth', async () => {

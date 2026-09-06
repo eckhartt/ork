@@ -65,6 +65,57 @@ export const DAEMON_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /**
+ * Every op name the wire can carry — the two tables above, concatenated.
+ *
+ * This is the protocol, and it is the whole of it. There is no version number
+ * beside it on purpose: a number is a thing somebody has to remember to bump
+ * after adding an op, and the incident this exists to prevent
+ * (`unknown op 'tether'`) was exactly a forgotten step. A daemon that
+ * advertises this list lets the CLI *compute* the mismatch instead.
+ */
+export const ALL_OPS: readonly RpcOp[] = [...CLIENT_OPS, ...DAEMON_OPS];
+
+/**
+ * The build both artifacts stamp themselves with: `<short sha>@<ISO time>`,
+ * or `dev` when nothing injected one.
+ *
+ * Package versions are all `0.1.0` and never move, so they cannot serve as
+ * identity. `scripts/bundle-resources.mjs` substitutes the real value through
+ * esbuild `define`, which is what makes a daemon bundle and a CLI bundle from
+ * one `bundle:resources` run recognisably the same build — and two copies of
+ * the app on one machine recognisably not.
+ *
+ * `typeof process` is guarded because this module is in the `@ork/core/types`
+ * barrel, which the webview bundles: a bare `process.env` there is a
+ * ReferenceError at import time, not a missing stamp.
+ */
+export const ORK_BUILD: string =
+  (typeof process !== 'undefined' ? process.env.ORK_BUILD : undefined) || 'dev';
+
+/**
+ * What `GET /health` answers — the handshake the CLI performs on every
+ * connect, at no extra round trip (`SocketClient.connect` and the claim
+ * liveness probe already make this call).
+ *
+ * `ops` is what makes a stale daemon nameable, and `script` is `process.argv[1]`:
+ * *which* app bundle spawned the daemon is the fact a user needs in order to
+ * fix the drift. Both are optional on the reading side — a daemon built before
+ * this feature answers `{ ok, pid, branch }` and nothing else, and that
+ * absence is itself the signal (see `ORK_STALE_DAEMON` in the CLI).
+ */
+export interface HealthInfo {
+  ok: true;
+  pid: number;
+  branch: string;
+  /** `ORK_BUILD` of the daemon bundle. */
+  build: string;
+  /** `process.argv[1]` — the daemon script this process is running. */
+  script: string;
+  /** Every op this daemon dispatches: its own `ALL_OPS`. */
+  ops: string[];
+}
+
+/**
  * The atc connection as a daemon-lifetime fact: `lost` means atc was here and
  * went away; `never` means it has not been seen this daemon run. Spelled here
  * because it rides the wire in `TethersResult` (and later the presence event);
@@ -162,7 +213,12 @@ export type RpcResponse =
   | { ok: false; error: { code: string; message: string } };
 
 export type ServerEvent =
-  | { type: 'hello'; info: OrkInfo; snapshot: GraphSnapshot }
+  /**
+   * First frame on every connection. `build` is the daemon's `ORK_BUILD`, the
+   * same stamp `/health` advertises, so a webview can show the same
+   * stale-daemon verdict the CLI computes without a second call.
+   */
+  | { type: 'hello'; info: OrkInfo; snapshot: GraphSnapshot; build: string }
   | { type: 'graph'; snapshot: GraphSnapshot }
   /**
    * Point the window at a node: frame it and select it. Raised by `ork zoom`,
