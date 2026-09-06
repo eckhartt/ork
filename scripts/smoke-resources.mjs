@@ -10,7 +10,7 @@
  * Run from anywhere: npm run smoke:resources
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -108,6 +108,42 @@ try {
       'ork.mjs finds its vendored diagram-design skill',
       res.status === 0 && res.stdout.includes('name: diagram-design'),
       `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
+    );
+  }
+  // 6. The build stamp. `bundle-resources` injects ORK_BUILD through esbuild
+  //    define, and the whole handshake rests on it: a bundle that shipped the
+  //    `dev` fallback names no build, so a stale daemon could not be told from
+  //    a current one. Checked on the daemon bundle by inspection (it will not
+  //    print a stamp without binding a socket) and on the CLI by running it.
+  {
+    const stamped = /['"][^'"\s]+@\d{4}-\d{2}-\d{2}T[\d:]+Z['"]/;
+    const daemonSrc = readFileSync(join(resources, 'daemon/main.mjs'), 'utf8');
+    check(
+      'daemon/main.mjs carries an injected ORK_BUILD',
+      stamped.test(daemonSrc),
+      'no <sha>@<ISO time> literal in the bundle — esbuild define did not land',
+    );
+    // cwd is the scratch non-repo: `ork version` must work with no daemon and
+    // no store, which is the situation it exists for.
+    const res = spawnSync(process.execPath, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
+      encoding: 'utf8',
+      cwd: scratch,
+    });
+    let report = {};
+    try {
+      report = JSON.parse(res.stdout);
+    } catch {
+      /* reported by the check below */
+    }
+    check(
+      'ork.mjs reports its own build and no daemon outside a repo',
+      res.status === 0 && typeof report.cli?.build === 'string' && report.cli.build !== 'dev',
+      `exit ${res.status}, stdout ${JSON.stringify((res.stdout ?? '').slice(0, 300))}`,
+    );
+    check(
+      'the CLI and daemon bundles carry the same build',
+      typeof report.cli?.build === 'string' && daemonSrc.includes(report.cli.build),
+      `cli build ${JSON.stringify(report.cli?.build)} not found in the daemon bundle`,
     );
   }
 } finally {

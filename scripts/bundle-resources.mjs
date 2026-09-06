@@ -27,6 +27,31 @@ rmSync(join(root, 'packages/daemon/dist'), { recursive: true, force: true });
 rmSync(join(root, 'packages/daemon/tsconfig.tsbuildinfo'), { force: true });
 execFileSync('npm', ['run', 'build'], { cwd: root, stdio: 'inherit' });
 
+/**
+ * The build stamp both artifacts carry: `<short sha>@<ISO time>`.
+ *
+ * Injected here rather than read at run time because the point is *identity of
+ * the artifact*, not of the environment it happens to run in — a daemon
+ * spawned by /Applications/ork.app and a CLI symlinked into a dev bundle have
+ * the same environment and are the whole problem. Package versions are all
+ * 0.1.0 and never move, so the sha is the only thing that distinguishes two
+ * builds; the timestamp distinguishes two builds of the same sha.
+ */
+const sha = (() => {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim();
+  } catch {
+    // Bundling outside a checkout is legitimate (a source tarball); say so
+    // rather than claiming a sha.
+    return 'nogit';
+  }
+})();
+const ORK_BUILD = `${sha}@${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}`;
+console.log(`ORK_BUILD=${ORK_BUILD}`);
+
 const bundles = [
   ['packages/daemon/dist/main.js', 'app/src-tauri/resources/daemon/main.mjs'],
   ['packages/daemon/dist/init.js', 'app/src-tauri/resources/daemon/init.mjs'],
@@ -43,6 +68,9 @@ for (const [entry, outfile] of bundles) {
     // ws's optional native peers: uninstalled, and ws try/catch-guards the
     // require, so leaving them external keeps the bundle pure JS.
     external: ['bufferutil', 'utf-8-validate'],
+    // @ork/core reads process.env.ORK_BUILD; substituting it here is what
+    // makes the daemon and CLI from one run name themselves as one build.
+    define: { 'process.env.ORK_BUILD': JSON.stringify(ORK_BUILD) },
     banner: {
       // ws is CJS; in ESM output its require() calls need a real require.
       js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
