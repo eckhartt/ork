@@ -224,6 +224,21 @@ fn populate_home(app: &AppHandle) {
     }
 }
 
+/// A script out of the ork home, for a chassis that installs into it.
+///
+/// An unstamped chassis — `tauri dev`, a source tree — never populates the
+/// home, so it must not read from it either: the `current` it would find is
+/// whatever bundled app launched last, and a dev session that spawned the
+/// installed daemon instead of the one in `packages/daemon/dist` would be
+/// testing somebody else's build. Only a stamped bundle goes through `current`.
+fn installed_script(app: &AppHandle, entry: fn(&Path) -> PathBuf) -> Option<PathBuf> {
+    if chassis_build(app) == home::DEV_BUILD {
+        return None;
+    }
+    let installed = entry(&ork_home(app)?);
+    installed.exists().then_some(installed)
+}
+
 /// Where the daemon comes from: the override, then the ork home, then the
 /// bundle, then the dev tree.
 ///
@@ -235,10 +250,8 @@ fn daemon_script(app: &AppHandle) -> PathBuf {
     if let Ok(path) = std::env::var("ORK_DAEMON_JS") {
         return path.into();
     }
-    if let Some(installed) = ork_home(app).map(|home| home::daemon_main(&home)) {
-        if installed.exists() {
-            return installed;
-        }
+    if let Some(installed) = installed_script(app, home::daemon_main) {
+        return installed;
     }
     // Packaged layout: the single-file bundle (scripts/bundle-resources.mjs).
     if let Ok(bundled) = app
@@ -260,10 +273,8 @@ fn init_script(app: &AppHandle) -> PathBuf {
     if let Ok(path) = std::env::var("ORK_INIT_JS") {
         return path.into();
     }
-    if let Some(installed) = ork_home(app).map(|home| home::daemon_init(&home)) {
-        if installed.exists() {
-            return installed;
-        }
+    if let Some(installed) = installed_script(app, home::daemon_init) {
+        return installed;
     }
     if let Ok(bundled) = app
         .path()
