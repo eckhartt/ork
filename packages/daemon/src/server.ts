@@ -9,10 +9,13 @@ import {
   OrkStore,
   socketPathFor,
   git,
+  ALL_OPS,
   CLIENT_OPS,
   DAEMON_OPS,
+  ORK_BUILD,
   type ClientOp,
   type DaemonOp,
+  type HealthInfo,
   type RpcRequest,
   type RpcResponse,
   type ServerEvent,
@@ -271,8 +274,23 @@ export class OrkDaemon {
     // unix socket authorized() is always true, which keeps the claim protocol's
     // liveness probe (claim.ts daemonAlive) working without a token.
     if (url.pathname === '/health') {
+      // The version handshake rides here rather than on an op of its own: a
+      // new op is precisely what an old daemon cannot answer, and /health is
+      // the one call every client already makes before it sends anything
+      // (SocketClient.connect, and claim.ts's liveness probe). `ops` is this
+      // daemon's own op tables, so the protocol advertises itself and the CLI
+      // computes the mismatch; `script` is which bundle spawned this process,
+      // which is the fact a user needs to fix the drift.
+      const health: HealthInfo = {
+        ok: true,
+        pid: process.pid,
+        branch: this.store.branch,
+        build: ORK_BUILD,
+        script: process.argv[1] ?? '',
+        ops: [...ALL_OPS],
+      };
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, pid: process.pid, branch: this.store.branch }));
+      res.end(JSON.stringify(health));
       return;
     }
     if (url.pathname === '/rpc' && req.method === 'POST') {
@@ -687,6 +705,7 @@ export class OrkDaemon {
         type: 'hello',
         info: await this.client.info(),
         snapshot: await this.client.snapshot(),
+        build: ORK_BUILD,
       };
       ws.send(JSON.stringify(event));
       // A window connecting mid-flight starts current: the presence snapshot
