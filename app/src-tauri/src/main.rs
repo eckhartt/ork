@@ -33,7 +33,7 @@ use init::{classify_init, init_args, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
     advance, boot_repo, classify_hello, hello_timed_out, no_node_message, HelloOutcome,
-    LaunchEvent, LaunchSource, LaunchState, UiEndpoint, ORK_DAEMON, ORK_NO_NODE,
+    LaunchEvent, LaunchSource, LaunchState, ORK_DAEMON, ORK_NO_NODE,
 };
 use recents::Recent;
 use terminal::Terminal;
@@ -553,10 +553,34 @@ fn new_workspace(app: &AppHandle, path: Option<String>) {
 }
 
 #[tauri::command]
-fn daemon_endpoint(window: WebviewWindow, state: State<AppState>) -> Option<UiEndpoint> {
+fn daemon_endpoint(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<AppState>,
+) -> Option<Bootstrap> {
     let workspace = state.workspaces.find(window.label())?;
-    let endpoint = workspace.endpoint.lock().unwrap().clone();
-    endpoint
+    let endpoint = workspace.endpoint.lock().unwrap().clone()?;
+    Some(Bootstrap {
+        port: endpoint.port,
+        token: endpoint.token,
+        build: chassis_build(&app),
+    })
+}
+
+/// What the page needs before it can talk to anything: the loopback address,
+/// and the build of the chassis handing it over.
+///
+/// The build rides on the bootstrap rather than on an RPC of its own, per the
+/// ticket: it is a constant for the life of the process, and the page already
+/// makes exactly one call to learn where the daemon is. The page compares it
+/// against the daemon's own `hello.build` — a difference means the app was
+/// updated under a daemon that is still running from the old one.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Bootstrap {
+    port: u16,
+    token: String,
+    build: String,
 }
 
 #[tauri::command]

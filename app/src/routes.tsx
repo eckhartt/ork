@@ -8,6 +8,7 @@ import {
   createRouter,
   useRouter,
 } from '@tanstack/react-router';
+import { BuildStamp } from './data/build.js';
 import { useOrk } from './data/connection.js';
 import { CanvasPage } from './pages/CanvasPage.js';
 import { validateCanvasSearch } from './pages/canvasSearch.js';
@@ -33,7 +34,7 @@ import { ROOT } from './data/graph.js';
  */
 
 function Shell() {
-  const { status, error, info } = useOrk();
+  const { status, error, info, build, chassisBuild } = useOrk();
   /**
    * Where the first tab opens, read off the router ONCE.
    *
@@ -56,7 +57,13 @@ function Shell() {
         <header className="flex items-center gap-3 border-b border-ink-800 bg-ink-900 px-3 py-1.5 text-xs">
           <span className="font-semibold tracking-wide text-ink-50">ork</span>
           <span className="text-ink-400">{info ? info.branch : ''}</span>
-          <span className="ml-auto flex items-center gap-1.5 text-ink-400">
+          {/* Which build this is, beside the socket's own state: the same
+              stamp `ork version` prints, and the same verdict, from the app's
+              side. A daemon still running from the build before the app was
+              replaced is the thing worth seeing here. */}
+          <span className="ml-auto flex min-w-0 items-center gap-3">
+            <BuildStamp chassis={chassisBuild} daemon={build} />
+            <span className="flex shrink-0 items-center gap-1.5 text-ink-400">
             <span
               className="inline-block h-2 w-2 rounded-full"
               style={{
@@ -73,7 +80,8 @@ function Shell() {
                       : 'var(--color-danger)',
               }}
             />
-            {status}
+              {status}
+            </span>
           </span>
         </header>
         {/* The window's views over the one canvas. Under the header and above

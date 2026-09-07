@@ -42,6 +42,58 @@ function socketRecorder() {
 /** Past every pending microtask and timer callback due now. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/**
+ * The two build stamps the status area draws (decision `01M1WGV04P`): the
+ * daemon's, which rides on `hello`, and the chassis's, which rides on the
+ * bootstrap the discovery hands back. The provider reads them from exactly
+ * these two places, so this pins that both are there to be read.
+ */
+describe('the builds the connection carries', () => {
+  it('carries the daemon build on the hello frame', async () => {
+    const recorder = socketRecorder();
+    let seen: string | null = null;
+    openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: (event) => {
+        if (event.type === 'hello') seen = event.build;
+      },
+      onOffline: () => {},
+      open: recorder.open,
+    });
+    await settle();
+    recorder.sockets[0]!.onmessage!({
+      data: JSON.stringify({
+        type: 'hello',
+        info: {},
+        snapshot: {},
+        build: '9ab12cd@2026-08-27T12:47:00Z',
+      }),
+    });
+    expect(seen).toBe('9ab12cd@2026-08-27T12:47:00Z');
+  });
+
+  it('carries the chassis build on the endpoint the bootstrap hands over', async () => {
+    const withBuild: Endpoint = { ...ENDPOINT, build: '5ec4f7b@2026-09-07T01:50:23Z' };
+    let seen: Endpoint | null = null;
+    openConnection({
+      discover: async () => {
+        seen = withBuild;
+        return withBuild;
+      },
+      onEvent: () => {},
+      onOffline: () => {},
+      open: socketRecorder().open,
+    });
+    await settle();
+    expect(seen!.build).toBe('5ec4f7b@2026-09-07T01:50:23Z');
+  });
+
+  it('leaves the chassis build absent in browser dev, where there is no chassis', () => {
+    // The same shape the ?port=&token= path produces: an endpoint and no more.
+    expect(ENDPOINT.build).toBeUndefined();
+  });
+});
+
 describe('openConnection', () => {
   it('opens nothing when disposal lands while discovery is in flight', async () => {
     const recorder = socketRecorder();
