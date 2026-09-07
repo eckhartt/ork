@@ -1044,13 +1044,24 @@ fn install_cli(app: &AppHandle) -> Outcome {
     // `current` anywhere. Say so rather than linking to a path that resolves
     // to nothing — the shim's own failure would name node, not this.
     if !home::current_link(&home).exists() {
+        let unstamped = chassis_build(app) == home::DEV_BUILD;
         return Outcome::Failed {
-            message: format!(
-                "{} is not installed yet: this build could not be copied into {}.\n\n\
-                 Relaunch ork and try again.",
-                home::current_link(&home).display(),
-                home::versions_dir(&home).display()
-            ),
+            message: if unstamped {
+                // A source tree carries no build stamp, so there is no version
+                // to install it under. This is the `tauri dev` case, and the
+                // answer is `npm link` in packages/cli, not this menu item.
+                format!(
+                    "This is an unbundled build, so it has nothing to install into {}.\n\n\
+                     Run a bundled ork, or link the CLI from the source tree yourself.",
+                    home::versions_dir(&home).display()
+                )
+            } else {
+                format!(
+                    "Nothing is installed in {} yet — this build could not be copied there \
+                     on launch.\n\nRelaunch ork and try again.",
+                    home.display()
+                )
+            },
         };
     }
 
