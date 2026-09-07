@@ -29,6 +29,7 @@ import {
   type UntetherResult,
   type ZoomResult,
 } from '@ork/core';
+import { homeVersusDaemon, orkHome, probeGit, probeNode, readHome } from './home.js';
 import { daemonSocketPath, openClient } from './open.js';
 import { SocketClient, StaleDaemonError, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
@@ -314,6 +315,12 @@ program
  * number. A daemon missing ops this CLI knows is stale — the failure mode this
  * whole feature is named after. A daemon that knows *more* ops is not an
  * error: every op the CLI can name still works, so it is reported as a note.
+ *
+ * It also reports the machine around the two of them: the ork home the shim on
+ * PATH resolves through (decision `01M1WGV04P`) and the node and git ork does
+ * not ship. A `home` build that differs from the daemon's is its own finding —
+ * the app installed a newer build than the daemon that is still running came
+ * from, and the fix is a relaunch.
  */
 program
   .command('version')
@@ -322,6 +329,9 @@ program
   .action(async (opts: { json?: boolean }) => {
     const json = !!opts.json;
     const cli = cliIdentity();
+    const home = readHome(orkHome());
+    const node = probeNode();
+    const git = probeGit();
     // argv[1] before realpath: the symlink on PATH is what the user typed,
     // and the bundle it lands in is what they have to replace.
     const invoked = process.argv[1] ?? '';
@@ -338,6 +348,7 @@ program
     // itself the finding: it is older than the feature that would have told us.
     const preHandshake = daemon !== null && known === undefined;
     const stale = preHandshake || missingOps.length > 0;
+    const drift = homeVersusDaemon(home.build, daemon?.build ?? null);
     if (json) {
       printJson({
         cli: { build: cli.build, invoked, script: cli.script },
@@ -347,10 +358,14 @@ program
           pid: daemon.pid,
           ops: known ?? null,
         },
+        home,
+        node,
+        git,
         stale,
         preHandshake,
         missingOps,
         extraOps,
+        drift,
       });
       return;
     }
@@ -358,6 +373,7 @@ program
     process.stdout.write(`cli     ${cli.build}  ${link}\n`);
     if (!daemon) {
       process.stdout.write('daemon  none running for this repo\n');
+      writeMachine(home, node, git);
       return;
     }
     const pid = daemon.pid === null ? '' : `  (pid ${daemon.pid})`;
@@ -375,7 +391,33 @@ program
       // can name. Worth saying, because it means the app moved and this did not.
       process.stdout.write(`note: the daemon speaks ops this CLI does not: ${extraOps.join(', ')}\n`);
     }
+    writeMachine(home, node, git);
+    if (drift !== null) process.stdout.write(`${drift}\n`);
   });
+
+/**
+ * The three rows under the two build columns: what is installed, and the two
+ * prerequisites. Printed even with no daemon up, because "ork is not
+ * installed" and "node is not on this PATH" are the answers someone runs this
+ * command to get.
+ */
+function writeMachine(
+  home: ReturnType<typeof readHome>,
+  node: ReturnType<typeof probeNode>,
+  git: ReturnType<typeof probeGit>,
+): void {
+  const installed =
+    home.current === null
+      ? `${home.path}  (nothing installed — launch the ork app)`
+      : `${home.current}${home.build === null ? '  (no BUILD stamp)' : ''}`;
+  process.stdout.write(`home    ${home.build ?? 'unknown'}  ${installed}\n`);
+  process.stdout.write(`node    ${node.version ?? 'not found'}  ${node.path ?? ''}\n`);
+  process.stdout.write(
+    git.version === null
+      ? 'git     not found — ork needs git on this PATH\n'
+      : `git     ${git.version}  ${git.path ?? ''}\n`,
+  );
+}
 
 program
   .command('info')
