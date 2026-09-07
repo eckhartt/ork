@@ -167,9 +167,31 @@ launched, and the graph is just as usable headless as it is under the app.
 
 ## Getting started
 
-Prerequisites: Node ≥ 22 (the packages alone run on ≥ 20.19, but the app's
-dev server wants 22), git ≥ 2.42 recommended (older versions get a fallback
-`init` path), and Rust stable ≥ 1.85 — only if you're building the desktop
+### Prerequisites
+
+**To run ork: node ≥ 20 and git, both on your PATH.** ork does not ship
+either. The daemon runs on system Node (never pkg-compiled), and `git` is
+where the graph lives, so both are prerequisites rather than dependencies —
+the app's job is to find them, name their versions and say plainly when it
+cannot. `ork version` reports what it found:
+
+```sh
+ork version
+# cli     9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
+# daemon  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
+# home    9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/9ecccf1@…
+# node    v22.11.0  /opt/homebrew/bin/node
+# git     2.51.0    /opt/homebrew/bin/git
+```
+
+A desktop app launched from the Dock does not inherit your shell's PATH, so
+if node lives somewhere unusual (a version manager, say) the daemon spawn
+fails with `ORK_NO_NODE` naming the paths it probed. Set `ORK_NODE` to the
+node binary to use.
+
+**To build from source, additionally:** Node ≥ 22 (the packages alone run on
+≥ 20.19, but the app's dev server wants 22), git ≥ 2.42 recommended (older
+versions get a fallback `init` path), and Rust stable ≥ 1.85 for the desktop
 app.
 
 Platforms: developed and tested on macOS; should work on Linux (unix
@@ -219,6 +241,19 @@ the daemon as a supervised sidecar and renders the graph as a canvas:
 nested containers, drag-to-connect, drill-in navigation, a markdown editor
 for node bodies, and frontier/blocked/needs-you accents driven by the same
 derived state the CLI reports.
+
+**Where the app installs to.** On launch the app copies its bundled CLI and
+daemon into `~/.ork/versions/<build>/` and points `~/.ork/current` at them;
+versions older than the previous one are pruned. "Install 'ork' command in
+PATH" writes a shim at `~/.ork/bin/ork` that runs whatever `current` names,
+and links to *that* from the first writable directory on your PATH — never
+into the app bundle, which moves. Where nothing on PATH is writable, the
+dialog hands you the one `export PATH` line that reaches the shim. Set
+`ORK_HOME` to install somewhere other than `~/.ork`.
+
+The `ork` menu shows the build the app is running, and the status area in
+the window shows the daemon's; when they differ, the daemon is still running
+from the build before the app was replaced and a relaunch is the fix.
 
 ### Browser dev (no Tauri)
 
