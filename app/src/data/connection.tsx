@@ -19,6 +19,14 @@ import type { ClientOp, GraphSnapshot, OrkInfo, RpcResponse, ServerEvent } from 
 export interface Endpoint {
   port: number;
   token: string;
+  /**
+   * `ORK_BUILD` of the chassis that handed this over, where there is one. It
+   * rides on the bootstrap because it is a constant for the life of the
+   * process and the page already makes exactly one call to learn where the
+   * daemon is; a second RPC for it would not be warranted. Absent in browser
+   * dev, which has no chassis.
+   */
+  build?: string;
 }
 
 async function discoverEndpoint(): Promise<Endpoint> {
@@ -112,6 +120,10 @@ export interface OrkConnection {
   status: ConnectionStatus;
   error: string | null;
   info: OrkInfo | null;
+  /** The daemon's `ORK_BUILD`, from the `hello` frame. Null until it arrives. */
+  build: string | null;
+  /** The chassis's own `ORK_BUILD`, from the bootstrap. Null in browser dev. */
+  chassisBuild: string | null;
   snapshot: GraphSnapshot | null;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
   /**
@@ -143,6 +155,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<OrkInfo | null>(null);
+  const [build, setBuild] = useState<string | null>(null);
+  const [chassisBuild, setChassisBuild] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
   const endpointRef = useRef<Endpoint | null>(null);
   const listenersRef = useRef(new Set<(event: ServerEvent) => void>());
@@ -153,11 +167,15 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         discover: async () => {
           const endpoint = endpointRef.current ?? (await discoverEndpoint());
           endpointRef.current = endpoint;
+          setChassisBuild(endpoint.build ?? null);
           return endpoint;
         },
         onEvent: (event) => {
           if (event.type === 'hello') {
             setInfo(event.info);
+            // The daemon names itself on every connection, so a relaunch that
+            // brought up a different build is reflected without a reload.
+            setBuild(event.build);
             setSnapshot(event.snapshot);
             setStatus('online');
             setError(null);
@@ -204,6 +222,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       status,
       error,
       info,
+      build,
+      chassisBuild,
       snapshot,
       rpc: async <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => {
         const endpoint = endpointRef.current;
@@ -226,7 +246,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         return () => listenersRef.current.delete(listener);
       },
     }),
-    [status, error, info, snapshot, rpcOnUnload],
+    [status, error, info, build, chassisBuild, snapshot, rpcOnUnload],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

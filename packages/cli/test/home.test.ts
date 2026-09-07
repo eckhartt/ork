@@ -1,0 +1,110 @@
+/**
+ * The machine around the CLI: the ork home the shim resolves through, and the
+ * two prerequisites (decision `01M1WGV04P`). Every one of these has to answer
+ * rather than throw — `ork version` exists for the machine where something is
+ * missing, so a helper that dies on a missing home is a helper that cannot
+ * report one.
+ */
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { homeVersusDaemon, orkHome, probeGit, probeNode, readHome } from '../src/home.js';
+
+const BUILD = 'aaa111@2026-09-07T00:00:00Z';
+
+let scratch: string;
+
+beforeAll(async () => {
+  scratch = await mkdtemp(join(tmpdir(), 'ork-home-'));
+});
+
+afterAll(async () => {
+  await rm(scratch, { recursive: true, force: true });
+});
+
+/** The layout the app populates, built by hand. */
+async function installedHome(name: string, build = BUILD): Promise<string> {
+  const home = join(scratch, name);
+  const version = join(home, 'versions', build.replace(/:/g, '-'));
+  await mkdir(version, { recursive: true });
+  await writeFile(join(version, 'BUILD'), `${build}\n`);
+  await symlink(join('versions', build.replace(/:/g, '-')), join(home, 'current'));
+  return home;
+}
+
+describe('where the home is', () => {
+  it('honours ORK_HOME exactly as the shim does', () => {
+    expect(orkHome({ ORK_HOME: '/elsewhere/ork' }, '/Users/nick')).toBe('/elsewhere/ork');
+  });
+
+  it('falls back to ~/.ork', () => {
+    expect(orkHome({}, '/Users/nick')).toBe('/Users/nick/.ork');
+  });
+
+  it('treats an empty ORK_HOME as unset', () => {
+    expect(orkHome({ ORK_HOME: '' }, '/Users/nick')).toBe('/Users/nick/.ork');
+  });
+});
+
+describe('what is installed in it', () => {
+  it('resolves current to a version directory and reads its build', async () => {
+    const home = await installedHome('installed');
+    const report = readHome(home);
+    expect(report.path).toBe(home);
+    expect(report.current).toContain('versions');
+    expect(report.build).toBe(BUILD);
+  });
+
+  it('reports a home with nothing in it rather than throwing', () => {
+    const report = readHome(join(scratch, 'never-launched'));
+    expect(report.current).toBeNull();
+    expect(report.build).toBeNull();
+  });
+
+  it('reports a version with no stamp as a version with no stamp', async () => {
+    const home = join(scratch, 'unstamped');
+    const version = join(home, 'versions', 'x');
+    await mkdir(version, { recursive: true });
+    await symlink(join('versions', 'x'), join(home, 'current'));
+    const report = readHome(home);
+    expect(report.current).toContain('versions');
+    expect(report.build).toBeNull();
+  });
+});
+
+describe('the prerequisites', () => {
+  it('names the node it is running on, which is the one the shim found', () => {
+    const node = probeNode();
+    expect(node.path).toBe(process.execPath);
+    expect(node.version).toBe(process.version);
+  });
+
+  it('names the git on this PATH and its number', () => {
+    const git = probeGit();
+    // The suite itself cannot run without git, so this is not conditional.
+    const reported = execFileSync('git', ['--version'], { encoding: 'utf8' });
+    expect(git.version).toBe(reported.match(/\d+\.\d+(\.\d+)?/)?.[0]);
+    expect(git.path).toBeTruthy();
+  });
+});
+
+describe('the installed build against the running daemon', () => {
+  it('says nothing when they agree', () => {
+    expect(homeVersusDaemon(BUILD, BUILD)).toBeNull();
+  });
+
+  it('says nothing when there is nothing to compare', () => {
+    expect(homeVersusDaemon(null, BUILD)).toBeNull();
+    expect(homeVersusDaemon(BUILD, null)).toBeNull();
+  });
+
+  it('names both builds and the fix when they differ', () => {
+    const verdict = homeVersusDaemon(BUILD, 'bbb222@2026-08-27T12:47:00Z');
+    expect(verdict).toContain(BUILD);
+    expect(verdict).toContain('bbb222@2026-08-27T12:47:00Z');
+    expect(verdict).toContain('relaunch');
+  });
+});

@@ -14,7 +14,7 @@
  * Run from anywhere: npm run bundle:resources
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, rmSync } from 'node:fs';
+import { cpSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -79,6 +79,14 @@ for (const [entry, outfile] of bundles) {
     logLevel: 'info',
   });
 }
+
+// The stamp as a file, beside the artifacts it belongs to. The chassis reads
+// it to know which build it is running (the `ork <build>` menu label) and
+// copies it into `~/.ork/versions/<build>/` with them, where `ork version`
+// reads it back as the build the shim on PATH would run. The stamp is inside
+// the two bundles as well, but only as a string literal esbuild substituted —
+// nothing can read that without running them.
+writeFileSync(join(root, 'app/src-tauri/resources/BUILD'), `${ORK_BUILD}\n`);
 
 // The CLI's vendored diagram-design skill is files beside its dist, not code
 // esbuild can flatten: the bundled ork.mjs resolves `../vendor/diagram-design/`

@@ -10,7 +10,7 @@
  * Run from anywhere: npm run smoke:resources
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -145,6 +145,89 @@ try {
       typeof report.cli?.build === 'string' && daemonSrc.includes(report.cli.build),
       `cli build ${JSON.stringify(report.cli?.build)} not found in the daemon bundle`,
     );
+  }
+  // 7. The stamp as a file. The chassis reads it to know which build it is
+  //    running, and copies it into ~/.ork/versions/<build>/ with the artifacts,
+  //    where `ork version` reads it back. A bundle without it installs into a
+  //    version directory nothing can name.
+  {
+    let stamp = null;
+    try {
+      stamp = readFileSync(join(resources, 'BUILD'), 'utf8').trim();
+    } catch {
+      /* reported by the check below */
+    }
+    const res = spawnSync(process.execPath, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
+      encoding: 'utf8',
+      cwd: scratch,
+    });
+    let report = {};
+    try {
+      report = JSON.parse(res.stdout);
+    } catch {
+      /* reported by the check below */
+    }
+    check(
+      'the bundle carries a BUILD file naming the same build as its artifacts',
+      typeof stamp === 'string' && stamp !== '' && stamp === report.cli?.build,
+      `BUILD ${JSON.stringify(stamp)}, cli build ${JSON.stringify(report.cli?.build)}`,
+    );
+  }
+
+  // 8. The shim, run the way a user's PATH runs it: through a populated ork
+  //    home. This is the whole install layout end to end — the shim resolves
+  //    `current`, `current` names a version directory, and the CLI inside it
+  //    is the one that answers. The shim text is lifted out of home.rs rather
+  //    than written here, so the shim this smokes and the shim the chassis
+  //    writes cannot drift apart.
+  {
+    const homeRs = readFileSync(join(root, 'app/src-tauri/src/home.rs'), 'utf8');
+    const shim = homeRs.match(/pub const SHIM: &str = r#"([\s\S]*?)"#;/)?.[1] ?? null;
+    if (shim === null) {
+      check('home.rs still declares the shim as a raw string', false, 'SHIM const not found');
+    } else {
+      const home = join(scratch, 'home');
+      const stamp = readFileSync(join(resources, 'BUILD'), 'utf8').trim();
+      // The same name the chassis derives: colons are not carried into a
+      // directory name (app/src-tauri/src/home.rs, safe_build).
+      const version = join(home, 'versions', stamp.replace(/[^A-Za-z0-9.@_-]/g, '-'));
+      mkdirSync(join(home, 'bin'), { recursive: true });
+      cpSync(resources, version, { recursive: true });
+      symlinkSync(join('versions', stamp.replace(/[^A-Za-z0-9.@_-]/g, '-')), join(home, 'current'));
+      const installed = join(home, 'bin', 'ork');
+      writeFileSync(installed, shim);
+      chmodSync(installed, 0o755);
+      // ORK_NODE left unset on purpose: the shim's default is plain `node`,
+      // and that default is the prerequisite the whole layout rests on.
+      const res = spawnSync(installed, ['--help'], {
+        encoding: 'utf8',
+        cwd: scratch,
+        env: { ...process.env, ORK_HOME: home, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}` },
+      });
+      check(
+        'the shim runs ork through a populated home',
+        res.status === 0 && /^Usage:/m.test(res.stdout ?? ''),
+        `exit ${res.status}, ${res.error?.message ?? ''} stdout ${JSON.stringify(
+          (res.stdout ?? '').slice(0, 200),
+        )} stderr ${JSON.stringify((res.stderr ?? '').slice(0, 200))}`,
+      );
+      const version_res = spawnSync(installed, ['version', '--json'], {
+        encoding: 'utf8',
+        cwd: scratch,
+        env: { ...process.env, ORK_HOME: home, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}` },
+      });
+      let report = {};
+      try {
+        report = JSON.parse(version_res.stdout);
+      } catch {
+        /* reported by the check below */
+      }
+      check(
+        'the shim reports the installed build as the home build',
+        report.home?.build === stamp,
+        `home build ${JSON.stringify(report.home?.build)} is not the bundle's ${JSON.stringify(stamp)}`,
+      );
+    }
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

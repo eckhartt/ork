@@ -16,6 +16,25 @@ pub const ORK_DAEMON: &str = "ORK_DAEMON";
 /// a directory that is not a repo, "no repo yet" is the state, not an error.
 pub const ORK_NO_REPO: &str = "ORK_NO_REPO";
 
+/// There is no node to run the daemon on. Its own code because it is not a
+/// daemon failure at all: node is a prerequisite ork deliberately does not
+/// ship (decision `01M1WGV04P`), and the thing to do about it is install it,
+/// which `spawning daemon: ENOENT` told nobody.
+pub const ORK_NO_NODE: &str = "ORK_NO_NODE";
+
+/// What a missing node says. The probed paths are in it because the usual
+/// case is not "node is absent" but "node is somewhere a Dock launch cannot
+/// see" — a GUI app inherits LaunchServices' PATH, not the shell's — and the
+/// override is what gets someone running again in one line.
+pub fn no_node_message(probed: &[&str]) -> String {
+    format!(
+        "ork needs node 20 or newer on this machine, and could not find it.\n\
+         probed: {}\n\
+         install node, or set ORK_NODE to the node binary to use.",
+        probed.join(", ")
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiEndpoint {
     pub port: u16,
@@ -165,6 +184,14 @@ pub fn boot_repo(env_repo: Option<String>, cwd: Option<&Path>) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_node_names_the_paths_it_probed_and_the_override() {
+        let message = no_node_message(&["/opt/homebrew/bin/node", "/usr/bin/node"]);
+        assert!(message.contains("/opt/homebrew/bin/node"), "{message}");
+        assert!(message.contains("/usr/bin/node"), "{message}");
+        assert!(message.contains("ORK_NODE"), "the one-line fix must be in it: {message}");
+    }
 
     fn endpoint() -> UiEndpoint {
         UiEndpoint { port: 4321, token: "tok".into() }

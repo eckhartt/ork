@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2842,6 +2842,40 @@ describe('ork version', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toMatch(/^cli {5}dev {2}\S+/m);
     expect(result.stdout).toContain('daemon  none running for this repo');
+  });
+
+  it('reports the installed home the shim resolves through', async () => {
+    // The layout the app populates (decision `01M1WGV04P`), built by hand:
+    // `ork version` must be able to name the build the `ork` on PATH would
+    // run, which is not necessarily the one executing.
+    const home = await mkdtemp(join(tmpdir(), 'ork-version-home-'));
+    const build = 'aaa111@2026-09-07T00:00:00Z';
+    const version = join(home, 'versions', build.replace(/:/g, '-'));
+    await mkdir(version, { recursive: true });
+    await writeFile(join(version, 'BUILD'), `${build}\n`);
+    await symlink(join('versions', build.replace(/:/g, '-')), join(home, 'current'));
+    try {
+      const result = await ork(['version', '--json'], { env: { ORK_HOME: home } });
+      expect(result.code, result.stdout + result.stderr).toBe(0);
+      const report = JSON.parse(result.stdout);
+      expect(report.home.build).toBe(build);
+      expect(report.home.current).toContain('versions');
+      // The prerequisites ork surfaces rather than ships.
+      expect(report.node.path).toBeTruthy();
+      expect(report.node.version).toMatch(/^v\d+\./);
+      expect(report.git.version).toMatch(/^\d+\./);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('says a home nothing has been installed into is empty', async () => {
+    const home = join(tmpdir(), `ork-version-empty-${process.pid}`);
+    const result = await ork(['version'], { env: { ORK_HOME: home } });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('nothing installed — launch the ork app');
+    expect(result.stdout).toMatch(/^node {4}v\d+\./m);
+    expect(result.stdout).toMatch(/^git {5}\d+\./m);
   });
 });
 
