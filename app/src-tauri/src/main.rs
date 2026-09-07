@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod home;
 mod init;
 mod install;
 mod launch;
@@ -17,7 +18,6 @@ mod terminal;
 mod workspace;
 
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Mutex};
@@ -32,8 +32,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use init::{classify_init, init_args, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
-    advance, boot_repo, classify_hello, hello_timed_out, HelloOutcome, LaunchEvent, LaunchSource,
-    LaunchState, UiEndpoint, ORK_DAEMON,
+    advance, boot_repo, classify_hello, hello_timed_out, no_node_message, HelloOutcome,
+    LaunchEvent, LaunchSource, LaunchState, UiEndpoint, ORK_DAEMON, ORK_NO_NODE,
 };
 use recents::Recent;
 use terminal::Terminal;
@@ -132,12 +132,18 @@ fn emit_to_window<S: serde::Serialize + Clone>(
 /// Apple Silicon's first, in the same order the CLI gets linked in.
 const CHILD_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
+/// Where a Dock launch can find node, in order. Node is a prerequisite, not
+/// something ork ships (decision `01M1WGV04P`), so the chassis's whole job
+/// here is to find it and to say plainly when it cannot.
+const NODE_CANDIDATES: [&str; 3] =
+    ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+
 /// GUI apps on macOS don't inherit the shell PATH; probe the usual homes.
 fn node_binary() -> String {
     if let Ok(node) = std::env::var("ORK_NODE") {
         return node;
     }
-    for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
+    for candidate in NODE_CANDIDATES {
         if Path::new(candidate).exists() {
             return candidate.to_string();
         }
@@ -167,13 +173,74 @@ fn child_path() -> String {
     extended_path(std::env::var("PATH").ok())
 }
 
+/// The ork home this machine installs into: `ORK_HOME`, else `~/.ork`.
+fn ork_home(app: &AppHandle) -> Option<PathBuf> {
+    home::home_dir(std::env::var("ORK_HOME").ok(), app.path().home_dir().ok())
+}
+
+/// The bundled `resources/` directory, when this binary is running from a
+/// bundle at all. Probed for the file, never `cfg(debug_assertions)`, so the
+/// binary behaves the same wherever the resource actually is.
+fn bundled_resources(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().resolve("resources", tauri::path::BaseDirectory::Resource).ok()?;
+    dir.is_dir().then_some(dir)
+}
+
+/// The build stamp of the bundle this chassis is running from — the same
+/// `ORK_BUILD` its daemon and CLI carry, written beside them by
+/// `scripts/bundle-resources.mjs`. `dev` where there is no stamp, which is a
+/// source tree.
+fn chassis_build(app: &AppHandle) -> String {
+    bundled_resources(app)
+        .and_then(|dir| home::read_build(&dir))
+        .unwrap_or_else(|| home::DEV_BUILD.to_string())
+}
+
+/// Install this bundle's artifacts into the ork home, point `current` at them
+/// and drop everything older than the previous build.
+///
+/// Runs before the first daemon spawn, because the whole point is that the
+/// daemon comes from the same place the `ork` on PATH does. Every failure is
+/// reported and swallowed: a home that could not be written is a machine that
+/// still has to run, and `daemon_script` falls back to the bundled resource.
+fn populate_home(app: &AppHandle) {
+    let build = chassis_build(app);
+    if build == home::DEV_BUILD {
+        return; // an unstamped tree has no identity to install under
+    }
+    let (Some(home), Some(resources)) = (ork_home(app), bundled_resources(app)) else { return };
+    if let Err(err) = home::populate(&home, &resources, &build) {
+        eprintln!("ork: could not install {build} into {}: {err}", home.display());
+        return;
+    }
+    if let Err(err) = home::repoint_current(&home, &build) {
+        eprintln!("ork: could not point {} at {build}: {err}", home::current_link(&home).display());
+        return;
+    }
+    // A daemon still running from a pruned directory has its script loaded
+    // already, so this cannot pull the rug from under one.
+    if let Err(err) = home::prune_versions(&home, &build) {
+        eprintln!("ork: could not prune old versions in {}: {err}", home.display());
+    }
+}
+
+/// Where the daemon comes from: the override, then the ork home, then the
+/// bundle, then the dev tree.
+///
+/// The home comes first because that is what the `ork` on PATH resolves
+/// through, and the two agreeing is the entire point of the layout. The
+/// bundled resource stays behind it as the fallback for a home that could not
+/// be written.
 fn daemon_script(app: &AppHandle) -> PathBuf {
     if let Ok(path) = std::env::var("ORK_DAEMON_JS") {
         return path.into();
     }
+    if let Some(installed) = ork_home(app).map(|home| home::daemon_main(&home)) {
+        if installed.exists() {
+            return installed;
+        }
+    }
     // Packaged layout: the single-file bundle (scripts/bundle-resources.mjs).
-    // Chosen by probing for the file, never cfg(debug_assertions), so the
-    // binary behaves the same wherever the resource actually is.
     if let Ok(bundled) = app
         .path()
         .resolve("resources/daemon/main.mjs", tauri::path::BaseDirectory::Resource)
@@ -192,6 +259,11 @@ fn daemon_script(app: &AppHandle) -> PathBuf {
 fn init_script(app: &AppHandle) -> PathBuf {
     if let Ok(path) = std::env::var("ORK_INIT_JS") {
         return path.into();
+    }
+    if let Some(installed) = ork_home(app).map(|home| home::daemon_init(&home)) {
+        if installed.exists() {
+            return installed;
+        }
     }
     if let Ok(bundled) = app
         .path()
@@ -262,6 +334,15 @@ fn spawn_daemon(app: &AppHandle, workspace: &Workspace, repo: &str) -> HelloOutc
         .spawn()
     {
         Ok(child) => child,
+        // ENOENT here is the prerequisite, not a bug: node is not installed,
+        // or not anywhere a Dock launch can see. `spawning daemon: ENOENT`
+        // named neither, so it gets its own code and the probed paths.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return HelloOutcome::Failure {
+                code: ORK_NO_NODE.into(),
+                message: no_node_message(&NODE_CANDIDATES),
+            }
+        }
         Err(err) => return failure(format!("spawning daemon: {err}")),
     };
 
@@ -889,20 +970,6 @@ fn terminate(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
-/// The bundled CLI, resolved the way the daemon script is: the packaged
-/// resource when it is there, else the same artifact in the source tree.
-fn cli_script(app: &AppHandle) -> PathBuf {
-    if let Ok(bundled) = app
-        .path()
-        .resolve("resources/cli/ork.mjs", tauri::path::BaseDirectory::Resource)
-    {
-        if bundled.exists() {
-            return bundled;
-        }
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/cli/ork.mjs")
-}
-
 /// Will `dir` take a file? Asked by writing one, because existence is not the
 /// question: /usr/local/bin is there on every mac and root-owned on most.
 fn probe(dir: &Path) -> Probe {
@@ -927,22 +994,39 @@ fn occupant(path: &Path) -> Occupant {
     }
 }
 
-/// Put `ork` on the user's PATH: make the bundled CLI executable, then link to
-/// it from the first bin directory that will take a write.
+/// Put `ork` on the user's PATH: write the shim into the ork home, then link
+/// to *it* from the first bin directory that will take a write.
+///
+/// The link target is the shim and never the bundle. A link into an .app
+/// dangles the moment the app is replaced or moved, and while it holds it can
+/// hand out a CLI from one build while the daemon comes from another — the
+/// failure decision `01M1WGV04P` was ruled on. The shim resolves `current` at
+/// run time instead, so it stays correct across every reinstall.
 fn install_cli(app: &AppHandle) -> Outcome {
-    let target = cli_script(app);
-    let Ok(found) = std::fs::metadata(&target) else {
+    let Some(home) = ork_home(app) else {
         return Outcome::Failed {
-            message: format!("the bundled command is missing: {}", target.display()),
+            message: "there is no home directory to install ork into".into(),
         };
     };
-    // The bundler leaves the artifact without its x-bit, and a shebang is only
-    // any use on a file the kernel will run. Inside an .app this still works:
-    // the copy belongs to whoever installed it.
-    let mode = found.permissions().mode() | 0o111;
-    if let Err(err) = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)) {
+    let target = match home::write_shim(&home) {
+        Ok(path) => path,
+        Err(err) => {
+            return Outcome::Failed {
+                message: format!("writing {}: {err}", home::shim_path(&home).display()),
+            }
+        }
+    };
+    // The shim runs whatever `current` names, and a launch is what points
+    // `current` anywhere. Say so rather than linking to a path that resolves
+    // to nothing — the shim's own failure would name node, not this.
+    if !home::current_link(&home).exists() {
         return Outcome::Failed {
-            message: format!("making {} executable: {err}", target.display()),
+            message: format!(
+                "{} is not installed yet: this build could not be copied into {}.\n\n\
+                 Relaunch ork and try again.",
+                home::current_link(&home).display(),
+                home::versions_dir(&home).display()
+            ),
         };
     }
 
@@ -964,7 +1048,7 @@ fn install_cli(app: &AppHandle) -> Outcome {
         Placement::Create => {}
     }
     match std::os::unix::fs::symlink(&target, &dest) {
-        Ok(()) => Outcome::Linked { dest },
+        Ok(()) => Outcome::Linked { dest, target },
         Err(err) => Outcome::Failed { message: format!("linking {}: {err}", dest.display()) },
     }
 }
@@ -1104,9 +1188,17 @@ fn recents_submenu(
 fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     let install = MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
         .build(app)?;
+    // Disabled on purpose: it is a label, not a command. The stamp is the one
+    // fact a bug report needs and the one `ork version` prints, so a glance at
+    // this menu answers "which build is this?" without a terminal.
+    let build = MenuItemBuilder::with_id("ork-build", home::menu_label(&chassis_build(app)))
+        .enabled(false)
+        .build(app)?;
     let quit =
         MenuItemBuilder::with_id("ork-quit", "Quit ork").accelerator("CmdOrCtrl+Q").build(app)?;
     let app_menu = SubmenuBuilder::new(app, "ork")
+        .item(&build)
+        .separator()
         .item(&install)
         .separator()
         .hide()
@@ -1184,9 +1276,12 @@ fn main() {
             }
         })
         .setup(|app| {
-            install_menu(app.handle())?;
-
             let handle = app.handle();
+            // Before the menu (which reads the stamp) and before any spawn:
+            // the daemon must come from the same place the `ork` on PATH does.
+            populate_home(handle);
+            install_menu(handle)?;
+
             // The window `tauri.conf.json` declares is the first workspace,
             // registered before anything can ask about it.
             let state: State<AppState> = app.state();

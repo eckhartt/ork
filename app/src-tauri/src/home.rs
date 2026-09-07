@@ -1,0 +1,545 @@
+//! The ork home directory: `~/.ork`, where the app puts a copy of the CLI and
+//! daemon it ships with, and where the `ork` on PATH resolves to.
+//!
+//! The problem this exists for: the chassis used to link `<bin dir>/ork`
+//! straight into its own bundle and spawn the daemon from that same bundle,
+//! with nothing remembering which bundle did the linking. Two copies of the
+//! app on one machine — a dev bundle and `/Applications/ork.app` — handed out
+//! a CLI from one and a daemon from the other (decision `01M1WGV04P`).
+//!
+//! So every build gets a directory of its own, `current` names the one the
+//! last launch installed, and both the shim on PATH and the daemon spawn go
+//! through `current`. The path derivation, the version-directory naming and
+//! the prune are pure and `cargo test`-covered here; the copying, symlinking
+//! and chmod are the IO half at the bottom, driven from main.rs.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// The shim, verbatim. It is the only thing that goes on PATH, and it resolves
+/// everything at run time: whichever build `current` names is the one it runs,
+/// so replacing the app never dangles it.
+///
+/// A raw string on purpose — `scripts/smoke-resources.mjs` lifts this text out
+/// of this file and runs it, which is what keeps the shim it smokes and the
+/// shim the chassis writes the same shim.
+pub const SHIM: &str = r#"#!/bin/sh
+exec "${ORK_NODE:-node}" "${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs" "$@"
+"#;
+
+/// The stamp file beside each version's artifacts, written by
+/// `scripts/bundle-resources.mjs` and copied in with them.
+pub const BUILD_FILE: &str = "BUILD";
+
+/// What an unstamped tree calls itself — `ORK_BUILD`'s own fallback. A dev
+/// build has no identity to install under, so it never populates a home.
+pub const DEV_BUILD: &str = "dev";
+
+/// What a version directory is made of. `vendor` is the CLI's diagram-design
+/// skill files, which it resolves as `../vendor/` relative to itself.
+const PARTS: [&str; 3] = ["cli", "daemon", "vendor"];
+
+/// How many versions survive a launch: the one `current` names and the one
+/// before it. Two, because a daemon spawned by the previous launch is still
+/// running from its directory — its script is loaded, but its `vendor/` files
+/// are read on demand.
+const KEEP: usize = 2;
+
+/// `ORK_HOME` wins; otherwise `~/.ork`. `None` only when there is no home
+/// directory to derive from at all, which is a machine the app cannot install
+/// on and must simply run from its bundle.
+pub fn home_dir(env_override: Option<String>, user_home: Option<PathBuf>) -> Option<PathBuf> {
+    match env_override.filter(|path| !path.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => user_home.map(|home| home.join(".ork")),
+    }
+}
+
+pub fn versions_dir(home: &Path) -> PathBuf {
+    home.join("versions")
+}
+
+pub fn version_dir(home: &Path, build: &str) -> PathBuf {
+    versions_dir(home).join(safe_build(build))
+}
+
+/// The pointer both the shim and the daemon spawn go through.
+pub fn current_link(home: &Path) -> PathBuf {
+    home.join("current")
+}
+
+pub fn bin_dir(home: &Path) -> PathBuf {
+    home.join("bin")
+}
+
+/// The one stable path. Whatever ends up on PATH points here, never into a
+/// bundle.
+pub fn shim_path(home: &Path) -> PathBuf {
+    bin_dir(home).join("ork")
+}
+
+/// The daemon and CLI entries, resolved through `current`.
+pub fn daemon_main(home: &Path) -> PathBuf {
+    current_link(home).join("daemon/main.mjs")
+}
+
+pub fn daemon_init(home: &Path) -> PathBuf {
+    current_link(home).join("daemon/init.mjs")
+}
+
+/// A build stamp is `<sha>@<ISO time>`, and ISO time carries colons — legal on
+/// this filesystem, awkward on others and in every shell one-liner a user will
+/// paste. The directory name is only ever an identifier; the exact stamp lives
+/// in the `BUILD` file inside it, which is what `ork version` reports.
+pub fn safe_build(build: &str) -> String {
+    let mapped: String = build
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '@' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // Separators are gone, so the one path a stamp could still name is `..`
+    // itself; a leading dot would also hide the directory from the prune,
+    // which skips the `.tmp-` directories a populate in flight is building in.
+    let safe = mapped.trim_start_matches('.');
+    if safe.is_empty() {
+        DEV_BUILD.to_string()
+    } else {
+        safe.to_string()
+    }
+}
+
+/// The disabled menu item under `ork`: the build the running chassis came
+/// from, in the same words `ork version` prints, so a bug report can quote it.
+pub fn menu_label(build: &str) -> String {
+    format!("ork {build}")
+}
+
+/// Which version directories to remove, given what is there and which one
+/// `current` names. Newest-first by modification time; the current one is kept
+/// wherever it sorts, because it is in use by definition.
+pub fn prune(versions: &[(String, SystemTime)], current: &str) -> Vec<String> {
+    let mut rest: Vec<&(String, SystemTime)> =
+        versions.iter().filter(|(name, _)| name != current).collect();
+    // Newest first, name as the tiebreak so equal timestamps are not decided
+    // by whatever order the directory happened to be read in.
+    rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let keeps_besides_current = KEEP.saturating_sub(1);
+    let mut doomed: Vec<String> =
+        rest.into_iter().skip(keeps_besides_current).map(|(name, _)| name.clone()).collect();
+    doomed.sort();
+    doomed
+}
+
+// ── the IO half ───────────────────────────────────────────────────────
+//
+// Unix only, like the rest of the chassis. The Windows shape (an `ork.cmd`
+// shim and a junction for `current`) is the same layout and is not built here.
+
+/// Install `build`'s artifacts under `versions/`, if they are not there
+/// already, and answer where they live.
+///
+/// Copied into a temp directory beside the destination and renamed into place,
+/// so a version directory is either absent or complete — never a half-copy a
+/// daemon could be spawned from. Copied rather than linked because the bundle
+/// is the thing that moves: a link into `/Applications/ork.app` dangles the
+/// moment the app is replaced, which is the failure this whole layout is for.
+pub fn populate(home: &Path, resources: &Path, build: &str) -> io::Result<PathBuf> {
+    let dest = version_dir(home, build);
+    if dest.exists() {
+        return Ok(dest); // this build is already installed: a relaunch is a no-op
+    }
+    let versions = versions_dir(home);
+    std::fs::create_dir_all(&versions)?;
+    let temp = versions.join(format!(".tmp-{}-{}", safe_build(build), std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp)?;
+
+    let copied = (|| -> io::Result<()> {
+        for part in PARTS {
+            let from = resources.join(part);
+            if from.is_dir() {
+                copy_tree(&from, &temp.join(part))?;
+            }
+        }
+        std::fs::write(temp.join(BUILD_FILE), format!("{build}\n"))
+    })();
+    if let Err(err) = copied {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(err);
+    }
+
+    match std::fs::rename(&temp, &dest) {
+        Ok(()) => Ok(dest),
+        // Another copy of the app won the race and installed the same build.
+        // Its directory is as complete as ours would have been.
+        Err(_) if dest.exists() => {
+            let _ = std::fs::remove_dir_all(&temp);
+            Ok(dest)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            Err(err)
+        }
+    }
+}
+
+/// Point `current` at `build`. A symlink written beside the pointer and
+/// renamed over it, so a reader never sees the moment with no pointer at all.
+/// The target is relative, which keeps the whole home directory movable.
+pub fn repoint_current(home: &Path, build: &str) -> io::Result<()> {
+    let link = current_link(home);
+    let temp = home.join(".current.tmp");
+    let _ = std::fs::remove_file(&temp);
+    std::os::unix::fs::symlink(Path::new("versions").join(safe_build(build)), &temp)?;
+    match std::fs::rename(&temp, &link) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(err)
+        }
+    }
+}
+
+/// Remove every version but the current one and the one before it. Failures
+/// are the caller's to ignore: a version that would not delete costs disk and
+/// nothing else.
+pub fn prune_versions(home: &Path, build: &str) -> io::Result<()> {
+    let versions = versions_dir(home);
+    let mut found: Vec<(String, SystemTime)> = Vec::new();
+    for entry in std::fs::read_dir(&versions)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Skip the temp directories a populate in flight is building in.
+        if name.starts_with('.') || !entry.path().is_dir() {
+            continue;
+        }
+        let stamped = entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        found.push((name, stamped));
+    }
+    for name in prune(&found, &safe_build(build)) {
+        let _ = std::fs::remove_dir_all(versions.join(name));
+    }
+    Ok(())
+}
+
+/// Write the shim and make it executable, answering where it went. Rewritten
+/// on every install: the text is ours, and a shim from an older app is not
+/// something to keep.
+pub fn write_shim(home: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = shim_path(home);
+    std::fs::create_dir_all(bin_dir(home))?;
+    std::fs::write(&path, SHIM)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+/// The build stamp written beside a set of artifacts, or `None` where there is
+/// no stamp — a dev tree, or a bundle from before the stamp existed.
+pub fn read_build(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(BUILD_FILE)).ok()?;
+    let stamp = text.trim().to_string();
+    (!stamp.is_empty()).then_some(stamp)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    // — where things are —
+
+    #[test]
+    fn ork_home_overrides_the_default() {
+        let home = home_dir(Some("/elsewhere/ork".into()), Some("/Users/nick".into()));
+        assert_eq!(home, Some(PathBuf::from("/elsewhere/ork")));
+    }
+
+    #[test]
+    fn an_empty_override_is_not_an_override() {
+        let home = home_dir(Some(String::new()), Some("/Users/nick".into()));
+        assert_eq!(home, Some(PathBuf::from("/Users/nick/.ork")));
+    }
+
+    #[test]
+    fn without_a_home_directory_there_is_nowhere_to_install() {
+        assert_eq!(home_dir(None, None), None);
+    }
+
+    #[test]
+    fn the_shim_is_the_only_thing_that_goes_on_path() {
+        let home = PathBuf::from("/Users/nick/.ork");
+        assert_eq!(shim_path(&home), PathBuf::from("/Users/nick/.ork/bin/ork"));
+    }
+
+    #[test]
+    fn the_daemon_resolves_through_current_not_through_a_version() {
+        let home = PathBuf::from("/Users/nick/.ork");
+        assert_eq!(daemon_main(&home), PathBuf::from("/Users/nick/.ork/current/daemon/main.mjs"));
+        assert_eq!(daemon_init(&home), PathBuf::from("/Users/nick/.ork/current/daemon/init.mjs"));
+    }
+
+    // — naming a version —
+
+    #[test]
+    fn a_build_stamps_colons_are_not_carried_into_a_directory_name() {
+        assert_eq!(safe_build("9ecccf1@2026-09-06T12:00:00Z"), "9ecccf1@2026-09-06T12-00-00Z");
+    }
+
+    #[test]
+    fn a_build_that_names_a_path_cannot_escape_the_versions_directory() {
+        let home = PathBuf::from("/Users/nick/.ork");
+        assert_eq!(
+            version_dir(&home, "../../etc"),
+            PathBuf::from("/Users/nick/.ork/versions/-..-etc"),
+        );
+        assert_eq!(safe_build(".."), DEV_BUILD, "the parent directory is not a version name");
+        assert_eq!(safe_build(".hidden"), "hidden", "a version the prune cannot see is not one");
+    }
+
+    #[test]
+    fn a_build_of_nothing_still_names_something() {
+        assert_eq!(safe_build(""), DEV_BUILD);
+    }
+
+    #[test]
+    fn the_menu_names_the_build_the_chassis_is_running() {
+        assert_eq!(menu_label("9ecccf1@2026-09-06T12:00:00Z"), "ork 9ecccf1@2026-09-06T12:00:00Z");
+        assert_eq!(menu_label(DEV_BUILD), "ork dev");
+    }
+
+    // — the shim text —
+
+    #[test]
+    fn the_shim_runs_the_cli_current_names_and_honours_both_overrides() {
+        assert!(SHIM.starts_with("#!/bin/sh\n"), "{SHIM}");
+        assert!(SHIM.contains("${ORK_NODE:-node}"), "the node prerequisite is overridable: {SHIM}");
+        assert!(
+            SHIM.contains("${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs"),
+            "the shim must resolve through current, not a version: {SHIM}"
+        );
+        assert!(SHIM.contains(r#""$@""#), "arguments must survive quoting: {SHIM}");
+    }
+
+    // — the prune —
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn the_current_version_and_the_one_before_it_are_kept() {
+        let doomed = prune(
+            &[("a".into(), at(1)), ("b".into(), at(2)), ("c".into(), at(3)), ("d".into(), at(4))],
+            "d",
+        );
+        assert_eq!(doomed, vec!["a".to_string(), "b".to_string()], "c is the previous one");
+    }
+
+    #[test]
+    fn a_current_that_is_not_the_newest_is_still_kept() {
+        // Launching an older build makes it current; the newer one is then the
+        // one kept beside it, not the one deleted.
+        let doomed = prune(&[("old".into(), at(1)), ("new".into(), at(9))], "old");
+        assert!(doomed.is_empty(), "{doomed:?}");
+    }
+
+    #[test]
+    fn two_versions_are_never_pruned() {
+        assert!(prune(&[("a".into(), at(1)), ("b".into(), at(2))], "b").is_empty());
+    }
+
+    #[test]
+    fn a_current_that_is_not_installed_yet_still_leaves_the_newest_alone() {
+        let doomed = prune(&[("a".into(), at(1)), ("b".into(), at(2))], "c");
+        assert_eq!(doomed, vec!["a".to_string()]);
+    }
+
+    // — populate, against a real directory —
+
+    /// A scratch directory of our own, removed on drop. Cheaper than a
+    /// dev-dependency for the four tests below.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "ork-home-test-{name}-{}-{}",
+                std::process::id(),
+                stamp.as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A stand-in for the app's bundled `resources/` directory.
+    fn fake_resources(root: &Path, marker: &str) -> PathBuf {
+        let resources = root.join(marker);
+        std::fs::create_dir_all(resources.join("daemon")).unwrap();
+        std::fs::create_dir_all(resources.join("cli")).unwrap();
+        std::fs::create_dir_all(resources.join("vendor/diagram-design")).unwrap();
+        std::fs::write(resources.join("daemon/main.mjs"), marker).unwrap();
+        std::fs::write(resources.join("cli/ork.mjs"), marker).unwrap();
+        std::fs::write(resources.join("vendor/diagram-design/SKILL.md"), marker).unwrap();
+        resources
+    }
+
+    #[test]
+    fn a_fresh_home_gets_a_version_directory_and_a_current_pointer() {
+        let scratch = Scratch::new("fresh");
+        let home = scratch.path().join("home");
+        let resources = fake_resources(scratch.path(), "one");
+        let build = "aaa111@2026-09-07T00:00:00Z";
+
+        let dir = populate(&home, &resources, build).unwrap();
+        repoint_current(&home, build).unwrap();
+
+        assert_eq!(dir, version_dir(&home, build));
+        assert_eq!(std::fs::read_to_string(dir.join("daemon/main.mjs")).unwrap(), "one");
+        // The vendored skill files ride along: the CLI reads them as ../vendor.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("vendor/diagram-design/SKILL.md")).unwrap(),
+            "one"
+        );
+        assert_eq!(read_build(&dir).as_deref(), Some(build), "the stamp is written beside them");
+        assert_eq!(
+            std::fs::read_to_string(daemon_main(&home)).unwrap(),
+            "one",
+            "current must resolve to the daemon that was just installed"
+        );
+        assert!(
+            std::fs::read_link(current_link(&home)).unwrap().is_relative(),
+            "a relative target keeps the home directory movable"
+        );
+    }
+
+    #[test]
+    fn relaunching_the_same_build_changes_nothing() {
+        let scratch = Scratch::new("same");
+        let home = scratch.path().join("home");
+        let resources = fake_resources(scratch.path(), "one");
+        let build = "aaa111@2026-09-07T00:00:00Z";
+        let dir = populate(&home, &resources, build).unwrap();
+        // Something a second copy must not clobber: the version is complete,
+        // so it is not rebuilt.
+        std::fs::write(dir.join("marker"), "kept").unwrap();
+
+        assert_eq!(populate(&home, &resources, build).unwrap(), dir);
+        assert_eq!(std::fs::read_to_string(dir.join("marker")).unwrap(), "kept");
+        assert_eq!(
+            std::fs::read_dir(versions_dir(&home)).unwrap().count(),
+            1,
+            "no second directory, and no temp left behind"
+        );
+    }
+
+    #[test]
+    fn a_different_build_is_added_beside_it_and_current_moves() {
+        let scratch = Scratch::new("moved");
+        let home = scratch.path().join("home");
+        let old_build = "aaa111@2026-09-07T00:00:00Z";
+        let new_build = "bbb222@2026-09-08T00:00:00Z";
+        populate(&home, &fake_resources(scratch.path(), "one"), old_build).unwrap();
+        repoint_current(&home, old_build).unwrap();
+
+        populate(&home, &fake_resources(scratch.path(), "two"), new_build).unwrap();
+        repoint_current(&home, new_build).unwrap();
+
+        assert!(version_dir(&home, old_build).is_dir(), "the previous build stays installed");
+        assert_eq!(
+            std::fs::read_to_string(daemon_main(&home)).unwrap(),
+            "two",
+            "current names the build that launched last"
+        );
+    }
+
+    #[test]
+    fn a_launch_prunes_every_version_but_two() {
+        let scratch = Scratch::new("prune");
+        let home = scratch.path().join("home");
+        let resources = fake_resources(scratch.path(), "one");
+        let builds = ["a@1", "b@2", "c@3", "d@4"];
+        for build in builds {
+            populate(&home, &resources, build).unwrap();
+            // Distinct mtimes: the prune orders by them, and four populates
+            // inside one filesystem timestamp tick would otherwise tie.
+            let stamp = filetime_ish(&version_dir(&home, build));
+            assert!(stamp.is_some());
+        }
+        repoint_current(&home, "d@4").unwrap();
+        prune_versions(&home, "d@4").unwrap();
+
+        let left: Vec<String> = std::fs::read_dir(versions_dir(&home))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(left.len(), KEEP, "kept {left:?}");
+        assert!(left.contains(&safe_build("d@4")), "the current build survives: {left:?}");
+        assert!(
+            std::fs::read_to_string(daemon_main(&home)).is_ok(),
+            "the pruned home still resolves through current"
+        );
+    }
+
+    /// Touch, so the four populates in the prune test do not share one mtime.
+    fn filetime_ish(dir: &Path) -> Option<SystemTime> {
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(dir.join(".touch"), "x").ok()?;
+        std::fs::metadata(dir).ok()?.modified().ok()
+    }
+
+    #[test]
+    fn the_shim_lands_executable_at_the_stable_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("shim");
+        let home = scratch.path().join("home");
+        let path = write_shim(&home).unwrap();
+        assert_eq!(path, shim_path(&home));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SHIM);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o111,
+            0o111,
+            "a shim the kernel will not run is not on anyone's PATH"
+        );
+    }
+
+    #[test]
+    fn an_unstamped_tree_reports_no_build() {
+        let scratch = Scratch::new("nostamp");
+        assert_eq!(read_build(scratch.path()), None);
+        std::fs::write(scratch.path().join(BUILD_FILE), "  \n").unwrap();
+        assert_eq!(read_build(scratch.path()), None, "a blank stamp is not a build");
+    }
+}
