@@ -470,7 +470,9 @@ export class OrkStore {
     // A date we could not read is one we must not guess at: drop the cache and
     // let the next reader rebuild it from the branch.
     if (at === '') this.cachedActivity = null;
-    else this.cachedActivity.set(activityKeyOf(file), at);
+    // `?.`: invalidate() may have dropped the cache during the await above. A
+    // cache dropped mid-flight is rebuilt by the next reader, commit included.
+    else this.cachedActivity?.set(activityKeyOf(file), at);
   }
 
   /** Undo one writeAndCommit. Best effort: the caller's failure is the news. */
