@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { Command } from 'commander';
 import {
   ALL_OPS,
+  EXIT_UNKNOWN,
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
   MIGRATION_RECORD_FILE,
@@ -29,8 +30,13 @@ import {
   type ZoomResult,
 } from '@ork/core';
 import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.js';
-import { checkoutFor, daemonSocketPath, openClient } from './open.js';
-import { BuildMismatchError, SocketClient, cliIdentity } from './socket-client.js';
+import { checkoutFor, connectHomeService, daemonSocketPath, openClient } from './open.js';
+import {
+  BuildMismatchError,
+  SocketClient,
+  UnknownOutcomeError,
+  cliIdentity,
+} from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import {
   forceStopService,
@@ -120,6 +126,14 @@ async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Prom
       if (json) printJson({ error: err.toJSON() });
       else process.stderr.write(`ork: ${err.message}\n`);
       process.exit(1);
+    }
+    // The third class. It carries the op and the reason as well as the code,
+    // and it exits 3: neither completed nor refused, and nothing is sent
+    // again.
+    if (err instanceof UnknownOutcomeError) {
+      if (json) printJson({ error: err.toJSON() });
+      else process.stderr.write(`ork: ${err.message}\n`);
+      process.exit(EXIT_UNKNOWN);
     }
     fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
   } finally {
@@ -580,6 +594,65 @@ daemonCommand
       if (!report.stopped) process.exit(1);
     } catch (err) {
       fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
+
+/**
+ * The credentials mode: one JSON line naming the UI's loopback endpoint, then
+ * exit.
+ *
+ * This is the exchange the native chassis uses to find the window's endpoint
+ * (specification `01M21RJYQP`, decision 2). The chassis never opens
+ * `daemon.sock` itself — the runtime can address a socket path past the
+ * platform's `sun_path` field and Rust's own connect cannot, and a second
+ * implementation of the wire protocol in another language is a second thing to
+ * keep in step — so it spawns this, on Bun, out of its own artifact set, and
+ * reads one line.
+ *
+ * The output shape is the supervised daemon's hello, deliberately: `ui` is the
+ * same `{port, token}` object the chassis already parses off that line, so the
+ * two ways it can learn an endpoint produce one shape. The token is a
+ * credential and this is the only place it is ever printed — it is not logged,
+ * not echoed on failure, and not put in any URL.
+ *
+ * It starts the service if none is running, because a chassis asking for the
+ * endpoint is a user opening the window and there is only one way to start a
+ * service.
+ */
+program
+  .command('ui-credentials')
+  .description("the running service's loopback endpoint for the desktop chassis, as one JSON line")
+  .action(async () => {
+    let client: SocketClient | null = null;
+    try {
+      client = await connectHomeService(orkCheckout());
+      await client.openSession();
+      const credentials = await client.uiCredentials();
+      process.stdout.write(
+        JSON.stringify({
+          ork: 'ui-credentials',
+          ui: { port: credentials.port, token: credentials.token },
+          build: credentials.build,
+          home: credentials.home,
+          socket: client.socketPath,
+        }) + '\n',
+      );
+    } catch (err) {
+      // The same one-line contract on the way out, so a caller parsing stdout
+      // has exactly one thing to parse whatever happened.
+      process.stdout.write(
+        JSON.stringify({
+          ork: 'ui-credentials',
+          build: cliIdentity().build,
+          error: {
+            code: (err as { code?: string }).code ?? 'ORK_ERROR',
+            message: (err as Error).message,
+          },
+        }) + '\n',
+      );
+      process.exitCode = 1;
+    } finally {
+      await client?.close().catch(() => {});
     }
   });
 

@@ -5,6 +5,8 @@ import {
   CLIENT_OPS,
   GLOBAL_OPS,
   ORK_BUILD_MISMATCH,
+  ORK_UNKNOWN_OUTCOME,
+  SESSION_HEARTBEAT_MS,
   artifactBuild,
   asBuildManifest,
   buildMismatchDetails,
@@ -21,6 +23,7 @@ import {
   type RpcRequest,
   type RpcResponse,
   type SessionOpenResult,
+  type UiCredentials,
 } from '@ork/core';
 
 /**
@@ -126,6 +129,82 @@ export class BuildMismatchError extends Error {
 }
 
 /**
+ * The ops whose outcome can be unknown: the ones that change something.
+ *
+ * A read whose reply is lost left nothing behind — asking again is free and
+ * answers the same question — so it fails like any other failure. A *mutation*
+ * whose reply is lost may have committed, and there is no way to tell from
+ * here: "once sent, a timeout or lost connection is unknown unless a
+ * definitive rejection was received" (specification `01M21RJYQP`, decision 4).
+ *
+ * Derived from the op tables rather than listed, so a new mutation is covered
+ * by default. `repo.open` and the session ops are excluded: they take out and
+ * give back capabilities that die with this process, and re-running one costs
+ * nothing anybody can observe.
+ */
+const READ_ONLY_OPS = new Set<string>([
+  'info',
+  'snapshot',
+  'resolve',
+  'readLayout',
+  'readPrompt',
+  'nodeHistory',
+  'activityLog',
+  'session.open',
+  'session.close',
+  'session.heartbeat',
+  'repo.open',
+  'repo.close',
+  'tethers',
+  'zoom',
+]);
+
+export function mutates(op: RpcOp): boolean {
+  return !READ_ONLY_OPS.has(op);
+}
+
+/**
+ * Was this request *sent* before it failed, or refused a connection?
+ *
+ * A connection that was never made carries the request nowhere: nothing
+ * happened, and the CLI may say so. Anything after that — a reset, a hangup, a
+ * deadline — is a request the daemon may well have received, run and
+ * committed, and the answer to which was lost on the way back.
+ */
+export function wasSent(err: Error & { code?: string }): boolean {
+  return err.code !== 'ENOENT' && err.code !== 'ECONNREFUSED' && err.code !== 'EACCES';
+}
+
+/**
+ * A mutation was sent and no answer came back.
+ *
+ * The CLI exits 3 on this, says what to inspect, and sends nothing again.
+ * Automatic replay is the one thing that must not happen: a repeat of a
+ * create cannot be told from the first one, and a request ID is correlation,
+ * not a receipt — nothing on the far side deduplicates on it.
+ */
+export class UnknownOutcomeError extends Error {
+  readonly code = ORK_UNKNOWN_OUTCOME;
+  constructor(
+    readonly op: RpcOp,
+    readonly reason: string,
+  ) {
+    super(
+      `'${op}' was sent to the ork service and no reply came back (${reason}). the outcome is ` +
+        'unknown: it may have completed, and it may not. nothing is retried automatically, ' +
+        'because a second one cannot be told from the first — inspect the state and the history ' +
+        '(ork show, ork ls, ork log) and decide what to do from what is actually there',
+    );
+    this.name = 'UnknownOutcomeError';
+  }
+
+  /** The `--json` payload: the same facts, unformatted. */
+  toJSON(): Record<string, unknown> {
+    return { code: this.code, message: this.message, op: this.op, reason: this.reason };
+  }
+}
+
+/**
  * How long the CLI waits on an op before it gives up on hearing the answer.
  *
  * The deadline is the CLI's alone: hanging up does not cancel anything. The
@@ -215,6 +294,17 @@ export class SocketClient implements OrkClient {
    */
   private session: string | null = null;
   private handle: string | null = null;
+  /**
+   * The keep-alive, running for as long as this client holds a session.
+   *
+   * "A CLI without a WebSocket maintains heartbeats while awaiting long
+   * operations" (specification `01M21RJYQP`, decision 4). A `sync` can sit on
+   * one HTTP request for ten minutes; without this the session would expire
+   * under it and its handle would be refused the moment the sync returned.
+   * Unref'd, so it never keeps the process alive by itself, and best effort:
+   * a heartbeat that cannot be delivered is not worth failing a command for.
+   */
+  private heartbeat: NodeJS.Timeout | null = null;
   /** The repository this client opened, as the daemon registered it. */
   repo: RepoOpenResult | null = null;
 
@@ -243,7 +333,45 @@ export class SocketClient implements OrkClient {
     if (!response.ok) throw new RpcError(response.error.message, response.error.code);
     const opened = response.result as SessionOpenResult;
     this.session = opened.session;
+    this.startHeartbeat(opened.heartbeatMs);
     return opened;
+  }
+
+  /**
+   * Say we are still here, on the cadence the service asked for.
+   *
+   * On its own connection, deliberately: the point is to keep the session
+   * alive while another request is in flight on another one, which is the
+   * whole difference between a logical session and a physical connection.
+   */
+  private startHeartbeat(everyMs = SESSION_HEARTBEAT_MS): void {
+    this.stopHeartbeat();
+    const ms = Number.isFinite(everyMs) && everyMs > 0 ? everyMs : SESSION_HEARTBEAT_MS;
+    this.heartbeat = setInterval(() => {
+      const session = this.session;
+      if (session === null) return;
+      void post(this.socketPath, { op: 'session.heartbeat', args: [], session }, ms * 2).catch(
+        () => {
+          /* the next one is a fifteen-second wait away; nothing to report */
+        },
+      );
+    }, ms);
+    this.heartbeat.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeat !== null) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+  }
+
+  /**
+   * The UI's loopback endpoint, over the private socket: the credentials mode
+   * the native chassis spawns this CLI for.
+   */
+  async uiCredentials(): Promise<UiCredentials> {
+    const response = await this.post({ op: 'ui.credentials', args: [] });
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    return response.result as UiCredentials;
   }
 
   /**
@@ -281,7 +409,7 @@ export class SocketClient implements OrkClient {
    * It is not a receipt and nothing deduplicates on it, so a lost reply stays
    * unknown whether or not the daemon saw it.
    */
-  private post(request: { op: RpcOp; args: unknown[] }): Promise<RpcResponse> {
+  private async post(request: { op: RpcOp; args: unknown[] }): Promise<RpcResponse> {
     const global = (GLOBAL_OPS as readonly string[]).includes(request.op);
     const body: RpcRequest = {
       op: request.op,
@@ -292,7 +420,21 @@ export class SocketClient implements OrkClient {
       // current selection, so this client does not send one.
       ...(global || this.handle === null ? {} : { handle: this.handle }),
     };
-    return post(this.socketPath, body);
+    try {
+      return await post(this.socketPath, body);
+    } catch (err) {
+      // The three classes, told apart here and nowhere else. A *refusal* comes
+      // back as a well-formed response and never reaches this catch; what does
+      // is a transport failure, and whether it is definitive turns on one
+      // question — did this request go out? A connection that was refused
+      // carried nothing. Anything else may have been received, run and
+      // committed, with only the answer lost.
+      const error = err as Error & { code?: string };
+      if (mutates(request.op) && wasSent(error)) {
+        throw new UnknownOutcomeError(request.op, error.message);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -388,6 +530,7 @@ export class SocketClient implements OrkClient {
    * cannot be delivered is not a failure of the command.
    */
   async close(): Promise<void> {
+    this.stopHeartbeat();
     if (this.session === null) return;
     const session = this.session;
     this.session = null;
