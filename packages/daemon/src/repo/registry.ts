@@ -4,12 +4,15 @@ import {
   ORK_LOCAL_STATE_UNAVAILABLE,
   ORK_REPO_UNAVAILABLE,
   ORK_SESSION_INVALID,
+  REPO_EVICTION_MS,
   SESSION_EXPIRY_MS,
   SESSION_HEARTBEAT_MS,
   OrkError,
   type GraphSnapshot,
+  type RepoIncarnation,
   type RepoOpenResult,
   type RepoRegistration,
+  type RepoState,
 } from '@ork/core';
 import type { LocalState } from '../state/localState.js';
 import {
@@ -17,7 +20,7 @@ import {
   registerRepository,
   toRegistration,
 } from '../state/registrations.js';
-import { RepositoryContext } from './context.js';
+import { RepositoryContext, type RepoSubscriber } from './context.js';
 import {
   EventStream,
   STREAM_SUPERSEDED,
@@ -28,6 +31,7 @@ import {
   displayNameFor,
   fingerprintOf,
   resolveCheckout,
+  sameIncarnation,
 } from './identity.js';
 import { acquireRepoLock } from './lock.js';
 import {
@@ -80,11 +84,39 @@ interface Session {
 /** Why a session stopped being one, for the stream that has to be told. */
 export type SessionEnd = 'closed' | 'expired';
 
+/**
+ * A live repository context, and the pin holding it that way.
+ *
+ * The release is what the caller owes back, and it must be paid in a
+ * `finally`: a pin that is never released is a repository that is never
+ * evicted, which is the state this ticket exists to end.
+ */
+export interface PinnedContext {
+  context: RepositoryContext;
+  registration: string;
+  handle: string;
+  release: () => void;
+}
+
 interface Handle {
   id: string;
   session: string;
   epoch: string;
   registration: string;
+  /**
+   * Everything reacquisition needs, carried on the handle itself.
+   *
+   * An evicted context is gone from the registry but its handles are not: "it
+   * keeps registration, local-state rows and handles' registration binding".
+   * The next operation through one of these rebuilds the context, and it must
+   * do so without a local-state read — local state may itself be unavailable,
+   * and a handle that could only be used while SQLite was healthy would be a
+   * handle whose lifetime was not the one decision 4 gives it.
+   */
+  commonDir: string;
+  incarnation: RepoIncarnation;
+  checkout: string;
+  row: RepoRegistration;
   /** The context this handle addresses, or null once it was invalidated. */
   context: RepositoryContext | null;
   /**
@@ -124,6 +156,33 @@ export interface RegistryOptions {
    * know its own election until its constructor body has run.
    */
   supervision?: () => Supervision | null;
+  /**
+   * How long after its last pin a context is evicted. The specification's 30
+   * seconds in production; a suite proving the race shortens it or, better,
+   * passes `schedule` and fires the timer by hand.
+   */
+  evictionMs?: number;
+  /**
+   * How a delay is scheduled, and cancelled — the eviction clock, injected.
+   *
+   * "Exercise pin/eviction races using controlled time, not wall-clock sleeps"
+   * (testing gate 2). A test passes a scheduler it fires itself, so the
+   * instant a pin and an eviction contend is a thing it chooses rather than a
+   * thing it races.
+   */
+  schedule?: (run: () => void, ms: number) => () => void;
+  /**
+   * The repository-local maintenance fence, consulted before every
+   * acquisition: a reason to refuse, or null.
+   *
+   * "Reacquisition obtains ownership again and checks the incarnation and
+   * maintenance fence before rebuilding a context." The fence itself — a
+   * durable record an import writes and removes — is `01M21W88E2`'s; this is
+   * the hook it fills in, and it answers with the code as well as the message
+   * so that this ticket does not name a refusal the ticket that owns it has
+   * not chosen yet.
+   */
+  fence?: (commonDir: string) => { code: string; message: string } | null;
 }
 
 export class RepositoryRegistry {
@@ -131,8 +190,28 @@ export class RepositoryRegistry {
   private readonly handles = new Map<string, Handle>();
   /** One context per repository, keyed by canonical common directory. */
   private readonly contexts = new Map<string, RepositoryContext>();
-  /** Serializes `repo.open` so two callers cannot both build one context. */
-  private opening: Promise<unknown> = Promise.resolve();
+  /**
+   * The acquisition lane of each repository, keyed by common directory.
+   *
+   * Per repository and not global, which is the point: two callers opening
+   * *one* repository must reach one context and one lock, and a caller opening
+   * a *different* one must not wait behind the `git` the first is running.
+   * Acquisition takes a lock and opens a store, and both of those are Git —
+   * the exact work decision 3 says must be awaited "without holding the global
+   * registry".
+   */
+  private readonly acquiring = new Map<string, Promise<unknown>>();
+  /**
+   * Evictions still tearing down, keyed by common directory.
+   *
+   * A reacquisition of a repository whose eviction has not finished releasing
+   * the lock must wait for it rather than race it: two `flock`s in one process
+   * are two open file descriptions and the second is refused, so not waiting
+   * would report this home's own eviction as another home's ownership.
+   */
+  private readonly evicting = new Map<string, Promise<void>>();
+  /** Cancels the pending eviction of a repository, where one is scheduled. */
+  private readonly evictions = new Map<string, () => void>();
   /**
    * Every live event stream, newest last.
    *
@@ -148,6 +227,9 @@ export class RepositoryRegistry {
   readonly expiryMs: number;
   readonly heartbeatMs: number;
   private readonly supervision: () => Supervision | null;
+  private readonly evictionMs: number;
+  private readonly schedule: (run: () => void, ms: number) => () => void;
+  private readonly fence: (commonDir: string) => { code: string; message: string } | null;
 
   /**
    * The home-lock-only runner: the Git children that happen before any
@@ -166,6 +248,15 @@ export class RepositoryRegistry {
     this.expiryMs = options.expiryMs ?? SESSION_EXPIRY_MS;
     this.heartbeatMs = options.heartbeatMs ?? SESSION_HEARTBEAT_MS;
     this.supervision = options.supervision ?? (() => null);
+    this.evictionMs = options.evictionMs ?? REPO_EVICTION_MS;
+    this.schedule =
+      options.schedule ??
+      ((run, ms) => {
+        const timer = setTimeout(run, ms);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      });
+    this.fence = options.fence ?? (() => null);
   }
 
   /**
@@ -378,9 +469,14 @@ export class RepositoryRegistry {
       return;
     }
     this.touch(session);
-    let record: { context: RepositoryContext; registration: string; handle: string };
+    let record: PinnedContext;
     try {
-      record = this.requireHandleRecord(session, handleId);
+      // A subscription pins its context, and the pin is taken here — before
+      // the snapshot — so that the repository cannot be evicted between
+      // acquiring it and delivering the first frame. It is released by the
+      // subscription's own `release`, which the stream calls on unsubscribe,
+      // on invalidation and when the socket drops.
+      record = await this.acquireHandle(session, handleId);
     } catch (err) {
       const error = err as Error & { code?: string };
       stream.refuse(error.code ?? ORK_HANDLE_INVALID, error.message, id);
@@ -396,20 +492,44 @@ export class RepositoryRegistry {
       registration: record.registration,
       context: record.context,
       sequence: 0,
-      release: () => record.context.unsubscribe(subscriber),
+      release: () => {
+        record.context.unsubscribe(subscriber);
+        // The pin goes with the subscription, always: a stream that dropped
+        // without unsubscribing would otherwise pin its repository open for
+        // the life of the service.
+        record.release();
+      },
     };
-    const subscriber = (sequence: number, snapshot: GraphSnapshot): void => {
-      subscription.sequence = sequence;
-      stream.send({
-        type: 'repo.event',
-        session: stream.session,
-        generation: stream.generation,
-        handle: record.handle,
-        subscription: id,
-        registration: record.registration,
-        sequence,
-        snapshot,
-      });
+    const subscriber: RepoSubscriber = {
+      event: (sequence: number, snapshot: GraphSnapshot): void => {
+        subscription.sequence = sequence;
+        stream.send({
+          type: 'repo.event',
+          session: stream.session,
+          generation: stream.generation,
+          handle: record.handle,
+          subscription: id,
+          registration: record.registration,
+          sequence,
+          snapshot,
+        });
+      },
+      // The state change is delivered on the same subscription and carries the
+      // sequence rather than advancing it: nothing about the graph changed,
+      // only whether it can be served.
+      state: (state: RepoState, reason: string | null, sequence: number): void => {
+        stream.send({
+          type: 'repo.state',
+          session: stream.session,
+          generation: stream.generation,
+          handle: record.handle,
+          subscription: id,
+          registration: record.registration,
+          state,
+          reason,
+          sequence,
+        });
+      },
     };
     try {
       await record.context.subscribe(subscriber, (snapshot, sequence) => {
@@ -430,6 +550,9 @@ export class RepositoryRegistry {
     } catch (err) {
       const error = err as Error & { code?: string };
       stream.unsubscribe(id);
+      // The pin too: `stream.unsubscribe` only releases a subscription the
+      // stream actually holds, and a snapshot that threw never got that far.
+      record.release();
       stream.refuse(error.code ?? ORK_REPO_UNAVAILABLE, error.message, id);
     }
   }
@@ -459,6 +582,11 @@ export class RepositoryRegistry {
     return this.requireHandleRecord(session, id).context;
   }
 
+  /** Is this repository open in memory right now? For tests and diagnostics. */
+  contextFor(commonDir: string): RepositoryContext | null {
+    return this.contexts.get(commonDir) ?? null;
+  }
+
   /**
    * The same check, answering with the registration as well as the context.
    *
@@ -486,7 +614,12 @@ export class RepositoryRegistry {
     // different answer, because it has a different remedy: the identifier
     // table calls that ORK_REPO_UNAVAILABLE, and the remedy is an explicit
     // Open, which creates a new registration and transfers nothing.
-    if (handle.unavailable !== null || handle.context === null || handle.context.dead) {
+    //
+    // An *evicted* context is neither of those and is not checked here: the
+    // handle is still good, the registration is still there, and the caller
+    // that needs a live context asks `acquireHandle` for one, which rebuilds
+    // it. Only invalidation invalidates handles.
+    if (handle.unavailable !== null || handle.context === null || handle.context.unavailable) {
       throw new OrkError(
         `the repository this handle addresses is no longer available: ${
           handle.unavailable ?? 'its registration was invalidated'
@@ -496,6 +629,42 @@ export class RepositoryRegistry {
       );
     }
     return { context: handle.context, registration: handle.registration, handle: handle.id };
+  }
+
+  /**
+   * The same check, and a **pin** on a live context: what every accepted
+   * operation runs through.
+   *
+   * Three things happen here in one place because they are one rule. The
+   * handle is checked. The context is made live — rebuilt, if it was evicted,
+   * which reacquires the lock and re-validates the incarnation and the
+   * maintenance fence. And a pin is taken, so that from this moment until the
+   * caller releases it, nothing evicts the repository underneath the operation
+   * ("eviction never races an accepted operation").
+   *
+   * The pin on a context that is already live is taken **synchronously**,
+   * before this function's first `await`, which is what makes "a new pin
+   * cancels eviction atomically" true rather than probable.
+   */
+  async acquireHandle(session: Session, id: string | undefined): Promise<PinnedContext> {
+    const handle = this.handleFor(session, id);
+    const live = handle.context;
+    if (live !== null && !live.dead) {
+      return { context: live, registration: handle.registration, handle: handle.id, release: live.pin() };
+    }
+    const context = await this.reacquire(handle);
+    return {
+      context,
+      registration: handle.registration,
+      handle: handle.id,
+      release: context.pin(),
+    };
+  }
+
+  /** The handle row behind `requireHandleRecord`, with the same refusals. */
+  private handleFor(session: Session, id: string | undefined): Handle {
+    this.requireHandleRecord(session, id);
+    return this.handles.get(id as string)!;
   }
 
   /** Every handle a request may **not** carry: global operations reject one. */
@@ -535,22 +704,17 @@ export class RepositoryRegistry {
    * 5. Build the context — one store, its queue, its cache, its watcher.
    * 6. Issue a handle bound to epoch, session, registration and incarnation.
    *
-   * Serialized against itself, because two sessions opening one repository at
-   * the same moment must reach one context and one lock, not two.
+   * Steps 4 and 5 are serialized **per repository** and not globally. Two
+   * sessions opening one repository at the same moment must reach one context
+   * and one lock; a session opening a *different* one must not queue behind
+   * the `git` this one is running, which is the same rule as the lane and for
+   * the same reason.
+   *
+   * Step 1 runs outside that serialization, because the repository a caller
+   * means is not known until `git` has answered: two callers naming one
+   * checkout each pay a `rev-parse` and then meet at the lane.
    */
   async open(session: Session, input: { checkout: string; init?: boolean }): Promise<RepoOpenResult> {
-    const run = this.opening.then(
-      () => this.openOne(session, input),
-      () => this.openOne(session, input),
-    );
-    this.opening = run.catch(() => undefined);
-    return run;
-  }
-
-  private async openOne(
-    session: Session,
-    input: { checkout: string; init?: boolean },
-  ): Promise<RepoOpenResult> {
     const home = this.homeSeam();
     const resolved =
       home === null
@@ -565,10 +729,40 @@ export class RepositoryRegistry {
       throw new OrkError(
         `${resolved.commonDir} is not there: git named it as this checkout's common directory ` +
           'and the filesystem does not have it',
-        'ORK_REPO_UNAVAILABLE',
+        ORK_REPO_UNAVAILABLE,
       );
     }
+    return this.onAcquisitionLane(resolved.commonDir, () =>
+      this.openOne(session, resolved, incarnation, input.init === true),
+    );
+  }
 
+  /**
+   * Run one acquisition of one repository, after every other acquisition of
+   * *that* repository and independently of every other repository's.
+   */
+  private onAcquisitionLane<T>(commonDir: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.acquiring.get(commonDir) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.acquiring.set(commonDir, settled);
+    void settled.then(() => {
+      // Only the last acquisition clears the lane, so a repository nobody is
+      // opening leaves no entry behind and one being opened keeps its order.
+      if (this.acquiring.get(commonDir) === settled) this.acquiring.delete(commonDir);
+    });
+    return next;
+  }
+
+  private async openOne(
+    session: Session,
+    resolved: { commonDir: string; repoRoot: string; checkout: string },
+    incarnation: RepoIncarnation,
+    init: boolean,
+  ): Promise<RepoOpenResult> {
     const existing = this.contexts.get(resolved.commonDir);
     if (existing !== undefined && !existing.dead) {
       // One repository, one context: a second checkout of it — a linked
@@ -576,26 +770,74 @@ export class RepositoryRegistry {
       // that is already open rather than building a second store on one graph.
       // The fingerprint is revalidated first, as every acquisition must be.
       existing.validate();
-      // An explicit Open re-reads the graph, the recency map and the
-      // repository configuration. Git stays authoritative for all three
-      // (`01M21RJYQP`, Solution), and the watcher — the ordinary path for an
-      // external edit — is a debounced observer, so a command that runs right
-      // after a `git` the daemon did not make would otherwise be answered from
-      // a cache older than the checkout it is standing in. An acquisition is
-      // the client saying it is starting fresh with this repository; the
-      // repository state table already has acquisitions retrying the load.
-      await existing.store.invalidate();
-      // And the format gate with it: the stamp can be raised under a live
-      // context by a pull or another machine's migration, and a command that
-      // ran after that must be refused rather than answered from a graph this
-      // build does not claim to understand.
-      await existing.store.revalidateFormat();
-      const registration = await this.record(resolved, incarnation);
-      return this.issue(session, existing, registration);
+      // The Open is pinned for as long as it runs, like any other accepted
+      // operation, so the repository cannot be evicted between the
+      // revalidation and the handle being issued.
+      const pin = existing.pin();
+      try {
+        // And the format gate: the stamp can be raised under a live context by
+        // a pull or another machine's migration, and a command that ran after
+        // that must be refused rather than answered from a graph this build
+        // does not claim to understand.
+        await existing.store.revalidateFormat();
+        // An explicit Open re-reads the graph, the recency map and the
+        // repository configuration. Git stays authoritative for all three
+        // (`01M21RJYQP`, Solution), and the watcher — the ordinary path for an
+        // external edit — is a debounced observer, so a command that runs right
+        // after a `git` the daemon did not make would otherwise be answered from
+        // a cache older than the checkout it is standing in. An acquisition is
+        // the client saying it is starting fresh with this repository; the
+        // repository state table already has acquisitions retrying the load.
+        //
+        // It answers rather than throws. A graph that will not load leaves the
+        // repository `failed`, and `failed` still hands back a handle: handles
+        // stay valid there, and a client with no handle could not ask for the
+        // retry that clears it.
+        await existing.reload();
+        const registration = await this.record(resolved, incarnation);
+        return await this.issue(session, existing, registration, resolved.checkout, incarnation);
+      } finally {
+        pin();
+      }
     }
 
     const registration = await this.record(resolved, incarnation);
-    const lock = acquireRepoLock(resolved.commonDir);
+    const context = await this.build(registration, incarnation, resolved.checkout, init);
+    const pin = context.pin();
+    try {
+      return await this.issue(session, context, registration, resolved.checkout, incarnation);
+    } finally {
+      pin();
+    }
+  }
+
+  /**
+   * Take ownership of a repository and build its context.
+   *
+   * The steps an acquisition owes, in order and all of them: the maintenance
+   * fence, the incarnation, the lock, the runner bound to that lock, the
+   * store. It is what an Open of an unopened repository runs and what a
+   * reacquisition after eviction runs — one path, so that a repository coming
+   * back after eviction is checked exactly as hard as one opened for the first
+   * time ("reacquisition obtains ownership again and checks the incarnation
+   * and maintenance fence before rebuilding a context").
+   */
+  private async build(
+    registration: RepoRegistration,
+    incarnation: RepoIncarnation,
+    checkout: string,
+    init = false,
+  ): Promise<RepositoryContext> {
+    const commonDir = registration.commonDir;
+    // An eviction of this repository that has not finished releasing the lock
+    // is this home's own writer, not another home's: wait for it. Two `flock`s
+    // in one process are two open file descriptions and the second is refused,
+    // so racing it would report our own teardown as ORK_REPO_OWNED_ELSEWHERE.
+    const teardown = this.evicting.get(commonDir);
+    if (teardown !== undefined) await teardown;
+    const fenced = this.fence(commonDir);
+    if (fenced !== null) throw new OrkError(fenced.message, fenced.code);
+    const lock = acquireRepoLock(commonDir);
     // The runner is built here, between the lock and the store, because it is
     // the lock's descriptor it hands down: every git child of this context
     // inherits *this* open file description, which is what keeps the
@@ -608,11 +850,13 @@ export class RepositoryRegistry {
       context = await RepositoryContext.build({
         registration,
         incarnation,
-        checkout: resolved.checkout,
+        checkout,
         lock,
         runner,
-        ...(input.init === true ? { init: true } : {}),
+        ...(init ? { init: true } : {}),
         onUnavailable: (dead, reason) => void this.invalidate(dead, reason),
+        onPinned: (pinned) => this.cancelEviction(pinned.commonDir),
+        onIdle: (idle) => this.scheduleEviction(idle),
       });
     } catch (err) {
       // Failed or uncertain acquisition never admits the context, and never
@@ -620,8 +864,118 @@ export class RepositoryRegistry {
       lock.release();
       throw err;
     }
-    this.contexts.set(resolved.commonDir, context);
-    return this.issue(session, context, registration);
+    this.contexts.set(commonDir, context);
+    // Nothing pins a freshly built context until its caller does, so the
+    // eviction clock starts here. A caller that pins it in the same turn — and
+    // every one of them does — cancels this before it can fire.
+    this.scheduleEviction(context);
+    return context;
+  }
+
+  /**
+   * Rebuild the context an evicted handle addresses, and repoint every handle
+   * that was on it.
+   *
+   * The incarnation is re-checked against the one the handle was bound to, not
+   * merely against local state: a repository that was replaced while its
+   * context was evicted must invalidate the registration, exactly as it would
+   * have under a live context, rather than being reopened as if nothing had
+   * happened.
+   */
+  private reacquire(handle: Handle): Promise<RepositoryContext> {
+    return this.onAcquisitionLane(handle.commonDir, async () => {
+      const live = this.contexts.get(handle.commonDir);
+      if (live !== undefined && !live.dead) {
+        this.repoint(handle.commonDir, live);
+        return live;
+      }
+      const now = fingerprintOf(handle.commonDir);
+      if (now === null || !sameIncarnation(now, handle.incarnation)) {
+        const reason =
+          now === null
+            ? 'the repository directory is gone'
+            : 'a different directory is at that path now';
+        await this.invalidateRegistration(handle.commonDir, handle.row.id, reason, null);
+        throw new OrkError(
+          `the repository registered at ${handle.commonDir} is unavailable: ${reason}. its ` +
+            'handles are invalid and nothing transfers — open the repository again to register ' +
+            'the directory that is there now, which is a new registration with its own state',
+          ORK_REPO_UNAVAILABLE,
+        );
+      }
+      const context = await this.build(handle.row, handle.incarnation, handle.checkout);
+      this.repoint(handle.commonDir, context);
+      return context;
+    });
+  }
+
+  /** Point every live handle on this repository at the context that is now its. */
+  private repoint(commonDir: string, context: RepositoryContext): void {
+    for (const handle of this.handles.values()) {
+      if (handle.commonDir !== commonDir || handle.unavailable !== null) continue;
+      handle.context = context;
+    }
+  }
+
+  // ── pins and eviction ───────────────────────────────────────────────
+
+  /**
+   * The last pin on a repository ended: start its eviction clock.
+   *
+   * Thirty seconds, from the *last* pin rather than from the first, so a burst
+   * of CLI commands against one repository keeps one warm store and a
+   * repository nobody is using stops holding a lock another home may want.
+   */
+  private scheduleEviction(context: RepositoryContext): void {
+    if (this.contexts.get(context.commonDir) !== context) return;
+    if (context.pins > 0) return;
+    this.cancelEviction(context.commonDir);
+    this.evictions.set(
+      context.commonDir,
+      this.schedule(() => this.evict(context), this.evictionMs),
+    );
+  }
+
+  private cancelEviction(commonDir: string): void {
+    const cancel = this.evictions.get(commonDir);
+    if (cancel === undefined) return;
+    this.evictions.delete(commonDir);
+    cancel();
+  }
+
+  /**
+   * Evict a context: the store, its cache and its watcher go; everything that
+   * says which repository this is stays.
+   *
+   * The decision is one synchronous turn — the pin count, the map entry, the
+   * removal and the start of the teardown — which is what "a new pin cancels
+   * eviction atomically" and "eviction never races an accepted operation"
+   * require. A pin taken before this ran is visible in `pins` and stands the
+   * eviction down; a pin taken after it finds the context gone from the map
+   * and reacquires, waiting on the teardown recorded in `evicting`.
+   *
+   * `context.close()` is what releases ownership, and it does so only after
+   * the watcher is torn down and every supervised Git child has settled — the
+   * wait `01M21W84HX` put on the context for exactly this caller. The lock
+   * file itself is never unlinked.
+   */
+  private evict(context: RepositoryContext): void {
+    this.evictions.delete(context.commonDir);
+    if (context.pins > 0) return;
+    if (this.contexts.get(context.commonDir) !== context) return;
+    this.contexts.delete(context.commonDir);
+    const teardown = context.close().catch(() => {});
+    this.evicting.set(context.commonDir, teardown);
+    void teardown.then(() => {
+      if (this.evicting.get(context.commonDir) === teardown) {
+        this.evicting.delete(context.commonDir);
+      }
+    });
+  }
+
+  /** Wait for an eviction of this repository to finish releasing its lock. */
+  async evicted(commonDir: string): Promise<void> {
+    await this.evicting.get(commonDir);
   }
 
   /** Write the registration, through local state, and answer with its row. */
@@ -652,12 +1006,18 @@ export class RepositoryRegistry {
     session: Session,
     context: RepositoryContext,
     registration: RepoRegistration,
+    checkout: string,
+    incarnation: RepoIncarnation,
   ): Promise<RepoOpenResult> {
     const handle: Handle = {
       id: secret(),
       session: session.id,
       epoch: this.epoch,
       registration: registration.id,
+      commonDir: registration.commonDir,
+      incarnation,
+      checkout,
+      row: registration,
       context,
       unavailable: null,
     };
@@ -668,8 +1028,10 @@ export class RepositoryRegistry {
       session: session.id,
       epoch: this.epoch,
       registration,
-      info: await context.client.info(),
+      info: context.info,
       availability: registration.availability,
+      state: context.state,
+      reason: context.failureReason,
     };
   }
 
@@ -683,16 +1045,36 @@ export class RepositoryRegistry {
    * it and deleting it would silently reassign them.
    */
   private async invalidate(context: RepositoryContext, reason: string): Promise<void> {
-    if (this.contexts.get(context.commonDir) === context) {
-      this.contexts.delete(context.commonDir);
+    await this.invalidateRegistration(
+      context.commonDir,
+      context.registration.id,
+      reason,
+      context,
+    );
+  }
+
+  /**
+   * The same, addressed by repository rather than by context — because a
+   * repository whose context was evicted can still be found replaced, and
+   * there is no context to have discovered it.
+   */
+  private async invalidateRegistration(
+    commonDir: string,
+    registration: string,
+    reason: string,
+    context: RepositoryContext | null,
+  ): Promise<void> {
+    const live = context ?? this.contexts.get(commonDir) ?? null;
+    if (live !== null && this.contexts.get(commonDir) === live) {
+      this.contexts.delete(commonDir);
     }
+    this.cancelEviction(commonDir);
     for (const handle of this.handles.values()) {
-      if (handle.context === context) {
-        handle.context = null;
-        // Kept, not dropped: the session that holds it is owed the reason, and
-        // it goes away with the session like any other handle.
-        handle.unavailable = reason;
-      }
+      if (handle.commonDir !== commonDir) continue;
+      handle.context = null;
+      // Kept, not dropped: the session that holds it is owed the reason, and
+      // it goes away with the session like any other handle.
+      handle.unavailable = reason;
     }
     // Subscriptions on that repository are told, and dropped: a subscriber
     // that heard nothing would sit waiting for events from a registration
@@ -700,7 +1082,7 @@ export class RepositoryRegistry {
     for (const stream of [...this.streams]) {
       if (!stream.live) continue;
       for (const subscription of [...stream.subscriptions]) {
-        if (subscription.context !== context) continue;
+        if (subscription.context.commonDir !== commonDir) continue;
         stream.unsubscribe(subscription.id);
         stream.refuse(
           ORK_REPO_UNAVAILABLE,
@@ -713,13 +1095,14 @@ export class RepositoryRegistry {
     const state = this.localState();
     if (state !== null) {
       await state
-        .guard('marking a registration unavailable', (db) => markUnavailable(db, context.registration.id))
+        .guard('marking a registration unavailable', (db) => markUnavailable(db, registration))
         .catch(() => {
           /* local state may itself be the failure; the in-memory invalidation still stands */
         });
     }
-    await context.close().catch(() => {});
+    if (live !== null) await live.close().catch(() => {});
   }
+
 
   /** Every open context — what a drain sums its pending commits across. */
   get contextsOpen(): RepositoryContext[] {
@@ -747,6 +1130,10 @@ export class RepositoryRegistry {
    * which one a caller meant.
    */
   async close(): Promise<void> {
+    for (const commonDir of [...this.evictions.keys()]) this.cancelEviction(commonDir);
+    // An eviction already tearing down owns its own context; wait for it here
+    // so the drain does not finish while a lock is still being released.
+    const teardowns = [...this.evicting.values()];
     const contexts = [...this.contexts.values()];
     this.contexts.clear();
     this.handles.clear();
@@ -754,6 +1141,7 @@ export class RepositoryRegistry {
     this.streams.length = 0;
     this.sessions.clear();
     for (const context of contexts) await context.close().catch(() => {});
+    for (const teardown of teardowns) await teardown.catch(() => {});
     if (this.homeRunner !== null) {
       this.homeRunner.closeAdmission();
       await this.homeRunner.settle();

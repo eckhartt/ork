@@ -159,6 +159,23 @@ export interface DaemonOptions {
   /** How often expired sessions are swept up. Zero disables the timer. */
   sessionSweepMs?: number;
   /**
+   * The repository eviction clock and how it is scheduled — declared test
+   * seams, like the session cadences above.
+   *
+   * Production keeps the specification's 30 seconds on `setTimeout`. A suite
+   * proving that a pin arriving at the eviction instant wins passes its own
+   * scheduler and fires the timer by hand, which is what "controlled time, not
+   * wall-clock sleeps" means (specification `01M21RJYQP`, testing gate 2).
+   */
+  evictionMs?: number;
+  evictionSchedule?: (run: () => void, ms: number) => () => void;
+  /**
+   * The repository-local maintenance fence, consulted before every
+   * acquisition. The fence itself is `01M21W88E2`'s; this is where it plugs
+   * in, and a suite uses it to prove that an acquisition asks.
+   */
+  repoFence?: (commonDir: string) => { code: string; message: string } | null;
+  /**
    * What to do when the drain is finished and the listeners are down.
    *
    * The daemon does not exit its own process — an in-process test daemon that
@@ -572,6 +589,9 @@ export class OrkDaemon {
       // same constructor, and the answer must be read when a repository is
       // opened rather than baked in when the registry is built.
       supervision: () => this.supervision(),
+      ...(opts?.evictionMs !== undefined ? { evictionMs: opts.evictionMs } : {}),
+      ...(opts?.evictionSchedule ? { schedule: opts.evictionSchedule } : {}),
+      ...(opts?.repoFence ? { fence: opts.repoFence } : {}),
     });
     const sweepMs = opts?.sessionSweepMs ?? SESSION_SWEEP_MS;
     if (sweepMs > 0) {
@@ -1506,22 +1526,42 @@ export class OrkDaemon {
       }
       // Routed by handle to its context, and validated under repository
       // ownership before the store is touched.
-      const context = this.registry.requireHandle(session, request.handle);
+      //
+      // `acquireHandle` rather than `requireHandle`: the operation **pins**
+      // its context for as long as it runs, so nothing evicts the repository
+      // underneath it, and a handle whose context was already evicted
+      // reacquires the repository — lock, incarnation and maintenance fence —
+      // and rebuilds it here (specification `01M21RJYQP`, decision 3).
+      const write = MUTATING_OPS.has(op);
+      const pinned = await this.registry.acquireHandle(session, request.handle);
+      const context = pinned.context;
       return answer(
         await this.accept(async () => {
           try {
             const result = await context.run(async () => {
               const method = context.client[op] as (...a: unknown[]) => Promise<unknown>;
               return method.apply(context.client, request.args);
-            });
+            }, write);
             // A mutation is a change this repository's subscribers are owed,
             // in its own sequence. The watcher is the belt-and-braces path for
             // edits that never came through here at all.
-            if (MUTATING_OPS.has(op)) context.markChanged();
-            return { ok: true, result } satisfies RpcResponse;
+            if (write) context.markChanged();
+            // Every repository-routed answer advertises the sequence the graph
+            // it was served from had reached: a read that ran beside a write
+            // is allowed to be the older picture, and the client is told which
+            // picture it got rather than left to assume.
+            return { ok: true, result, sequence: context.sequence } satisfies RpcResponse;
           } catch (err) {
+            // Through `refusalOf`, so a body conflict's `details` — the
+            // current body and version an editor needs to reconcile — reaches
+            // the client rather than being flattened to a code and a message.
             const e = err as Error & { code?: string; details?: unknown };
-            return { ok: false, error: refusalOf(e) };
+            return { ok: false, error: refusalOf(e), sequence: context.sequence };
+          } finally {
+            // The pin is given back the moment the operation answers — not
+            // when the client reads the answer, which is not this service's
+            // business — and the eviction clock starts from here.
+            pinned.release();
           }
         }),
       );

@@ -2,6 +2,7 @@ import chokidar, { type FSWatcher } from 'chokidar';
 import { join } from 'node:path';
 import {
   DirectClient,
+  ORK_REPO_FAILED,
   ORK_REPO_UNAVAILABLE,
   OrkError,
   OrkStore,
@@ -9,6 +10,7 @@ import {
   type OrkInfo,
   type RepoIncarnation,
   type RepoRegistration,
+  type RepoState,
 } from '@ork/core';
 import {
   closeDirectory,
@@ -47,9 +49,22 @@ import type { SupervisedRunner } from './runner.js';
  *   handles and refuses — it never quietly redirects to whatever is at the
  *   path now.
  *
- * Pins and eviction are `01M21W83YT`. What is here is the store, the queue the
- * store already owns, the cache the watcher invalidates, the lock, and the
- * graph event sequence its subscribers are delivered in order of.
+ * - **Its own operation lane.** Writes, mutation-time validation, watcher
+ *   refreshes and subscription snapshot boundaries serialize on it, and slow
+ *   Git is awaited inside it — never while holding the registry or a
+ *   local-state transaction. One repository's stalled `git` therefore delays
+ *   that repository and nothing else. Reads do not join the lane: they serve
+ *   the last completed graph and advertise the sequence it was completed at
+ *   (specification `01M21RJYQP`, decision 3).
+ * - **Pins, and the eviction they hold off.** An active operation or a
+ *   subscription pins the context; a handle alone does not. The count lives
+ *   here because the pin has to be taken and dropped where the work is, and
+ *   the *scheduling* lives in the registry, which owns the clock and the map.
+ * - **A `failed` state that is not sticky.** A store reload that throws, or a
+ *   mutation that leaves the graph unloadable, moves the repository to
+ *   `failed`: handles stay valid, ordinary operations answer
+ *   `ORK_REPO_FAILED` with the recorded reason, subscribers are told, and the
+ *   next watcher event or explicit Open retries the load.
  */
 
 /**
@@ -60,7 +75,19 @@ import type { SupervisedRunner } from './runner.js';
  * it is the same graph, read once inside the lane — and it is never mutated
  * on the way out.
  */
-export type RepoSubscriber = (sequence: number, snapshot: GraphSnapshot) => void;
+export interface RepoSubscriber {
+  /** One graph change: the sequence it was given, and the graph it produced. */
+  event(sequence: number, snapshot: GraphSnapshot): void;
+  /**
+   * This repository moved between `ready` and `failed`.
+   *
+   * It carries the sequence rather than advancing it, because no node changed:
+   * a state change is a fact about whether the graph can be served at all, and
+   * a subscriber that counted it as a graph event would see a gap the next
+   * time a real one arrived.
+   */
+  state(state: RepoState, reason: string | null, sequence: number): void;
+}
 
 /**
  * How long a burst of changes coalesces before the event goes out.
@@ -86,13 +113,38 @@ export class RepositoryContext {
   private seq = 0;
   private subscribers = new Set<RepoSubscriber>();
   /**
-   * The repository lane, as far as this ticket needs one: the boundary that
-   * subscription snapshots and event emissions serialize on, so a subscribe
-   * racing a commit sees either the changed snapshot or the event after it and
-   * never neither. Independent lanes for *every* operation are `01M21W83YT`'s.
+   * The repository lane: writes, mutation-time validation, watcher refreshes
+   * and subscription snapshot boundaries serialize here, one repository at a
+   * time.
+   *
+   * It is per context and nothing else joins it, which is the whole of
+   * "independent repository lanes": a `git` that blocks for ten minutes blocks
+   * this promise chain and no other, holds no entry in the registry's maps,
+   * and holds no local-state connection — the driver's mutex is taken and
+   * given back inside a transaction that touches memory, never across a child
+   * process.
+   *
+   * Reads deliberately do not join it. "Read snapshots may use the last
+   * completed graph while a write is running and must advertise their
+   * sequence": a read runs immediately against the cached graph and answers
+   * with `sequence`, so a slow write never turns every reader of that
+   * repository into a queue behind it.
    */
   private lane: Promise<unknown> = Promise.resolve();
   private changeTimer: NodeJS.Timeout | null = null;
+  /** `ready`, or `failed` with the reason the load gave. */
+  private repoState: RepoState = 'ready';
+  private failure: string | null = null;
+  /**
+   * How many pins are on this context right now.
+   *
+   * "An active operation, graph/count subscription, or verified live tether
+   * pins its context. A handle alone does not." Verified tethers are
+   * `01M21W8639`'s, so today it is operations and subscriptions.
+   */
+  private pinCount = 0;
+  /** Closed — by eviction or by a drain — as opposed to invalidated. */
+  private shutdown = false;
 
   private constructor(
     readonly registration: RepoRegistration,
@@ -105,6 +157,10 @@ export class RepositoryContext {
     dirFd: number,
     /** Called once, when validation finds this registration is no longer there. */
     private readonly onUnavailable: (context: RepositoryContext, reason: string) => void,
+    /** The pin count went from zero to one: whatever was about to evict must not. */
+    private readonly onPinned: (context: RepositoryContext) => void,
+    /** The pin count reached zero: the eviction clock starts. */
+    private readonly onIdle: (context: RepositoryContext) => void,
   ) {
     this.dirFd = dirFd;
   }
@@ -130,6 +186,12 @@ export class RepositoryContext {
     runner: SupervisedRunner;
     init?: boolean;
     onUnavailable: (context: RepositoryContext, reason: string) => void;
+    /**
+     * The pin transitions, for whoever schedules eviction. Optional so a test
+     * — or a caller that never evicts — can build a context without one.
+     */
+    onPinned?: (context: RepositoryContext) => void;
+    onIdle?: (context: RepositoryContext) => void;
   }): Promise<RepositoryContext> {
     // The descriptor on the validated directory, opened before the store so
     // that everything the store then does happens under it.
@@ -159,6 +221,8 @@ export class RepositoryContext {
       input.runner,
       dirFd,
       input.onUnavailable,
+      input.onPinned ?? (() => {}),
+      input.onIdle ?? (() => {}),
     );
     context.watch();
     return context;
@@ -189,6 +253,47 @@ export class RepositoryContext {
     return this.subscribers.size;
   }
 
+  /** How many pins are holding this context open. */
+  get pins(): number {
+    return this.pinCount;
+  }
+
+  /**
+   * Pin this context, and answer with the release.
+   *
+   * Synchronous, deliberately and load-bearing: "a new pin cancels eviction
+   * atomically; eviction never races an accepted operation". Both the pin and
+   * the eviction decision happen in one synchronous turn of the loop, so there
+   * is no instant at which a pin is half-taken — either it was taken before
+   * the eviction ran, and the eviction sees it and stands down, or it was
+   * taken after, and the caller finds the context already gone from the
+   * registry and reacquires.
+   *
+   * The release is idempotent: a `finally` that runs twice must not free a pin
+   * somebody else took.
+   */
+  pin(): () => void {
+    this.pinCount += 1;
+    if (this.pinCount === 1) this.onPinned(this);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.pinCount -= 1;
+      if (this.pinCount === 0) this.onIdle(this);
+    };
+  }
+
+  /** `ready`, or `failed` — decision 2's two states for a live context. */
+  get state(): RepoState {
+    return this.repoState;
+  }
+
+  /** Why it is failed, as the load reported it, or null while it is ready. */
+  get failureReason(): string | null {
+    return this.failure;
+  }
+
   /** Run one thing on the repository lane, after everything already queued. */
   private onLane<T>(run: () => Promise<T>): Promise<T> {
     const next = this.lane.then(run, run);
@@ -215,6 +320,7 @@ export class RepositoryContext {
   ): Promise<void> {
     await this.onLane(async () => {
       this.validate();
+      this.requireReady();
       const snapshot = await this.client.snapshot();
       this.subscribers.add(subscriber);
       emit(snapshot, this.seq);
@@ -249,19 +355,92 @@ export class RepositoryContext {
    * snapshot, hand it to every subscriber. Only ever called on the lane.
    */
   private async emitChange(): Promise<void> {
-    if (this.invalidated) return;
-    await this.store.invalidate().catch(() => {});
+    if (this.invalidated || this.shutdown) return;
+    // The watcher event is also the retry: a repository that went `failed`
+    // because its graph would not load comes back the moment a change makes it
+    // load again, and one whose graph has just been broken goes `failed` here
+    // rather than at the next reader (specification `01M21RJYQP`, decision 2's
+    // repository-state table).
+    if (!(await this.reloadGraph())) return;
     if (this.subscribers.size === 0) return;
     this.seq += 1;
     const sequence = this.seq;
     const snapshot = await this.client.snapshot();
     for (const subscriber of [...this.subscribers]) {
       try {
-        subscriber(sequence, snapshot);
+        subscriber.event(sequence, snapshot);
       } catch {
         /* one subscriber's socket dying is not the others' problem */
       }
     }
+  }
+
+  /**
+   * Drop the cache and read the graph again. Answers whether it loaded.
+   *
+   * This is the one place a repository enters and leaves `failed`, so that
+   * both directions have exactly one definition: the load threw, or it did
+   * not. Only ever called on the lane.
+   */
+  private async reloadGraph(): Promise<boolean> {
+    try {
+      await this.store.invalidate();
+      await this.store.load(true);
+    } catch (err) {
+      this.markFailed((err as Error).message);
+      return false;
+    }
+    this.markReady();
+    return true;
+  }
+
+  /**
+   * Reload from outside the lane — what an explicit Open runs.
+   *
+   * "The next acquisition, watcher event, or explicit Open retries the load."
+   * It answers rather than throws, because an Open of a repository whose graph
+   * will not load must still hand back a handle: handles stay valid in
+   * `failed`, and a client with no handle could not ask for the retry.
+   */
+  async reload(): Promise<boolean> {
+    return this.onLane(() => this.reloadGraph());
+  }
+
+  /** Enter `failed`, once, and tell every subscriber. */
+  private markFailed(reason: string): void {
+    if (this.repoState === 'failed' && this.failure === reason) return;
+    this.repoState = 'failed';
+    this.failure = reason;
+    this.announce();
+  }
+
+  /** Leave `failed` — `failed` is not sticky across a successful reload. */
+  private markReady(): void {
+    if (this.repoState === 'ready') return;
+    this.repoState = 'ready';
+    this.failure = null;
+    this.announce();
+  }
+
+  private announce(): void {
+    for (const subscriber of [...this.subscribers]) {
+      try {
+        subscriber.state(this.repoState, this.failure, this.seq);
+      } catch {
+        /* as with events: one dead socket is not the others' problem */
+      }
+    }
+  }
+
+  /** Refuse an ordinary operation while the graph will not load. */
+  private requireReady(): void {
+    if (this.repoState !== 'failed') return;
+    throw new OrkError(
+      `the graph at ${this.commonDir} could not be loaded: ${this.failure ?? 'unknown reason'}. ` +
+        'the registration and its handles are still valid and nothing has to be reopened — fix ' +
+        'the repository and the next change, or an explicit repo.open, retries the load',
+      ORK_REPO_FAILED,
+    );
   }
 
   /**
@@ -284,8 +463,27 @@ export class RepositoryContext {
     return this.registration.commonDir;
   }
 
-  /** Has this context been invalidated (unavailable, or closed)? */
+  /** Unusable: invalidated, evicted, or closed by a drain. */
   get dead(): boolean {
+    return this.invalidated || this.shutdown;
+  }
+
+  /**
+   * Closed — evicted, or taken down by a drain — as opposed to invalidated.
+   *
+   * The two are not the same fact and must not answer the same way. An
+   * *invalidated* registration is gone: its handles are invalid and reaching
+   * what is at that path now takes an explicit Open. An *evicted* context is
+   * merely not in memory: the registration, its rows, the lock file and every
+   * handle's binding to it survive, and the next operation through one of
+   * those handles reacquires the repository and rebuilds the context.
+   */
+  get closed(): boolean {
+    return this.shutdown;
+  }
+
+  /** Invalidated: the directory it was registered at is gone or replaced. */
+  get unavailable(): boolean {
     return this.invalidated;
   }
 
@@ -310,9 +508,33 @@ export class RepositoryContext {
    * daemon's side they are the same fact — the repository that was registered
    * is not there.
    */
-  async run<T>(what: () => Promise<T>): Promise<T> {
+  async run<T>(what: () => Promise<T>, write = false): Promise<T> {
     this.validate();
-    return what();
+    this.requireReady();
+    // A read is answered from the last completed graph, immediately, and its
+    // caller is told the sequence that graph was completed at. It does not
+    // join the lane: a repository in the middle of a ten-minute sync still
+    // answers `ork ls` (specification `01M21RJYQP`, decision 3).
+    if (!write) return what();
+    return this.onLane(async () => {
+      // Mutation-time validation, on the lane and immediately before the
+      // write: the fingerprint checked at admission may be minutes old if this
+      // write queued behind a slow one.
+      this.validate();
+      this.requireReady();
+      try {
+        return await what();
+      } catch (err) {
+        // "A Git operation that leaves the graph unloadable" moves the
+        // repository to `failed`. We cannot tell one of those from an ordinary
+        // refusal by its message, so we ask the graph instead: read it again,
+        // and let the answer decide the state. The caller still receives the
+        // error it actually provoked — the state change is a separate fact,
+        // and the subscribers were told it.
+        await this.reloadGraph();
+        throw err;
+      }
+    });
   }
 
   /**
@@ -353,11 +575,9 @@ export class RepositoryContext {
    * The watcher: it invalidates the store's cached graph when something
    * changes the data worktree under us.
    *
-   * It does not broadcast. Repository-qualified subscriptions and the graph
-   * event sequence are `01M21W837V`; until they land, a handle-addressed
-   * context has no subscribers to tell, and pushing its snapshot onto every
-   * socket the daemon has would be sending one repository's graph to clients
-   * of another.
+   * It is also the retry: the reload it schedules is what moves a repository
+   * out of `failed` when whatever broke the graph is fixed, and into `failed`
+   * when a `git` this daemon did not make breaks it.
    */
   private watch(): void {
     const gitLink = join(this.store.dataDir, '.git');
@@ -409,7 +629,10 @@ export class RepositoryContext {
    * here rather than in the caller.
    */
   async close(): Promise<void> {
-    this.invalidated = true;
+    // `shutdown`, not `invalidated`: an evicted context must not make its
+    // registration look gone. Set synchronously, in the same turn the caller
+    // decided to evict, so nothing can pin a context that is closing.
+    this.shutdown = true;
     if (this.changeTimer !== null) clearTimeout(this.changeTimer);
     this.changeTimer = null;
     this.subscribers.clear();
