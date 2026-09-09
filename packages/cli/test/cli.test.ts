@@ -235,11 +235,22 @@ describe('ork CLI', () => {
     expect(after.blocked).toBe(false);
   });
 
-  it('body round-trips through stdin', async () => {
+  it('body round-trips through stdin, against the version it read', async () => {
     const doc = await orkJson(['create', 'doc', 'Design notes']);
-    await orkJson(['body', doc.id, '--stdin'], { input: '# Notes\n\nContent here.\n' });
+    // A creation's body is not a replacement and needs no precondition, so the
+    // version to save against comes from reading the node that creation made.
+    const read = await orkJson(['body', doc.id]);
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    await orkJson(['body', doc.id, '--stdin', '--expect-body-version', read.bodyVersion], {
+      input: '# Notes\n\nContent here.\n',
+    });
     const printed = await ork(['body', doc.id]);
+    // The display newline the plain read adds is not part of the body: the
+    // stored text ends at 'here.' and the version says so.
     expect(printed.stdout).toBe('# Notes\n\nContent here.\n');
+    const after = await orkJson(['body', doc.id]);
+    expect(after.body).toBe('# Notes\n\nContent here.');
+    expect(after.bodyVersion).not.toBe(read.bodyVersion);
   });
 
   it('session close refuses blank and thin summaries', async () => {
@@ -277,7 +288,15 @@ describe('ork CLI', () => {
       input: summary,
     });
 
-    const forged = await ork(['body', record.id, '--text', 'rewrote the audit record']);
+    const at = (await orkJson(['body', record.id])).bodyVersion;
+    const forged = await ork([
+      'body',
+      record.id,
+      '--text',
+      'rewrote the audit record',
+      '--expect-body-version',
+      at,
+    ]);
     expect(forged.code).toBe(1);
     expect(forged.stderr).toMatch(/app-authored/);
 
@@ -407,6 +426,106 @@ describe('ork meta', () => {
     const born = await ork(['create', 'feature', 'Born claimed', '--meta', 'claimed=warboss']);
     expect(born.code).toBe(1);
     expect(born.stderr).toMatch(/protected claim field/);
+  });
+});
+
+/**
+ * `ork body` at the CLI boundary (`01M21W85DD`) — the contracts the
+ * specification names: `body REF --json` answers with body and version, and
+ * `body REF --stdin --expect-body-version VERSION` replaces.
+ */
+describe('ork body and its precondition', () => {
+  it('answers with body and bodyVersion together under --json', async () => {
+    const node = await orkJson(['create', 'doc', 'Versioned', '--body', 'the text']);
+    const read = await orkJson(['body', node.id]);
+    expect(read.id).toBe(node.id);
+    expect(read.body).toBe('the text');
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    // One read, not two: the version and the text it names arrive together,
+    // so a caller preparing an edit cannot straddle somebody else's commit.
+    expect(Object.keys(read)).toEqual(['id', 'body', 'bodyVersion']);
+  });
+
+  it('keeps the plain read textual, and its display newline out of the version', async () => {
+    const node = await orkJson(['create', 'doc', 'Displayed', '--body', 'one line']);
+    const printed = await ork(['body', node.id]);
+    expect(printed.code).toBe(0);
+    // The newline is the terminal's, not the body's.
+    expect(printed.stdout).toBe('one line\n');
+    expect((await orkJson(['body', node.id])).body).toBe('one line');
+  });
+
+  it('refuses a replacement that names no version, and writes nothing', async () => {
+    const node = await orkJson(['create', 'doc', 'Unconditional', '--body', 'untouched']);
+    const refused = await ork(['body', node.id, '--text', 'over the top', '--json']);
+    expect(refused.code).toBe(1);
+    const failure = JSON.parse(refused.stdout);
+    expect(failure.error.code).toBe('ORK_PRECONDITION_REQUIRED');
+    expect(failure.error.message).toContain('--expect-body-version');
+    expect((await orkJson(['body', node.id])).body).toBe('untouched');
+  });
+
+  it('refuses a stale replacement with the current body and version in JSON', async () => {
+    const node = await orkJson(['create', 'doc', 'Contested body', '--body', 'the original']);
+    const base = (await orkJson(['body', node.id])).bodyVersion;
+    await orkJson(['body', node.id, '--text', 'theirs', '--expect-body-version', base]);
+
+    const refused = await ork([
+      'body',
+      node.id,
+      '--text',
+      'mine',
+      '--expect-body-version',
+      base,
+      '--json',
+    ]);
+    expect(refused.code).toBe(1);
+    const failure = JSON.parse(refused.stdout);
+    expect(failure.error.code).toBe('ORK_BODY_CONFLICT');
+    // The refusal hands back what it protected, so the caller can act on it.
+    expect(failure.body).toBe('theirs');
+    expect(failure.expected).toBe(base);
+    expect(failure.bodyVersion).not.toBe(base);
+
+    // And that version is the one a redone edit saves against.
+    await orkJson([
+      'body',
+      node.id,
+      '--text',
+      'theirs and mine',
+      '--expect-body-version',
+      failure.bodyVersion,
+    ]);
+    expect((await orkJson(['body', node.id])).body).toBe('theirs and mine');
+  });
+
+  it('does not read the version for you: the flag is a read, not a fetch', async () => {
+    // The whole point. `ork body <ref>` has the node in hand one line before
+    // the write, and must not use it as its own precondition.
+    const node = await orkJson(['create', 'doc', 'No self-service', '--body', 'a']);
+    const refused = await ork(['body', node.id, '--text', 'b', '--json']);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout).error.code).toBe('ORK_PRECONDITION_REQUIRED');
+  });
+
+  it('refuses --expect-body-version on a read, which has nothing to precondition', async () => {
+    const node = await orkJson(['create', 'doc', 'Read only', '--body', 'a']);
+    const at = (await orkJson(['body', node.id])).bodyVersion;
+    const refused = await ork(['body', node.id, '--expect-body-version', at, '--json']);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout).error.code).toBe('ORK_VALIDATION');
+  });
+
+  it('creation needs no precondition, and its body is where the first version comes from', async () => {
+    // "Creation's initial body is not a replacement and needs no precondition."
+    const node = await orkJson(['create', 'doc', 'Born with a body', '--body', 'as written']);
+    // The version the first replacement names comes from reading it back —
+    // creation answers with the node, not with its body.
+    const read = await orkJson(['body', node.id]);
+    expect(read.body).toBe('as written');
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    await orkJson(['body', node.id, '--text', 'revised', '--expect-body-version', read.bodyVersion]);
+    expect((await orkJson(['body', node.id])).body).toBe('revised');
   });
 });
 
@@ -587,8 +706,9 @@ describe('ork export', () => {
     expect(dump.config.edgeTypes).toContain('supersedes');
     expect(dump.problems).toEqual([]);
     const exported = dump.nodes.find((n: any) => n.id === node.id);
-    // Bodies come back exactly as the file stores them, trailing newline and all.
-    expect(exported.body).toBe('export me\n');
+    // Bodies come back canonical (`01M21W85DD`): the serializer's terminal
+    // newline is the file's, not the body's, and a version is taken over this.
+    expect(exported.body).toBe('export me');
     expect(exported.blocked).toBe(false);
   });
 
@@ -820,7 +940,15 @@ describe('ork frontier', () => {
     await orkJson(['edge', 'add', doneGate.id, 'blocks', afterDone.id]);
     await orkJson(['edge', 'add', archivedGate.id, 'blocks', afterArchived.id]);
 
-    await orkJson(['body', doneGate.id, '--text', 'resolved before freezing']);
+    const gateAt = (await orkJson(['body', doneGate.id])).bodyVersion;
+    await orkJson([
+      'body',
+      doneGate.id,
+      '--text',
+      'resolved before freezing',
+      '--expect-body-version',
+      gateAt,
+    ]);
     await orkJson(['status', doneGate.id, 'ruled']);
     await orkJson(['archive', archivedGate.id]);
     await orkJson(['status', active.id, 'deciding']);
@@ -2068,12 +2196,15 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/ORK_CLAIM_TOKEN_MISMATCH/);
     expect(skill).toContain('ork status <ticket> todo');
 
-    // Finishing: read the body before replacing it, then the bindings this
+    // Finishing: read the body before replacing it — and the read is what the
+    // replacement is conditional on (`01M21W85DD`) — then the bindings this
     // type actually declares, then the done-category status, then the record.
-    const readAt = skill.indexOf('ork body <ticket>  ');
-    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    const readAt = skill.indexOf('ork body <ticket> --json');
+    const writeAt = skill.indexOf('ork body <ticket> --stdin --expect-body-version');
     expect(readAt).toBeGreaterThan(-1);
     expect(writeAt).toBeGreaterThan(readAt);
+    expect(skill).toContain('ORK_PRECONDITION_REQUIRED');
+    expect(skill).toContain('ORK_BODY_CONFLICT');
     expect(skill).toContain('ork bind <ticket> --pr 142 --branch feat/x');
     expect(skill).toContain('ork status <ticket> done');
     expect(skill).toContain('ork prompt close.md');

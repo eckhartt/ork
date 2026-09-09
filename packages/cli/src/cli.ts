@@ -17,6 +17,7 @@ import {
   statusNames,
   statusesOf,
   type AddTypesResult,
+  type BodyConflictDetails,
   type GraphSnapshot,
   type MigrationResult,
   type NodeSnapshot,
@@ -1446,25 +1447,85 @@ program
     }),
   );
 
+/**
+ * Read a body, or replace the body you read (`01M21W85DD`).
+ *
+ * The replacement half is conditional and there is no unconditional form:
+ * `--expect-body-version` names the version the new text was written against,
+ * and a replacement without it is refused with `ORK_PRECONDITION_REQUIRED`.
+ *
+ * This command deliberately does **not** read the current version for you when
+ * one is missing. It could — it has the node in hand, one line above — and
+ * that is exactly the failure the precondition exists to prevent: a save that
+ * fetches its own precondition is an unconditional overwrite of whatever the
+ * competing editor wrote in the meantime. So the version has to come from a
+ * read the *caller* made, which is what makes it evidence of anything.
+ *
+ * `--json` answers with `body` and `bodyVersion` together, in one read, which
+ * is the safe way to prepare an edit: two reads — the version, then the text —
+ * can straddle somebody else's commit.
+ */
 program
   .command('body <ref>')
   .description('print the body, or replace it with --stdin / --file / --text')
   .option('--stdin', 'read new body from stdin')
   .option('--file <path>', 'read new body from a file')
   .option('--text <text>', 'new body text')
+  .option(
+    '--expect-body-version <version>',
+    'the bodyVersion this replacement was written against (required to replace)',
+  )
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { stdin?: boolean; file?: string; text?: string; json?: boolean }) =>
+  .action(async (
+    ref: string,
+    opts: {
+      stdin?: boolean;
+      file?: string;
+      text?: string;
+      expectBodyVersion?: string;
+      json?: boolean;
+    },
+  ) =>
     withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
       const body = await bodyFromFlags({ stdin: opts.stdin, file: opts.file, body: opts.text });
       if (body === undefined) {
-        if (json) printJson({ id: node.fm.id, body: node.body });
+        if (opts.expectBodyVersion !== undefined) {
+          fail(
+            '--expect-body-version is for a replacement; a read needs no precondition',
+            json,
+            'ORK_VALIDATION',
+          );
+        }
+        // The version rides `--json` only: the plain read keeps the textual
+        // output it has always had, and the display newline it adds is not
+        // part of the body and does not change the version.
+        if (json) printJson({ id: node.fm.id, body: node.body, bodyVersion: node.bodyVersion });
         else process.stdout.write(node.body + (node.body.endsWith('\n') ? '' : '\n'));
         return;
       }
-      const updated = await client.setBody(node.fm.id, body);
-      if (json) printJson(nodeJson(updated, true));
-      else process.stdout.write(`${nodeLine(updated)}\n`);
+      try {
+        const updated = await client.setBody(node.fm.id, body, opts.expectBodyVersion ?? '');
+        if (json) printJson(nodeJson(updated, true));
+        else process.stdout.write(`${nodeLine(updated)}\n`);
+      } catch (err) {
+        const code = (err as { code?: string }).code ?? 'ORK_ERROR';
+        // The refusal carries the body it protected. A script gets it as a
+        // field; a person gets told to read again, because the current text
+        // could be a whole document and stderr is not where it belongs.
+        if (code === 'ORK_BODY_CONFLICT' && json) {
+          const details = (err as { details?: BodyConflictDetails }).details;
+          printJson({
+            error: { code, message: (err as Error).message },
+            id: node.fm.id,
+            body: details?.body ?? null,
+            bodyVersion: details?.bodyVersion ?? null,
+            expected: details?.expected ?? opts.expectBodyVersion ?? null,
+          });
+          process.exit(1);
+        }
+        throw err;
+      }
     }),
   );
 

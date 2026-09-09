@@ -222,7 +222,8 @@ status back to `todo`.
 Finish by checking off every acceptance criterion in the body:
 
 ```sh
-ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
+ork body <ticket> --json               # read it whole, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>   # criteria checked off
 ork bind <ticket> --pr 142 --branch feat/x
 ork status <ticket> done
 ```
@@ -243,7 +244,11 @@ not as a recap of yours.
 - `ork claim <ref> --owner <label>` takes a claim and prints its token,
   `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
   --token <token>` gives it back, `ork release <ref> --force` breaks it.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: `blocked` comes from incoming `blocks`

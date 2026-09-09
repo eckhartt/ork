@@ -202,9 +202,15 @@ it** — `--stdin` replaces the whole body, so a write composed from memory
 silently deletes whatever you did not remember:
 
 ```sh
-ork body <ticket>                      # read it whole, first
-ork body <ticket> --stdin              # the same document, criteria ticked off
+ork body <ticket> --json               # read it whole, first — body and version
+ork body <ticket> --stdin --expect-body-version <version>   # criteria ticked off
 ```
+
+The write names the version that read answered with. Without it the write is
+refused (`ORK_PRECONDITION_REQUIRED`); if a reviewer edited the ticket while
+you were building, `ORK_BODY_CONFLICT` hands you their text and writes
+nothing — read again, tick your boxes on top of theirs, save against the
+version you just read.
 
 A criterion you cannot tick is not finished. Either it is done and the box is
 checked, or it is not and this ticket is not `done` yet — an unticked box
@@ -258,7 +264,11 @@ start the next one.
 - `ork claim <ref> --owner <label>` takes a claim and prints its token,
   `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
   --token <token>` gives it back, `ork release <ref> --force` breaks it.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: `blocked` comes from incoming `blocks`

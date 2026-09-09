@@ -242,7 +242,8 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    the map's **Notes** section tells you to.
 5. **Write the resolution into the ticket body, and only then close it:**
    ```sh
-   ork body <ticket> --stdin      # the answer, and what it rules out
+   ork body <ticket> --json       # the question, and the version it is at
+   ork body <ticket> --stdin --expect-body-version <version>   # the answer, and what it rules out
    ork status <ticket> ruled       # freezes the body — irreversibly
    ```
    **This order is not a style preference.** A `decision` freezes the instant it
@@ -250,6 +251,12 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    way to ever write the answer into it — the resolution is bricked, and the
    only repair is a whole new ticket. Write, verify with `ork body <ticket>`,
    then close.
+
+   The write is conditional on the read: `--expect-body-version` names the
+   version the `--json` read answered with, and a write without it is refused
+   with `ORK_PRECONDITION_REQUIRED`. `ORK_BODY_CONFLICT` means somebody
+   edited the ticket while you were composing — it carries their text, and
+   nothing was written; read again and redo your answer on top of theirs.
 6. **Update the map.** Graduate the fog this answer made specifiable into new
    tickets (create, then wire `blocks` in a second pass) and clear those
    patches from "Not yet specified". If the answer put a ticket past the
@@ -300,6 +307,9 @@ going has stopped reading the map it is acting on.
 - `ork claim <ref> --owner <label>` takes a claim and prints its token,
   `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
   --token <token>` gives it back, `ork release <ref> --force` breaks it.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and requires that version from a read first — `ork body <ref>
+  --json` answers with `body` and `bodyVersion` together.
 - **There is no delete.** `ork archive` is the only removal, `ork restore`
   reverses it, and archived nodes stay readable with `--all`.
 - Bodies render as markdown in the app's panel. Write documents — headings,

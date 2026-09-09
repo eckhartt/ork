@@ -258,7 +258,11 @@ enough to act on cold — and pipe it to `ork session close --node <spec> --stdi
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes `--json`; failures exit 1.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.

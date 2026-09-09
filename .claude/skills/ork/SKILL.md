@@ -162,12 +162,28 @@ session, so fanning out five workers adds zero tabs until the user looks.
 
 ```sh
 ork create <type> "Title" --parent <ref> --body-stdin   # types: feature|bug|spike|doc|research|diagram|group|decision
-ork body <ref> --stdin      # replace a node body (research findings go here)
+ork body <ref> --json       # read the body AND the version it is at
+ork body <ref> --stdin --expect-body-version <version>   # replace the body you read
 ork status <ref> done       # feature: todo | active | done | dropped — per type
 ork archive <ref>           # hide it without changing what happened to it
 ork edge add <ref> <type> <target>   # relates|implements|supersedes|blocks
 ork bind <ref> --pr 142 --branch feat/x
 ```
+
+**A body write replaces the body you read, and only that one.** `--stdin`
+replaces the whole document, so read it first — and the read is what the write
+is conditional on: `--expect-body-version` names the version you read, and a
+write without it is refused with `ORK_PRECONDITION_REQUIRED`. If somebody
+edited the node in between, the write is refused with `ORK_BODY_CONFLICT`
+carrying their text and its version; read again, redo your edit on top of what
+is there, and save against the version you just read. Nothing is ever written
+by a refused save.
+
+Read with `--json` when you are about to write: it answers with `body` and
+`bodyVersion` in one read, and two separate reads — the text, then the
+version — can straddle somebody else's commit. Metadata is not part of a body
+version: a claim, a status or a title moving under you does not conflict your
+save.
 
 **Bodies are read in the app, not the terminal.** Every body you write — a
 ticket, findings, a close-out — renders as markdown in a panel somebody reads

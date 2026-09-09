@@ -282,12 +282,28 @@ session, so fanning out five workers adds zero tabs until the user looks.
 
 \`\`\`sh
 ork create <type> "Title" --parent <ref> --body-stdin   # types: ${authorable.join('|')}
-ork body <ref> --stdin      # replace a node body (research findings go here)
+ork body <ref> --json       # read the body AND the version it is at
+ork body <ref> --stdin --expect-body-version <version>   # replace the body you read
 ork status <ref> ${statusFor(config, example, 'done')}       # ${example}: ${statusNames(example, config).join(' | ')} — per type
 ork archive <ref>           # hide it without changing what happened to it
 ork edge add <ref> <type> <target>   # ${config.edgeTypes.join('|')}
 ork bind <ref> --pr 142 --branch feat/x
 \`\`\`
+
+**A body write replaces the body you read, and only that one.** \`--stdin\`
+replaces the whole document, so read it first — and the read is what the write
+is conditional on: \`--expect-body-version\` names the version you read, and a
+write without it is refused with \`ORK_PRECONDITION_REQUIRED\`. If somebody
+edited the node in between, the write is refused with \`ORK_BODY_CONFLICT\`
+carrying their text and its version; read again, redo your edit on top of what
+is there, and save against the version you just read. Nothing is ever written
+by a refused save.
+
+Read with \`--json\` when you are about to write: it answers with \`body\` and
+\`bodyVersion\` in one read, and two separate reads — the text, then the
+version — can straddle somebody else's commit. Metadata is not part of a body
+version: a claim, a status or a title moving under you does not conflict your
+save.
 
 **Bodies are read in the app, not the terminal.** Every body you write — a
 ticket, findings, a close-out — renders as markdown in a panel somebody reads
@@ -733,7 +749,8 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    the map's **Notes** section tells you to.
 5. **Write the resolution into the ticket body, and only then close it:**
    \`\`\`sh
-   ork body <ticket> --stdin      # the answer, and what it rules out
+   ork body <ticket> --json       # the question, and the version it is at
+   ork body <ticket> --stdin --expect-body-version <version>   # the answer, and what it rules out
    ork status <ticket> ${resolved}       # freezes the body — irreversibly
    \`\`\`
    **This order is not a style preference.** A \`${t.ticket}\` freezes the instant it
@@ -741,6 +758,12 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    way to ever write the answer into it — the resolution is bricked, and the
    only repair is a whole new ticket. Write, verify with \`ork body <ticket>\`,
    then close.
+
+   The write is conditional on the read: \`--expect-body-version\` names the
+   version the \`--json\` read answered with, and a write without it is refused
+   with \`ORK_PRECONDITION_REQUIRED\`. \`ORK_BODY_CONFLICT\` means somebody
+   edited the ticket while you were composing — it carries their text, and
+   nothing was written; read again and redo your answer on top of theirs.
 6. **Update the map.** Graduate the fog this answer made specifiable into new
    tickets (create, then wire \`${t.blocks}\` in a second pass) and clear those
    patches from "Not yet specified". If the answer put a ticket past the
@@ -792,6 +815,9 @@ going has stopped reading the map it is acting on.
 - \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
   \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
   --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and requires that version from a read first — \`ork body <ref>
+  --json\` answers with \`body\` and \`bodyVersion\` together.
 - **There is no delete.** \`ork archive\` is the only removal, \`ork restore\`
   reverses it, and archived nodes stay readable with \`--all\`.
 - Bodies render as markdown in the app's panel. Write documents — headings,
@@ -1035,7 +1061,9 @@ costs nothing. Faking the other half costs the decision.
 Once ACKed, write the resolution into the body **before** closing:
 
 \`\`\`sh
-ork body <ticket> --stdin      # the question as finally understood, the answer,
+ork body <ticket> --json       # the question, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>
+                               # the question as finally understood, the answer,
                                # the alternatives weighed and why they lost
 ork body <ticket>              # read it back
 ork status <ticket> ${resolved}       # freezes the body — irreversibly
@@ -1103,11 +1131,17 @@ ork ls --type ${t.glossary}   # if the search comes up empty
 next question:
 
 \`\`\`sh
-ork body <glossary>                  # read it whole
-ork body <glossary> --stdin          # write it back whole, with the new entry
+ork body <glossary> --json           # read it whole, and the version it is at
+ork body <glossary> --stdin --expect-body-version <version>   # write it back whole
 \`\`\`
 
-A body write replaces the whole body, so read before you write. Do not batch
+A body write replaces the whole body, so read before you write — and the write
+says which body it replaces. \`--expect-body-version\` names the version that
+read answered with; without it the write is refused
+(\`ORK_PRECONDITION_REQUIRED\`), and if another session added a term while you
+were composing, \`ORK_BODY_CONFLICT\` hands you their glossary instead of
+overwriting it. Read again, add your entry to theirs, save against the version
+you just read. Do not batch
 glossary updates to the end: the batch is what gets dropped when the session
 runs long, and the term you did not write down is the one the next session
 re-litigates.
@@ -1149,7 +1183,11 @@ ruling lives where the work is.
 - \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
   \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
   --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - There is no delete. \`ork archive <ref>\` is the only removal, and
@@ -1482,7 +1520,11 @@ enough to act on cold — and pipe it to \`ork session close --node <spec> --std
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes \`--json\`; failures exit 1.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.
@@ -1583,12 +1625,14 @@ and name the spec by title and short id in the group's body.`;
 
   const finish = t.bindings.length
     ? `\`\`\`sh
-ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
+ork body <ticket> --json               # read it whole, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>   # criteria checked off
 ork bind <ticket>${t.bindings.includes('pr') ? ' --pr 142' : ''}${t.bindings.includes('branch') ? ' --branch feat/x' : ''}
 ork status <ticket> ${built}
 \`\`\``
     : `\`\`\`sh
-ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
+ork body <ticket> --json               # read it whole, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>   # criteria checked off
 ork status <ticket> ${built}
 \`\`\``;
 
@@ -1835,7 +1879,11 @@ not as a recap of yours.
 - \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
   \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
   --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: \`blocked\` comes from incoming \`${t.blocks}\`
@@ -2103,9 +2151,15 @@ it** — \`--stdin\` replaces the whole body, so a write composed from memory
 silently deletes whatever you did not remember:
 
 \`\`\`sh
-ork body <ticket>                      # read it whole, first
-ork body <ticket> --stdin              # the same document, criteria ticked off
+ork body <ticket> --json               # read it whole, first — body and version
+ork body <ticket> --stdin --expect-body-version <version>   # criteria ticked off
 \`\`\`
+
+The write names the version that read answered with. Without it the write is
+refused (\`ORK_PRECONDITION_REQUIRED\`); if a reviewer edited the ticket while
+you were building, \`ORK_BODY_CONFLICT\` hands you their text and writes
+nothing — read again, tick your boxes on top of theirs, save against the
+version you just read.
 
 A criterion you cannot tick is not finished. Either it is done and the box is
 checked, or it is not and this ticket is not \`${built}\` yet — an unticked box
@@ -2156,7 +2210,11 @@ start the next one.
 - \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
   \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
   --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: \`blocked\` comes from incoming \`${t.blocks}\`
@@ -2263,7 +2321,8 @@ file in the repo. Write the document to a temp file, then:
 
 \`\`\`sh
 ork create diagram "Title" --parent <ref> --body-file <path>   # new diagram
-ork body <ref> --file <path>                                   # revise one
+ork body <ref> --json                                          # read: body + version
+ork body <ref> --file <path> --expect-body-version <version>   # revise one
 \`\`\`
 
 The app renders the body in a **sandboxed iframe with scripts blocked**, so the

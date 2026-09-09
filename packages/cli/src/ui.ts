@@ -41,7 +41,14 @@ export function nodeJson(node: NodeSnapshot, withBody = false): Record<string, u
   };
   if (node.derived.blocked) out.blockers = node.derived.blockers;
   if (node.derived.superseded) out.supersededBy = node.derived.supersededBy;
-  if (withBody) out.body = node.body;
+  if (withBody) {
+    out.body = node.body;
+    // Paired with the body it names: a caller that reads a body out of JSON is
+    // the caller that will write one back, and it needs the version in the
+    // same document rather than from a second read that could straddle
+    // somebody else's commit (`01M21W85DD`).
+    out.bodyVersion = node.bodyVersion;
+  }
   return out;
 }
 

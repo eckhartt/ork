@@ -37,6 +37,13 @@ class RpcError extends Error {
   constructor(
     message: string,
     readonly code: string,
+    /**
+     * The machine-readable half of a refusal that has one — a body conflict's
+     * current body and version (`01M21W85DD`). Carried across the wire so a
+     * caller can act on the refusal rather than re-read to find out what it
+     * was refused against.
+     */
+    readonly details?: unknown,
   ) {
     super(message);
     this.name = 'RpcError';
@@ -330,7 +337,7 @@ export class SocketClient implements OrkClient {
    */
   async openSession(): Promise<SessionOpenResult> {
     const response = await this.post({ op: 'session.open', args: [] });
-    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code, response.error.details);
     const opened = response.result as SessionOpenResult;
     this.session = opened.session;
     this.startHeartbeat(opened.heartbeatMs);
@@ -370,7 +377,7 @@ export class SocketClient implements OrkClient {
    */
   async uiCredentials(): Promise<UiCredentials> {
     const response = await this.post({ op: 'ui.credentials', args: [] });
-    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code, response.error.details);
     return response.result as UiCredentials;
   }
 
@@ -388,7 +395,7 @@ export class SocketClient implements OrkClient {
       op: 'repo.open',
       args: [{ checkout, ...(opts.init === true ? { init: true } : {}) }],
     });
-    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code, response.error.details);
     const opened = response.result as RepoOpenResult;
     this.handle = opened.handle;
     this.repo = opened;
@@ -517,7 +524,7 @@ export class SocketClient implements OrkClient {
 
   private async call<T>(op: ClientOp, args: unknown[]): Promise<T> {
     const res = await this.send(op, args);
-    if (!res.ok) throw new RpcError(res.error.message, res.error.code);
+    if (!res.ok) throw new RpcError(res.error.message, res.error.code, res.error.details);
     return res.result as T;
   }
 

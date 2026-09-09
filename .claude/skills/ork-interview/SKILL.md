@@ -153,7 +153,9 @@ costs nothing. Faking the other half costs the decision.
 Once ACKed, write the resolution into the body **before** closing:
 
 ```sh
-ork body <ticket> --stdin      # the question as finally understood, the answer,
+ork body <ticket> --json       # the question, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>
+                               # the question as finally understood, the answer,
                                # the alternatives weighed and why they lost
 ork body <ticket>              # read it back
 ork status <ticket> ruled       # freezes the body — irreversibly
@@ -223,11 +225,17 @@ ork ls --type doc   # if the search comes up empty
 next question:
 
 ```sh
-ork body <glossary>                  # read it whole
-ork body <glossary> --stdin          # write it back whole, with the new entry
+ork body <glossary> --json           # read it whole, and the version it is at
+ork body <glossary> --stdin --expect-body-version <version>   # write it back whole
 ```
 
-A body write replaces the whole body, so read before you write. Do not batch
+A body write replaces the whole body, so read before you write — and the write
+says which body it replaces. `--expect-body-version` names the version that
+read answered with; without it the write is refused
+(`ORK_PRECONDITION_REQUIRED`), and if another session added a term while you
+were composing, `ORK_BODY_CONFLICT` hands you their glossary instead of
+overwriting it. Read again, add your entry to theirs, save against the version
+you just read. Do not batch
 glossary updates to the end: the batch is what gets dropped when the session
 runs long, and the term you did not write down is the one the next session
 re-litigates.
@@ -269,7 +277,11 @@ ruling lives where the work is.
 - `ork claim <ref> --owner <label>` takes a claim and prints its token,
   `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
   --token <token>` gives it back, `ork release <ref> --force` breaks it.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - There is no delete. `ork archive <ref>` is the only removal, and
