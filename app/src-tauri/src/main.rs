@@ -14,6 +14,7 @@ mod install;
 mod launch;
 mod menu;
 mod recents;
+mod service_host;
 mod terminal;
 mod workspace;
 
@@ -274,6 +275,18 @@ fn populate_home(app: &AppHandle) {
     // already, so this cannot pull the rug from under one.
     if let Err(err) = home::prune_versions(&home, &build) {
         eprintln!("ork: could not prune old versions in {}: {err}", home.display());
+    }
+    // The CLI starts the shared service by running the native host out of this
+    // same version directory, resolved through its own build manifest and never
+    // through PATH. An install that landed without one is an install `ork
+    // daemon start` cannot work from, and saying so here is the only place a
+    // reader would find out before trying it.
+    let host = home::service_host(&home);
+    if !host.exists() {
+        eprintln!(
+            "ork: {} has no service host — `ork daemon start` will have nothing to run",
+            host.display()
+        );
     }
 }
 

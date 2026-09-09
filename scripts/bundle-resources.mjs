@@ -15,7 +15,7 @@
  * Run from anywhere: bun run bundle:resources
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -101,6 +101,39 @@ for (const [entry, outfile] of bundles) {
 // on PATH would run. The same document is inside the three bundles too, but
 // only as a string literal esbuild substituted: nothing can read that without
 // running them.
+
+/**
+ * The native service host — the one artifact of a build that is a native
+ * executable rather than JavaScript (specification `01M21RJYQP`, decision 2).
+ *
+ * Built here rather than left to Tauri's own `cargo build`, because it has to
+ * exist *before* Tauri copies `resources/` into the bundle, and this script is
+ * the before-command that runs first. It is a second `[[bin]]` in the chassis
+ * crate, so it shares one target directory with the app and Tauri's build that
+ * follows this one is a cache hit rather than a second compile.
+ *
+ * It lands in `resources/host/`, which is where `@ork/core`'s `serviceHostPath`
+ * looks: one directory down from the artifact set's `ork-build.json`, exactly
+ * like `cli/` and `daemon/`. `home.rs::populate` copies the same layout into
+ * `~/.ork/versions/<build id>/`, so the CLI resolves the host through its own
+ * build's manifest and never through PATH.
+ */
+{
+  const crate = join(root, 'app/src-tauri');
+  execFileSync('cargo', ['build', '--release', '--bin', 'ork-service-host'], {
+    cwd: crate,
+    stdio: 'inherit',
+  });
+  const built = join(crate, 'target/release/ork-service-host');
+  if (!existsSync(built)) {
+    throw new Error(`cargo reported success but ${built} is not there`);
+  }
+  const shipped = join(root, 'app/src-tauri/resources/host/ork-service-host');
+  mkdirSync(dirname(shipped), { recursive: true });
+  copyFileSync(built, shipped);
+  chmodSync(shipped, 0o755);
+  console.log(`host  ${shipped}`);
+}
 
 // The CLI's vendored diagram-design skill is files beside its dist, not code
 // esbuild can flatten: the bundled ork.mjs resolves `../vendor/diagram-design/`

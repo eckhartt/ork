@@ -3,6 +3,25 @@ name = "ork-app"
 version = "0.1.0"
 description = "ork desktop shell: thin Rust chassis supervising the Node daemon"
 edition = "2021"
+# The crate has two binaries now (see `[[bin]]` below), so "the app" has to be
+# named: Tauri looks for one main binary and refuses to guess between them.
+default-run = "ork-app"
+
+# The native service host: one owner per Ork home, elected with a kernel
+# advisory lock, and the daemon launched on the winner's inherited descriptor
+# (specification `01M21RJYQP`, decision 2). A second `[[bin]]` in this crate
+# rather than a crate of its own, so it shares one target directory, one
+# `cargo test` and one dependency set with the chassis it ships beside — and
+# so `home.rs`'s layout and the host's cannot drift.
+#
+# `test = false`: it declares its modules with `#[path]`, and a test harness
+# for this target would compile and run `service_host.rs`'s tests a second
+# time. They run once, in the app binary's harness, where `mod service_host`
+# declares the same file.
+[[bin]]
+name = "ork-service-host"
+path = "src/bin/ork-service-host.rs"
+test = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -97,8 +97,11 @@ impl BuildManifest {
 }
 
 /// What a version directory is made of. `vendor` is the CLI's diagram-design
-/// skill files, which it resolves as `../vendor/` relative to itself.
-const PARTS: [&str; 3] = ["cli", "daemon", "vendor"];
+/// skill files, which it resolves as `../vendor/` relative to itself; `host`
+/// is the native service host, which resolves the daemon as `../daemon/`
+/// relative to itself for the same reason. Everything a build ships travels
+/// together, so a host and the daemon it launches are always one build.
+const PARTS: [&str; 4] = ["cli", "daemon", "host", "vendor"];
 
 /// How many versions survive a launch: the one `current` names and the one
 /// before it. Two, because a daemon spawned by the previous launch is still
@@ -146,6 +149,22 @@ pub fn daemon_main(home: &Path) -> PathBuf {
 
 pub fn daemon_init(home: &Path) -> PathBuf {
     current_link(home).join("daemon/init.mjs")
+}
+
+/// The native service host's name, as cargo builds it and the bundler copies
+/// it. Kept in step with `SERVICE_HOST_BIN` in `packages/core/src/host.ts`.
+pub const SERVICE_HOST_BIN: &str = "ork-service-host";
+
+/// The native service host, resolved through `current` like everything else a
+/// build installs.
+///
+/// Note what this is *not*: a lookup on PATH. The CLI and the chassis find the
+/// host through their own build's artifact manifest, inside the artifact set
+/// that manifest identifies, so a host and its caller always share one build ID
+/// (specification `01M21RJYQP`, decision 2). This path exists because
+/// `versions/<build id>/host/` is where `populate` puts it.
+pub fn service_host(home: &Path) -> PathBuf {
+    current_link(home).join("host").join(SERVICE_HOST_BIN)
 }
 
 /// The version directory is named by the build ID.
@@ -516,13 +535,23 @@ mod tests {
         std::fs::create_dir_all(resources.join("daemon")).unwrap();
         std::fs::create_dir_all(resources.join("cli")).unwrap();
         std::fs::create_dir_all(resources.join("vendor/diagram-design")).unwrap();
+        std::fs::create_dir_all(resources.join("host")).unwrap();
         std::fs::write(resources.join("daemon/main.mjs"), marker).unwrap();
         std::fs::write(resources.join("cli/ork.mjs"), marker).unwrap();
+        write_executable(&resources.join("host").join(SERVICE_HOST_BIN), marker);
         std::fs::write(resources.join("vendor/diagram-design/SKILL.md"), marker).unwrap();
         // Artifacts without their manifest are not a build: populate copies it
         // in with them, so the fixture has to have one.
         std::fs::write(resources.join(BUILD_FILE), manifest_json(marker)).unwrap();
         resources
+    }
+
+    /// A file that can be executed, which is what an installed host has to
+    /// still be on the far side of the copy.
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// The build ID beside a set of artifacts — the manifest's `id`, which is
@@ -558,6 +587,16 @@ mod tests {
             std::fs::read_to_string(dir.join("vendor/diagram-design/SKILL.md")).unwrap(),
             "one"
         );
+        // And so does the native service host, still executable — the CLI
+        // resolves it through this build's own artifact set, so an install that
+        // dropped it is an install that cannot start the service at all.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let host = dir.join("host").join(SERVICE_HOST_BIN);
+            assert_eq!(std::fs::read_to_string(&host).unwrap(), "one");
+            assert_ne!(std::fs::metadata(&host).unwrap().permissions().mode() & 0o111, 0);
+            assert_eq!(service_host(&home), current_link(&home).join("host").join(SERVICE_HOST_BIN));
+        }
         assert_eq!(
             read_build(&dir).as_deref(),
             Some(build),
