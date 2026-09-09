@@ -3186,8 +3186,10 @@ describe('ork version', () => {
  * silently reverted by the next regeneration. This guard makes that drift
  * loud: it renders every generated skill from this repo's own data branch and
  * demands the checked-in copies match byte for byte. When it fails, the fix
- * is always `npx tsc -b packages/cli && node packages/cli/dist/main.js
+ * is always `bun run build && ORK_HOME=$(mktemp -d) bun packages/cli/dist/main.js
  * write-skill` after changing the generator — never editing SKILL.md by hand.
+ * The scratch ORK_HOME matters: every CLI command is an election now, and one
+ * run without it starts a service in your real Ork home.
  */
 describe('checked-in skills track the generator', () => {
   it('.claude/skills matches a regeneration from the live taxonomy', async () => {
