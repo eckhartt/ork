@@ -321,7 +321,7 @@ export function renderService(report: ServiceReport): string {
     lines.push(`install ${health.installation}`);
     lines.push(`format  graph ${health.graphFormat}`);
     lines.push(
-      `schema  ${health.localStateSchema.length === 0 ? 'none (local state has not landed)' : health.localStateSchema.join(', ')}`,
+      `schema  ${health.localStateSchema.length === 0 ? 'none — that service reports no local-state schema' : health.localStateSchema.join(', ')}`,
     );
     lines.push(
       `pending ${health.pending.operations} operation(s), ${health.pending.commits} commit(s)`,

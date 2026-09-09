@@ -308,7 +308,7 @@ describe('what `ork daemon status` prints', () => {
     expect(text).toContain('home    /h');
     expect(text).toContain('install /versions/b1/daemon/main.mjs');
     expect(text).toContain('graph 2');
-    expect(text).toContain('local state has not landed');
+    expect(text).toContain('no local-state schema');
     expect(text).toContain('pending 2 operation(s), 1 commit(s)');
     expect(text).toContain('socket  /h/daemon.sock');
     expect(text).toContain('repo    /r');

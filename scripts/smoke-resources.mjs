@@ -920,6 +920,102 @@ try {
       stop(home);
     }
 
+    // 14j. Local state, on the packaged artifacts: a fresh home builds
+    //      `state.sqlite3` and reaches ready with the ledger named in health,
+    //      and a home already holding somebody else's file refuses rather than
+    //      initializing over it (specification `01M21RJYQP`, decision 6).
+    {
+      const home = join(scratch, 'svc-local-state');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const status = spawnSync(
+        BUN,
+        [join(resources, 'cli/ork.mjs'), 'daemon', 'status', '--json'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+        },
+      );
+      let health = {};
+      try {
+        health = JSON.parse(status.stdout).health ?? JSON.parse(status.stdout);
+      } catch {
+        /* reported below */
+      }
+      const dbPath = join(home, 'state.sqlite3');
+      const schema = Array.isArray(health.localStateSchema) ? health.localStateSchema : [];
+      check(
+        'a fresh home builds state.sqlite3 and reaches ready with its ledger in health',
+        started.line?.state === 'ready' &&
+          statSync(dbPath, { throwIfNoEntry: false })?.size > 0 &&
+          schema.length > 0 &&
+          schema.every((step) => /^\d{4}_/.test(step)),
+        `host ${JSON.stringify(started.line)}, schema ${JSON.stringify(schema)}, ` +
+          `db ${statSync(dbPath, { throwIfNoEntry: false })?.size ?? 'missing'}`,
+      );
+      // The ledger really is in the file, and the ladder's step really built
+      // its table: read it with the runtime's own binding, not through ork.
+      let inFile = { steps: [], tables: [] };
+      try {
+        const { Database } = await import('bun:sqlite');
+        const db = new Database(dbPath, { readwrite: true, create: false });
+        inFile = {
+          steps: db.query('select name from ork_schema_ledger order by timestamp').all().map((r) => r.name),
+          tables: db
+            .query("select name from sqlite_master where type = 'table' order by name")
+            .all()
+            .map((r) => r.name),
+        };
+        db.close();
+      } catch (err) {
+        inFile = { steps: [], tables: [], error: String(err) };
+      }
+      check(
+        'and the published database holds that ledger and the tables its steps build',
+        inFile.steps.length > 0 &&
+          inFile.steps.join() === schema.join() &&
+          inFile.tables.includes('registrations'),
+        `file ${JSON.stringify(inFile)}`,
+      );
+      // A restart opens what is there rather than building again.
+      stop(home);
+      for (let i = 0; i < 200 && alive(started.line?.pid ?? -1); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const again = start(home);
+      check(
+        'a second start opens the database it already has',
+        again.line?.state === 'ready' && readdirSync(join(home, 'migrations')).length === 1,
+        `host ${JSON.stringify(again.line)}, migrations ${JSON.stringify(readdirSync(join(home, 'migrations')))}`,
+      );
+      stop(home);
+    }
+
+    // 14k. A home holding a database that is not ork's: refused, named, and
+    //      left exactly as it was found.
+    {
+      const home = join(scratch, 'svc-foreign-state');
+      mkdirSync(home, { recursive: true });
+      const foreign = join(home, 'state.sqlite3');
+      writeFileSync(foreign, 'this file belongs to somebody else\n');
+      const before = readFileSync(foreign);
+      const refused = host(home, 'start', '--repo', svcRepo, '--bun', BUN, '--wait-ms', '6000');
+      let doc = null;
+      try {
+        doc = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      } catch {
+        /* reported below */
+      }
+      check(
+        'a foreign state.sqlite3 refuses with ORK_LOCAL_STATE_UNAVAILABLE and is never written over',
+        refused.line?.state !== 'ready' &&
+          doc?.stop?.kind === 'startup-failure' &&
+          String(doc?.stop?.reason ?? '').includes('ORK_LOCAL_STATE_UNAVAILABLE') &&
+          readFileSync(foreign).equals(before),
+        `host ${JSON.stringify(refused.line)}, marker ${JSON.stringify(doc?.stop)}`,
+      );
+    }
+
     // 14i. A service that cannot finish starting records why, and lets go.
     //      An unbindable socket — a directory sitting on the name — is the
     //      specification's own example, and the marker is what stops an

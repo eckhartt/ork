@@ -16,6 +16,7 @@ import {
   homeSocketPath,
   type ControlHealth,
 } from '@ork/core';
+import { LADDER } from '../src/state/ladder.js';
 
 /**
  * The service lifecycle, with real processes: graceful stop, force-stop, and a
@@ -253,7 +254,9 @@ describe.skipIf(!READY)('control-v1 health', () => {
       expect(health.home).toBe(home);
       expect(health.installation).toBe(DAEMON_JS);
       expect(health.graphFormat).toBeGreaterThanOrEqual(2);
-      expect(health.localStateSchema).toEqual([]);
+      // The ledger step names this build knows — the schema version itself,
+      // now that local state has landed (`01M21W8154`).
+      expect(health.localStateSchema).toEqual([...LADDER]);
       expect(health.stop).toBeNull();
       expect(health.pending).toEqual({ operations: 0, commits: 0 });
       expect(health.socket).toBe(homeSocketPath(home));

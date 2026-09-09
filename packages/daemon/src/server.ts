@@ -54,6 +54,8 @@ import { listenClaimed, unlinkClaimed } from './claim.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
 import { TetherTable, TetheredError } from './tethers.js';
+import { LocalState } from './state/localState.js';
+import { noteControlHealth } from './state/progress.js';
 
 export interface DaemonOptions {
   repoRoot: string;
@@ -96,6 +98,15 @@ export interface DaemonOptions {
    */
   atcResolvePollMs?: number;
   atcResolveDeadlineMs?: number;
+  /**
+   * Extra synthetic whole-home batches during local-state initialization: a
+   * declared test seam, like the two above. Whole-home work in this build is
+   * one ladder step long, which is far too short for a test to queue a control
+   * request inside one — and "a health request queued mid-batch is answered
+   * before the next batch begins" is a rule about batch boundaries, not about
+   * ladders. Never set in production.
+   */
+  localStateBatches?: number;
   /** Test seam for the follow debounce window; production keeps ~300ms. */
   followDebounceMs?: number;
   /** Test seam for the presence broadcast throttle; production keeps 250ms. */
@@ -354,6 +365,14 @@ export class OrkDaemon {
    */
   readonly tethers: TetherTable;
   private tetherReconcileTimer: NodeJS.Timeout | null = null;
+  /**
+   * This home's local state, or null where there is none to own: the
+   * per-repository daemon holds no home lock, and a home lock is what makes a
+   * process the one writer of `state.sqlite3` (specification `01M21RJYQP`,
+   * decisions 2 and 6).
+   */
+  localState: LocalState | null = null;
+  private readonly localStateBatches: number;
   private readonly atcResolvePollMs: number;
   private readonly atcResolveDeadlineMs: number;
   private readonly followDebounceMs: number;
@@ -382,6 +401,7 @@ export class OrkDaemon {
     // trumps atc's own rule, and the fallback chain lives in atc.ts.
     this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
     this.tethers = new TetherTable(join(dirname(socketPath), 'tethers.json'));
+    this.localStateBatches = opts?.localStateBatches ?? 0;
     this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
     this.followDebounceMs = opts?.followDebounceMs ?? FOLLOW_DEBOUNCE_MS;
@@ -482,6 +502,28 @@ export class OrkDaemon {
       // recorded now, so a fresh start must carry the last one forward rather
       // than erase it and let that UI conclude nothing ever happened.
       daemon.stopMarker = readServiceDiagnostics(home)?.stop ?? null;
+
+      // Local state, before ordinary admission and after the socket answers.
+      //
+      // The order is the whole point. The listener is up first, so the two
+      // controls answer throughout — a fresh home's first start can be several
+      // hundred milliseconds of whole-home work, and a health or stop request
+      // arriving inside it must be answered, not queued behind it. The state
+      // is `maintenance` for exactly as long as that work runs, and ordinary
+      // requests are refused until ready either way (specification
+      // `01M21RJYQP`, decisions 2 and 6).
+      //
+      // Only the elected owner does this: the home lock is what makes one
+      // process the sole writer of `state.sqlite3`, and a per-repository
+      // daemon holds none.
+      daemon.localState = await LocalState.open({
+        home,
+        testBatches: daemon.localStateBatches,
+        onMaintenance: () => {
+          daemon.state = 'maintenance';
+          daemon.writeDiagnostics();
+        },
+      });
     }
 
     daemon.watch();
@@ -544,9 +586,19 @@ export class OrkDaemon {
     };
   }
 
-  /** What this service still owes: accepted operations, and queued commits. */
+  /**
+   * What this service still owes: accepted operations, and queued commits.
+   *
+   * Commits are the graph store's write queue *and* local state's, because the
+   * drain waits for "accepted work and local-state commits" alike (decision
+   * 2). A local-state write queued behind the driver's mutex is a commit this
+   * service promised and has not made yet.
+   */
   private pending(): PendingCounts {
-    return { operations: this.pendingOps, commits: this.store.pendingWrites };
+    return {
+      operations: this.pendingOps,
+      commits: this.store.pendingWrites + (this.localState?.pending ?? 0),
+    };
   }
 
   // ── http ────────────────────────────────────────────────────────────
@@ -726,6 +778,11 @@ export class OrkDaemon {
 
   /** Everything the control-v1 health reply says, in every state. */
   controlHealth(): ControlHealth {
+    // Answered in every state that has a listener, whole-home work included.
+    // The stamp is how "a health request queued mid-batch is answered before
+    // the next batch begins" is observed rather than asserted; outside
+    // whole-home work it does nothing at all.
+    noteControlHealth();
     return {
       ok: true,
       control: CONTROL_VERSION,
@@ -738,11 +795,11 @@ export class OrkDaemon {
       home: this.elected?.home ?? this.home,
       installation: process.argv[1] ?? '',
       graphFormat: MANIFEST_FORMAT,
-      // The set of ledger step names this build knows. Empty until local state
-      // lands (`01M21W8154`) — an empty ladder is the honest answer for a
-      // build with no local-state schema at all, and the field is the contract
-      // a client compares against.
-      localStateSchema: [],
+      // The set of ledger step names this build knows: the ladder, which is
+      // what a client compares against and what a live ledger is classified
+      // by. The ledger *is* the schema version (specification `01M21RJYQP`,
+      // decision 6) — there is no integer beside it.
+      localStateSchema: LocalState.schema,
       stop: this.stopMarker,
       pending: this.pending(),
       socket: this.socketPath,
@@ -1511,6 +1568,11 @@ export class OrkDaemon {
     await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
     if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
     await this.store.idle();
+    // Local state closes after the store is idle and before the socket name is
+    // dropped: the driver's own destroy waits out the turn in flight, so a
+    // commit this service accepted is never cut off by the close that follows
+    // it.
+    await this.localState?.close().catch(() => {});
     if (this.elected === null) {
       await unlinkClaimed(this.socketPath, this.socketIno);
     } else {
