@@ -64,6 +64,7 @@ import {
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
 import { RepositoryRegistry, type Session } from './repo/registry.js';
+import { supervisionFor, type Supervision } from './repo/runner.js';
 import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
@@ -504,6 +505,19 @@ export class OrkDaemon {
    */
   private readonly dropReplyFor = process.env.ORK_DROP_REPLY_AFTER ?? null;
   /**
+   * How this daemon supervises its Git children, built once at election.
+   *
+   * The elected owner holds the home lock and knows the native host of its own
+   * build, so every Git child it starts runs through the host with the home
+   * and repository lock descriptors inherited (specification `01M21RJYQP`,
+   * decision 2). The per-repository daemon the chassis still spawns holds no
+   * home lock and has nothing to hand down; it keeps running Git directly, and
+   * retires with `01M21W8639`.
+   */
+  private supervisor: Supervision | null = null;
+  /** Why supervision was lost, once it has been. Reported, then drained. */
+  private hostLoss: string | null = null;
+  /**
    * The repository the *per-repository* daemon serves, and null in the elected
    * one, which serves repositories through `repo.open` instead.
    */
@@ -535,6 +549,10 @@ export class OrkDaemon {
       ...(opts?.now ? { now: opts.now } : {}),
       expiryMs: opts?.sessionExpiryMs ?? SESSION_EXPIRY_MS,
       heartbeatMs: opts?.sessionHeartbeatMs ?? SESSION_HEARTBEAT_MS,
+      // A getter, not a value: `elected` is set a few lines above this in the
+      // same constructor, and the answer must be read when a repository is
+      // opened rather than baked in when the registry is built.
+      supervision: () => this.supervision(),
     });
     const sweepMs = opts?.sessionSweepMs ?? SESSION_SWEEP_MS;
     if (sweepMs > 0) {
@@ -1177,6 +1195,57 @@ export class OrkDaemon {
       stop: marker,
       pending: this.pending(),
     };
+  }
+
+  /**
+   * The supervision this daemon offers its repository contexts, or null.
+   *
+   * Resolved once, at first use, and then cached: the host path comes from
+   * this artifact's own build manifest and does not change under a running
+   * process. An elected daemon was launched *by* the host, so one is always
+   * there; a set that ships none is a broken installation, and
+   * `supervisionFor` refuses rather than letting Git run unfenced.
+   */
+  private supervision(): Supervision | null {
+    if (this.elected === null) return null;
+    if (this.supervisor === null) {
+      this.supervisor = supervisionFor({
+        homeLockFd: this.elected.lockFd,
+        build: this.build.id,
+        onHostLost: (reason) => this.hostLost(reason),
+      });
+    }
+    return this.supervisor;
+  }
+
+  /**
+   * The native host stopped being runnable: stop taking work, finish what was
+   * started, exit.
+   *
+   * "On host loss the daemon stops accepting work and exits after settling
+   * already-started filesystem work; inherited descriptors continue fencing
+   * surviving writers" (specification `01M21RJYQP`, decision 2). This is a
+   * drain, and deliberately the *same* drain a graceful stop runs: accepted
+   * work completes, every repository context closes, and each of those waits
+   * for its own supervised children before releasing a lock. What it is not is
+   * a graceful stop — no intentional-stop marker is recorded, because nobody
+   * intended this and an already-open UI should be free to start a repaired
+   * service again without a Reconnect.
+   *
+   * Idempotent: many children can discover one dead host at once.
+   */
+  hostLost(reason: string): void {
+    if (this.hostLoss !== null) return;
+    this.hostLoss = reason;
+    process.stderr.write(`ork-daemon: host loss: ${reason}\n`);
+    if (this.state === 'draining' || this.state === 'stopped') return;
+    this.state = 'draining';
+    this.beginDrain();
+  }
+
+  /** Why supervision was lost, or null while it holds. */
+  get hostLossReason(): string | null {
+    return this.hostLoss;
   }
 
   /**

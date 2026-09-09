@@ -30,6 +30,12 @@ import {
   resolveCheckout,
 } from './identity.js';
 import { acquireRepoLock } from './lock.js';
+import {
+  supervisedRunner,
+  unsupervisedRunner,
+  type SupervisedRunner,
+  type Supervision,
+} from './runner.js';
 
 /**
  * The registry: sessions, handles, and the repository contexts they address.
@@ -103,6 +109,21 @@ export interface RegistryOptions {
   expiryMs?: number;
   /** What the daemon tells clients to heartbeat at. */
   heartbeatMs?: number;
+  /**
+   * How this daemon supervises Git, or null where it does not.
+   *
+   * The elected owner of a home has a home lock and a native host of its own
+   * build, and every Git child it starts goes through the host with both
+   * inherited (specification `01M21RJYQP`, decision 2). The per-repository
+   * daemon the chassis still spawns has neither — it holds no home lock at
+   * all — and runs Git directly, which is what it has always done and what
+   * retires with `01M21W8639`.
+   *
+   * A getter rather than a value, for the same reason the clock is injected:
+   * the registry is a field initializer on the daemon, and the daemon does not
+   * know its own election until its constructor body has run.
+   */
+  supervision?: () => Supervision | null;
 }
 
 export class RepositoryRegistry {
@@ -126,6 +147,15 @@ export class RepositoryRegistry {
   private readonly now: () => number;
   readonly expiryMs: number;
   readonly heartbeatMs: number;
+  private readonly supervision: () => Supervision | null;
+
+  /**
+   * The home-lock-only runner: the Git children that happen before any
+   * repository context exists — resolving which checkout a caller means — so
+   * that even those hold the home lock. Built on first use, because a
+   * per-repository daemon has no supervision to build it from.
+   */
+  private homeRunner: SupervisedRunner | null = null;
 
   constructor(
     private readonly epoch: string,
@@ -135,6 +165,20 @@ export class RepositoryRegistry {
     this.now = options.now ?? (() => Date.now());
     this.expiryMs = options.expiryMs ?? SESSION_EXPIRY_MS;
     this.heartbeatMs = options.heartbeatMs ?? SESSION_HEARTBEAT_MS;
+    this.supervision = options.supervision ?? (() => null);
+  }
+
+  /**
+   * The seam a Git call outside any repository context runs through.
+   *
+   * With supervision it is the home-lock runner; without it, undefined, and
+   * the caller's own default (the direct seam) stands.
+   */
+  private homeSeam(): SupervisedRunner | null {
+    const supervision = this.supervision();
+    if (supervision === null) return null;
+    if (this.homeRunner === null) this.homeRunner = supervisedRunner(supervision, null);
+    return this.homeRunner;
   }
 
   // ── sessions ────────────────────────────────────────────────────────
@@ -507,7 +551,11 @@ export class RepositoryRegistry {
     session: Session,
     input: { checkout: string; init?: boolean },
   ): Promise<RepoOpenResult> {
-    const resolved = await resolveCheckout(input.checkout);
+    const home = this.homeSeam();
+    const resolved =
+      home === null
+        ? await resolveCheckout(input.checkout)
+        : await resolveCheckout(input.checkout, home.seam);
     // Throws ORK_REPO_IDENTITY_UNSUPPORTED where the platform cannot answer;
     // null is a common directory Git named and the filesystem does not have,
     // which is not a thing that happens without a race, and is refused as
@@ -548,6 +596,13 @@ export class RepositoryRegistry {
 
     const registration = await this.record(resolved, incarnation);
     const lock = acquireRepoLock(resolved.commonDir);
+    // The runner is built here, between the lock and the store, because it is
+    // the lock's descriptor it hands down: every git child of this context
+    // inherits *this* open file description, which is what keeps the
+    // repository locked past the death of this process.
+    const supervision = this.supervision();
+    const runner =
+      supervision === null ? unsupervisedRunner() : supervisedRunner(supervision, lock.fd);
     let context: RepositoryContext;
     try {
       context = await RepositoryContext.build({
@@ -555,6 +610,7 @@ export class RepositoryRegistry {
         incarnation,
         checkout: resolved.checkout,
         lock,
+        runner,
         ...(input.init === true ? { init: true } : {}),
         onUnavailable: (dead, reason) => void this.invalidate(dead, reason),
       });
@@ -682,7 +738,14 @@ export class RepositoryRegistry {
     for (const context of this.contexts.values()) await context.store.idle().catch(() => {});
   }
 
-  /** Close everything: contexts, their locks, and every session. */
+  /**
+   * Close everything: contexts, their supervised children, their locks, and
+   * every session.
+   *
+   * The home-lock runner settles last and on its own, because its children
+   * belong to no repository: they are the `rev-parse`s that were deciding
+   * which one a caller meant.
+   */
   async close(): Promise<void> {
     const contexts = [...this.contexts.values()];
     this.contexts.clear();
@@ -691,6 +754,10 @@ export class RepositoryRegistry {
     this.streams.length = 0;
     this.sessions.clear();
     for (const context of contexts) await context.close().catch(() => {});
+    if (this.homeRunner !== null) {
+      this.homeRunner.closeAdmission();
+      await this.homeRunner.settle();
+    }
   }
 }
 

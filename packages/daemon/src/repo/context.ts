@@ -17,6 +17,7 @@ import {
   sameIncarnation,
 } from './identity.js';
 import type { RepoLock } from './lock.js';
+import type { SupervisedRunner } from './runner.js';
 
 /**
  * One repository, as the daemon holds it: "a repository context owns one
@@ -30,6 +31,15 @@ import type { RepoLock } from './lock.js';
  *   context.** It is taken before the store opens and released only when the
  *   context closes, so no second Ork home can be a writer of this graph while
  *   this one is.
+ * - **The supervised runner, which is what extends that lifetime past this
+ *   process.** Every Git child this context's store produces runs under the
+ *   native host with the home and repository lock descriptors inherited
+ *   (`runner.ts`), so a child still writing when the daemon is SIGKILLed keeps
+ *   both locks held until it exits. `close()` therefore waits for every one of
+ *   them before the lock is released — which is the same wait eviction owes
+ *   ("eviction releases repository ownership only after watcher teardown and
+ *   completion of every supervised child"), and is why eviction (`01M21W83YT`)
+ *   calls this method rather than growing one of its own.
  * - **Fingerprint validation before every operation.** "Every acquisition and
  *   queued operation validates the fingerprint ... under repository ownership
  *   before touching the store." A directory that has been replaced or removed
@@ -90,6 +100,8 @@ export class RepositoryContext {
     readonly store: OrkStore,
     readonly client: DirectClient,
     readonly lock: RepoLock,
+    /** Every Git child this context has started; `close()` waits on it. */
+    readonly runner: SupervisedRunner,
     dirFd: number,
     /** Called once, when validation finds this registration is no longer there. */
     private readonly onUnavailable: (context: RepositoryContext, reason: string) => void,
@@ -110,6 +122,12 @@ export class RepositoryContext {
     incarnation: RepoIncarnation;
     checkout: string;
     lock: RepoLock;
+    /**
+     * The runner this context's Git children go through. Built by the caller
+     * because it is bound to *this* repository's lock descriptor, and the
+     * caller is what has both the lock and the daemon's supervision.
+     */
+    runner: SupervisedRunner;
     init?: boolean;
     onUnavailable: (context: RepositoryContext, reason: string) => void;
   }): Promise<RepositoryContext> {
@@ -118,10 +136,17 @@ export class RepositoryContext {
     const dirFd = openDirectory(input.registration.commonDir);
     let store: OrkStore;
     try {
+      // The store is built *with* the runner, so there is no window in which
+      // this context has a store whose git children run unfenced — including
+      // the ones `OrkStore.open` itself makes, which are the first writes a
+      // fresh worktree ever sees.
+      const opts = { spawnGit: input.runner.spawn };
       store = input.init
-        ? await OrkStore.init(input.checkout)
-        : await OrkStore.open(input.checkout);
+        ? await OrkStore.init(input.checkout, opts)
+        : await OrkStore.open(input.checkout, opts);
     } catch (err) {
+      input.runner.closeAdmission();
+      await input.runner.settle();
       closeDirectory(dirFd);
       throw err;
     }
@@ -131,6 +156,7 @@ export class RepositoryContext {
       store,
       new DirectClient(store),
       input.lock,
+      input.runner,
       dirFd,
       input.onUnavailable,
     );
@@ -268,6 +294,11 @@ export class RepositoryContext {
     return this.store.pendingWrites;
   }
 
+  /** Supervised Git children of this repository that have not exited yet. */
+  get liveGitChildren(): number {
+    return this.runner.live;
+  }
+
   /**
    * Validate the incarnation, then run.
    *
@@ -357,12 +388,25 @@ export class RepositoryContext {
   }
 
   /**
-   * Close the context: stop watching, finish the queue, release the lock.
+   * Close the context: stop watching, finish the queue, wait for every
+   * supervised Git child, then release the lock.
    *
-   * The lock goes last and only after the store is idle. "Eviction releases
-   * repository ownership only after watcher teardown and completion of every
-   * supervised child; it leaves the stable lock file in place" — the file
-   * stays, the descriptor goes.
+   * The order is the specification's, and the third step is this ticket's:
+   * "Eviction releases repository ownership only after watcher teardown and
+   * completion of every supervised child; it leaves the stable lock file in
+   * place." The file stays; the descriptor goes — and it goes *last*, because
+   * releasing it while a `git commit` this context started is still writing
+   * would admit a second writer to a repository that has one.
+   *
+   * There is no deadline in the wait, deliberately. A Git child that is taking
+   * a long time is a Git child that is doing work, and the answer to a slow
+   * writer is to wait for it: "an unresolved surviving writer means
+   * unavailable or starting, never a timeout-based takeover". Meanwhile the
+   * lock stays held by the child's own inherited descriptor whatever happens
+   * to this process, so even a kill here cannot turn the wait into a takeover.
+   *
+   * Eviction (`01M21W83YT`) calls exactly this, which is why the wait lives
+   * here rather than in the caller.
    */
   async close(): Promise<void> {
     this.invalidated = true;
@@ -371,7 +415,13 @@ export class RepositoryContext {
     this.subscribers.clear();
     await this.watcher?.close().catch(() => {});
     this.watcher = null;
+    // No further git children. The ones already started are not disturbed.
+    this.runner.closeAdmission();
     await this.store.idle().catch(() => {});
+    // Everything the store's queue owed has been awaited; this waits for any
+    // child started outside it, and for the ones the queue's last operation is
+    // still inside.
+    await this.runner.settle();
     if (this.dirFd !== null) {
       closeDirectory(this.dirFd);
       this.dirFd = null;

@@ -3,7 +3,8 @@ import { basename, isAbsolute, resolve } from 'node:path';
 import {
   ORK_REPO_IDENTITY_UNSUPPORTED,
   OrkError,
-  git,
+  directGit,
+  type GitSeam,
   type RepoIncarnation,
 } from '@ork/core';
 
@@ -52,9 +53,26 @@ export function checkoutFrom(
  * resolves to, so realpathing it is what makes "one repository, one
  * registration" true for both of those without either being a special case.
  */
-export async function resolveCheckout(checkout: string): Promise<ResolvedCheckout> {
-  const top = await git(checkout, 'rev-parse', '--show-toplevel');
-  const common = await git(checkout, 'rev-parse', '--git-common-dir');
+export async function resolveCheckout(
+  checkout: string,
+  /**
+   * The Git seam these two `rev-parse`s run through.
+   *
+   * The elected daemon hands in its home-lock runner, so that even the
+   * question "which repository does this caller mean" is asked by a child that
+   * holds the home lock — every daemon-owned Git invocation goes through
+   * run-git, with no exception carved out for the cheap read-only ones. There
+   * is no repository lock to pass yet: this call is what finds the repository
+   * whose lock is taken next.
+   *
+   * The default is the direct seam, for the per-repository daemon the chassis
+   * still spawns (which holds no home lock at all and retires with
+   * `01M21W8639`) and for tests.
+   */
+  seam: GitSeam = directGit,
+): Promise<ResolvedCheckout> {
+  const top = await seam.git(checkout, 'rev-parse', '--show-toplevel');
+  const common = await seam.git(checkout, 'rev-parse', '--git-common-dir');
   const absolute = isAbsolute(common) ? common : resolve(top, common);
   return {
     checkout: realpathSafe(checkout),
