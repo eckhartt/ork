@@ -178,6 +178,27 @@ export const ORK_DRAINING = 'ORK_DRAINING';
 export const ORK_CONTROL_STORAGE = 'ORK_CONTROL_STORAGE';
 
 /**
+ * Local state cannot be used: unopenable, corrupt, foreign, or holding a
+ * ledger this build cannot make sense of.
+ *
+ * Named in the specification (`01M21RJYQP`, decision 6) for every local-state
+ * refusal that is not a *newer* schema. It is also what a local-state failure
+ * after ready answers with, and that one changes no service state: already
+ * open repository contexts go on working and only local state is refused.
+ */
+export const ORK_LOCAL_STATE_UNAVAILABLE = 'ORK_LOCAL_STATE_UNAVAILABLE';
+
+/**
+ * The ledger holds a step name this build's ladder lacks: the database was
+ * written by a later build.
+ *
+ * Distinct from ORK_LOCAL_STATE_UNAVAILABLE because the remedy is different
+ * and an agent has to branch on it — nothing here is corrupt, and the fix is
+ * to run the installation that wrote it rather than to recover anything.
+ */
+export const ORK_SQLITE_SCHEMA_UNSUPPORTED = 'ORK_SQLITE_SCHEMA_UNSUPPORTED';
+
+/**
  * A control version this build does not speak.
  *
  * Not in the specification's identifier table, which names the rejections

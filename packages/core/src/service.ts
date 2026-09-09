@@ -25,7 +25,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   ORK_CONTROL_STORAGE,
   type PendingCounts,
@@ -49,6 +49,19 @@ export const SERVICE_FILE = 'service.json';
 
 /** Where a detached daemon's stdout and stderr go once nobody holds its pipe. */
 export const DAEMON_LOG_FILE = 'daemon.log';
+
+/** Machine-local state: registrations, presentation state, tethers, recents. */
+export const LOCAL_STATE_FILE = 'state.sqlite3';
+
+/**
+ * Where a migration keeps its own papers: the local-state record, and (for a
+ * schema-only upgrade or a cutover) its backups.
+ *
+ * Under Ork home and *outside* `versions/`, so a binary upgrade that replaces
+ * the artifact set leaves an interrupted migration's record exactly where the
+ * next start looks for it (specification `01M21RJYQP`, decisions 6 and 9).
+ */
+export const MIGRATIONS_DIR = 'migrations';
 
 /**
  * How long a starter waits for the elected owner to become ready before it
@@ -178,6 +191,83 @@ export function daemonLogPath(home: string): string {
   return join(home, DAEMON_LOG_FILE);
 }
 
+/** The local-state database this home's service owns. */
+export function localStatePath(home: string): string {
+  return join(home, LOCAL_STATE_FILE);
+}
+
+/** One migration's directory, by its migration ID. */
+export function migrationDirPath(home: string, migration: string): string {
+  return join(home, MIGRATIONS_DIR, migration);
+}
+
+/** Where every migration's directory lives. */
+export function migrationsRoot(home: string): string {
+  return join(home, MIGRATIONS_DIR);
+}
+
+/**
+ * Write a small document where a crash can only leave the old one or the new
+ * one: temp file, fsync, rename, fsync the directory.
+ *
+ * The same sequence `writeServiceDiagnostics` uses, factored out because the
+ * local-state record needs it for exactly the same reason — it is what makes
+ * "made durable in the local-state record before the next phase begins" true
+ * rather than hoped for (specification `01M21RJYQP`, decision 6).
+ */
+export function writeDurableDocument(path: string, text: string, mode = 0o600): void {
+  const temp = `${path}.${process.pid}.tmp`;
+  try {
+    const fd = openSync(temp, 'w', mode);
+    try {
+      writeSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, path);
+  } catch (err) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* the temp file may never have existed */
+    }
+    throw err;
+  }
+  fsyncDirectory(dirname(path));
+}
+
+/**
+ * Push a directory's own entries to the disk.
+ *
+ * A rename is not durable until its directory is: without this a crash can
+ * leave the new file written and the directory still naming the old one. Best
+ * effort by design — a filesystem that refuses a directory fsync has still
+ * committed the file, and there is nothing further a caller could do.
+ */
+export function fsyncDirectory(dir: string): void {
+  try {
+    const fd = openSync(dir, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    /* nothing further to do */
+  }
+}
+
+/** Push one file's contents to the disk, by path. */
+export function fsyncFile(path: string): void {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * This process's start time, as an ISO timestamp.
  *
@@ -272,40 +362,11 @@ export function nextStopSequence(current: StopMarker | null): number {
  * disk" with no window in between.
  */
 export function writeServiceDiagnostics(home: string, doc: ServiceDiagnostics): void {
-  const target = serviceFilePath(home);
-  const temp = `${target}.${process.pid}.tmp`;
-  const text = JSON.stringify(doc, null, 2) + '\n';
-  try {
-    const fd = openSync(temp, 'w', 0o600);
-    try {
-      writeSync(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temp, target);
-  } catch (err) {
-    try {
-      unlinkSync(temp);
-    } catch {
-      /* the temp file may never have existed */
-    }
-    throw err;
-  }
-  // The rename itself has to reach the disk, or a crash leaves the directory
-  // entry pointing at the old document while the new one is durable and
-  // unreferenced. Best-effort: a filesystem that refuses a directory fsync has
-  // still committed the file.
-  try {
-    const dir = openSync(home, 'r');
-    try {
-      fsyncSync(dir);
-    } finally {
-      closeSync(dir);
-    }
-  } catch {
-    /* nothing further to do, and the file itself is written */
-  }
+  // Temp file, fsync, rename, fsync the directory — the sequence that leaves a
+  // crash with either the old document or the new one and never half of
+  // either. Shared with the local-state record, which needs it for the same
+  // reason (`writeDurableDocument`).
+  writeDurableDocument(serviceFilePath(home), JSON.stringify(doc, null, 2) + '\n');
 }
 
 /** A refusal a caller can branch on, raised where a marker will not persist. */
