@@ -421,6 +421,45 @@ describe('one repository is not the others', () => {
     ok(await stalled);
   }, 180_000);
 
+  it('opens a repository whose write is stalled, and reads it, without waiting for that write', async () => {
+    // Every command opens the repository before it does anything else, so an
+    // Open that reloaded on the operation lane would put every read in this
+    // repository behind a Git child that is going to take minutes — and take
+    // away the answer-from-the-last-completed-graph the test above proves.
+    const daemon = await elect('open-through', { ui: false });
+    const socket = homeSocketPath(daemon.home);
+    const repo = await makeRepo('open-through');
+    giveOrigin(repo);
+    const first = await session(socket);
+    const opened = await open(socket, first, repo);
+
+    const before = ok(
+      await rpc(socket, { op: 'create', args: [{ type: 'feature', title: 'first' }], session: first, handle: opened.handle }),
+    ) as { fm: { id: string } };
+    const context = daemon.registry.contextFor(commonOf(repo))!;
+    await context.settle();
+    const settled = context.sequence;
+
+    const gate = stallPush(repo);
+    const stalled = rpc(socket, { op: 'sync', args: [], session: first, handle: opened.handle });
+    await until('the git child to block', gate.started);
+
+    // A second client arriving now — a fresh CLI process, which is a fresh
+    // session and a fresh Open — is answered while the write is still out.
+    const second = await session(socket);
+    const joined = await open(socket, second, repo);
+    expect(joined.handle).not.toBe(opened.handle);
+
+    const read = await rpc(socket, { op: 'snapshot', args: [], session: second, handle: joined.handle });
+    const snapshot = ok(read) as { nodes: { fm: { id: string } }[] };
+    expect(snapshot.nodes.some((node) => node.fm.id === before.fm.id)).toBe(true);
+    expect((read as { sequence: number }).sequence).toBe(settled);
+
+    // And the write it did not wait for still finishes.
+    gate.release();
+    ok(await stalled);
+  }, 180_000);
+
   it('leaves B subscribed and B saved when A is invalidated', async () => {
     const daemon = await elect('invalidate-a', { ui: true });
     const socket = homeSocketPath(daemon.home);

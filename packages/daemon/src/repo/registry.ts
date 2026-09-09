@@ -793,7 +793,21 @@ export class RepositoryRegistry {
         // repository `failed`, and `failed` still hands back a handle: handles
         // stay valid there, and a client with no handle could not ask for the
         // retry that clears it.
-        await existing.reload();
+        // ...but a reload runs on the repository's operation lane, and that
+        // lane may be occupied by a Git child that is going to take minutes:
+        // a credential prompt, a slow push. Every command opens the repository
+        // before it does anything else, so forcing the reload here would put
+        // every read in this repository behind that write — and decision 3
+        // says the opposite, that a read may answer from the last completed
+        // graph while a write is running as long as it says which graph it
+        // read. So the refresh happens when the lane is idle, which is the
+        // case it exists for, and is skipped while a write is in flight, whose
+        // own completion publishes a newer graph anyway. A `failed` repository
+        // reloads either way: the state table has an acquisition retrying the
+        // load, and a client with no fresh graph has nothing to work from.
+        if (existing.pendingWrites === 0 || existing.state === 'failed') {
+          await existing.reload();
+        }
         const registration = await this.record(resolved, incarnation);
         return await this.issue(session, existing, registration, resolved.checkout, incarnation);
       } finally {
