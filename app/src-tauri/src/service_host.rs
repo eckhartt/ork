@@ -119,6 +119,18 @@ pub const ORK_FORCE_IDENTITY: &str = "ORK_FORCE_IDENTITY";
 /// There is no home directory to derive an Ork home from.
 pub const ORK_NO_HOME: &str = "ORK_NO_HOME";
 
+/// An automatic restart refused because the home was stopped on purpose after
+/// the caller last looked.
+///
+/// The chassis passes the intentional-stop sequence it remembers to `start`,
+/// and this host compares it again *under the home lock* — after winning the
+/// election and before spawning anything (specification `01M21RJYQP`, decision
+/// 2). The second comparison is the load-bearing one: between the chassis
+/// reading the marker and the host taking the lock, a `ork daemon stop` can
+/// land, and a launch that only checked beforehand would resurrect the service
+/// its owner had just ended.
+pub const ORK_INTENTIONAL_STOP: &str = "ORK_INTENTIONAL_STOP";
+
 /// The host could not do its own job — lock, spawn, or filesystem.
 pub const ORK_SERVICE_HOST: &str = "ORK_SERVICE_HOST";
 
@@ -184,6 +196,14 @@ pub enum Command {
         /// specification's ten seconds, and a suite that only wants to observe
         /// a start that will never come should not pay them.
         wait: Option<Duration>,
+        /// The intentional-stop sequence the caller last saw, where it has
+        /// seen one.
+        ///
+        /// Compared again under the home lock: a recorded sequence past this
+        /// one means somebody stopped the service on purpose since the caller
+        /// looked, and nothing is spawned. Absent means "I have never seen a
+        /// marker", which never refuses — a fresh launch may start normally.
+        stop_sequence: Option<i64>,
     },
     /// Report the home's service without starting anything.
     Status,
@@ -303,6 +323,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut bun = None;
     let mut daemon = None;
     let mut wait = None;
+    let mut stop_sequence = None;
     let want = |name: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, String> {
         it.next().cloned().ok_or_else(|| format!("{name} wants a value"))
     };
@@ -319,10 +340,16 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                             raw.parse().map_err(|_| format!("--wait-ms wants a number, got {raw}"))?;
                         wait = Some(Duration::from_millis(ms));
                     }
+                    "--stop-sequence" => {
+                        let raw = want("--stop-sequence", &mut rest)?;
+                        stop_sequence = Some(raw.parse::<i64>().map_err(|_| {
+                            format!("--stop-sequence wants a number, got {raw}")
+                        })?);
+                    }
                     other => return Err(format!("unknown option {other}")),
                 }
             }
-            Ok(Command::Start { repo, bun, daemon, wait })
+            Ok(Command::Start { repo, bun, daemon, wait, stop_sequence })
         }
         Some("status") => match rest.next() {
             None => Ok(Command::Status),
@@ -413,6 +440,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         Some(other) => Err(format!("unknown command {other}")),
         None => Err("usage: ork-service-host start [--repo DIR] [--bun BIN] [--daemon JS] \
+                     [--stop-sequence N] \
                      | status | force-stop [--grace-ms N] [--by WHO] | proc-start --pid N \
                      | run-git --cwd DIR --home-lock-fd N [--repo-lock-fd N] -- GIT ARGS"
             .into()),
@@ -571,11 +599,37 @@ pub fn stop_patch(
 /// is not evidence that no stop happened, and restarting on that basis is how
 /// a UI resurrects the service its owner deliberately ended.
 ///
-/// A first look adopts whatever is recorded rather than suppressing on it. A
-/// window opened long after some earlier stop is not a window that has to
-/// refuse anything; what it must notice is a change from here on.
-pub fn suppresses(remembered: Option<i64>, observed: Option<i64>, readable: bool) -> bool {
+/// A service that is *ready* suppresses nothing, whatever its marker says.
+/// There is nothing to restart in that case — the window joins what is already
+/// running — and a stop recorded in some earlier epoch is history, not a
+/// standing refusal.
+///
+/// A `startup-failure` marker on a service that is not ready suppresses on its
+/// own, without waiting for the sequence to move again. That is what bounds
+/// the retry sequence: a service that fails on every start records a fresh
+/// marker on every start, and a rule that only noticed the *second* failure
+/// would let the window try twice before it stopped. The specification asks
+/// for a sequence that "never loops against a service that fails on every
+/// start", and this is where that is decided.
+///
+/// A first look at an ordinary stop marker adopts whatever is recorded rather
+/// than suppressing on it. A window opened long after some earlier stop is not
+/// a window that has to refuse anything; what it must notice is a change from
+/// here on.
+pub fn suppresses(
+    remembered: Option<i64>,
+    observed: Option<i64>,
+    readable: bool,
+    kind: Option<&str>,
+    state: &str,
+) -> bool {
     if !readable {
+        return true;
+    }
+    if state == "ready" {
+        return false;
+    }
+    if kind == Some(STARTUP_FAILURE) {
         return true;
     }
     match (remembered, observed) {
@@ -584,6 +638,11 @@ pub fn suppresses(remembered: Option<i64>, observed: Option<i64>, readable: bool
         (Some(known), Some(now)) => now > known,
     }
 }
+
+/// The marker kind a service records when it could not finish starting. The
+/// daemon writes it (`serve.ts`); the chassis treats it exactly like an
+/// intentional stop, and shows its reason.
+pub const STARTUP_FAILURE: &str = "startup-failure";
 
 /// An ISO 8601 instant, in UTC, from milliseconds since the epoch.
 ///
@@ -959,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn start_takes_its_three_options_and_refuses_anything_else() {
+    fn start_takes_its_options_and_refuses_anything_else() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             parse_args(&args(&["start", "--repo", "/r", "--bun", "/b", "--daemon", "/d.mjs"])),
@@ -968,13 +1027,33 @@ mod tests {
                 bun: Some("/b".into()),
                 daemon: Some("/d.mjs".into()),
                 wait: None,
+                stop_sequence: None,
             })
         );
         assert_eq!(parse_args(&args(&["status"])), Ok(Command::Status));
         assert_eq!(
             parse_args(&args(&["start", "--wait-ms", "250"])),
-            Ok(Command::Start { repo: None, bun: None, daemon: None, wait: Some(Duration::from_millis(250)) })
+            Ok(Command::Start {
+                repo: None,
+                bun: None,
+                daemon: None,
+                wait: Some(Duration::from_millis(250)),
+                stop_sequence: None,
+            })
         );
+        // The chassis's remembered marker, carried into the election so the
+        // comparison happens again under the home lock.
+        assert_eq!(
+            parse_args(&args(&["start", "--stop-sequence", "4"])),
+            Ok(Command::Start {
+                repo: None,
+                bun: None,
+                daemon: None,
+                wait: None,
+                stop_sequence: Some(4),
+            })
+        );
+        assert!(parse_args(&args(&["start", "--stop-sequence", "later"])).is_err());
         assert!(parse_args(&args(&["start", "--wait-ms", "soon"])).is_err());
         assert!(parse_args(&args(&["start", "--repo"])).is_err());
         assert!(parse_args(&args(&["start", "--launch-agent"])).is_err());
@@ -1132,17 +1211,38 @@ mod tests {
     #[test]
     fn an_open_window_refuses_to_restart_across_a_stop_it_did_not_ask_for() {
         // Nothing recorded: nothing to refuse.
-        assert!(!suppresses(None, None, true));
+        assert!(!suppresses(None, None, true, None, "stopped"));
         // A first look adopts what it finds rather than refusing on history.
-        assert!(!suppresses(None, Some(3), true));
-        assert!(!suppresses(Some(3), Some(3), true));
+        assert!(!suppresses(None, Some(3), true, Some("graceful"), "stopped"));
+        assert!(!suppresses(Some(3), Some(3), true, Some("graceful"), "stopped"));
         // The sequence moved while this window was open: somebody stopped the
         // service on purpose, and this window does not bring it back.
-        assert!(suppresses(Some(3), Some(4), true));
+        assert!(suppresses(Some(3), Some(4), true, Some("graceful"), "stopped"));
         // And a marker nobody can read suppresses on its own: "I could not
         // look" is not evidence that nothing happened.
-        assert!(suppresses(Some(3), None, false));
-        assert!(suppresses(None, None, false));
+        assert!(suppresses(Some(3), None, false, None, "unknown"));
+        assert!(suppresses(None, None, false, None, "unknown"));
+    }
+
+    #[test]
+    fn a_startup_failure_stops_the_retry_sequence_on_its_first_showing() {
+        // Not "wait for the sequence to move again": a service that fails on
+        // every start writes a fresh marker on every start, so a rule that
+        // needed two of them would let the window try twice.
+        assert!(suppresses(None, Some(1), true, Some(STARTUP_FAILURE), "stopped"));
+        assert!(suppresses(Some(1), Some(1), true, Some(STARTUP_FAILURE), "stopped"));
+    }
+
+    #[test]
+    fn a_service_that_is_up_suppresses_nothing() {
+        // There is nothing to restart: the window joins what is running. A
+        // marker from some earlier epoch is history, not a standing refusal —
+        // and this is what keeps a Reconnect that succeeded from re-suppressing
+        // the next ordinary drop.
+        assert!(!suppresses(None, Some(7), true, Some(STARTUP_FAILURE), "ready"));
+        assert!(!suppresses(Some(1), Some(7), true, Some("graceful"), "ready"));
+        // Unreadable still wins, because then the state is not known either.
+        assert!(suppresses(Some(1), Some(7), false, None, "ready"));
     }
 
     #[test]

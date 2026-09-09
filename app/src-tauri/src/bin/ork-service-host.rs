@@ -41,8 +41,9 @@ use service_host::{
     artifact_set, daemon_entry, daemon_log, force_target, format_start_time, home_dir, home_lock,
     home_socket, parse_args, plausible_start, run_git_plan, service_file, stop_patch,
     Command as Verb, ForceTarget, Observation, Report, ServiceDoc, FILE_MODE, FORCE_GRACE,
-    FORCE_REAP, HOME_MODE, HOME_LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY, ORK_NO_HOME,
-    ORK_SERVICE_HOST, POLL, RUN_GIT_SURVIVORS, RUN_GIT_UNAVAILABLE, STARTUP_WAIT,
+    FORCE_REAP, HOME_MODE, HOME_LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY,
+    ORK_INTENTIONAL_STOP, ORK_NO_HOME, ORK_SERVICE_HOST, POLL, RUN_GIT_SURVIVORS,
+    RUN_GIT_UNAVAILABLE, STARTUP_WAIT,
 };
 
 fn main() {
@@ -87,8 +88,8 @@ fn main() {
     };
     let report = match verb {
         Verb::Status => Report::observed(&home, false, &observe(&home)),
-        Verb::Start { repo, bun, daemon, wait } => {
-            start(&home, repo, bun, daemon, wait.unwrap_or(STARTUP_WAIT))
+        Verb::Start { repo, bun, daemon, wait, stop_sequence } => {
+            start(&home, repo, bun, daemon, wait.unwrap_or(STARTUP_WAIT), stop_sequence)
         }
         Verb::ForceStop { grace, by } => {
             force_stop(&home, grace.unwrap_or(FORCE_GRACE), by.as_deref())
@@ -299,6 +300,7 @@ fn start(
     bun: Option<String>,
     daemon: Option<String>,
     wait: Duration,
+    stop_sequence: Option<i64>,
 ) -> Report {
     let lock = match open_lock(home) {
         Ok(lock) => lock,
@@ -322,6 +324,34 @@ fn start(
     };
 
     if won {
+        // The second half of the intentional-stop comparison, and the half
+        // that matters: the caller compared the marker before it asked for
+        // this launch, and between then and now a `ork daemon stop` may have
+        // landed. We hold the home lock, so nothing can record a further stop
+        // while this read happens — which is what makes this comparison
+        // final rather than another guess (specification `01M21RJYQP`,
+        // decision 2). Nothing is spawned, and the lock goes when we do.
+        if let Some(known) = stop_sequence {
+            let seen = observe(home);
+            let marker = seen.doc.as_ref().and_then(|doc| doc.stop.as_ref());
+            let recorded = marker.map(|stop| stop.sequence).unwrap_or(0);
+            if recorded > known {
+                let kind = marker
+                    .map(|stop| stop.kind.clone())
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "stop".into());
+                return Report::refused(
+                    home,
+                    &seen,
+                    ORK_INTENTIONAL_STOP,
+                    format!(
+                        "the service for {} was stopped on purpose ({kind} #{recorded}) since the \
+                         caller last looked (#{known}); nothing was started",
+                        home.display()
+                    ),
+                );
+            }
+        }
         // A leftover `service.json` from a killed owner would otherwise be read
         // by our own wait below and mistaken for this launch coming up. We hold
         // the lock, so no live owner can be describing itself here.

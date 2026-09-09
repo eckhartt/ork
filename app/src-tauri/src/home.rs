@@ -142,13 +142,26 @@ pub fn shim_path(home: &Path) -> PathBuf {
     bin_dir(home).join("ork")
 }
 
-/// The daemon and CLI entries, resolved through `current`.
+/// The daemon's entry, resolved through `current`.
+///
+/// Nothing in the chassis spawns it any more — the native service host derives
+/// it from its own artifact set and launches it under the home lock. This
+/// names the file the install has to land, which is what `populate` is checked
+/// against.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn daemon_main(home: &Path) -> PathBuf {
     current_link(home).join("daemon/main.mjs")
 }
 
-pub fn daemon_init(home: &Path) -> PathBuf {
-    current_link(home).join("daemon/init.mjs")
+/// The packaged CLI's entry, resolved through `current` like everything else a
+/// build installs.
+///
+/// The chassis runs it for the two things it asks of the service: the UI
+/// credentials, over the private socket in credentials mode, and `ork init`.
+/// Both go through the entry the shim runs, so a window and a terminal are
+/// always the same CLI of the same build.
+pub fn cli_main(home: &Path) -> PathBuf {
+    current_link(home).join("cli/ork.mjs")
 }
 
 /// The native service host's name, as cargo builds it and the bundler copies
@@ -392,7 +405,7 @@ mod tests {
     fn the_daemon_resolves_through_current_not_through_a_version() {
         let home = PathBuf::from("/Users/nick/.ork");
         assert_eq!(daemon_main(&home), PathBuf::from("/Users/nick/.ork/current/daemon/main.mjs"));
-        assert_eq!(daemon_init(&home), PathBuf::from("/Users/nick/.ork/current/daemon/init.mjs"));
+        assert_eq!(cli_main(&home), PathBuf::from("/Users/nick/.ork/current/cli/ork.mjs"));
     }
 
     // — naming a version —

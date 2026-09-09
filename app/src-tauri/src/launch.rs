@@ -1,20 +1,20 @@
-//! The launch lifecycle as pure logic: where the chassis stands with respect
-//! to a repo's daemon, what the daemon's one stdout line meant, and how
-//! events move the state. Everything here is data in, data out — spawning,
-//! event emission and the webview shell stay in main.rs — which is what lets
-//! `cargo test` cover the transitions without a process tree.
+//! Launch as pure logic: which runtime to spawn children on, which repository
+//! a launch means, and what the packaged CLI's credentials line said.
+//!
+//! There is no launch state machine here any more. The chassis used to run one
+//! per window, driving a daemon it spawned itself; it now joins the one shared
+//! service (specification `01M21RJYQP`, decision 2), and where the *repository*
+//! stands is answered by the service over RPC rather than by a hello on a pipe.
+//! What is left is data in, data out, so `cargo test` covers it without a
+//! process tree.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-/// The generic failure code for a daemon that broke the contract: garbage on
-/// stdout, silence, death before the hello. The daemon's own typed codes
-/// (ORK_NO_REPO, ORK_NOT_INITIALIZED, …) arrive on its structured error line.
-pub const ORK_DAEMON: &str = "ORK_DAEMON";
-
-/// Boot degrades this failure to plain `NoRepo`: launched from a terminal in
-/// a directory that is not a repo, "no repo yet" is the state, not an error.
-pub const ORK_NO_REPO: &str = "ORK_NO_REPO";
+/// The generic failure code for a join that broke the contract: garbage on
+/// stdout, silence, a CLI that died before printing its line. The service's own
+/// typed codes (ORK_SERVICE_STARTING, ORK_INTENTIONAL_STOP, …) arrive on the
+/// structured error line and are passed through as themselves.
+pub const ORK_SERVICE: &str = "ORK_SERVICE";
 
 /// There is no Bun to run the daemon on. Its own code because it is not a
 /// daemon failure at all: Bun is a prerequisite ork deliberately does not
@@ -118,141 +118,83 @@ pub fn stale_override_notice(env_node: Option<String>) -> Option<String> {
     ))
 }
 
+/// The UI's loopback endpoint: where the daemon listens for this window, and
+/// the bearer that makes reaching it useful.
+///
+/// It arrives from the packaged CLI's credentials mode and from nowhere else.
+/// The chassis never opens `daemon.sock` itself (specification `01M21RJYQP`,
+/// decision 2): the socket is spoken by the runtime the daemon and CLI run on,
+/// and a native client of it would be a second implementation of a private
+/// wire contract for one exchange.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UiEndpoint {
     pub port: u16,
     pub token: String,
 }
 
-/// Where the chassis stands with respect to a repo. Mirrored to the page:
-/// readable via the `launch_state` command, pushed as `ork:launch-state` on
-/// every transition.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
-#[serde(tag = "state", rename_all = "camelCase")]
-pub enum LaunchState {
-    /// Nothing open and nothing trying — the Dock launch with no repo.
-    #[default]
-    NoRepo,
-    Opening {
-        path: String,
-    },
-    Running {
-        path: String,
-        endpoint: UiEndpoint,
-    },
-    Failed {
-        path: String,
-        code: String,
-        message: String,
-        source: LaunchSource,
-    },
-}
-
-/// Who asked for the open: boot resolution or a user command. The page words
-/// the two differently, and only boot gets the ORK_NO_REPO degrade.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LaunchSource {
-    Boot,
-    User,
-}
-
-/// What the daemon's one stdout line meant (contract: exactly one JSON line —
-/// the hello once listening, or the failure before exiting 1).
+/// What one run of `ork ui-credentials` meant.
+///
+/// Its contract is exactly one JSON line on stdout, whatever happened:
+/// `{ork:'ui-credentials',ui:{port,token},build,home,socket}` when the service
+/// answered, or `{ork:'ui-credentials',build,error:{code,message}}` when it did
+/// not. Both are parsed here, so "the CLI said something this build does not
+/// understand" is a failure with the raw text rather than a hang.
 #[derive(Clone, Debug, PartialEq)]
-pub enum HelloOutcome {
-    Hello(UiEndpoint),
+pub enum Credentials {
+    Ok(UiEndpoint),
     Failure { code: String, message: String },
 }
 
 #[derive(serde::Deserialize)]
-struct DaemonLine {
+struct CredentialsLine {
     ui: Option<UiEndpoint>,
-    error: Option<DaemonError>,
+    error: Option<CredentialsError>,
 }
 
 #[derive(serde::Deserialize)]
-struct DaemonError {
+struct CredentialsError {
     code: String,
     message: String,
 }
 
-/// Classify the line, `None` meaning EOF — the daemon died without saying
-/// anything. Garbage becomes a failure carrying the raw text: whatever comes
-/// over that pipe, the answer is a hello or a failure, never a hang.
-pub fn classify_hello(line: Option<&str>) -> HelloOutcome {
+/// Classify the CLI's one line. `None` means it printed nothing at all.
+pub fn classify_credentials(line: Option<&str>) -> Credentials {
     let Some(line) = line else {
-        return HelloOutcome::Failure {
-            code: ORK_DAEMON.into(),
-            message: "daemon exited without reporting an endpoint or an error".into(),
+        return Credentials::Failure {
+            code: ORK_SERVICE.into(),
+            message: "the ork CLI reported no credentials and no error".into(),
         };
     };
-    if let Ok(parsed) = serde_json::from_str::<DaemonLine>(line) {
+    if let Ok(parsed) = serde_json::from_str::<CredentialsLine>(line) {
         if let Some(error) = parsed.error {
-            return HelloOutcome::Failure { code: error.code, message: error.message };
+            return Credentials::Failure { code: error.code, message: error.message };
         }
         if let Some(ui) = parsed.ui {
-            return HelloOutcome::Hello(ui);
+            return Credentials::Ok(ui);
         }
     }
-    HelloOutcome::Failure { code: ORK_DAEMON.into(), message: line.trim().to_string() }
+    Credentials::Failure { code: ORK_SERVICE.into(), message: line.trim().to_string() }
 }
 
-/// The timeout arm: the reader saw neither a line nor EOF before the
-/// deadline. The caller kills the child; this names what the state shows.
-pub fn hello_timed_out(deadline: Duration) -> HelloOutcome {
-    HelloOutcome::Failure {
-        code: ORK_DAEMON.into(),
-        message: format!("daemon did not answer within {}s", deadline.as_secs()),
-    }
+/// The last line of a child's stdout that parses as JSON, if any.
+///
+/// The CLI's contract is one line, but a child inherits whatever the runtime
+/// decides to print first — a Bun warning, a deprecation notice — and dropping
+/// the whole exchange over a line the chassis did not ask for would make a
+/// working service look broken. The last JSON object wins, because the
+/// contract line is the last thing written before exit.
+pub fn last_json_line(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{') && line.ends_with('}'))
+        .next_back()
 }
 
-/// An open landing while another is in flight. One operation at a time.
-#[derive(Debug, PartialEq)]
-pub struct Busy;
-
-/// What can move the launch state.
-pub enum LaunchEvent {
-    /// Boot resolution or a user command wants `path` open. Legal from every
-    /// settled state — opening the running repo again is a full restart —
-    /// and busy from `Opening`.
-    Open { path: String },
-    /// The open in flight settled: the daemon's answer (spawn errors and the
-    /// timeout fold into the failure arm), tagged with who asked.
-    Settled { outcome: HelloOutcome, source: LaunchSource },
-}
-
-/// event × state → state — the one place launch transitions are decided.
-pub fn advance(state: &LaunchState, event: LaunchEvent) -> Result<LaunchState, Busy> {
-    match event {
-        LaunchEvent::Open { .. } if matches!(state, LaunchState::Opening { .. }) => Err(Busy),
-        LaunchEvent::Open { path } => Ok(LaunchState::Opening { path }),
-        LaunchEvent::Settled { outcome, source } => {
-            let LaunchState::Opening { path } = state else {
-                // Nothing was opening: a settle whose operation is gone
-                // changes nothing.
-                return Ok(state.clone());
-            };
-            Ok(match outcome {
-                HelloOutcome::Hello(endpoint) => {
-                    LaunchState::Running { path: path.clone(), endpoint }
-                }
-                HelloOutcome::Failure { code, .. }
-                    if source == LaunchSource::Boot && code == ORK_NO_REPO =>
-                {
-                    LaunchState::NoRepo
-                }
-                HelloOutcome::Failure { code, message } => {
-                    LaunchState::Failed { path: path.clone(), code, message, source }
-                }
-            })
-        }
-    }
-}
-
-/// Where boot opens, if anywhere: ORK_REPO wins; otherwise the process cwd —
-/// except "/", the Finder/Dock signature, which is `NoRepo` without a spawn.
-/// An unreadable cwd keeps the old terminal fallback of ".".
+/// Which repository a launch means, if any: ORK_REPO wins; otherwise the
+/// process cwd — except "/", the Finder/Dock signature, which is a launch with
+/// no target at all and shows the welcome page. An unreadable cwd keeps the old
+/// terminal fallback of ".".
 pub fn boot_repo(env_repo: Option<String>, cwd: Option<&Path>) -> Option<String> {
     if let Some(repo) = env_repo {
         return Some(repo);
@@ -373,232 +315,65 @@ mod tests {
         assert_eq!(stale_override_notice(None), None);
         assert_eq!(stale_override_notice(Some(String::new())), None);
     }
+    // — the credentials line —
 
     fn endpoint() -> UiEndpoint {
         UiEndpoint { port: 4321, token: "tok".into() }
     }
 
-    fn failure(code: &str) -> HelloOutcome {
-        HelloOutcome::Failure { code: code.into(), message: "boom".into() }
-    }
-
-    fn opening() -> LaunchState {
-        LaunchState::Opening { path: "/repo".into() }
-    }
-
-    fn running() -> LaunchState {
-        LaunchState::Running { path: "/repo".into(), endpoint: endpoint() }
-    }
-
-    // — classifier —
-
     #[test]
-    fn hello_line_is_hello() {
-        let line = r#"{"ork":"daemon","pid":42,"socket":"/tmp/ork.sock","ui":{"port":4321,"token":"tok"}}"#;
-        assert_eq!(classify_hello(Some(line)), HelloOutcome::Hello(endpoint()));
-    }
-
-    /// The hello grows fields as the daemon learns to say more about itself —
-    /// `build` when builds became identities, `home` when a home became the
-    /// thing a service belongs to. The chassis reads the two keys it acts on
-    /// and ignores the rest, so a daemon of a later build is still parsed
-    /// rather than reported as garbage on the pipe.
-    #[test]
-    fn a_hello_carrying_fields_the_chassis_does_not_use_is_still_a_hello() {
-        let line = r#"{"ork":"daemon","pid":42,"socket":"/tmp/ork.sock","ui":{"port":4321,"token":"tok"},"build":"b","home":"/Users/x/.ork","state":"ready"}"#;
-        assert_eq!(classify_hello(Some(line)), HelloOutcome::Hello(endpoint()));
+    fn a_credentials_line_is_the_loopback_endpoint() {
+        let line = r#"{"ork":"ui-credentials","ui":{"port":4321,"token":"tok"},"build":"b","home":"/h","socket":"/h/daemon.sock"}"#;
+        assert_eq!(classify_credentials(Some(line)), Credentials::Ok(endpoint()));
     }
 
     #[test]
-    fn error_line_is_failure_with_its_code() {
-        let line = r#"{"ork":"daemon","error":{"code":"ORK_NOT_INITIALIZED","message":"no graph here"}}"#;
+    fn an_error_line_keeps_the_services_own_code() {
+        // Passed through rather than flattened: ORK_INTENTIONAL_STOP is what
+        // the chassis branches on to suppress, and ORK_SERVICE_STARTING is
+        // what it retries against.
+        let line = r#"{"ork":"ui-credentials","build":"b","error":{"code":"ORK_INTENTIONAL_STOP","message":"stopped on purpose"}}"#;
         assert_eq!(
-            classify_hello(Some(line)),
-            HelloOutcome::Failure {
-                code: "ORK_NOT_INITIALIZED".into(),
-                message: "no graph here".into()
+            classify_credentials(Some(line)),
+            Credentials::Failure {
+                code: "ORK_INTENTIONAL_STOP".into(),
+                message: "stopped on purpose".into(),
             }
         );
     }
 
     #[test]
-    fn garbage_is_generic_failure_with_raw_text() {
-        let HelloOutcome::Failure { code, message } = classify_hello(Some("bun: warning\n"))
-        else {
-            panic!("garbage must classify as failure");
-        };
-        assert_eq!(code, ORK_DAEMON);
-        assert_eq!(message, "bun: warning");
-    }
-
-    #[test]
-    fn json_without_ui_or_error_is_garbage() {
-        let HelloOutcome::Failure { code, .. } = classify_hello(Some(r#"{"ork":"daemon"}"#))
-        else {
-            panic!("contract-less JSON must classify as failure");
-        };
-        assert_eq!(code, ORK_DAEMON);
-    }
-
-    #[test]
-    fn eof_is_died_silently() {
-        let HelloOutcome::Failure { code, message } = classify_hello(None) else {
-            panic!("EOF must classify as failure");
-        };
-        assert_eq!(code, ORK_DAEMON);
-        assert!(message.contains("exited"), "message names the silent death: {message}");
-    }
-
-    #[test]
-    fn timeout_is_generic_failure_naming_the_deadline() {
-        let HelloOutcome::Failure { code, message } =
-            hello_timed_out(Duration::from_secs(10))
-        else {
-            panic!("timeout must classify as failure");
-        };
-        assert_eq!(code, ORK_DAEMON);
-        assert!(message.contains("10"), "message names the deadline: {message}");
-    }
-
-    // — transitions —
-
-    #[test]
-    fn open_from_settled_states_starts_opening() {
-        for state in [
-            LaunchState::NoRepo,
-            running(),
-            LaunchState::Failed {
-                path: "/repo".into(),
-                code: ORK_DAEMON.into(),
-                message: "boom".into(),
-                source: LaunchSource::User,
-            },
-        ] {
-            let next = advance(&state, LaunchEvent::Open { path: "/other".into() }).unwrap();
-            assert_eq!(next, LaunchState::Opening { path: "/other".into() });
-        }
-    }
-
-    #[test]
-    fn reopening_the_running_repo_is_allowed_as_a_restart() {
-        let next = advance(&running(), LaunchEvent::Open { path: "/repo".into() }).unwrap();
-        assert_eq!(next, opening());
-    }
-
-    #[test]
-    fn open_while_opening_is_busy() {
-        let result = advance(&opening(), LaunchEvent::Open { path: "/other".into() });
-        assert_eq!(result, Err(Busy));
-    }
-
-    #[test]
-    fn hello_settles_opening_into_running() {
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled {
-                outcome: HelloOutcome::Hello(endpoint()),
-                source: LaunchSource::User,
-            },
-        )
-        .unwrap();
-        assert_eq!(next, running());
-    }
-
-    #[test]
-    fn boot_no_repo_degrades_to_no_repo() {
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled { outcome: failure(ORK_NO_REPO), source: LaunchSource::Boot },
-        )
-        .unwrap();
-        assert_eq!(next, LaunchState::NoRepo);
-    }
-
-    #[test]
-    fn other_boot_failures_stay_failed_with_boot_source() {
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled {
-                outcome: failure("ORK_NOT_INITIALIZED"),
-                source: LaunchSource::Boot,
-            },
-        )
-        .unwrap();
+    fn a_line_with_neither_half_is_a_failure_carrying_its_text() {
         assert_eq!(
-            next,
-            LaunchState::Failed {
-                path: "/repo".into(),
-                code: "ORK_NOT_INITIALIZED".into(),
-                message: "boom".into(),
-                source: LaunchSource::Boot,
+            classify_credentials(Some(r#"{"ork":"ui-credentials","build":"b"}"#)),
+            Credentials::Failure {
+                code: ORK_SERVICE.into(),
+                message: r#"{"ork":"ui-credentials","build":"b"}"#.into(),
             }
         );
     }
 
     #[test]
-    fn a_dock_launch_without_bun_lands_in_failed_carrying_the_guidance() {
-        // Boot degrades ORK_NO_REPO and nothing else: a machine with no Bun
-        // must show the install guidance, not the empty "no repo yet" screen.
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled {
-                outcome: HelloOutcome::Failure {
-                    code: ORK_NO_BUN.into(),
-                    message: no_bun_message(&["/usr/bin/bun".to_string()]),
-                },
-                source: LaunchSource::Boot,
-            },
-        )
-        .unwrap();
-        let LaunchState::Failed { code, message, .. } = &next else {
-            panic!("a missing Bun must surface as a failure, got {next:?}");
+    fn nothing_at_all_is_a_failure_and_never_a_hang() {
+        let Credentials::Failure { code, message } = classify_credentials(None) else {
+            panic!("silence is not credentials");
         };
-        assert_eq!(code, ORK_NO_BUN);
-        assert!(message.contains(MIN_BUN), "{message}");
-        assert!(message.contains(BUN_OVERRIDE), "{message}");
+        assert_eq!(code, ORK_SERVICE);
+        assert!(message.contains("no credentials"), "{message}");
     }
 
     #[test]
-    fn user_no_repo_does_not_degrade() {
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled { outcome: failure(ORK_NO_REPO), source: LaunchSource::User },
-        )
-        .unwrap();
-        assert!(
-            matches!(&next, LaunchState::Failed { source: LaunchSource::User, code, .. }
-                if code == ORK_NO_REPO),
-            "user opens of a non-repo must surface the failure, got {next:?}"
-        );
+    fn the_contract_line_is_the_last_json_line_the_child_wrote() {
+        // A child inherits whatever the runtime decides to print first, and a
+        // working service must not read as broken because Bun warned about
+        // something on its way in.
+        let stdout = "warning: something\n{\"ork\":\"x\"}\n{\"ork\":\"ui-credentials\"}\n";
+        assert_eq!(last_json_line(stdout), Some(r#"{"ork":"ui-credentials"}"#));
+        assert_eq!(last_json_line("nothing json here\n"), None);
+        assert_eq!(last_json_line(""), None);
     }
 
-    #[test]
-    fn timeout_settles_opening_into_failed() {
-        let next = advance(
-            &opening(),
-            LaunchEvent::Settled {
-                outcome: hello_timed_out(Duration::from_secs(10)),
-                source: LaunchSource::User,
-            },
-        )
-        .unwrap();
-        assert!(
-            matches!(&next, LaunchState::Failed { code, .. } if code == ORK_DAEMON),
-            "a daemon that never answers must land in failed, got {next:?}"
-        );
-    }
-
-    #[test]
-    fn stale_settle_changes_nothing() {
-        let next = advance(
-            &running(),
-            LaunchEvent::Settled { outcome: failure(ORK_DAEMON), source: LaunchSource::User },
-        )
-        .unwrap();
-        assert_eq!(next, running());
-    }
-
-    // — boot resolution —
+    // — which repository a launch means —
 
     #[test]
     fn ork_repo_wins_even_over_the_dock_signature() {
@@ -621,26 +396,5 @@ mod tests {
     #[test]
     fn unreadable_cwd_keeps_the_old_fallback() {
         assert_eq!(boot_repo(None, None), Some(".".into()));
-    }
-
-    // — the mirrored shape —
-
-    #[test]
-    fn states_serialize_the_way_the_page_reads_them() {
-        assert_eq!(serde_json::to_string(&LaunchState::NoRepo).unwrap(), r#"{"state":"noRepo"}"#);
-        assert_eq!(
-            serde_json::to_string(&running()).unwrap(),
-            r#"{"state":"running","path":"/repo","endpoint":{"port":4321,"token":"tok"}}"#
-        );
-        assert_eq!(
-            serde_json::to_string(&LaunchState::Failed {
-                path: "/repo".into(),
-                code: ORK_DAEMON.into(),
-                message: "boom".into(),
-                source: LaunchSource::Boot,
-            })
-            .unwrap(),
-            r#"{"state":"failed","path":"/repo","code":"ORK_DAEMON","message":"boom","source":"boot"}"#
-        );
     }
 }
