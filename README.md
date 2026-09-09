@@ -178,12 +178,30 @@ found:
 
 ```sh
 ork version
-# cli     9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
-# daemon  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
-# home    9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/9ecccf1@…
+# cli     19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
+# daemon  19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
+# home    19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/19212eaa-…
 # bun     1.4.2     /Users/you/.bun/bin/bun
 # git     2.51.0    /opt/homebrew/bin/git
 ```
+
+The first column is the **build ID**: one UUID minted per build and carried by
+every artifact of it — the desktop app's page, the CLI, the daemon and the
+native chassis alike, from a manifest injected at build time rather than from
+anything in the environment. The second is the source revision and build time,
+which is what a human reads. A client and a daemon work together only when
+those IDs are byte-equal; anything else is refused with `ORK_BUILD_MISMATCH`,
+naming both IDs, the installation the running daemon came from, and the way
+out:
+
+```sh
+ork daemon stop      # then wait for the drain, then start again from the
+                     # installation you actually mean to run
+```
+
+There is no compatibility window between builds and no automatic upgrade. The
+read-only `ork version` and the stop control keep working across a mismatch,
+because they are how you diagnose and undo one.
 
 A desktop app launched from the Dock does not inherit your shell's PATH, so
 if Bun lives somewhere unusual (a version manager, say) the daemon spawn
@@ -279,6 +297,26 @@ bun run build       # the CLI test suite runs the built dist/, so build first
 bun run test        # core, cli, daemon — on the Bun runtime
 bun run test:app    # the app's own suite
 ```
+
+### One build ID, in development too
+
+A development checkout is a build like any other. `bun run build`, `vite`,
+`tauri dev` and the test suites each make sure `ork-build.json` exists at the
+repo root (`scripts/build-manifest.mjs`), and every artifact run out of the
+checkout — the `dist` daemon and CLI, the page vite serves, the chassis —
+reads that one file. So a dev daemon and a dev CLI are one build with one ID,
+and a literal `dev` never reaches a handshake.
+
+**A change to daemon/client contract code needs a coordinated rebuild and
+restart.** The contract is the wire protocol (`@ork/core`'s protocol and node
+model), the app's connection and build modules, and the chassis IPC surface;
+they are outside the hot-reload boundary, so an edit to one triggers a full
+page reload rather than a hot swap, and `app/src/build/hotBoundary.test.ts`
+fails if a module becomes a contract module without being declared. Rebuild
+(`bun run build`, or `bun run bundle:resources` for the packaged artifacts) and
+restart the daemon; a running daemon from before the change is a different
+build and will refuse the new client with `ORK_BUILD_MISMATCH`, which is the
+intended behaviour rather than a bug to work around.
 
 Tests are vitest throughout. The workspace `test` script runs the suites
 with `bun --bun`, which puts the test workers on Bun; a plain `bun run

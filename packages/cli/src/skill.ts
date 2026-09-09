@@ -254,10 +254,12 @@ is a no-op success. Every tether command needs a live ork daemon
 (\`ORK_NO_DAEMON\` otherwise); \`ork tether\` additionally needs the daemon's
 atc connection (\`ORK_NO_ATC\`), a usable atc session (\`ORK_NO_ATC_SESSION\`)
 and resolution inside the polling deadline (\`ORK_ATC_TIMEOUT\`).
-\`ORK_STALE_DAEMON\` is not about atc at all: the daemon serving this repo is
-an older build than the \`ork\` on PATH and does not know the op — the message
-names both builds and both script paths, and the fix is to relaunch the app
-the CLI ships with. Tethers are cleared automatically when the session exits.
+\`ORK_BUILD_MISMATCH\` is not about atc at all: the daemon serving this repo
+is a different build from the \`ork\` on PATH, so no ordinary operation may
+pass between them — the message names both build IDs, the installation the
+running daemon came from, and the recovery (\`ork daemon stop\`, wait for the
+drain, then start again from the installation you mean to run). Tethers are
+cleared automatically when the session exits.
 
 ### Spawning a worker (the orchestrator recipe)
 
@@ -1959,12 +1961,13 @@ Two failure rules, and only two:
   view. The error names the node currently held and the \`--retether\` escape;
   using that escape is a deliberate human or orchestrator call, not yours.
 - **Any other failure** (\`ORK_NO_DAEMON\`, \`ORK_NO_ATC\`,
-  \`ORK_NO_ATC_SESSION\`, \`ORK_ATC_TIMEOUT\`, \`ORK_STALE_DAEMON\`,
+  \`ORK_NO_ATC_SESSION\`, \`ORK_ATC_TIMEOUT\`, \`ORK_BUILD_MISMATCH\`,
   anything else) — log it and proceed untethered. **No retry loop.** The work
-  still lands on the graph; only tab-follow is lost. \`ORK_STALE_DAEMON\`
-  means the running daemon is an older build than this \`ork\`: report it to
-  the owner in your close-out and do not invent an explanation involving
-  wrappers, guards or worktrees — the message already names both builds.
+  still lands on the graph; only tab-follow is lost. \`ORK_BUILD_MISMATCH\`
+  means the running daemon is a different build from this \`ork\`: report it
+  to the owner in your close-out and do not invent an explanation involving
+  wrappers, guards or worktrees — the message already names both builds and
+  the way out.
 
 Tethering the ticket you already hold is a no-op success, so a restarted
 session runs the same step again safely.

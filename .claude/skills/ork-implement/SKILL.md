@@ -106,12 +106,13 @@ Two failure rules, and only two:
   view. The error names the node currently held and the `--retether` escape;
   using that escape is a deliberate human or orchestrator call, not yours.
 - **Any other failure** (`ORK_NO_DAEMON`, `ORK_NO_ATC`,
-  `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_STALE_DAEMON`,
+  `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_BUILD_MISMATCH`,
   anything else) — log it and proceed untethered. **No retry loop.** The work
-  still lands on the graph; only tab-follow is lost. `ORK_STALE_DAEMON`
-  means the running daemon is an older build than this `ork`: report it to
-  the owner in your close-out and do not invent an explanation involving
-  wrappers, guards or worktrees — the message already names both builds.
+  still lands on the graph; only tab-follow is lost. `ORK_BUILD_MISMATCH`
+  means the running daemon is a different build from this `ork`: report it
+  to the owner in your close-out and do not invent an explanation involving
+  wrappers, guards or worktrees — the message already names both builds and
+  the way out.
 
 Tethering the ticket you already hold is a no-op success, so a restarted
 session runs the same step again safely.

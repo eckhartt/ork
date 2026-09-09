@@ -138,10 +138,12 @@ is a no-op success. Every tether command needs a live ork daemon
 (`ORK_NO_DAEMON` otherwise); `ork tether` additionally needs the daemon's
 atc connection (`ORK_NO_ATC`), a usable atc session (`ORK_NO_ATC_SESSION`)
 and resolution inside the polling deadline (`ORK_ATC_TIMEOUT`).
-`ORK_STALE_DAEMON` is not about atc at all: the daemon serving this repo is
-an older build than the `ork` on PATH and does not know the op — the message
-names both builds and both script paths, and the fix is to relaunch the app
-the CLI ships with. Tethers are cleared automatically when the session exits.
+`ORK_BUILD_MISMATCH` is not about atc at all: the daemon serving this repo
+is a different build from the `ork` on PATH, so no ordinary operation may
+pass between them — the message names both build IDs, the installation the
+running daemon came from, and the recovery (`ork daemon stop`, wait for the
+drain, then start again from the installation you mean to run). Tethers are
+cleared automatically when the session exits.
 
 ### Spawning a worker (the orchestrator recipe)
 
