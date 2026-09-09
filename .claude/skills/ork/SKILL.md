@@ -134,8 +134,10 @@ A session already tethered to a *different* node is refused with
 `ORK_TETHERED` (the message names the held node and the `--retether`
 escape) — that guard is what stops a subagent's inherited `$ATC_SESSION_ID`
 from silently re-pointing its parent's tether. Tethering the same node again
-is a no-op success. Every tether command needs a live ork daemon
-(`ORK_NO_DAEMON` otherwise); `ork tether` additionally needs the daemon's
+is a no-op success. Every tether command needs the ork service for this home
+(a command that cannot reach one fails saying why —
+`ORK_SERVICE_STARTING`, `ORK_SERVICE_HOST`,
+`ORK_SOCKET_OVERRIDE_STALE`); `ork tether` additionally needs the daemon's
 atc connection (`ORK_NO_ATC`), a usable atc session (`ORK_NO_ATC_SESSION`)
 and resolution inside the polling deadline (`ORK_ATC_TIMEOUT`).
 `ORK_BUILD_MISMATCH` is not about atc at all: the daemon serving this repo

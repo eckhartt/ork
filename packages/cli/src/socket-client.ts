@@ -1,7 +1,9 @@
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import {
   CLIENT_OPS,
+  GLOBAL_OPS,
   ORK_BUILD_MISMATCH,
   artifactBuild,
   asBuildManifest,
@@ -15,8 +17,10 @@ import {
   type HealthInfo,
   type OrkClient,
   type RpcOp,
+  type RepoOpenResult,
   type RpcRequest,
   type RpcResponse,
+  type SessionOpenResult,
 } from '@ork/core';
 
 /**
@@ -199,6 +203,22 @@ export function post(
  */
 export class SocketClient implements OrkClient {
   /**
+   * The logical session this client holds, and the repository handle it took
+   * out on that session.
+   *
+   * Both are credentials and neither is ever printed: the session ID is the
+   * client's identity to this service, and the handle is a capability over one
+   * registration at one incarnation (specification `01M21RJYQP`, decision 4).
+   * They are null until `openSession` and `openRepo` have run, which is what
+   * `ork version` relies on — it connects to describe a service, not to work
+   * against one, and takes out neither.
+   */
+  private session: string | null = null;
+  private handle: string | null = null;
+  /** The repository this client opened, as the daemon registered it. */
+  repo: RepoOpenResult | null = null;
+
+  /**
    * Public because a daemon op needs it. `zoom` is not an `OrkClient` method
    * — no store answers it — so `ork zoom` posts to the same socket this client
    * is already talking to rather than opening a second one, and "is this a
@@ -209,6 +229,71 @@ export class SocketClient implements OrkClient {
     /** What the connect-time `/health` said about the daemon on the far end. */
     readonly daemon: DaemonIdentity,
   ) {}
+
+  /**
+   * Open a logical session: the build handshake, and a random session ID back.
+   *
+   * The build was already checked in `connect` off the same `/health` this
+   * client read, and the daemon checks it again before it reads this request's
+   * body — the handshake is not a formality on either side, it is the gate
+   * every ordinary request passes through.
+   */
+  async openSession(): Promise<SessionOpenResult> {
+    const response = await this.post({ op: 'session.open', args: [] });
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    const opened = response.result as SessionOpenResult;
+    this.session = opened.session;
+    return opened;
+  }
+
+  /**
+   * Open a repository on this session and hold its handle.
+   *
+   * The checkout is sent, not the repository: resolving a checkout to a
+   * repository is Git's answer and the daemon's to ask for, because the daemon
+   * is what registers the result and what has to agree with itself about which
+   * directory it locked (specification `01M21RJYQP`, decision 3).
+   */
+  async openRepo(checkout: string, opts: { init?: boolean } = {}): Promise<RepoOpenResult> {
+    if (this.session === null) await this.openSession();
+    const response = await this.post({
+      op: 'repo.open',
+      args: [{ checkout, ...(opts.init === true ? { init: true } : {}) }],
+    });
+    if (!response.ok) throw new RpcError(response.error.message, response.error.code);
+    const opened = response.result as RepoOpenResult;
+    this.handle = opened.handle;
+    this.repo = opened;
+    return opened;
+  }
+
+  /** Does this client hold a session? */
+  get hasSession(): boolean {
+    return this.session !== null;
+  }
+
+  /**
+   * One request, with the envelope every ordinary request carries: a
+   * correlation ID, the session, and — for anything but a global op — the
+   * repository handle.
+   *
+   * The correlation ID is fresh per request and is exactly that: correlation.
+   * It is not a receipt and nothing deduplicates on it, so a lost reply stays
+   * unknown whether or not the daemon saw it.
+   */
+  private post(request: { op: RpcOp; args: unknown[] }): Promise<RpcResponse> {
+    const global = (GLOBAL_OPS as readonly string[]).includes(request.op);
+    const body: RpcRequest = {
+      op: request.op,
+      args: request.args,
+      id: randomBytes(8).toString('hex'),
+      ...(this.session === null ? {} : { session: this.session }),
+      // A global operation rejects a handle rather than reading it as a
+      // current selection, so this client does not send one.
+      ...(global || this.handle === null ? {} : { handle: this.handle }),
+    };
+    return post(this.socketPath, body);
+  }
 
   /**
    * Returns null when no live daemon answers on the socket, and **throws**
@@ -285,7 +370,7 @@ export class SocketClient implements OrkClient {
    * diagnostic that connected with `probe`, and it sends nothing.
    */
   async send(op: RpcOp, args: unknown[]): Promise<RpcResponse> {
-    return post(this.socketPath, { op, args });
+    return this.post({ op, args });
   }
 
   private async call<T>(op: ClientOp, args: unknown[]): Promise<T> {
@@ -294,7 +379,23 @@ export class SocketClient implements OrkClient {
     return res.result as T;
   }
 
-  async close(): Promise<void> {}
+  /**
+   * Give the session back, and its handles with it.
+   *
+   * "graceful session.close invalidates it immediately" — so a CLI that
+   * finishes does not leave a session for the expiry sweep to find later. Best
+   * effort: the command has already produced its output, and a close that
+   * cannot be delivered is not a failure of the command.
+   */
+  async close(): Promise<void> {
+    if (this.session === null) return;
+    const session = this.session;
+    this.session = null;
+    this.handle = null;
+    await post(this.socketPath, { op: 'session.close', args: [], session }).catch(() => {
+      /* the session expires on its own; nothing here is worth failing a command for */
+    });
+  }
 
   // One generic bridge per op keeps this transport mechanically in sync
   // with OrkClient — a new op is a CLIENT_OPS entry, not a new method here.

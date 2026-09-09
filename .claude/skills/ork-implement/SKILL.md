@@ -105,7 +105,7 @@ Two failure rules, and only two:
   `$ATC_SESSION_ID` — and re-pointing that tether would corrupt the fleet
   view. The error names the node currently held and the `--retether` escape;
   using that escape is a deliberate human or orchestrator call, not yours.
-- **Any other failure** (`ORK_NO_DAEMON`, `ORK_NO_ATC`,
+- **Any other failure** (`ORK_SERVICE_STARTING`, `ORK_NO_ATC`,
   `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_BUILD_MISMATCH`,
   anything else) — log it and proceed untethered. **No retry loop.** The work
   still lands on the graph; only tab-follow is lost. `ORK_BUILD_MISMATCH`

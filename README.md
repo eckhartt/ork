@@ -159,11 +159,11 @@ scripts           # one-time bootstrap script
 ```
 
 All writes — CLI commands and app edits alike — go through one git-backed
-store with a serializing writer queue. When the daemon is running it owns
-that store: the app talks to it over WebSocket, the CLI over RPC, and it
-broadcasts every change to every client. When no daemon is running, the CLI
-opens the store directly — so `ork` works with nothing else installed or
-launched, and the graph is just as usable headless as it is under the app.
+store with a serializing writer queue, owned by the service for your ork home.
+The app talks to it over WebSocket and the CLI over RPC; it broadcasts every
+change to every client. The CLI never opens the store itself: your first `ork`
+command starts the service if one is not running, so there is exactly one
+writer per repository whether you work headless or under the app.
 
 ### The shared service
 
@@ -187,6 +187,27 @@ state — which stays readable with no daemon running. `ORK_HOME` selects a
 different home, and each home is its own service. An exported `ORK_SOCKET`
 must name the service for the home you selected, or it is refused with
 `ORK_SOCKET_OVERRIDE_STALE` rather than quietly used.
+
+One service serves every repository you work in. A command opens a session on
+it, then opens the repository this invocation is about — explicit `--repo`,
+otherwise `ORK_REPO`, otherwise the working directory — and works through a
+handle on that repository:
+
+```sh
+ork ls                      # the checkout you are standing in
+ork --repo ~/code/other ls  # somewhere else, same service
+```
+
+A repository is its git common directory, so every linked worktree of one
+checkout is one repository with one queue, and a symlinked path is the same
+repository rather than a second one. Two independent clones are two
+repositories even when they hold the same node IDs, and they never see each
+other's state. The service takes a lock inside each common directory it opens,
+so a second ork home cannot become a second writer of the same graph; it is
+told `ORK_REPO_OWNED_ELSEWHERE` rather than allowed in. A repository directory
+that is replaced or removed under a running service is marked unavailable and
+its handles stop working — reaching whatever is at that path now takes an
+explicit reopen, and nothing is carried across.
 
 ## Getting started
 

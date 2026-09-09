@@ -29,7 +29,7 @@ import {
   type ZoomResult,
 } from '@ork/core';
 import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.js';
-import { daemonSocketPath, openClient } from './open.js';
+import { checkoutFor, daemonSocketPath, openClient } from './open.js';
 import { BuildMismatchError, SocketClient, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import {
@@ -76,7 +76,28 @@ const program = new Command();
 program
   .name('ork')
   .description('context graph CLI — the plan lives on the orchestrator branch')
-  .version('0.1.0');
+  .version('0.1.0')
+  /**
+   * Which checkout this invocation is about, when it is not the working
+   * directory. `ork --repo <path> ls`.
+   *
+   * A program-level option rather than one on each of sixty commands, and the
+   * first of the three selectors the specification names: explicit `--repo`,
+   * then `ORK_REPO`, then the working directory (decision 3). `ork daemon
+   * start --repo` keeps its own, with the same meaning, because the host takes
+   * it as an argument.
+   */
+  .option('--repo <path>', 'the checkout this command is about (default: ORK_REPO, else cwd)');
+
+/**
+ * The checkout every graph command resolves against.
+ *
+ * Read through commander's parsed options rather than off `process.argv`, so
+ * `--repo` behaves like an option and not like a string search.
+ */
+function orkCheckout(): string {
+  return checkoutFor(program.opts<{ repo?: string }>().repo);
+}
 
 /** Shape version of the `ork export` document; bump when keys change meaning. */
 const EXPORT_FORMAT = 1;
@@ -89,7 +110,7 @@ interface Ctx {
 async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Promise<void> {
   let client: OrkClient | null = null;
   try {
-    client = await openClient(process.cwd());
+    client = await openClient(orkCheckout());
     await run({ client, json });
   } catch (err) {
     // The build-mismatch verdict carries both builds, both script paths and
@@ -294,13 +315,18 @@ program
   .description('create (or adopt) the orchestrator data branch in this repo')
   .option('--json', 'machine-readable output')
   .action(async (opts: { json?: boolean }) => {
+    let client: OrkClient | null = null;
     try {
-      const store = await OrkStore.init(process.cwd());
-      const info = {
-        repoRoot: store.repoRoot,
-        dataDir: store.dataDir,
-        branch: store.branch,
-      };
+      // Through the service, like everything else: "Init, format migration,
+      // configuration changes, sync, and session close-out all enter the
+      // service coordinator. No production init helper or repair command
+      // independently opens a store" (specification `01M21RJYQP`, decision 1).
+      // `repo.open --init` is that entry — it registers the repository and
+      // takes its lock exactly as an ordinary open does, and seeds the data
+      // branch on the way through.
+      client = await openClient(orkCheckout(), { init: true });
+      const { repoRoot, dataDir, branch } = await client.info();
+      const info = { repoRoot, dataDir, branch };
       if (opts.json) printJson(info);
       else {
         process.stdout.write(`initialized '${info.branch}' branch\n`);
@@ -308,16 +334,19 @@ program
       }
     } catch (err) {
       fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    } finally {
+      await client?.close().catch(() => {});
     }
   });
 
 /**
  * `ork version` — which CLI is talking to which daemon, and whether they agree.
  *
- * Deliberately daemon-optional and store-free: it resolves the socket path
- * directly rather than through `openClient`, because falling back to a
- * DirectClient would open the store, and a version check that needs the store
- * cannot run in the situations it exists for.
+ * Deliberately service-optional: it resolves the socket path directly rather
+ * than through `openClient`, which would start a service and open a
+ * repository. A version check that needs a running service cannot run in the
+ * situations it exists for — a build mismatch, a wedged home, a machine with
+ * nothing started yet.
  *
  * The verdict is build equality and nothing else: every artifact of one build
  * carries the same manifest, so two artifacts either belong to one build or
@@ -347,7 +376,7 @@ program
     // argv[1] before realpath: the symlink on PATH is what the user typed,
     // and the bundle it lands in is what they have to replace.
     const invoked = process.argv[1] ?? '';
-    const socketPath = await daemonSocketPath(process.cwd());
+    const socketPath = await daemonSocketPath();
     // `probe`: a mismatched daemon is exactly what this command exists to
     // describe, so connecting to one must report rather than refuse.
     const client = socketPath ? await SocketClient.connect(socketPath, { probe: true }) : null;
@@ -746,8 +775,9 @@ program
     withClient(!!opts.json, async ({ client, json }) => {
       // Resolved first, so a typo is a typo whether or not the app is running.
       const node = await client.resolve(ref);
-      // No daemon means no window, which is the same refusal one step earlier:
-      // the CLI is its own writer here, and nothing is listening.
+      // Every client is a socket client now, so this is a type assertion
+      // rather than a branch a user can reach — kept because `send` is not an
+      // `OrkClient` method and the compiler has to know which one this is.
       if (!(client instanceof SocketClient)) {
         fail('no ork daemon is running for this repo — open the app first', json, 'ORK_NO_UI');
       }
@@ -767,16 +797,23 @@ program
  * The tether surface — a worker session declaring the node it is working on.
  *
  * A tether is daemon state, machine-local by design (the ork daemon persists
- * it beside its socket, never in node files), so all three commands refuse
- * without a live daemon: `ORK_NO_DAEMON`, and no direct-client path exists on
- * purpose — a CLI that wrote its own tether file would be a second writer of
- * session state nobody reconciles.
+ * it beside its socket, never in node files), so no direct-client path exists
+ * on purpose — a CLI that wrote its own tether file would be a second writer
+ * of session state nobody reconciles.
+ *
+ * `ORK_NO_DAEMON` is now unreachable from here, and that is the change rather
+ * than a gap: since the CLI goes through the elected home service
+ * (`01M21W82GR`) there is no non-socket client to fall back to, so a command
+ * either reaches a service or fails saying why it could not —
+ * `ORK_SERVICE_STARTING`, `ORK_SERVICE_HOST`, `ORK_SOCKET_OVERRIDE_STALE`. The
+ * guard below stays as the type assertion it also is; the skill's rule for all
+ * of these is the same one ("log it and proceed untethered").
  *
  * The session is named by `$ATC_SESSION_ID` (atc injects it at spawn) or by
  * `--session` from an orchestrator; the daemon resolves it to the durable
  * agent session UUID, polling atc while a known session's hook has not
  * reported in. The error codes are a contract the ork-implement skill
- * branches on: ORK_NO_DAEMON, ORK_NO_ATC, ORK_NO_ATC_SESSION,
+ * branches on: ORK_NO_ATC, ORK_NO_ATC_SESSION,
  * ORK_ATC_TIMEOUT, ORK_TETHERED — the last is the only one that means
  * "already bound; --retether if you mean it".
  *
@@ -1448,7 +1485,7 @@ program
         const overrides = opts.overrides ? await readOverrides(opts.overrides) : {};
         // Not openClient: a daemon speaks the graph, and a branch that needs
         // migrating is one this build declines to load as a graph at all.
-        const store = await OrkStore.openUnchecked(process.cwd());
+        const store = await OrkStore.openUnchecked(orkCheckout());
         const result = await migrateBranch(store.dataDir, store.branch, {
           overrides,
           ...(opts.dryRun ? { dryRun: true } : {}),
@@ -1518,7 +1555,7 @@ session
 async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 'defaults' }> {
   let client: OrkClient | null = null;
   try {
-    client = await openClient(process.cwd());
+    client = await openClient(orkCheckout());
     return { config: (await client.info()).config, source: 'graph' };
   } catch {
     return { config: parseConfig(DEFAULT_CONFIG_YML), source: 'defaults' };
@@ -1582,7 +1619,7 @@ program
         process.stdout.write(text);
         return;
       }
-      const repoRoot = await OrkStore.repoRootOf(process.cwd()).catch(() => process.cwd());
+      const repoRoot = await OrkStore.repoRootOf(orkCheckout()).catch(() => orkCheckout());
       const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
       const result = await writeSkill(dirs, skills);
       if (opts.json) printJson({ ...result, source, skills: Object.keys(skills) });

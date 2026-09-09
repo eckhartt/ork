@@ -1,72 +1,65 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import {
-  DirectClient,
   ORK_SOCKET_OVERRIDE_STALE,
   OrkError,
-  git,
   homeOf,
   homeSocketPath,
-  readServiceDiagnostics,
   socketOverrideStaleMessage,
-  socketPathFor,
   type OrkClient,
 } from '@ork/core';
 import { SocketClient } from './socket-client.js';
+import { startService } from './service.js';
 
 /**
- * The service the shared home daemon binds, when it is serving *this*
- * checkout.
+ * How the CLI reaches a graph: through the one service that owns this Ork
+ * home, always.
  *
- * The repository qualifier is the whole of the caution here. One home has one
- * daemon, but until repositories open through it (`01M21W82GR`) that daemon
- * serves exactly the repository it was started with — so joining it from
- * somewhere else would silently address another graph. The diagnostics record
- * which repository the elected owner opened; the socket is offered only when
- * that is the one being asked about.
+ * There is no direct-store path here any more. "Production CLI direct-store
+ * fallback is removed. Core direct-store access remains a library/test seam
+ * and an internal daemon facility, not an alternative user execution path"
+ * (specification `01M21RJYQP`, decision 1) — because a CLI that quietly opened
+ * the store when no daemon answered was a second writer, and a second writer
+ * is the whole of what the shared daemon exists to prevent.
+ *
+ * The per-repository socket is gone from here too. The chassis still spawns a
+ * per-repository daemon and the daemon still serves one, but nothing the user
+ * types reaches it: joining it from the CLI would mean two services able to
+ * write one graph with no lock between them. That path retires when the
+ * chassis joins the shared daemon (`01M21W8639`).
  */
-async function homeServiceFor(commonDir: string): Promise<string | null> {
-  const service = readServiceDiagnostics(homeOf());
-  if (service === null || service.state !== 'ready' || service.repo === null) return null;
-  const socket = service.socket === '' ? homeSocketPath(service.home) : service.socket;
-  if (!existsSync(socket)) return null;
-  try {
-    const theirs = await git(service.repo, 'rev-parse', '--git-common-dir');
-    const resolved = isAbsolute(theirs) ? theirs : resolve(service.repo, theirs);
-    return resolved === commonDir ? socket : null;
-  } catch {
-    return null;
-  }
+
+/**
+ * The checkout an invocation means: explicit `--repo`, otherwise `ORK_REPO`,
+ * otherwise the working directory.
+ *
+ * The order is the specification's (decision 3), and it is the order the
+ * daemon and the chassis launch path already used — the CLI adopts the same
+ * convention with the same meaning rather than inventing a second one. It is
+ * independent of anything the UI has selected.
+ */
+export function checkoutFor(
+  explicit?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): string {
+  const chosen = explicit ?? env.ORK_REPO ?? cwd;
+  return isAbsolute(chosen) ? chosen : resolve(cwd, chosen);
 }
 
 /**
- * Where a daemon serving this checkout would be listening, or null if there is
- * nowhere to look. Says nothing about whether anything answers there.
+ * Where this home's service listens, or null if there is nowhere to look.
+ * Says nothing about whether anything answers there.
  *
- * Split out of `openClient` for `ork version`, which has to be able to report
- * "no daemon running for this repo" without falling back to a DirectClient —
- * opening the store is exactly what a version check must not need.
- *
- * Two places a socket can be, for as long as there are two kinds of daemon:
- * the elected home service, and the per-repository daemon the chassis still
- * spawns directly. The home service is preferred, because it is the one that
- * holds a lock; the repository-relative path is what the chassis's daemon
- * binds and retires with `01M21W8639`.
+ * Kept for `ork version`, which has to be able to report "no service is
+ * running" without starting one and without opening a store — a version check
+ * that needed either could not run in the situations it exists for.
  */
-export async function daemonSocketPath(cwd: string): Promise<string | null> {
+export async function daemonSocketPath(_cwd?: string): Promise<string | null> {
   const explicit = process.env.ORK_SOCKET;
   if (explicit) return explicit;
-  try {
-    const common = await git(cwd, 'rev-parse', '--git-common-dir');
-    const commonDir = isAbsolute(common) ? common : resolve(cwd, common);
-    const shared = await homeServiceFor(commonDir);
-    if (shared !== null) return shared;
-    const socketPath = socketPathFor(commonDir);
-    return existsSync(socketPath) ? socketPath : null;
-  } catch {
-    // not a repo
-    return null;
-  }
+  const socket = homeSocketPath(homeOf());
+  return existsSync(socket) ? socket : null;
 }
 
 /**
@@ -103,20 +96,60 @@ export async function connectOverride(socket: string): Promise<SocketClient> {
 }
 
 /**
- * Pick the transport. ORK_SOCKET (exported into worker sessions) or a live
- * daemon on the socket for this repo means thin client; otherwise the CLI
- * embeds the library directly and is itself the single writer.
+ * Connect to this home's service, starting it through the native host if it is
+ * not running — the same election `ork daemon start` performs, because there is
+ * only one way to start a service and a first graph command has to be able to
+ * use it (user story 1).
  */
-export async function openClient(cwd: string): Promise<OrkClient> {
+export async function connectHomeService(checkout: string): Promise<SocketClient> {
   const explicit = process.env.ORK_SOCKET;
   // An exported ORK_SOCKET that doesn't answer, or answers for another home,
   // is an error and not a fallback: worker sessions must never become second
   // writers, and must never become writers to the wrong home.
   if (explicit) return connectOverride(explicit);
-  const socketPath = await daemonSocketPath(cwd);
-  if (socketPath) {
-    const client = await SocketClient.connect(socketPath);
-    if (client) return client;
+
+  const socket = homeSocketPath(homeOf());
+  if (existsSync(socket)) {
+    const client = await SocketClient.connect(socket);
+    if (client !== null) return client;
   }
-  return DirectClient.open(cwd);
+  // Nothing answered: elect one. The checkout goes along as the `--repo` hint
+  // the host passes and the diagnostics record; the service opens no
+  // repository from it, and this command opens its own a moment later.
+  const report = await startService({ repo: checkout });
+  const endpoint = report.socket ?? socket;
+  const started = await SocketClient.connect(endpoint);
+  if (started === null) {
+    throw new OrkError(
+      `the ork service for ${report.home} is ${report.state} and did not answer on ${endpoint}` +
+        `${report.error ? ` — ${report.error.code}: ${report.error.message}` : ''}. ` +
+        'run `ork daemon status` for the whole picture',
+      report.error?.code ?? 'ORK_SERVICE_STARTING',
+    );
+  }
+  return started;
+}
+
+/**
+ * A client for one repository, over the home service: a logical session, then
+ * a handle on the repository this invocation means.
+ *
+ * Two round trips before any command runs, and both are the contract:
+ * `session.open` is what makes this process a client at all, and `repo.open`
+ * is what registers the repository, takes its lock and builds its context. The
+ * handle that comes back is what every later request is routed by.
+ */
+export async function openClient(
+  checkout: string,
+  opts: { init?: boolean } = {},
+): Promise<OrkClient> {
+  const client = await connectHomeService(checkout);
+  try {
+    await client.openSession();
+    await client.openRepo(checkout, opts);
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw err;
+  }
+  return client;
 }
