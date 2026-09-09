@@ -425,7 +425,11 @@ fn spawn_daemon(
         .arg(home)
         .arg("--home-lock-fd")
         .arg(LOCK_SLOT.to_string())
-        .arg("--no-ui")
+        // No `--no-ui`: the elected service opens its loopback listener at
+        // start, because that endpoint is what the chassis asks for through
+        // the CLI's credentials mode (`ork ui-credentials`) when it opens a
+        // window. A service that had to be restarted to grow one could not
+        // answer that ask.
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(errlog));

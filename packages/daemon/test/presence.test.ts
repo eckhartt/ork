@@ -260,6 +260,14 @@ describe('presence: a daemon that has never seen atc', () => {
 
   it('still sends the snapshot, saying never — the window renders no warning from it', async () => {
     await until('the never snapshot', () => events.length >= 1);
-    expect(events[0]).toEqual({ type: 'presence', atc: 'never', tethers: [] });
+    // Generation zero: this listener has never connected, so there has been
+    // no atc connection to number and no picture to sequence inside one.
+    expect(events[0]).toEqual({
+      type: 'presence',
+      atc: 'never',
+      tethers: [],
+      generation: 0,
+      sequence: 0,
+    });
   });
 });

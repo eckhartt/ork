@@ -30,8 +30,13 @@ import {
   ORK_CONTROL_STORAGE,
   ORK_CONTROL_VERSION,
   ORK_DRAINING,
+  ORK_NO_UI,
+  ORK_NO_UI_LISTENER,
   ORK_SERVICE_MAINTENANCE,
   ORK_SERVICE_STARTING,
+  ORK_SESSION_INVALID,
+  SESSION_EXPIRY_MS,
+  SESSION_HEARTBEAT_MS,
   GLOBAL_OPS,
   artifactBuild,
   buildMismatchDetails,
@@ -50,12 +55,16 @@ import {
   type RpcRequest,
   type RpcResponse,
   type ServerEvent,
+  type ClientEvent,
   type ServiceDiagnostics,
+  type SessionOpenResult,
   type ServiceState,
   type StopMarker,
+  type UiCredentials,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
-import { RepositoryRegistry } from './repo/registry.js';
+import { RepositoryRegistry, type Session } from './repo/registry.js';
+import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
 import { TetherTable, TetheredError } from './tethers.js';
@@ -137,6 +146,18 @@ export interface DaemonOptions {
    */
   drainProgressMs?: number;
   /**
+   * Session cadences and the clock they are measured on — declared test seams,
+   * like `atcResolvePollMs`. Production keeps the specification's 15 seconds
+   * and 60 seconds and the wall clock; a suite proving expiry either injects a
+   * clock it controls or shortens the window and spends real milliseconds
+   * (specification `01M21RJYQP`, decision 4; testing gate 4).
+   */
+  now?: () => number;
+  sessionHeartbeatMs?: number;
+  sessionExpiryMs?: number;
+  /** How often expired sessions are swept up. Zero disables the timer. */
+  sessionSweepMs?: number;
+  /**
    * What to do when the drain is finished and the listeners are down.
    *
    * The daemon does not exit its own process — an in-process test daemon that
@@ -169,6 +190,19 @@ export const FOLLOW_DEBOUNCE_MS = 300;
  * lands.
  */
 export const PRESENCE_THROTTLE_MS = 250;
+
+/**
+ * How often expired sessions are swept up.
+ *
+ * A session is expired the moment it is asked about — `requireSession` looks
+ * it up and a swept-away session is not there — so the sweep is housekeeping
+ * rather than the rule: it is what releases handles, streams and subscriptions
+ * belonging to a client that went away without saying so, and it does not need
+ * to be prompt about it. A fifth of the expiry window means an abandoned
+ * session's subscriptions stop being delivered to within about twelve seconds
+ * of its expiry.
+ */
+export const SESSION_SWEEP_MS = 12_000;
 
 /**
  * The drain progress cadence: the first report five seconds after a stop is
@@ -204,6 +238,32 @@ const isDaemonOp = (op: string): op is DaemonOp => (DAEMON_OPS as readonly strin
  * selection (specification `01M21RJYQP`, decision 4).
  */
 const isGlobalOp = (op: string): boolean => (GLOBAL_OPS as readonly string[]).includes(op);
+
+/**
+ * The client ops that change the graph, and therefore raise an event.
+ *
+ * Spelled as the complement of the reads rather than as a list of writers, so
+ * a new op is an event-raising op until somebody says otherwise: a mutation
+ * that silently raised nothing would leave every subscriber holding a stale
+ * graph until the watcher noticed the files, which is the failure the
+ * sequence exists to make impossible.
+ *
+ * `writeLayout` is canvas workspace state, not graph data — an event for it
+ * would cost every subscriber a relayout for a change that alters no node.
+ */
+const READ_ONLY_OPS = new Set<string>([
+  'info',
+  'snapshot',
+  'resolve',
+  'readLayout',
+  'writeLayout',
+  'readPrompt',
+  'nodeHistory',
+  'activityLog',
+]);
+const MUTATING_OPS = new Set<string>(
+  (CLIENT_OPS as readonly string[]).filter((op) => !READ_ONLY_OPS.has(op)),
+);
 
 /**
  * The request-target, or null when it is not one a URL can be built from.
@@ -426,7 +486,23 @@ export class OrkDaemon {
    * contexts those handles address. The elected service's whole graph surface
    * goes through it (specification `01M21RJYQP`, decisions 3 and 4).
    */
-  readonly registry = new RepositoryRegistry(this.epoch, () => this.localState);
+  readonly registry: RepositoryRegistry;
+  /** The expiry sweep, or null where one was not asked for. */
+  private sessionSweep: NodeJS.Timeout | null = null;
+  /**
+   * Presence sequence, within the atc listener's current connection
+   * generation. Restarts at 1 on every new generation, which is what lets a
+   * reader tell a missed event from a reconnected fleet.
+   */
+  private presenceSequence = 0;
+  private presenceGeneration = 0;
+  /**
+   * A declared test seam: complete this operation and then drop the
+   * connection without answering, so a lost reply to a committed mutation can
+   * be proven end to end. Same family as `ORK_LOCAL_STATE_KILL_AT` and
+   * `ORK_REPO_IDENTITY_UNSUPPORTED`, and never set in production.
+   */
+  private readonly dropReplyFor = process.env.ORK_DROP_REPLY_AFTER ?? null;
   /**
    * The repository the *per-repository* daemon serves, and null in the elected
    * one, which serves repositories through `repo.open` instead.
@@ -455,6 +531,16 @@ export class OrkDaemon {
     this.presenceThrottleMs = opts?.presenceThrottleMs ?? PRESENCE_THROTTLE_MS;
     this.drainProgressMs = opts?.drainProgressMs ?? DRAIN_PROGRESS_MS;
     this.onDrained = opts?.onDrained ?? null;
+    this.registry = new RepositoryRegistry(this.epoch, () => this.localState, {
+      ...(opts?.now ? { now: opts.now } : {}),
+      expiryMs: opts?.sessionExpiryMs ?? SESSION_EXPIRY_MS,
+      heartbeatMs: opts?.sessionHeartbeatMs ?? SESSION_HEARTBEAT_MS,
+    });
+    const sweepMs = opts?.sessionSweepMs ?? SESSION_SWEEP_MS;
+    if (sweepMs > 0) {
+      this.sessionSweep = setInterval(() => this.registry.sweep(), sweepMs);
+      this.sessionSweep.unref?.();
+    }
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
@@ -845,7 +931,8 @@ export class OrkDaemon {
       });
       req.on('end', () => {
         if (refused) return;
-        void this.handleRpc(Buffer.concat(chunks).toString('utf8'))
+        const body = Buffer.concat(chunks).toString('utf8');
+        void this.handleRpc(body, ui)
           .catch((err: Error & { code?: string }) => {
             // The backstop, and it is load-bearing rather than defensive: an
             // unhandled rejection here is an unhandled rejection in the
@@ -857,6 +944,14 @@ export class OrkDaemon {
             } satisfies RpcResponse;
           })
           .then((response) => {
+            // The declared lost-reply seam: the operation ran, committed and
+            // answered here, and the answer never leaves. Everything a client
+            // can observe is a connection that went away mid-request, which is
+            // precisely the state "outcome unknown" describes.
+            if (this.dropsReplyFor(body)) {
+              res.destroy();
+              return;
+            }
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify(response));
           });
@@ -1186,7 +1281,23 @@ export class OrkDaemon {
     };
   }
 
-  private async handleRpc(body: string): Promise<RpcResponse> {
+  /**
+   * Is this the request the lost-reply seam is pointed at?
+   *
+   * Reads the op out of the body rather than being wired into dispatch,
+   * because what has to be provable is that the *answer* was lost after the
+   * work was done — not that the daemon took a different path.
+   */
+  private dropsReplyFor(body: string): boolean {
+    if (this.dropReplyFor === null) return false;
+    try {
+      return (JSON.parse(body) as { op?: unknown }).op === this.dropReplyFor;
+    } catch {
+      return false;
+    }
+  }
+
+  private async handleRpc(body: string, ui = false): Promise<RpcResponse> {
     let request: RpcRequest;
     try {
       request = JSON.parse(body) as RpcRequest;
@@ -1210,8 +1321,8 @@ export class OrkDaemon {
     // with, exactly as it does today, and retires when the chassis joins the
     // shared daemon (`01M21W8639`). Everything below this line is the elected
     // service's contract.
-    if (this.elected === null) return this.handleLegacyRpc(op, request.args);
-    return this.handleSessionRpc(op, request);
+    if (this.elected === null) return this.handleLegacyRpc(op, request.args, ui);
+    return this.handleSessionRpc(op, request, ui);
   }
 
   /**
@@ -1227,7 +1338,7 @@ export class OrkDaemon {
    * The correlation ID is carried and echoed, never acted on and never used to
    * deduplicate: "request IDs are correlation only, not durable receipts".
    */
-  private async handleSessionRpc(op: string, request: RpcRequest): Promise<RpcResponse> {
+  private async handleSessionRpc(op: string, request: RpcRequest, ui: boolean): Promise<RpcResponse> {
     const correlation = typeof request.id === 'string' ? request.id : undefined;
     const answer = (response: RpcResponse): RpcResponse =>
       correlation === undefined ? response : { ...response, id: correlation };
@@ -1238,13 +1349,25 @@ export class OrkDaemon {
         const session = this.registry.openSession();
         return answer({
           ok: true,
-          result: { session: session.id, epoch: this.epoch, build: this.build.id },
+          result: {
+            session: session.id,
+            epoch: this.epoch,
+            build: this.build.id,
+            heartbeatMs: this.registry.heartbeatMs,
+            expiryMs: this.registry.expiryMs,
+          } satisfies SessionOpenResult,
         });
       }
       const session = this.registry.requireSession(request.session);
       if (op === 'session.close') {
         const closed = this.registry.closeSession(session.id);
         return answer({ ok: true, result: closed });
+      }
+      // Naming the session already touched it (`requireSession`); this op
+      // exists for the client that has nothing else to name it in — a CLI
+      // sitting on a ten-minute sync, a window nobody is typing in.
+      if (op === 'session.heartbeat') {
+        return answer({ ok: true, result: this.registry.heartbeat(session) });
       }
       if (op === 'repo.open') {
         const [input] = request.args;
@@ -1280,6 +1403,11 @@ export class OrkDaemon {
         // operations and reject a repository handle instead of interpreting it
         // as current selection."
         this.registry.rejectHandle(request.handle);
+        // The UI's own credentials cross the private socket and nothing else.
+        // A caller on the loopback listener already holds the bearer — it is
+        // how it got here — and handing it back on a transport a page can
+        // reach would put a credential somewhere a page could log it.
+        if (op === 'ui.credentials') return answer(this.uiCredentials(ui));
         return answer(await this.accept(() => this.handleDaemonOp(op as DaemonOp, request.args)));
       }
       if (!isClientOp(op)) {
@@ -1298,6 +1426,10 @@ export class OrkDaemon {
               const method = context.client[op] as (...a: unknown[]) => Promise<unknown>;
               return method.apply(context.client, request.args);
             });
+            // A mutation is a change this repository's subscribers are owed,
+            // in its own sequence. The watcher is the belt-and-braces path for
+            // edits that never came through here at all.
+            if (MUTATING_OPS.has(op)) context.markChanged();
             return { ok: true, result } satisfies RpcResponse;
           } catch (err) {
             const e = err as Error & { code?: string };
@@ -1312,8 +1444,9 @@ export class OrkDaemon {
   }
 
   /** The per-repository daemon's dispatch, unchanged. Retires with `01M21W8639`. */
-  private async handleLegacyRpc(op: string, args: unknown[]): Promise<RpcResponse> {
+  private async handleLegacyRpc(op: string, args: unknown[], ui = false): Promise<RpcResponse> {
     if (isDaemonOp(op)) {
+      if (op === 'ui.credentials') return this.uiCredentials(ui);
       if (!isGlobalOp(op)) {
         return {
           ok: false,
@@ -1374,6 +1507,50 @@ export class OrkDaemon {
   }
 
   /**
+   * `ui.credentials`: the loopback port and bearer, over the private socket.
+   *
+   * This is the exchange the native chassis uses. It never opens the socket
+   * itself — it spawns the packaged CLI on Bun in its credentials mode, which
+   * connects here, prints one JSON line and exits (specification
+   * `01M21RJYQP`, decision 2). The bearer crosses the 0600 socket to the
+   * process that is about to open the window and goes nowhere else: not into
+   * health output, not into a log line, not into a URL anybody displays.
+   */
+  private uiCredentials(ui: boolean): RpcResponse {
+    if (ui) {
+      return {
+        ok: false,
+        error: {
+          code: 'ORK_BAD_REQUEST',
+          message:
+            'the ui credentials are answered on the private socket only. a caller on the ' +
+            'loopback listener already holds the bearer it authenticated with',
+        },
+      };
+    }
+    const endpoint = this.uiEndpoint;
+    if (endpoint === null) {
+      return {
+        ok: false,
+        error: {
+          code: ORK_NO_UI_LISTENER,
+          message:
+            `the ork service for ${this.home} opened no loopback listener (it was started with ` +
+            '--no-ui), so it has no ui credentials to hand over. stop it and start it without ' +
+            'that flag',
+        },
+      };
+    }
+    const credentials: UiCredentials = {
+      port: endpoint.port,
+      token: endpoint.token,
+      build: this.build.id,
+      home: this.elected?.home ?? this.home,
+    };
+    return { ok: true, result: credentials };
+  }
+
+  /**
    * The ops with no store behind them: `zoom`, and the tether surface.
    *
    * What it carries beyond the id is passed through rather than acted on. The
@@ -1392,11 +1569,15 @@ export class OrkDaemon {
     switch (op) {
       case 'session.open':
       case 'session.close':
+      case 'session.heartbeat':
       case 'repo.open':
       case 'repo.close':
-        // Answered by `handleSessionRpc`, which is where the session and the
-        // registry are. Unreachable, and typed so the compiler agrees.
-        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is not a global op` } };
+      case 'ui.credentials':
+        // Answered before this switch — by `handleSessionRpc`, where the
+        // session and the registry are, and by `uiCredentials`, which needs to
+        // know which transport asked. Unreachable, and typed so the compiler
+        // agrees.
+        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
       case 'tether': {
         const [node, atcId, retether] = args;
         if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
@@ -1455,7 +1636,7 @@ export class OrkDaemon {
             error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a boolean new-tab flag' },
           };
         }
-        const delivered = this.broadcastUi({ type: 'zoom', id, newTab: newTab === true });
+        const delivered = this.navigateUi({ type: 'zoom', id, newTab: newTab === true });
         if (delivered === 0) {
           return {
             ok: false,
@@ -1626,7 +1807,38 @@ export class OrkDaemon {
         lastMsg: session?.lastMsg ?? '',
       });
     }
-    return { type: 'presence', atc: this.atc.connection, tethers };
+    // The atc listener's connection generation, and where the sequence has
+    // reached inside it. A generation change resets the sequence to zero, so
+    // "0" reads as *this is the first picture of this connection* rather than
+    // as a number somebody has to remember not to compare across generations.
+    this.syncPresenceGeneration();
+    return {
+      type: 'presence',
+      atc: this.atc.connection,
+      tethers,
+      generation: this.presenceGeneration,
+      sequence: this.presenceSequence,
+    };
+  }
+
+  /**
+   * The presence picture as a *broadcast*: the sequence advances once, here.
+   *
+   * A stream that attaches mid-connection is sent `presenceEvent()` and reads
+   * whatever number the last broadcast reached, so every client of one
+   * generation agrees about what sequence a given picture had.
+   */
+  private nextPresenceEvent(): ServerEvent {
+    this.syncPresenceGeneration();
+    this.presenceSequence += 1;
+    return this.presenceEvent();
+  }
+
+  /** A new atc connection is a new generation, and its sequence starts over. */
+  private syncPresenceGeneration(): void {
+    if (this.atc.generation === this.presenceGeneration) return;
+    this.presenceGeneration = this.atc.generation;
+    this.presenceSequence = 0;
   }
 
   /**
@@ -1641,7 +1853,7 @@ export class OrkDaemon {
       this.presenceDirty = true;
       return;
     }
-    this.broadcastUi(this.presenceEvent());
+    this.broadcastUi(this.nextPresenceEvent());
     this.presenceTimer = setTimeout(() => {
       this.presenceTimer = null;
       if (this.presenceDirty) {
@@ -1683,7 +1895,7 @@ export class OrkDaemon {
       this.followTimer = null;
       const node = this.followNode;
       this.followNode = null;
-      if (node !== null) this.broadcastUi({ type: 'follow', id: node });
+      if (node !== null) this.navigateUi({ type: 'follow', id: node });
     }, this.followDebounceMs);
     this.followTimer.unref?.();
   }
@@ -1725,15 +1937,126 @@ export class OrkDaemon {
         }
         this.sockets.add(ws);
         if (ui) this.uiSockets.add(ws);
+        // The stream this socket attached, once it has. Held in a box rather
+        // than returned, because every later frame is checked against it and
+        // `close` has to drop its subscriptions.
+        const attached: { stream: EventStream | null } = { stream: null };
         const drop = () => {
           this.sockets.delete(ws);
           this.uiSockets.delete(ws);
+          attached.stream?.dropped();
+          attached.stream = null;
         };
         ws.on('close', drop);
         ws.on('error', drop);
+        // The elected service's socket is silent until it is attached: it
+        // serves many repositories and has nothing to say about one until a
+        // client names a session and a handle. The per-repository daemon the
+        // chassis still spawns says hello with its one graph, unchanged.
+        if (this.elected !== null) {
+          ws.on('message', (raw: unknown) => this.onStreamFrame(ws, ui, attached, raw));
+        }
         void this.hello(ws, ui);
       });
     });
+  }
+
+  /**
+   * One client → server frame on an event stream.
+   *
+   * The order is the contract: the stream begins with `session.attach` and
+   * acknowledges its generation before anything else is accepted
+   * (specification `01M21RJYQP`, decision 4). A frame that arrives before that
+   * is refused by name rather than ignored — a client that subscribed too
+   * early would otherwise wait forever for a snapshot nobody is composing.
+   *
+   * Synchronous down to the attach, deliberately: `session.attach` immediately
+   * followed by `subscribe` is the ordinary opening of a connection, and an
+   * attach that took a turn to land would make that ordinary case a race.
+   */
+  private onStreamFrame(
+    ws: WebSocket,
+    ui: boolean,
+    attached: { stream: EventStream | null },
+    raw: unknown,
+  ): void {
+    let frame: ClientEvent;
+    try {
+      frame = JSON.parse(String(raw)) as ClientEvent;
+    } catch {
+      return;
+    }
+    if (frame === null || typeof frame !== 'object' || typeof frame.type !== 'string') return;
+    if (frame.type === 'session.attach') {
+      let session: Session;
+      try {
+        session = this.registry.requireSession(
+          typeof frame.session === 'string' ? frame.session : undefined,
+        );
+      } catch {
+        // Told, then closed: a socket that cannot name a session has nothing
+        // else it may ask for, and leaving it open would leave a client
+        // waiting on frames that will never come.
+        this.refuseStream(ws, STREAM_SESSION_INVALID.code, STREAM_SESSION_INVALID.message);
+        ws.close();
+        return;
+      }
+      const stream = this.registry.attach(
+        session,
+        {
+          send: (payload) => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+          },
+          close: () => ws.close(),
+        },
+        ui,
+      );
+      attached.stream = stream;
+      stream.send({
+        type: 'session.attached',
+        session: session.id,
+        generation: stream.generation,
+        epoch: this.epoch,
+        build: this.build.id,
+        heartbeatMs: this.registry.heartbeatMs,
+        expiryMs: this.registry.expiryMs,
+      });
+      // A window attaching mid-flight starts current, exactly as the hello
+      // used to do it: presence is not a repository event and does not wait
+      // for a subscription.
+      if (ui) stream.send(this.presenceEvent());
+      return;
+    }
+    const stream = attached.stream;
+    if (stream === null || !stream.live) {
+      this.refuseStream(ws, STREAM_NOT_ATTACHED.code, STREAM_NOT_ATTACHED.message);
+      return;
+    }
+    if (frame.type === 'subscribe') {
+      if (typeof frame.id !== 'string' || typeof frame.handle !== 'string') {
+        stream.refuse('ORK_BAD_REQUEST', 'subscribe takes a subscription id and a repository handle');
+        return;
+      }
+      void this.registry.subscribe(stream, frame.id, frame.handle);
+      return;
+    }
+    if (frame.type === 'unsubscribe') {
+      if (typeof frame.id === 'string') stream.unsubscribe(frame.id);
+      return;
+    }
+  }
+
+  /** A refusal on a socket that has no stream to send it through. */
+  private refuseStream(ws: WebSocket, code: string, message: string): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    const event: ServerEvent = {
+      type: 'stream.invalid',
+      code,
+      message,
+      generation: null,
+      subscription: null,
+    };
+    ws.send(JSON.stringify(event));
   }
 
   private async hello(ws: WebSocket, ui: boolean): Promise<void> {
@@ -1779,6 +2102,11 @@ export class OrkDaemon {
    * window seeing the same node is the benign case if that ever changes.
    */
   broadcastUi(event: ServerEvent): number {
+    // The elected service addresses *streams*, not sockets: a socket that has
+    // not attached names no session, and one whose generation was replaced is
+    // a stream the client has already been told to abandon. Delivering to
+    // either would be delivering to somebody who must not apply it.
+    if (this.elected !== null) return this.registry.broadcastStreams(event, true);
     const frame = JSON.stringify(event);
     let delivered = 0;
     for (const ws of this.uiSockets) {
@@ -1787,6 +2115,26 @@ export class OrkDaemon {
       delivered += 1;
     }
     return delivered;
+  }
+
+  /**
+   * Deliver a navigation — `zoom`, `follow` — to the one window that should
+   * answer it.
+   *
+   * "The daemon delivers navigation to the UI session whose event stream
+   * generation attached most recently and is not expired. A stream
+   * invalidated by a newer generation never receives navigation" (decision 4).
+   * A window that reloaded is therefore navigated once, in its new
+   * generation, rather than twice or in the generation it abandoned.
+   *
+   * The navigation ID and the result the UI answers with are the follow
+   * ticket's (`01M21W893A`); what is settled here is who receives it.
+   */
+  private navigateUi(event: ServerEvent): number {
+    if (this.elected === null) return this.broadcastUi(event);
+    const stream = this.registry.newestUiStream;
+    if (stream === null) return 0;
+    return stream.send(event) ? 1 : 0;
   }
 
   private scheduleBroadcast(): void {
@@ -1824,6 +2172,8 @@ export class OrkDaemon {
 
   async stop(): Promise<void> {
     this.atc.stop();
+    if (this.sessionSweep) clearInterval(this.sessionSweep);
+    this.sessionSweep = null;
     if (this.draining?.timer) clearInterval(this.draining.timer);
     this.draining = null;
     if (this.followTimer) clearTimeout(this.followTimer);

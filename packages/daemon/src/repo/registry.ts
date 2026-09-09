@@ -4,7 +4,10 @@ import {
   ORK_LOCAL_STATE_UNAVAILABLE,
   ORK_REPO_UNAVAILABLE,
   ORK_SESSION_INVALID,
+  SESSION_EXPIRY_MS,
+  SESSION_HEARTBEAT_MS,
   OrkError,
+  type GraphSnapshot,
   type RepoOpenResult,
   type RepoRegistration,
 } from '@ork/core';
@@ -16,6 +19,12 @@ import {
 } from '../state/registrations.js';
 import { RepositoryContext } from './context.js';
 import {
+  EventStream,
+  STREAM_SUPERSEDED,
+  type StreamSink,
+  type Subscription,
+} from './stream.js';
+import {
   displayNameFor,
   fingerprintOf,
   resolveCheckout,
@@ -25,16 +34,24 @@ import { acquireRepoLock } from './lock.js';
 /**
  * The registry: sessions, handles, and the repository contexts they address.
  *
- * A **session** is the credential a client carries. A **handle** is a
- * capability bound to one epoch, one session, one registration and one
- * incarnation; it is not a repository identity and it has no lifetime of its
- * own — it dies with its session, with its registration's availability, or
- * with the daemon epoch, and never expires on a clock (specification
- * `01M21RJYQP`, decision 4).
+ * A **session** is the credential a client carries, and it is independent of
+ * HTTP connection pooling: a replaced physical connection continues the same
+ * session, and the session ends when it says so, when it goes quiet for
+ * `SESSION_EXPIRY_MS`, or when the daemon does. A **handle** is a capability
+ * bound to one epoch, one session, one registration and one incarnation; it is
+ * not a repository identity and it has no lifetime of its own — it dies with
+ * its session, with its registration's availability, or with the daemon epoch,
+ * and never expires on a clock of its own (specification `01M21RJYQP`,
+ * decision 4).
  *
- * Heartbeats, expiry and the event stream are `01M21W837V`; what is here is
- * the minimum that makes a session real: something to open, something to close
- * that invalidates immediately, and something for handles to belong to.
+ * A session also has at most one live **event stream**: one attached
+ * WebSocket generation, which its subscriptions belong to. Attaching a
+ * replacement invalidates the older one before it can deliver.
+ *
+ * Expiry removes handles, streams and subscriptions. It cancels nothing: an
+ * operation this service already accepted runs to completion and answers,
+ * because the client hanging up — or going quiet — is not a decision about
+ * work already admitted.
  */
 
 /** A random, credential-grade identifier. Never logged. */
@@ -43,8 +60,19 @@ const secret = (): string => randomBytes(24).toString('hex');
 interface Session {
   id: string;
   openedAt: string;
+  /**
+   * When this session last said anything: any authenticated request, or a
+   * heartbeat. The clock is injected, so the 15s/60s cadences are testable
+   * without spending them.
+   */
+  lastSeen: number;
   handles: Set<string>;
+  /** The one live event stream generation, or null while nothing is attached. */
+  stream: EventStream | null;
 }
+
+/** Why a session stopped being one, for the stream that has to be told. */
+export type SessionEnd = 'closed' | 'expired';
 
 interface Handle {
   id: string;
@@ -63,6 +91,20 @@ interface Handle {
   unavailable: string | null;
 }
 
+export interface RegistryOptions {
+  /**
+   * The clock, injected. Controlled time is how the 15-second and 60-second
+   * cadences are proven without spending them (specification `01M21RJYQP`,
+   * testing gate 4), and a service that read `Date.now()` in three places
+   * could not be given one.
+   */
+  now?: () => number;
+  /** How long without a word before a session is expired. */
+  expiryMs?: number;
+  /** What the daemon tells clients to heartbeat at. */
+  heartbeatMs?: number;
+}
+
 export class RepositoryRegistry {
   private readonly sessions = new Map<string, Session>();
   private readonly handles = new Map<string, Handle>();
@@ -70,18 +112,103 @@ export class RepositoryRegistry {
   private readonly contexts = new Map<string, RepositoryContext>();
   /** Serializes `repo.open` so two callers cannot both build one context. */
   private opening: Promise<unknown> = Promise.resolve();
+  /**
+   * Every live event stream, newest last.
+   *
+   * The order is load-bearing: navigation goes to "the UI session whose event
+   * stream generation attached most recently and is not expired" (decision 4),
+   * and a stream invalidated by a newer generation is off this list before the
+   * newer one is on it.
+   */
+  private readonly streams: EventStream[] = [];
+  /** Daemon-wide, monotonic. A generation is never reused within an epoch. */
+  private generations = 0;
+  private readonly now: () => number;
+  readonly expiryMs: number;
+  readonly heartbeatMs: number;
 
   constructor(
     private readonly epoch: string,
     private readonly localState: () => LocalState | null,
-  ) {}
+    options: RegistryOptions = {},
+  ) {
+    this.now = options.now ?? (() => Date.now());
+    this.expiryMs = options.expiryMs ?? SESSION_EXPIRY_MS;
+    this.heartbeatMs = options.heartbeatMs ?? SESSION_HEARTBEAT_MS;
+  }
 
   // ── sessions ────────────────────────────────────────────────────────
 
   openSession(): Session {
-    const session: Session = { id: secret(), openedAt: new Date().toISOString(), handles: new Set() };
+    const session: Session = {
+      id: secret(),
+      openedAt: new Date().toISOString(),
+      lastSeen: this.now(),
+      handles: new Set(),
+      stream: null,
+    };
     this.sessions.set(session.id, session);
     return session;
+  }
+
+  /**
+   * Say this session is still there.
+   *
+   * Every authenticated request comes through here — the heartbeat op is for
+   * the client that has nothing else to send, not a second mechanism — so a
+   * session busy doing work is never expired out from under it.
+   */
+  private touch(session: Session): Session {
+    session.lastSeen = this.now();
+    return session;
+  }
+
+  /** `session.heartbeat`: touch it, and answer with the cadence to keep. */
+  heartbeat(session: Session): { session: string; epoch: string; heartbeatMs: number; expiryMs: number } {
+    this.touch(session);
+    return {
+      session: session.id,
+      epoch: this.epoch,
+      heartbeatMs: this.heartbeatMs,
+      expiryMs: this.expiryMs,
+    };
+  }
+
+  /**
+   * Expire every session that has gone quiet for longer than the window.
+   *
+   * Called on a timer, and callable directly, which is what lets controlled
+   * time prove the rule: advance the clock, sweep, and assert the handles are
+   * refused — with the operation that was already accepted still completing,
+   * because nothing here touches it.
+   */
+  sweep(): string[] {
+    const cutoff = this.now() - this.expiryMs;
+    const expired: string[] = [];
+    for (const session of [...this.sessions.values()]) {
+      if (session.lastSeen > cutoff) continue;
+      expired.push(session.id);
+      this.end(session, 'expired');
+    }
+    return expired;
+  }
+
+  /** Drop a session: its handles, its stream, its subscriptions. Never its work. */
+  private end(session: Session, why: SessionEnd): number {
+    const count = session.handles.size;
+    for (const handle of session.handles) this.handles.delete(handle);
+    session.handles.clear();
+    this.sessions.delete(session.id);
+    session.stream?.invalidate(
+      ORK_SESSION_INVALID,
+      why === 'expired'
+        ? 'this logical session expired: nothing was heard from it inside the expiry window, so ' +
+            'its handles and subscriptions are gone. open a new session, reacquire the ' +
+            'repository and take a fresh snapshot — there is no replay'
+        : 'this logical session was closed, so its handles and subscriptions are gone',
+    );
+    session.stream = null;
+    return count;
   }
 
   /**
@@ -92,14 +219,32 @@ export class RepositoryRegistry {
    */
   requireSession(id: string | undefined): Session {
     const session = id === undefined ? undefined : this.sessions.get(id);
-    if (session === undefined) {
+    // Expiry is a fact about the session, not about when the sweep last ran.
+    // A session that has been quiet past the window is invalid the moment it
+    // is asked about, and the sweep is housekeeping that releases what such a
+    // session was holding when nobody asks at all.
+    if (session !== undefined && session.lastSeen <= this.now() - this.expiryMs) {
+      this.end(session, 'expired');
       throw new OrkError(
-        'this request names no logical session this service issued. open one with session.open ' +
-          'and name it on every request',
+        'this logical session expired: nothing was heard from it inside the expiry window. ' +
+          'nothing was admitted — open a new session, reacquire the repositories you had, and ' +
+          'send it again. heartbeat every ' +
+          `${Math.round(this.heartbeatMs / 1000)}s to keep one alive while you wait on a long ` +
+          'operation',
         ORK_SESSION_INVALID,
       );
     }
-    return session;
+    if (session === undefined) {
+      throw new OrkError(
+        'this request names no logical session this service issued, or names one that has been ' +
+          'closed or expired. nothing was admitted — open a session with session.open, reacquire ' +
+          'the repositories you had, and send it again',
+        ORK_SESSION_INVALID,
+      );
+    }
+    // Naming a session is saying you are still there. A long operation on one
+    // connection keeps its own session alive without a heartbeat.
+    return this.touch(session);
   }
 
   /**
@@ -112,14 +257,148 @@ export class RepositoryRegistry {
   closeSession(id: string): { closed: boolean; handles: number } {
     const session = this.sessions.get(id);
     if (session === undefined) return { closed: false, handles: 0 };
-    const count = session.handles.size;
-    for (const handle of session.handles) this.handles.delete(handle);
-    this.sessions.delete(id);
-    return { closed: true, handles: count };
+    return { closed: true, handles: this.end(session, 'closed') };
   }
 
   get openSessions(): number {
     return this.sessions.size;
+  }
+
+  /** When a session was last heard from. For tests and diagnostics only. */
+  lastSeen(id: string): number | null {
+    return this.sessions.get(id)?.lastSeen ?? null;
+  }
+
+  // ── event streams ───────────────────────────────────────────────────
+
+  /**
+   * Attach an event stream to a session, and answer with its generation.
+   *
+   * A session permits one live generation: a replacement invalidates the older
+   * stream *before* it is put in its place, so there is no instant at which
+   * two streams of one session could both deliver.
+   */
+  attach(session: Session, sink: StreamSink, ui: boolean): EventStream {
+    this.touch(session);
+    session.stream?.invalidate(STREAM_SUPERSEDED.code, STREAM_SUPERSEDED.message);
+    this.generations += 1;
+    const stream = new EventStream(this.generations, session.id, ui, sink, (closed) => {
+      const at = this.streams.indexOf(closed);
+      if (at !== -1) this.streams.splice(at, 1);
+      const owner = this.sessions.get(closed.session);
+      if (owner?.stream === closed) owner.stream = null;
+    });
+    session.stream = stream;
+    this.streams.push(stream);
+    return stream;
+  }
+
+  /** Every live stream, oldest first. */
+  get liveStreams(): EventStream[] {
+    return this.streams.filter((stream) => stream.live);
+  }
+
+  /**
+   * The UI stream that attached most recently and is still live, or null.
+   *
+   * Decision 4's delivery rule for navigation, and the reason the stream list
+   * is kept in attach order: "a stream invalidated by a newer generation never
+   * receives navigation".
+   */
+  get newestUiStream(): EventStream | null {
+    for (let at = this.streams.length - 1; at >= 0; at -= 1) {
+      const stream = this.streams[at]!;
+      if (stream.live && stream.ui) return stream;
+    }
+    return null;
+  }
+
+  /**
+   * Subscribe a stream to a repository it holds a handle for.
+   *
+   * Everything that can refuse does so on the stream, by name, without ending
+   * it: a bad handle is one subscription's problem and not the socket's. What
+   * succeeds puts the snapshot frame on the wire from inside the repository
+   * lane, so every event of that subscription is ordered after it and carries
+   * a strictly greater sequence.
+   */
+  async subscribe(stream: EventStream, id: string, handleId: string): Promise<void> {
+    const session = this.sessions.get(stream.session);
+    if (session === undefined) {
+      stream.refuse(
+        ORK_SESSION_INVALID,
+        'the session this stream attached with is no longer valid, so it holds no handles. ' +
+          'open a new session, reacquire the repository and subscribe again',
+        id,
+      );
+      return;
+    }
+    this.touch(session);
+    let record: { context: RepositoryContext; registration: string; handle: string };
+    try {
+      record = this.requireHandleRecord(session, handleId);
+    } catch (err) {
+      const error = err as Error & { code?: string };
+      stream.refuse(error.code ?? ORK_HANDLE_INVALID, error.message, id);
+      return;
+    }
+    // Re-subscribing under an id this stream already uses replaces it rather
+    // than doubling it: a client that resubscribed after a gap must not be
+    // delivered to twice.
+    stream.unsubscribe(id);
+    const subscription: Subscription = {
+      id,
+      handle: record.handle,
+      registration: record.registration,
+      context: record.context,
+      sequence: 0,
+      release: () => record.context.unsubscribe(subscriber),
+    };
+    const subscriber = (sequence: number, snapshot: GraphSnapshot): void => {
+      subscription.sequence = sequence;
+      stream.send({
+        type: 'repo.event',
+        session: stream.session,
+        generation: stream.generation,
+        handle: record.handle,
+        subscription: id,
+        registration: record.registration,
+        sequence,
+        snapshot,
+      });
+    };
+    try {
+      await record.context.subscribe(subscriber, (snapshot, sequence) => {
+        subscription.sequence = sequence;
+        stream.subscribe(subscription);
+        stream.send({
+          type: 'repo.snapshot',
+          session: stream.session,
+          generation: stream.generation,
+          handle: record.handle,
+          subscription: id,
+          registration: record.registration,
+          sequence,
+          info: record.context.info,
+          snapshot,
+        });
+      });
+    } catch (err) {
+      const error = err as Error & { code?: string };
+      stream.unsubscribe(id);
+      stream.refuse(error.code ?? ORK_REPO_UNAVAILABLE, error.message, id);
+    }
+  }
+
+  /** Send one frame to every live stream — or to the UI ones only. */
+  broadcastStreams(event: Parameters<EventStream['send']>[0], uiOnly = false): number {
+    let delivered = 0;
+    for (const stream of [...this.streams]) {
+      if (!stream.live) continue;
+      if (uiOnly && !stream.ui) continue;
+      if (stream.send(event)) delivered += 1;
+    }
+    return delivered;
   }
 
   // ── handles ─────────────────────────────────────────────────────────
@@ -133,6 +412,20 @@ export class RepositoryRegistry {
    * tell an unauthorized caller whether a handle exists.
    */
   requireHandle(session: Session, id: string | undefined): RepositoryContext {
+    return this.requireHandleRecord(session, id).context;
+  }
+
+  /**
+   * The same check, answering with the registration as well as the context.
+   *
+   * A subscription frame names the registration it is about — a node ID means
+   * nothing without one, and two clones of a repository have the same node IDs
+   * (specification `01M21RJYQP`, decision 3) — so the caller needs both.
+   */
+  requireHandleRecord(
+    session: Session,
+    id: string | undefined,
+  ): { context: RepositoryContext; registration: string; handle: string } {
     const handle = id === undefined ? undefined : this.handles.get(id);
     // Missing, foreign or from another epoch: one code for all three, because
     // from this side they are one fact — the caller named a capability it does
@@ -158,7 +451,7 @@ export class RepositoryRegistry {
         ORK_REPO_UNAVAILABLE,
       );
     }
-    return handle.context;
+    return { context: handle.context, registration: handle.registration, handle: handle.id };
   }
 
   /** Every handle a request may **not** carry: global operations reject one. */
@@ -345,6 +638,22 @@ export class RepositoryRegistry {
         handle.unavailable = reason;
       }
     }
+    // Subscriptions on that repository are told, and dropped: a subscriber
+    // that heard nothing would sit waiting for events from a registration
+    // whose handles are already invalid.
+    for (const stream of [...this.streams]) {
+      if (!stream.live) continue;
+      for (const subscription of [...stream.subscriptions]) {
+        if (subscription.context !== context) continue;
+        stream.unsubscribe(subscription.id);
+        stream.refuse(
+          ORK_REPO_UNAVAILABLE,
+          `the repository this subscription follows is unavailable: ${reason}. nothing ` +
+            'transfers — open the repository again and subscribe to the new registration',
+          subscription.id,
+        );
+      }
+    }
     const state = this.localState();
     if (state !== null) {
       await state
@@ -378,6 +687,8 @@ export class RepositoryRegistry {
     const contexts = [...this.contexts.values()];
     this.contexts.clear();
     this.handles.clear();
+    for (const stream of [...this.streams]) stream.dropped();
+    this.streams.length = 0;
     this.sessions.clear();
     for (const context of contexts) await context.close().catch(() => {});
   }

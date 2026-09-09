@@ -5,6 +5,8 @@ import {
   ORK_REPO_UNAVAILABLE,
   OrkError,
   OrkStore,
+  type GraphSnapshot,
+  type OrkInfo,
   type RepoIncarnation,
   type RepoRegistration,
 } from '@ork/core';
@@ -35,15 +37,52 @@ import type { RepoLock } from './lock.js';
  *   handles and refuses — it never quietly redirects to whatever is at the
  *   path now.
  *
- * Pins, lanes and eviction are `01M21W83YT`; subscriptions and the graph event
- * sequence are `01M21W837V`. What is here is the store, the queue the store
- * already owns, the cache the watcher invalidates, and the lock.
+ * Pins and eviction are `01M21W83YT`. What is here is the store, the queue the
+ * store already owns, the cache the watcher invalidates, the lock, and the
+ * graph event sequence its subscribers are delivered in order of.
  */
+
+/**
+ * A subscriber on this repository: every change, in sequence, with the
+ * snapshot it produced.
+ *
+ * The snapshot is shared between subscribers rather than taken per listener —
+ * it is the same graph, read once inside the lane — and it is never mutated
+ * on the way out.
+ */
+export type RepoSubscriber = (sequence: number, snapshot: GraphSnapshot) => void;
+
+/**
+ * How long a burst of changes coalesces before the event goes out.
+ *
+ * The same 120ms the per-repository daemon's broadcast has always used: a
+ * commit is several file writes and a git call, and one event per change
+ * would be several events per commit.
+ */
+export const EVENT_DEBOUNCE_MS = 120;
 export class RepositoryContext {
   private watcher: FSWatcher | null = null;
   /** Null once the context is closed or its registration went unavailable. */
   private dirFd: number | null;
   private invalidated = false;
+  /**
+   * This repository's graph event sequence: strictly increasing, one per
+   * delivered change, and shared by every subscription on this repository.
+   *
+   * It starts at zero and belongs to the context, so it dies with the context
+   * — there is no durable replay and nothing resumes from a number a previous
+   * daemon run issued (specification `01M21RJYQP`, decision 4).
+   */
+  private seq = 0;
+  private subscribers = new Set<RepoSubscriber>();
+  /**
+   * The repository lane, as far as this ticket needs one: the boundary that
+   * subscription snapshots and event emissions serialize on, so a subscribe
+   * racing a commit sees either the changed snapshot or the event after it and
+   * never neither. Independent lanes for *every* operation are `01M21W83YT`'s.
+   */
+  private lane: Promise<unknown> = Promise.resolve();
+  private changeTimer: NodeJS.Timeout | null = null;
 
   private constructor(
     readonly registration: RepoRegistration,
@@ -97,6 +136,121 @@ export class RepositoryContext {
     );
     context.watch();
     return context;
+  }
+
+  /**
+   * What this repository is, synchronously: the four facts `hello` and every
+   * subscription snapshot carry. They are fields of the store, read under the
+   * lane like everything else, so a snapshot frame can be composed inside the
+   * boundary that captured it rather than awaiting a second answer outside it.
+   */
+  get info(): OrkInfo {
+    return {
+      repoRoot: this.store.repoRoot,
+      dataDir: this.store.dataDir,
+      branch: this.store.branch,
+      config: this.store.config,
+    };
+  }
+
+  /** Where this repository's event sequence has reached. */
+  get sequence(): number {
+    return this.seq;
+  }
+
+  /** How many subscriptions are being delivered to right now. */
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  /** Run one thing on the repository lane, after everything already queued. */
+  private onLane<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.lane.then(run, run);
+    this.lane = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * Register a subscription and capture its snapshot in one lane boundary.
+   *
+   * `emit` runs inside the boundary, with the snapshot and the sequence it was
+   * taken at, and it is what puts the first frame on the wire: sending from
+   * inside the lane is what makes "followed by events there" true of the
+   * *transport* and not only of the bookkeeping. An event that is scheduled
+   * while this is running is queued behind it and therefore delivered after
+   * the snapshot frame, with a strictly greater sequence.
+   */
+  async subscribe(
+    subscriber: RepoSubscriber,
+    emit: (snapshot: GraphSnapshot, sequence: number) => void,
+  ): Promise<void> {
+    await this.onLane(async () => {
+      this.validate();
+      const snapshot = await this.client.snapshot();
+      this.subscribers.add(subscriber);
+      emit(snapshot, this.seq);
+    });
+  }
+
+  /** Stop delivering to a subscriber. Idempotent, and never fails. */
+  unsubscribe(subscriber: RepoSubscriber): void {
+    this.subscribers.delete(subscriber);
+  }
+
+  /**
+   * Something changed this repository's graph: a mutation this daemon made, or
+   * a `git` it did not.
+   *
+   * Coalesced, and always taken on the lane — the cache is dropped, the
+   * sequence advances once, and one snapshot is read for every subscriber. A
+   * repository nobody is subscribed to still drops its cache, because the next
+   * reader must not be answered from a graph older than the checkout.
+   */
+  markChanged(): void {
+    if (this.changeTimer !== null) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      void this.onLane(() => this.emitChange());
+    }, EVENT_DEBOUNCE_MS);
+    this.changeTimer.unref?.();
+  }
+
+  /**
+   * One change, delivered: drop the cache, advance the sequence once, read one
+   * snapshot, hand it to every subscriber. Only ever called on the lane.
+   */
+  private async emitChange(): Promise<void> {
+    if (this.invalidated) return;
+    await this.store.invalidate().catch(() => {});
+    if (this.subscribers.size === 0) return;
+    this.seq += 1;
+    const sequence = this.seq;
+    const snapshot = await this.client.snapshot();
+    for (const subscriber of [...this.subscribers]) {
+      try {
+        subscriber(sequence, snapshot);
+      } catch {
+        /* one subscriber's socket dying is not the others' problem */
+      }
+    }
+  }
+
+  /**
+   * Deliver whatever is pending now, and wait for the lane to be quiet.
+   *
+   * The declared seam for the debounce: a test that has just committed asks
+   * for the event rather than sleeping past 120ms and hoping.
+   */
+  async settle(): Promise<void> {
+    if (this.changeTimer !== null) {
+      clearTimeout(this.changeTimer);
+      this.changeTimer = null;
+      void this.onLane(() => this.emitChange());
+    }
+    await this.onLane(async () => undefined);
   }
 
   /** The repository this context is: its canonical common directory. */
@@ -193,7 +347,9 @@ export class RepositoryContext {
         }
         return;
       }
-      void this.store.invalidate();
+      // A change the daemon did not make is still a change its subscribers
+      // are owed, in the same sequence as the ones it did make.
+      this.markChanged();
     };
     this.watcher.on('add', onChange);
     this.watcher.on('change', onChange);
@@ -210,6 +366,9 @@ export class RepositoryContext {
    */
   async close(): Promise<void> {
     this.invalidated = true;
+    if (this.changeTimer !== null) clearTimeout(this.changeTimer);
+    this.changeTimer = null;
+    this.subscribers.clear();
     await this.watcher?.close().catch(() => {});
     this.watcher = null;
     await this.store.idle().catch(() => {});

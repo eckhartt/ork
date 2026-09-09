@@ -66,12 +66,37 @@ const supervised = args.includes('--supervised') || process.env.ORK_SUPERVISED =
 /** How long a shutdown gets to be graceful before it stops being optional. */
 const SHUTDOWN_GRACE = 1000;
 
+/**
+ * The session cadences, as declared environment seams.
+ *
+ * They exist because the rule they configure — expire a session after sixty
+ * seconds of silence — cannot be proven end to end, through a real spawned
+ * daemon and a real CLI, in less than sixty seconds any other way. In-process
+ * suites inject a clock instead; a suite that has to spawn shortens the
+ * window. Never set in production, where the specification's numbers stand.
+ */
+const millis = (name: string): number | undefined => {
+  const raw = process.env[name];
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+};
+
 try {
   const daemon = await OrkDaemon.start({
     repoRoot,
     ui,
     home,
     homeLockFd,
+    ...(millis('ORK_SESSION_EXPIRY_MS') === undefined
+      ? {}
+      : { sessionExpiryMs: millis('ORK_SESSION_EXPIRY_MS') }),
+    ...(millis('ORK_SESSION_HEARTBEAT_MS') === undefined
+      ? {}
+      : { sessionHeartbeatMs: millis('ORK_SESSION_HEARTBEAT_MS') }),
+    ...(millis('ORK_SESSION_SWEEP_MS') === undefined
+      ? {}
+      : { sessionSweepMs: millis('ORK_SESSION_SWEEP_MS') }),
     // The drain runs inside the daemon; ending the process is this entry's
     // job, because it is this entry that owns the process. An in-process test
     // daemon has no such hook and simply stops serving.
@@ -82,7 +107,18 @@ try {
       ork: 'daemon',
       pid: process.pid,
       socket: daemon.socketPath,
-      ui: daemon.uiEndpoint,
+      // The bearer is a credential, and an elected daemon's stdout is a *log
+      // file*: the native service host points it at `<home>/daemon.log` and
+      // walks away, so a token printed here would sit on disk for as long as
+      // that log does (specification `01M21RJYQP`, decision 4; testing gate
+      // 13). The elected service hands its endpoint over the private socket
+      // instead, through the CLI's credentials mode — `ork ui-credentials` —
+      // which is the exchange the chassis was always going to use.
+      //
+      // The per-repository daemon the chassis still spawns keeps it: there
+      // stdout is a pipe the chassis is reading, not a file, and that path
+      // retires with `01M21W8639`.
+      ui: homeLockFd === undefined ? daemon.uiEndpoint : null,
       build: daemon.build.id,
       home: daemon.home,
     }) + '\n',
