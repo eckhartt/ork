@@ -4,7 +4,7 @@
  * nodes of the project's own orchestrator branch. Idempotent-ish: refuses to
  * run if the branch already has nodes.
  *
- * Run from the repo root after `npm run build`:
+ * Run from the repo root after `bun run build`:
  *   node scripts/seed-from-readme.mjs
  */
 import { OrkStore } from '../packages/core/dist/index.js';

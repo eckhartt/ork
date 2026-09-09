@@ -197,11 +197,15 @@ app.
 Platforms: developed and tested on macOS; should work on Linux (unix
 sockets). Windows is untested and unlikely to work yet.
 
+Prerequisites: [Bun](https://bun.sh) 1.4.2 or later installs, builds and
+tests the repository. Until the runtime cutover lands, Node 20.19 or later
+still runs the daemon and the CLI, and Git is required throughout.
+
 ```sh
 git clone https://github.com/eckhartt/ork.git && cd ork
-npm install
-npm run build                # builds core, cli, daemon
-cd packages/cli && npm link  # puts a global `ork` on your PATH
+bun install
+bun run build                # builds core, cli, daemon
+cd packages/cli && bun link  # puts a global `ork` on your PATH
 ```
 
 Then, in any git repository you want a graph for:
@@ -233,7 +237,7 @@ graph.
 ### Desktop app
 
 ```sh
-cd app && ORK_REPO=<path-to-your-repo> npm run tauri dev
+cd app && ORK_REPO=<path-to-your-repo> bun run tauri dev
 ```
 
 Point `ORK_REPO` at a repository where `ork init` has run. The app spawns
@@ -263,19 +267,23 @@ Two terminals:
 node packages/daemon/dist/main.js --repo <path-to-your-repo>
 # prints {"port":…,"token":…}
 
-cd app && npm run dev
+cd app && bun run dev
 # then open http://localhost:5173/?port=<port>&token=<token>
 ```
 
 ## Development
 
 ```sh
-npm install
-npm run build       # the CLI test suite runs the built dist/, so build first
-npm test            # all workspaces: core, cli, daemon, app
+bun install
+bun run build       # the CLI test suite runs the built dist/, so build first
+bun run test        # core, cli, daemon — on the Bun runtime
+bun run test:app    # the app's own suite
 ```
 
-Tests are vitest throughout.
+Tests are vitest throughout. The workspace `test` script runs the suites
+with `bun --bun`, which puts the test workers on Bun; a plain `bun run
+vitest` or `bunx vitest` would spawn Node workers and prove nothing about
+the runtime.
 
 ## Contributing
 

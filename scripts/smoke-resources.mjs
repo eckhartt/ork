@@ -7,7 +7,7 @@
  * installed `ork` on a user's PATH reaches it. Exits non-zero on failure, so
  * CI can gate on it.
  *
- * Run from anywhere: npm run smoke:resources
+ * Run from anywhere: bun run smoke:resources
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
