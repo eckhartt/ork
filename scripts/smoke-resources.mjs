@@ -1282,6 +1282,140 @@ try {
       stop(home);
     }
 
+    // 14k. Claims through the packaged home daemon (`01M21W853G`). Two
+    //      independent CLI invocations — separate processes, separate sessions,
+    //      separate handles — race for one node, and exactly one wins. Then
+    //      the release rules, on the artifacts a user actually runs.
+    {
+      const home = join(scratch, 'svc-claims');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const cli = (cwd, ...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          cwd,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          },
+        });
+      const json = (res) => {
+        try {
+          return JSON.parse(res.stdout);
+        } catch {
+          return null;
+        }
+      };
+
+      const claimRepo = join(realpathSync(scratch), 'repo-claims');
+      execFileSync('git', ['init', '--quiet', claimRepo]);
+      execFileSync('git', ['-C', claimRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', claimRepo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', claimRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      cli(claimRepo, 'init', '--json');
+      const ticket = json(cli(claimRepo, 'create', 'feature', 'Contested work', '--json'));
+
+      // Two real processes, launched in parallel, each electing nothing and
+      // both reaching the one elected service that is already running.
+      const racers = await Promise.all(
+        ['warboss', 'nob'].map(
+          (owner) =>
+            new Promise((resolve) => {
+              const child = spawn(
+                BUN,
+                [join(resources, 'cli/ork.mjs'), 'claim', ticket.id, '--owner', owner, '--json'],
+                {
+                  cwd: claimRepo,
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  env: {
+                    ...process.env,
+                    ORK_HOME: home,
+                    ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+                  },
+                },
+              );
+              let out = '';
+              child.stdout.on('data', (c) => (out += c.toString()));
+              child.on('close', (status) => {
+                let doc = null;
+                try {
+                  doc = JSON.parse(out);
+                } catch {
+                  /* reported below */
+                }
+                resolve({ doc, status });
+              });
+            }),
+        ),
+      );
+      const won = racers.filter((r) => r.status === 0);
+      const lost = racers.filter((r) => r.status !== 0);
+      check(
+        'two packaged CLI claims on one node have exactly one winner',
+        won.length === 1 &&
+          lost.length === 1 &&
+          /^[0-9a-f]{64}$/.test(won[0]?.doc?.token ?? '') &&
+          won[0]?.doc?.id === ticket.id &&
+          lost[0]?.doc?.error?.code === 'ORK_CLAIM_CONFLICT' &&
+          lost[0]?.doc?.owner === won[0]?.doc?.owner,
+        `start ${JSON.stringify(started.line)}, racers ${JSON.stringify(racers)}`,
+      );
+
+      const token = won[0]?.doc?.token;
+      const read = json(cli(claimRepo, 'claim', ticket.id, '--json'));
+      const blockedMeta = cli(claimRepo, 'meta', ticket.id, 'claimed=', '--json');
+      const staleRelease = cli(claimRepo, 'release', ticket.id, '--token', 'f'.repeat(64), '--json');
+      check(
+        'inspection recovers the claim, and neither metadata nor a stale token can end it',
+        read?.owner === won[0]?.doc?.owner &&
+          read?.token === token &&
+          blockedMeta.status === 1 &&
+          json(blockedMeta)?.error?.code === 'ORK_VALIDATION' &&
+          staleRelease.status === 1 &&
+          json(staleRelease)?.error?.code === 'ORK_CLAIM_TOKEN_MISMATCH' &&
+          json(cli(claimRepo, 'claim', ticket.id, '--json'))?.token === token,
+        `read ${JSON.stringify(read)}, meta ${blockedMeta.stdout}, stale ${staleRelease.stdout}`,
+      );
+
+      const released = json(cli(claimRepo, 'release', ticket.id, '--token', token, '--json'));
+      const reclaimed = json(cli(claimRepo, 'claim', ticket.id, '--owner', 'nob', '--json'));
+      const forced = json(cli(claimRepo, 'release', ticket.id, '--force', '--json'));
+      check(
+        'the holder releases with its token, and --force breaks a claim explicitly',
+        released?.released === true &&
+          released?.forced === false &&
+          typeof reclaimed?.token === 'string' &&
+          reclaimed.token !== token &&
+          forced?.forced === true &&
+          forced?.owner === 'nob' &&
+          json(cli(claimRepo, 'claim', ticket.id, '--json'))?.claimed === false,
+        `released ${JSON.stringify(released)}, reclaimed ${JSON.stringify(reclaimed)}, forced ${JSON.stringify(forced)}`,
+      );
+
+      // And the claim is graph state, not service state: end the service that
+      // issued it, wait for the process to actually go, and let the next
+      // command elect a fresh one — which is what a user's next `ork` does.
+      const survivor = json(cli(claimRepo, 'claim', ticket.id, '--owner', 'warboss', '--json'));
+      const oldService = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      stop(home);
+      for (let i = 0; i < 400 && alive(oldService.pid); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterRestart = json(cli(claimRepo, 'claim', ticket.id, '--json'));
+      const newService = json(cli(claimRepo, 'daemon', 'status', '--json'));
+      check(
+        'a claim survives the service that issued it',
+        !alive(oldService.pid) &&
+          newService?.epoch !== undefined &&
+          newService.epoch !== oldService.epoch &&
+          afterRestart?.owner === 'warboss' &&
+          afterRestart?.token === survivor?.token,
+        `old ${oldService.epoch}, new ${JSON.stringify(newService?.epoch)}, after ${JSON.stringify(afterRestart)}`,
+      );
+      stop(home);
+    }
+
     // 14j. A service that cannot finish starting records why, and lets go.
     //      An unbindable socket — a directory sitting on the name — is the
     //      specification's own example, and the marker is what stops an

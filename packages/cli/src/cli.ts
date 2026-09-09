@@ -1249,6 +1249,130 @@ program
     }),
   );
 
+// ── claims ────────────────────────────────────────────────────────────
+//
+// `ork claim` and `ork release` are the whole of claim ownership. `ork meta`
+// refuses `claimed` and `claimToken` now, so there is no second way in and no
+// idiom left to teach (specification `01M21RJYQP`, decision 5).
+
+program
+  .command('claim <ref>')
+  .description('claim a node with --owner, or read the claim that is on it')
+  .option('--owner <label>', 'take the claim under this owner label')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { owner?: string; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      const node = await client.resolve(ref);
+      // No owner is inspection, not a claim with a missing argument: it is the
+      // recovery path after an acquisition whose response was lost, and the
+      // one thing that must never be the recovery is asking again.
+      if (opts.owner === undefined) {
+        const read = await client.claimInfo(node.fm.id);
+        if (json) {
+          printJson({
+            id: read.node.fm.id,
+            claimed: read.owner !== null,
+            owner: read.owner,
+            token: read.token,
+            node: nodeJson(read.node),
+          });
+          return;
+        }
+        process.stdout.write(`${nodeLine(read.node)}\n`);
+        if (read.owner === null) process.stdout.write('unclaimed\n');
+        else {
+          process.stdout.write(`claimed by ${read.owner}\n`);
+          process.stdout.write(`node    ${read.node.fm.id}\n`);
+          process.stdout.write(
+            read.token === null
+              ? 'token   none — a claim from before tokens; `ork release <ref> --force` is its only exit\n'
+              : `token   ${read.token}\n`,
+          );
+        }
+        return;
+      }
+      let held;
+      try {
+        held = await client.claim(node.fm.id, opts.owner);
+      } catch (err) {
+        const code = (err as { code?: string }).code ?? 'ORK_ERROR';
+        // A conflict carries the current owner. In prose it is in the message
+        // the store wrote; for a script it is a field, read back through the
+        // inspection this failure is telling the caller to use anyway.
+        if (code === 'ORK_CLAIM_CONFLICT' && json) {
+          const theirs = await client.claimInfo(node.fm.id).catch(() => null);
+          printJson({
+            error: { code, message: (err as Error).message },
+            id: node.fm.id,
+            owner: theirs?.owner ?? null,
+          });
+          process.exit(1);
+        }
+        throw err;
+      }
+      if (json) {
+        printJson({
+          id: held.node.fm.id,
+          claimed: true,
+          owner: held.owner,
+          token: held.token,
+          node: nodeJson(held.node),
+        });
+        return;
+      }
+      process.stdout.write(`${nodeLine(held.node)}\n`);
+      process.stdout.write(`claimed by ${held.owner}\n`);
+      process.stdout.write(`node    ${held.node.fm.id}\n`);
+      process.stdout.write(`token   ${held.token}\n`);
+    }),
+  );
+
+program
+  .command('release <ref>')
+  .description('give a claim back with --token, or break it with --force')
+  .option('--token <token>', 'the token acquisition returned')
+  .option('--force', 'break the claim without its token')
+  .option('--json', 'machine-readable output')
+  .action(async (ref: string, opts: { token?: string; force?: boolean; json?: boolean }) =>
+    withClient(!!opts.json, async ({ client, json }) => {
+      // The two are separate operations and naming both is a mistake worth
+      // refusing: a force that also carried a token would look like the token
+      // had been checked.
+      if (opts.force === true && opts.token !== undefined) {
+        fail('--force breaks a claim without checking its token; do not pass --token with it', json, 'ORK_VALIDATION');
+      }
+      if (opts.force !== true && opts.token === undefined) {
+        fail(
+          'release needs the claim token: `ork release <ref> --token <token>` (read it with ' +
+            '`ork claim <ref> --json`), or break the claim deliberately with --force',
+          json,
+          'ORK_VALIDATION',
+        );
+      }
+      const node = await client.resolve(ref);
+      const given =
+        opts.force === true
+          ? await client.forceRelease(node.fm.id)
+          : await client.release(node.fm.id, opts.token as string);
+      if (json) {
+        printJson({
+          id: given.node.fm.id,
+          released: true,
+          owner: given.owner,
+          forced: given.forced,
+          node: nodeJson(given.node),
+        });
+        return;
+      }
+      process.stdout.write(`${nodeLine(given.node)}\n`);
+      process.stdout.write(
+        given.owner === null
+          ? 'nothing was claimed\n'
+          : `released ${given.owner}'s claim${given.forced ? ' (forced — its token was not checked)' : ''}\n`,
+      );
+    }),
+  );
+
 program
   .command('body <ref>')
   .description('print the body, or replace it with --stdin / --file / --text')

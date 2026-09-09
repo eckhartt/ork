@@ -388,6 +388,111 @@ describe('ork meta', () => {
     const cleared = await orkJson(['meta', node.id, 'temp=']);
     expect(cleared.meta.temp).toBeUndefined();
   });
+
+  it('refuses the two protected claim fields, in both directions', async () => {
+    const node = await orkJson(['create', 'feature', 'Meta claim']);
+    const held = await orkJson(['claim', node.id, '--owner', 'warboss']);
+    for (const pair of ['claimed=someone', 'claimed=', 'claimToken=forged', 'claimToken=']) {
+      const result = await ork(['meta', node.id, pair, '--json']);
+      expect(result.code, pair).toBe(1);
+      expect(JSON.parse(result.stdout).error.code, pair).toBe('ORK_VALIDATION');
+      expect(JSON.parse(result.stdout).error.message, pair).toMatch(/protected claim field/);
+    }
+    // Nothing moved: the claim is still the one that was taken.
+    const read = await orkJson(['claim', node.id]);
+    expect(read.owner).toBe('warboss');
+    expect(read.token).toBe(held.token);
+
+    // Nor can a node be born holding one.
+    const born = await ork(['create', 'feature', 'Born claimed', '--meta', 'claimed=warboss']);
+    expect(born.code).toBe(1);
+    expect(born.stderr).toMatch(/protected claim field/);
+  });
+});
+
+/**
+ * `ork claim` and `ork release` at the CLI boundary (`01M21W853G`) — the
+ * contracts the specification names: `claim REF --owner LABEL`,
+ * `claim REF --json` for inspection, `release REF --token TOKEN`, and
+ * `release REF --force`.
+ */
+describe('ork claim / ork release', () => {
+  it('prints the full node ID, owner and token, in prose and in JSON', async () => {
+    const node = await orkJson(['create', 'feature', 'Claimable']);
+
+    const printed = await ork(['claim', node.id, '--owner', 'warboss']);
+    expect(printed.code).toBe(0);
+    expect(printed.stdout).toContain('claimed by warboss');
+    // The *full* ID, not the ten-character short form the first line carries.
+    expect(printed.stdout).toContain(node.id);
+    const token = /token\s+([0-9a-f]{64})/.exec(printed.stdout)?.[1];
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+    const read = await orkJson(['claim', node.id]);
+    expect(read).toMatchObject({ id: node.id, claimed: true, owner: 'warboss', token });
+    expect(read.node.meta).toMatchObject({ claimed: 'warboss', claimToken: token });
+  });
+
+  it('conflicts with an ORK_CLAIM_CONFLICT that names the owner', async () => {
+    const node = await orkJson(['create', 'feature', 'Contested']);
+    await orkJson(['claim', node.id, '--owner', 'warboss']);
+
+    const again = await ork(['claim', node.id, '--owner', 'nob', '--json']);
+    expect(again.code).toBe(1);
+    const failure = JSON.parse(again.stdout);
+    expect(failure.error.code).toBe('ORK_CLAIM_CONFLICT');
+    expect(failure.owner).toBe('warboss');
+
+    // The same label is not a way back in, so the re-claim idiom is gone.
+    const same = await ork(['claim', node.id, '--owner', 'warboss', '--json']);
+    expect(same.code).toBe(1);
+    expect(JSON.parse(same.stdout).error.code).toBe('ORK_CLAIM_CONFLICT');
+  });
+
+  it('inspects a node nothing holds without claiming it', async () => {
+    const node = await orkJson(['create', 'feature', 'Unheld']);
+    const read = await orkJson(['claim', node.id]);
+    expect(read).toMatchObject({ id: node.id, claimed: false, owner: null, token: null });
+    expect((await ork(['claim', node.id])).stdout).toContain('unclaimed');
+  });
+
+  it('releases with the current token and refuses a stale or absent one', async () => {
+    const node = await orkJson(['create', 'feature', 'Released']);
+    const held = await orkJson(['claim', node.id, '--owner', 'warboss']);
+
+    const wrong = await ork(['release', node.id, '--token', 'f'.repeat(64), '--json']);
+    expect(wrong.code).toBe(1);
+    expect(JSON.parse(wrong.stdout).error.code).toBe('ORK_CLAIM_TOKEN_MISMATCH');
+    expect((await orkJson(['claim', node.id])).token).toBe(held.token);
+
+    // Neither flag is a usage the CLI guesses at: it says how to read the
+    // token rather than reading it itself, because reading-then-releasing is
+    // exactly the unconditional write the token exists to prevent.
+    const bare = await ork(['release', node.id, '--json']);
+    expect(bare.code).toBe(1);
+    expect(JSON.parse(bare.stdout).error.message).toMatch(/ork claim <ref> --json/);
+    const both = await ork(['release', node.id, '--force', '--token', held.token, '--json']);
+    expect(both.code).toBe(1);
+    expect(JSON.parse(both.stdout).error.message).toMatch(/do not pass --token/);
+
+    const given = await orkJson(['release', node.id, '--token', held.token]);
+    expect(given).toMatchObject({ id: node.id, released: true, owner: 'warboss', forced: false });
+    expect(given.node.meta.claimed).toBeUndefined();
+    expect(given.node.meta.claimToken).toBeUndefined();
+  });
+
+  it('force-releases under its own name, and never under release --token', async () => {
+    const node = await orkJson(['create', 'feature', 'Forced']);
+    await orkJson(['claim', node.id, '--owner', 'a session that went away']);
+
+    const broken = await ork(['release', node.id, '--force']);
+    expect(broken.code).toBe(0);
+    expect(broken.stdout).toContain('forced');
+    expect((await orkJson(['claim', node.id])).claimed).toBe(false);
+
+    const json = await orkJson(['release', node.id, '--force']);
+    expect(json).toMatchObject({ released: true, owner: null, forced: true });
+  });
 });
 
 describe('ork ls --tree', () => {
@@ -691,7 +796,7 @@ describe('ork frontier', () => {
     const afterDone = await ticket('Unblocked by done gate');
     const archivedGate = await ticket('Archived gate');
     const afterArchived = await ticket('Unblocked by archived gate');
-    const claimed = await ticket('Claimed ticket', ['--meta', 'claimed=warboss']);
+    const claimed = await ticket('Claimed ticket');
     const active = await ticket('Active ticket');
     const claimedBlocked = await ticket('Claimed but blocked');
     // The other three actionable types, each born at its own todo name.
@@ -705,6 +810,10 @@ describe('ork frontier', () => {
     const dropped = await ticket('Dropped ticket');
     const archivedTodo = await ticket('Archived ticket');
     const sub = await orkJson(['create', 'decision', 'Sub ticket', '--parent', free.id]);
+
+    // Claimed through acquisition, which is the only way there is: create
+    // metadata cannot seed `claimed`, so a claimed fixture is a claim.
+    await orkJson(['claim', claimed.id, '--owner', 'warboss']);
 
     await orkJson(['edge', 'add', openGate.id, 'blocks', waiting.id]);
     await orkJson(['edge', 'add', openGate.id, 'blocks', claimedBlocked.id]);
@@ -856,13 +965,13 @@ describe('ork frontier', () => {
     const before = await orkJson(['frontier', map.id]);
     expect(before.nodes.map((n: any) => n.id)).toContain(ids.free);
 
-    await orkJson(['meta', ids.free, 'claimed=warboss']);
+    const held = await orkJson(['claim', ids.free, '--owner', 'warboss']);
     const during = await orkJson(['frontier', map.id]);
     expect(during.nodes.map((n: any) => n.id)).not.toContain(ids.free);
     // A claim is a claim regardless of status: still `proposed`, still unblocked.
     expect((await orkJson(['show', ids.free])).status).toBe('proposed');
 
-    await orkJson(['meta', ids.free, 'claimed=']);
+    await orkJson(['release', ids.free, '--token', held.token]);
     const after = await orkJson(['frontier', map.id]);
     expect(after.nodes.map((n: any) => n.id)).toContain(ids.free);
   });
@@ -1381,10 +1490,12 @@ describe('ork write-skill', () => {
     expect(closeAt).toBeGreaterThan(writeAt);
     expect(skill).toContain('bricked');
 
-    // Claiming: the key is the mechanism, the status beside it is convention.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    // Claiming: one operation with one winner, and the status beside it is
+    // convention. The metadata idiom is gone from every recipe (`01M21W853G`).
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> deciding');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
+    expect(skill).toMatch(/ORK_CLAIM_CONFLICT/);
+    expect(skill).toContain('ork release <ticket> --token <token>');
     // The close-out is a markdown document from the shipped shape, not a blob.
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
@@ -1521,10 +1632,11 @@ describe('ork write-skill', () => {
     // HITL discipline: claim, release, never answer the human's side. The
     // claim is the meta key — the status is the courtesy half, and the skill
     // has to say which is which or a session releases the wrong one.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> deciding');
-    expect(skill).toMatch(/The claim is the `claimed` meta key, alone/);
-    expect(skill).toMatch(/ork meta <ticket> claimed=\s+#/);
+    expect(skill).toMatch(/The claim either wins or it does not/);
+    expect(skill).toContain('ork release <ticket> --token <token>');
+    expect(skill).toContain('ork claim <ticket> --json');
     expect(skill).toContain('ork status <ticket> proposed');
     expect(skill).toMatch(/has broken it/);
 
@@ -1695,7 +1807,7 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/What did the builders\s+read\?/);
 
     // Carried over from the skills either side of it.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toContain('ork session close --node <spec> --stdin');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
@@ -1812,10 +1924,10 @@ describe('ork write-skill', () => {
     // Carried over verbatim from the skills either side of it. A build ticket
     // is a feature, so its own vocabulary is the plain one — and the claim is
     // still the meta key, whatever the status beside it says.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> active');
-    expect(skill).toContain('| a claim | the `claimed` meta key |');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
+    expect(skill).toContain('| a claim | `ork claim` and `ork release`');
+    expect(skill).toMatch(/The claim wins or it conflicts/);
     expect(skill).toMatch(/status back to `todo`/);
     expect(skill).toContain('ork status <ticket> done');
     expect(skill).toMatch(/One slice per session/);
@@ -1924,11 +2036,14 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/Never take a claim that is not yours/);
     expect(skill).toMatch(/stop and report which, and what it means/);
 
-    // Claim first, and the claim is the key — the phrasing ork-tickets uses.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    // Claim first, with the operation — and the re-claim idiom replaced by
+    // the inspection that is now the only recovery from a lost answer.
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> active');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
-    const claimAt = skill.indexOf('ork meta <ticket> claimed=<your name>');
+    expect(skill).toMatch(/Acquisition is one operation with one winner/);
+    expect(skill).toContain('ork claim <ticket> --json');
+    expect(skill).toMatch(/never claim\s*\n?again/);
+    const claimAt = skill.indexOf('ork claim <ticket> --owner <your name>');
     const briefAt = skill.indexOf('## Brief yourself from the graph');
     expect(claimAt).toBeGreaterThan(-1);
     expect(briefAt).toBeGreaterThan(claimAt);
@@ -1949,7 +2064,8 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/One ticket per session/);
     expect(skill).toContain('ork-tickets');
     expect(skill).toMatch(/do not restate\s*\n?it, build to it/);
-    expect(skill).toContain('ork meta <ticket> claimed=');
+    expect(skill).toContain('ork release <ticket> --token <token>');
+    expect(skill).toMatch(/ORK_CLAIM_TOKEN_MISMATCH/);
     expect(skill).toContain('ork status <ticket> todo');
 
     // Finishing: read the body before replacing it, then the bindings this
@@ -2609,7 +2725,7 @@ describe('a fresh repo, in the new vocabulary end to end', () => {
     expect(offered).toEqual([feature.id, bug.id, spike.id, decision.id]);
 
     // Claim: the frontier gives it up without the status moving at all.
-    await cliJson(['meta', feature.id, 'claimed=warboss']);
+    await cliJson(['claim', feature.id, '--owner', 'warboss']);
     expect((await cliJson(['frontier', map.id])).nodes.map((n: any) => n.id)).not.toContain(
       feature.id,
     );
