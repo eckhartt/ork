@@ -334,7 +334,10 @@ export function renderService(report: ServiceReport): string {
   }
   lines.push(`stop    ${renderStop(health?.stop ?? null, report)}`);
   if (report.signal !== null) lines.push(`signal  ${report.signal}`);
-  if (report.socket !== null && !report.answering) {
+  // A stopped home keeps the socket file its last owner bound — the lock, not
+  // the file, is the ownership proof — so the endpoint not answering there is
+  // the expected state rather than a finding.
+  if (report.socket !== null && !report.answering && report.state !== 'stopped') {
     lines.push('note    the endpoint did not answer /health');
   }
   if (report.error) lines.push(`error   ${report.error.code}: ${report.error.message}`);

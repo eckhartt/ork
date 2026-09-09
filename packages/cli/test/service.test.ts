@@ -228,6 +228,11 @@ describe('what a caller branches on', () => {
     // A socket that does not answer is worth saying out loud, since the state
     // came from a file and the endpoint is what a client actually needs.
     expect(renderService({ ...base, answering: false })).toContain('did not answer /health');
+    // Except on a stopped home, where the socket file its last owner bound is
+    // simply still lying there: the lock, not the file, is the ownership proof.
+    expect(renderService({ ...base, answering: false, state: 'stopped' })).not.toContain(
+      'did not answer /health',
+    );
     expect(renderService({ ...base, elected: true })).toContain('started by this command');
   });
 });
