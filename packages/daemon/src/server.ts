@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { chmod, mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { fstatSync } from 'node:fs';
+import { fstatSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -11,6 +11,7 @@ import {
   socketPathFor,
   git,
   homeOf,
+  homeLockPath,
   homeSocketPath,
   processStartedAt,
   serviceFilePath,
@@ -163,21 +164,42 @@ export const BUILD_PARAM = 'build';
 /**
  * Prove the elected home lock actually arrived in the slot we were told.
  *
- * `fstat` on the descriptor is the whole check: a slot holding nothing throws
- * EBADF, and there is nothing else the daemon can ask — `flock` state is not
- * readable, and asking for the lock again on this same open file description
- * would succeed whether or not we hold it (a second `flock` on a descriptor
- * one already holds is an upgrade, not a contest). So this proves the
- * descriptor is open and inherited; the host's own successful `flock` before
- * the spawn is what proves it is the lock.
+ * Two facts are checkable and both are checked. `fstat` on the descriptor
+ * proves the slot holds an open file at all (an empty slot is EBADF). Comparing
+ * that file's device and inode with the home's lock file proves it is *the
+ * lock* and not some other descriptor the launcher happened to leave in slot
+ * 3 — a log, a pipe, a lock for another home. What cannot be checked is the
+ * `flock` state itself: it is not readable, and asking for the lock again on
+ * this same open file description would succeed whether or not we hold it (a
+ * second `flock` on a descriptor one already holds is an upgrade, not a
+ * contest). So the host's own successful `flock` before the spawn is what
+ * proves the lock is held; this proves the descriptor it was taken on is the
+ * one we were handed.
  */
-export function assertHoldsLock(fd: number): void {
+export function assertHoldsLock(fd: number, home: string): void {
+  let held: { dev: number | bigint; ino: number | bigint };
   try {
-    fstatSync(fd);
+    held = fstatSync(fd);
   } catch {
     throw new Error(
       `--home-lock-fd ${fd} names no open descriptor: this daemon was told it holds the ` +
         'elected home lock and does not. it must not serve a home it has not won',
+    );
+  }
+  const lockPath = homeLockPath(home);
+  let lock: { dev: number | bigint; ino: number | bigint };
+  try {
+    lock = statSync(lockPath);
+  } catch {
+    throw new Error(
+      `--home-lock-fd ${fd} cannot be the home lock: ${lockPath} does not exist. ` +
+        'the lock file is created by the service host before election and is never unlinked',
+    );
+  }
+  if (held.dev !== lock.dev || held.ino !== lock.ino) {
+    throw new Error(
+      `--home-lock-fd ${fd} is not ${lockPath}: the descriptor in the slot is some other ` +
+        'file, so this daemon does not hold the elected home lock and must not serve the home',
     );
   }
 }
@@ -281,7 +303,7 @@ export class OrkDaemon {
     // recovering from that — a second daemon could win the real lock and open
     // a second store for the same home, which is the one thing this design
     // exists to prevent.
-    if (elected) assertHoldsLock(opts.homeLockFd!);
+    if (elected) assertHoldsLock(opts.homeLockFd!, home);
 
     const store = await OrkStore.open(opts.repoRoot);
     const client = new DirectClient(store);

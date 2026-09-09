@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, rmSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -15,6 +15,7 @@ import {
   serviceFilePath,
 } from '@ork/core';
 import { daemonAlive } from '../src/claim.js';
+import { assertHoldsLock } from '../src/server.js';
 
 /**
  * The election, with the real native host and real daemons.
@@ -427,4 +428,23 @@ describe.skipIf(HOST === null)('an elected daemon refuses to serve a home it has
     expect(line.error?.message).toContain('--home-lock-fd 9');
     expect(existsSync(homeSocketPath(home))).toBe(false);
   }, 30000);
+});
+
+describe('assertHoldsLock', () => {
+  it('accepts the slot only when it is the home lock file, open', () => {
+    const home = mkdtempSync(join(tmpdir(), 'ork-lock-'));
+    try {
+      const lock = openSync(homeLockPath(home), 'w');
+      expect(() => assertHoldsLock(lock, home)).not.toThrow();
+      // Some other open file in the slot is not the lock, whatever it is.
+      const other = openSync(join(home, 'daemon.log'), 'w');
+      expect(() => assertHoldsLock(other, home)).toThrow(/is not .*service\.lock/);
+      closeSync(other);
+      closeSync(lock);
+      // A closed slot names no descriptor at all.
+      expect(() => assertHoldsLock(lock, home)).toThrow(/names no open descriptor/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
