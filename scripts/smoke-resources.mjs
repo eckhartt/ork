@@ -1916,6 +1916,129 @@ try {
       );
     }
 
+    // 14i-ter. Independent repository lanes on the packaged artifacts
+    //      (`01M21W83YT`). One home daemon, two repositories, and a `git push`
+    //      in the first one held still: the second must go on reading, writing
+    //      and registering while it is held, which is the whole of "another
+    //      repository's slow Git operation does not block mine" (specification
+    //      `01M21RJYQP`, decision 3; testing gate 2).
+    {
+      const home = join(scratch, 'svc-lanes');
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], {
+        encoding: 'utf8',
+      }).trim();
+
+      // A `git` that holds a push in one named directory and is the real git
+      // everywhere else. It reads *which* directory from a file rather than
+      // the environment, so the daemon can be started long before the stall is
+      // armed — the daemon inherits this PATH, and the stall arrives later.
+      const bin = join(scratch, 'lanes-bin');
+      mkdirSync(bin, { recursive: true });
+      const stallConf = join(scratch, 'lanes-stall-dir');
+      const stallGate = join(scratch, 'lanes-stall-gate');
+      const stallMark = join(scratch, 'lanes-stall-mark');
+      writeFileSync(
+        join(bin, 'git'),
+        [
+          '#!/bin/sh',
+          `if [ "$1" = "push" ] && [ -f "${stallConf}" ] && [ "$PWD" = "$(cat ${stallConf})" ]; then`,
+          `  echo "$$" > "${stallMark}"`,
+          `  while [ ! -e "${stallGate}" ]; do sleep 0.05; done`,
+          'fi',
+          `exec ${realGit} "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const env = {
+        ...process.env,
+        ORK_HOME: home,
+        ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+      };
+      const cli = (cwd, ...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], { encoding: 'utf8', cwd, env });
+      const jsonOf = (res) => {
+        try {
+          return JSON.parse(res.stdout);
+        } catch {
+          return null;
+        }
+      };
+
+      const mkrepo = (name) => {
+        const dir = join(realpathSync(scratch), name);
+        execFileSync('git', ['init', '--quiet', dir]);
+        execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t']);
+        execFileSync('git', ['-C', dir, 'config', 'user.name', 't']);
+        execFileSync('git', ['-C', dir, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+        return dir;
+      };
+      const slow = mkrepo('lanes-slow');
+      const busy = mkrepo('lanes-busy');
+      // The first command starts the home service, through the native host,
+      // with this PATH — which is what puts the blocking git under the daemon.
+      const initSlow = cli(slow, 'init', '--json');
+      const initBusy = cli(busy, 'init', '--json');
+
+      // An origin the push can reach, so `sync` gets as far as the push this
+      // shim holds rather than stopping at "no origin remote".
+      const bare = join(realpathSync(scratch), 'lanes-remote.git');
+      execFileSync('git', ['init', '--bare', '--quiet', bare]);
+      const slowData = join(slow, '.git', 'ork', 'worktree');
+      execFileSync('git', ['-C', slowData, 'remote', 'add', 'origin', bare]);
+      writeFileSync(stallConf, slowData);
+
+      // Accepted, and then stuck inside `git push` under the supervised
+      // runner. Deliberately not waited for.
+      const syncing = spawn(BUN, [join(resources, 'cli/ork.mjs'), 'sync', '--json'], {
+        cwd: slow,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stalled = false;
+      const stallDeadline = Date.now() + 60_000;
+      while (Date.now() < stallDeadline && !stalled) {
+        stalled = existsSync(stallMark);
+        if (!stalled) await new Promise((done) => setTimeout(done, 50));
+      }
+
+      // Everything the second repository does while the first is held.
+      const made = jsonOf(cli(busy, 'create', 'feature', 'The other lane', '--json'));
+      const listed = cli(busy, 'ls', '--json');
+      const third = mkrepo('lanes-third');
+      const initThird = cli(third, 'init', '--json');
+      check(
+        'a stalled git child in one repository blocks no other repository',
+        initSlow.status === 0 &&
+          initBusy.status === 0 &&
+          stalled &&
+          typeof made?.id === 'string' &&
+          listed.status === 0 &&
+          listed.stdout.includes(made?.id ?? 'no id') &&
+          initThird.status === 0,
+        `stalled ${stalled}, create ${JSON.stringify(made)}, ls ${listed.status}, third ${initThird.status} ${initThird.stderr?.slice(0, 200)}`,
+      );
+
+      writeFileSync(stallGate, 'go');
+      const synced = await new Promise((done) => {
+        let out = '';
+        syncing.stdout.on('data', (chunk) => {
+          out += String(chunk);
+        });
+        syncing.on('exit', (code) => done({ code, out }));
+        setTimeout(() => done({ code: null, out }), 60_000);
+      });
+      check(
+        'and the held operation finishes on its own lane once its git child is released',
+        synced.code === 0,
+        `sync exit ${synced.code}, ${JSON.stringify(synced.out.slice(0, 300))}`,
+      );
+      stop(home);
+    }
+
     // 14j. A service that cannot finish starting records why, and lets go.
     //      An unbindable socket — a directory sitting on the name — is the
     //      specification's own example, and the marker is what stops an
