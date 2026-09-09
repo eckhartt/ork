@@ -59,7 +59,33 @@ pub const FILE_MODE: u32 = 0o600;
 /// told the slot on its command line and checks it is open, so a spawn that
 /// failed to pass the lock is loud instead of being a daemon that believes it
 /// owns a home it never won. 0, 1 and 2 are stdio, so 3 is the first free one.
-pub const LOCK_SLOT: i32 = 3;
+///
+/// **The definition of record is `packages/core/src/descriptors.ts`**, which
+/// is where the *why* is written down; these two constants are its Rust half
+/// and `slots_match_the_shared_definition` below reads that file to prove they
+/// still agree.
+pub const HOME_LOCK_SLOT: i32 = 3;
+
+/// And the slot the repository lock is handed over in, for a Git child that
+/// runs inside a repository context. Absent for a Git invocation made before
+/// any context exists — resolving which checkout a caller means, say — which
+/// runs with the home lock alone.
+pub const REPO_LOCK_SLOT: i32 = 4;
+
+/// The exit status `run-git` uses when it could not start Git at all: the
+/// slots it was promised were not there, or `git` itself could not be
+/// executed. Distinct from every status Git produces, because "the supervised
+/// runner is not working" is host loss and "Git said no" is an ordinary
+/// command failure, and the daemon does different things about them.
+pub const RUN_GIT_UNAVAILABLE: i32 = 125;
+
+/// The line `run-git` writes to stderr when Git has exited and something in
+/// its process group has not. Machine-readable on purpose: the daemon reads it
+/// back off the child's stderr and records that this repository's lock is
+/// still held by a descendant, which is the "shown to retain ownership" half
+/// of the specification's "reaped or shown to retain ownership before
+/// release" (specification `01M21RJYQP`, decision 3).
+pub const RUN_GIT_SURVIVORS: &str = "ork-run-git: survivors=";
 
 /// How long a starter — winner or loser — waits for the elected owner to
 /// become ready before reporting what it observed. It never kills the owner.
@@ -186,6 +212,85 @@ pub enum Command {
     /// and the value recorded were produced by the same code reading the same
     /// kernel field, and cannot drift in format or in meaning.
     ProcStart { pid: i32 },
+    /// Run one Git child with the caller's lock descriptors still open.
+    ///
+    /// This is the whole of the fence (specification `01M21RJYQP`, decision
+    /// 2). The daemon spawns this executable for every Git process a
+    /// repository context produces, handing down the home lock in
+    /// `HOME_LOCK_SLOT` and, where a context owns one, the repository lock in
+    /// `REPO_LOCK_SLOT`. This process clears `FD_CLOEXEC` on both and runs
+    /// Git, so Git holds duplicates of the same open file descriptions the
+    /// daemon holds — and a `flock` belongs to the open file description. Kill
+    /// the daemon, kill this runner: the locks stay held until Git exits, and
+    /// no second writer can be admitted in the meantime.
+    ///
+    /// The three things it must never do, said again because they are the
+    /// failure modes this design exists to avoid: it does not reopen the lock
+    /// path and assume it is the same lock, it uses no process-scoped `fcntl`
+    /// lock, and it issues no explicit unlock — there is no unlock anywhere in
+    /// this file, because another writer may hold a duplicate.
+    RunGit {
+        /// The working directory Git runs in. The daemon always names it.
+        cwd: String,
+        /// The slot the home lock arrived in. Required: a Git child with no
+        /// home lock is an unfenced writer, and running one would be worse
+        /// than refusing.
+        home_lock_fd: i32,
+        /// The slot the repository lock arrived in, where the caller had one.
+        repo_lock_fd: Option<i32>,
+        /// Git's own arguments, verbatim, from after the `--`.
+        args: Vec<String>,
+    },
+}
+
+/// A validated `run-git`: where to run, which slots must be open, what to run.
+///
+/// Pure, so `cargo test` can hold the argument and slot rules without a
+/// process tree. Everything after this is syscalls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunGitPlan {
+    pub cwd: String,
+    /// Every descriptor slot that must be open and must survive the exec, in
+    /// the order they were named. Home first, repository second where present.
+    pub slots: Vec<i32>,
+    pub args: Vec<String>,
+}
+
+/// Check a `run-git` before anything is spawned.
+///
+/// Refusals rather than defaults, throughout. A missing slot number, a slot
+/// that collides with stdio, two locks named on one slot, or no Git arguments
+/// at all are each a caller that has got the invocation wrong, and running
+/// something anyway would produce a Git child that is not fenced by the thing
+/// the caller believes fences it.
+pub fn run_git_plan(command: &Command) -> Result<RunGitPlan, String> {
+    let Command::RunGit { cwd, home_lock_fd, repo_lock_fd, args } = command else {
+        return Err("not a run-git".into());
+    };
+    if cwd.is_empty() {
+        return Err("run-git wants --cwd: the directory git runs in".into());
+    }
+    if args.is_empty() {
+        return Err("run-git wants git arguments after --".into());
+    }
+    let mut slots = vec![*home_lock_fd];
+    if let Some(repo) = repo_lock_fd {
+        slots.push(*repo);
+    }
+    for slot in &slots {
+        if *slot < 3 {
+            return Err(format!(
+                "descriptor slot {slot} is stdio: the lock slots start at 3 (see                  packages/core/src/descriptors.ts)"
+            ));
+        }
+    }
+    if slots.len() == 2 && slots[0] == slots[1] {
+        return Err(format!(
+            "the home and repository locks were both named on slot {} — they are two different              open file descriptions and cannot share one",
+            slots[0]
+        ));
+    }
+    Ok(RunGitPlan { cwd: cwd.clone(), slots, args: args.clone() })
 }
 
 /// Argument parsing, kept pure. Unknown flags are refused rather than ignored:
@@ -257,9 +362,59 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             pid.map(|pid| Command::ProcStart { pid }).ok_or_else(|| "proc-start wants --pid".into())
         }
+        // Everything after `--` is Git's, verbatim: a `--repo` or a `--bun`
+        // in a commit message is Git's argument and not this host's, and the
+        // separator is what makes that unambiguous rather than merely
+        // unlikely.
+        Some("run-git") => {
+            let mut cwd = None;
+            let mut home_lock_fd = None;
+            let mut repo_lock_fd = None;
+            let mut git_args: Vec<String> = Vec::new();
+            let mut separated = false;
+            while let Some(flag) = rest.next() {
+                if separated {
+                    git_args.push(flag.clone());
+                    continue;
+                }
+                match flag.as_str() {
+                    "--" => separated = true,
+                    "--cwd" => cwd = Some(want("--cwd", &mut rest)?),
+                    "--home-lock-fd" => {
+                        let raw = want("--home-lock-fd", &mut rest)?;
+                        home_lock_fd = Some(
+                            raw.parse::<i32>()
+                                .map_err(|_| format!("--home-lock-fd wants a number, got {raw}"))?,
+                        );
+                    }
+                    "--repo-lock-fd" => {
+                        let raw = want("--repo-lock-fd", &mut rest)?;
+                        repo_lock_fd = Some(
+                            raw.parse::<i32>()
+                                .map_err(|_| format!("--repo-lock-fd wants a number, got {raw}"))?,
+                        );
+                    }
+                    other => return Err(format!("unknown option {other}")),
+                }
+            }
+            if !separated {
+                return Err("run-git wants -- before git's own arguments".into());
+            }
+            let home_lock_fd = home_lock_fd.ok_or_else(|| {
+                "run-git wants --home-lock-fd: a git child with no home lock is an unfenced writer"
+                    .to_string()
+            })?;
+            Ok(Command::RunGit {
+                cwd: cwd.unwrap_or_default(),
+                home_lock_fd,
+                repo_lock_fd,
+                args: git_args,
+            })
+        }
         Some(other) => Err(format!("unknown command {other}")),
         None => Err("usage: ork-service-host start [--repo DIR] [--bun BIN] [--daemon JS] \
-                     | status | force-stop [--grace-ms N] [--by WHO] | proc-start --pid N"
+                     | status | force-stop [--grace-ms N] [--by WHO] | proc-start --pid N \
+                     | run-git --cwd DIR --home-lock-fd N [--repo-lock-fd N] -- GIT ARGS"
             .into()),
     }
 }
@@ -998,5 +1153,173 @@ mod tests {
         assert_eq!(report.socket.as_deref(), Some("/h/daemon.sock"));
         assert_eq!(report.pid, Some(42));
         assert!(report.error.is_none());
+    }
+    // ── run-git: the supervised runner ──────────────────────────────────
+
+    fn run_git_args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn run_git_parses_the_slots_and_keeps_gits_arguments_verbatim() {
+        let verb = parse_args(&run_git_args(&[
+            "run-git",
+            "--cwd",
+            "/w",
+            "--home-lock-fd",
+            "3",
+            "--repo-lock-fd",
+            "4",
+            "--",
+            "commit",
+            "-m",
+            "--repo is a subject, not a flag",
+        ]))
+        .expect("parses");
+        assert_eq!(
+            verb,
+            Command::RunGit {
+                cwd: "/w".into(),
+                home_lock_fd: 3,
+                repo_lock_fd: Some(4),
+                args: run_git_args(&["commit", "-m", "--repo is a subject, not a flag"]),
+            }
+        );
+    }
+
+    #[test]
+    fn run_git_takes_the_home_lock_alone() {
+        // A git invocation made before any repository context exists — which
+        // checkout does the caller mean — has no repository lock to inherit.
+        let verb =
+            parse_args(&run_git_args(&["run-git", "--cwd", "/w", "--home-lock-fd", "3", "--", "rev-parse"]))
+                .expect("parses");
+        let plan = run_git_plan(&verb).expect("a plan");
+        assert_eq!(plan.slots, vec![HOME_LOCK_SLOT]);
+        assert_eq!(plan.cwd, "/w");
+        assert_eq!(plan.args, run_git_args(&["rev-parse"]));
+    }
+
+    #[test]
+    fn run_git_refuses_without_a_home_lock() {
+        // The one refusal that matters most: a git child with no home lock is
+        // an unfenced writer under a daemon that believes it is fenced.
+        let err = parse_args(&run_git_args(&["run-git", "--cwd", "/w", "--", "status"]))
+            .expect_err("refused");
+        assert!(err.contains("--home-lock-fd"), "{err}");
+    }
+
+    #[test]
+    fn run_git_refuses_without_the_separator() {
+        // Git's arguments only begin after `--`. Without it they are read as
+        // this host's own flags and refused as unknown, which is the right
+        // answer: guessing where one program's arguments end and another's
+        // begin is how a `--bun` in a commit message becomes a launch.
+        let err =
+            parse_args(&run_git_args(&["run-git", "--cwd", "/w", "--home-lock-fd", "3", "status"]))
+                .expect_err("refused");
+        assert!(err.contains("status"), "{err}");
+
+        // And with nothing to mistake for a flag, the missing separator is
+        // named directly.
+        let bare = parse_args(&run_git_args(&["run-git", "--cwd", "/w", "--home-lock-fd", "3"]))
+            .expect_err("refused");
+        assert!(bare.contains("-- before git"), "{bare}");
+    }
+
+    #[test]
+    fn run_git_refuses_a_stdio_slot_and_a_shared_slot() {
+        let stdio = run_git_plan(&Command::RunGit {
+            cwd: "/w".into(),
+            home_lock_fd: 2,
+            repo_lock_fd: None,
+            args: run_git_args(&["status"]),
+        })
+        .expect_err("refused");
+        assert!(stdio.contains("stdio"), "{stdio}");
+
+        // Two locks are two open file descriptions and cannot be one slot.
+        let shared = run_git_plan(&Command::RunGit {
+            cwd: "/w".into(),
+            home_lock_fd: 3,
+            repo_lock_fd: Some(3),
+            args: run_git_args(&["status"]),
+        })
+        .expect_err("refused");
+        assert!(shared.contains("slot 3"), "{shared}");
+    }
+
+    #[test]
+    fn run_git_refuses_with_nothing_to_run_and_nowhere_to_run_it() {
+        let empty = run_git_plan(&Command::RunGit {
+            cwd: "/w".into(),
+            home_lock_fd: 3,
+            repo_lock_fd: Some(4),
+            args: vec![],
+        })
+        .expect_err("refused");
+        assert!(empty.contains("after --"), "{empty}");
+
+        let nowhere = run_git_plan(&Command::RunGit {
+            cwd: String::new(),
+            home_lock_fd: 3,
+            repo_lock_fd: Some(4),
+            args: run_git_args(&["status"]),
+        })
+        .expect_err("refused");
+        assert!(nowhere.contains("--cwd"), "{nowhere}");
+    }
+
+    #[test]
+    fn run_git_refuses_an_unknown_flag_rather_than_dropping_it() {
+        let err = parse_args(&run_git_args(&[
+            "run-git",
+            "--cwd",
+            "/w",
+            "--home-lock-fd",
+            "3",
+            "--fence",
+            "--",
+            "status",
+        ]))
+        .expect_err("refused");
+        assert!(err.contains("--fence"), "{err}");
+    }
+
+    /// The slots are defined once, in TypeScript, and this is the Rust half.
+    ///
+    /// Both sides have to spell the same two numbers or a lock is handed to a
+    /// slot nobody reads. Rather than trust a comment, read the file: in a
+    /// checkout it is two directories up, and in an artifact set — where this
+    /// test does not run at all — there is no source tree to read.
+    #[test]
+    fn slots_match_the_shared_definition() {
+        let shared = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/core/src/descriptors.ts");
+        let Ok(text) = std::fs::read_to_string(&shared) else {
+            eprintln!("no {} — not a checkout, skipping", shared.display());
+            return;
+        };
+        for (name, value) in
+            [("HOME_LOCK_SLOT", HOME_LOCK_SLOT), ("REPO_LOCK_SLOT", REPO_LOCK_SLOT)]
+        {
+            let wanted = format!("export const {name} = {value};");
+            assert!(
+                text.contains(&wanted),
+                "{} does not say `{wanted}` — the two languages disagree about where the lock \
+                 arrives, so change both or neither",
+                shared.display()
+            );
+        }
+        assert!(
+            text.contains(&format!("export const RUN_GIT_UNAVAILABLE = {RUN_GIT_UNAVAILABLE};")),
+            "the runner's unavailable status differs between the two languages"
+        );
+        assert!(text.contains("export const RUN_GIT_VERB = 'run-git';"));
+        assert!(text.contains(&format!(
+            "export const RUN_GIT_SURVIVORS = '{RUN_GIT_SURVIVORS}';"
+        )));
+        assert!(text.contains("export const HOME_LOCK_FLAG = '--home-lock-fd';"));
+        assert!(text.contains("export const REPO_LOCK_FLAG = '--repo-lock-fd';"));
     }
 }

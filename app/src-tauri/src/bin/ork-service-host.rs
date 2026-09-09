@@ -39,10 +39,10 @@ use std::time::{Duration, Instant};
 
 use service_host::{
     artifact_set, daemon_entry, daemon_log, force_target, format_start_time, home_dir, home_lock,
-    home_socket, parse_args, plausible_start, service_file, stop_patch, Command as Verb,
-    ForceTarget, Observation, Report, ServiceDoc, FILE_MODE, FORCE_GRACE, FORCE_REAP, HOME_MODE,
-    LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY, ORK_NO_HOME, ORK_SERVICE_HOST, POLL,
-    STARTUP_WAIT,
+    home_socket, parse_args, plausible_start, run_git_plan, service_file, stop_patch,
+    Command as Verb, ForceTarget, Observation, Report, ServiceDoc, FILE_MODE, FORCE_GRACE,
+    FORCE_REAP, HOME_MODE, HOME_LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY, ORK_NO_HOME,
+    ORK_SERVICE_HOST, POLL, RUN_GIT_SURVIVORS, RUN_GIT_UNAVAILABLE, STARTUP_WAIT,
 };
 
 fn main() {
@@ -59,6 +59,16 @@ fn main() {
     // about a home, and it must work for a process whose home is unreadable.
     if let Verb::ProcStart { pid } = verb {
         std::process::exit(proc_start_line(pid));
+    }
+
+    // Likewise, and for a stronger reason: `run-git` must not create,
+    // canonicalize, chmod or even read the Ork home. Its whole contract is
+    // that the descriptors it was handed are the locks — reopening a path and
+    // assuming it is the same lock is precisely the mistake this design is
+    // built to avoid, and a runner that touched the home would be doing a
+    // small version of it. It runs Git and gets out of the way.
+    if matches!(verb, Verb::RunGit { .. }) {
+        std::process::exit(run_git(&verb));
     }
 
     let home = match canonical_home() {
@@ -83,8 +93,8 @@ fn main() {
         Verb::ForceStop { grace, by } => {
             force_stop(&home, grace.unwrap_or(FORCE_GRACE), by.as_deref())
         }
-        // Handled above, before the home exists.
-        Verb::ProcStart { .. } => unreachable!(),
+        // Both handled above, before the home exists.
+        Verb::ProcStart { .. } | Verb::RunGit { .. } => unreachable!(),
     };
     // A force-stop succeeds by reaching `stopped`; every other verb by reaching
     // `ready`. Both are "the home is in the state this command exists to put it
@@ -354,7 +364,7 @@ fn start(
 ///    the starter's job control and survives its terminal, its starter, and
 ///    this host. It is a plain child of a plain process inside the user's login
 ///    session; nothing is registered with the system to restart it.
-/// 2. `dup2` of the lock onto `LOCK_SLOT` — which also clears `FD_CLOEXEC` on
+/// 2. `dup2` of the lock onto `HOME_LOCK_SLOT` — which also clears `FD_CLOEXEC` on
 ///    the copy, so it survives the `exec` that follows. When the lock already
 ///    *is* the slot, `dup2` would be a no-op that left the flag set, so that
 ///    case clears the flag directly.
@@ -424,7 +434,7 @@ fn spawn_daemon(
         .arg("--home")
         .arg(home)
         .arg("--home-lock-fd")
-        .arg(LOCK_SLOT.to_string())
+        .arg(HOME_LOCK_SLOT.to_string())
         // No `--no-ui`: the elected service opens its loopback listener at
         // start, because that endpoint is what the chassis asks for through
         // the CLI's credentials mode (`ork ui-credentials`) when it opens a
@@ -444,11 +454,11 @@ fn spawn_daemon(
             // setsid fail with EPERM, and that is fine: the session we want is
             // then the one we are already in.
             libc::setsid();
-            if lock_fd == LOCK_SLOT {
-                if libc::fcntl(LOCK_SLOT, libc::F_SETFD, 0) == -1 {
+            if lock_fd == HOME_LOCK_SLOT {
+                if libc::fcntl(HOME_LOCK_SLOT, libc::F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-            } else if libc::dup2(lock_fd, LOCK_SLOT) == -1 {
+            } else if libc::dup2(lock_fd, HOME_LOCK_SLOT) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -678,5 +688,231 @@ fn wait_for_exit(home: &Path, pid: i32, within: Duration) -> bool {
             return false;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+
+/// `run-git`: one Git child, with the caller's locks still open.
+///
+/// The daemon spawns this for every Git process a repository context produces
+/// and hands down two descriptors: the home lock in slot 3 and, where the
+/// context owns one, the repository lock in slot 4. What happens here is four
+/// things, and the order of them is the contract:
+///
+/// 1. **Prove the slots arrived.** `fstat` each named slot. A runner told it
+///    holds a lock and holding nothing would run an unfenced Git child under a
+///    daemon that believes otherwise, so it refuses instead, with
+///    `RUN_GIT_UNAVAILABLE` — a status the daemon reads as host loss rather
+///    than as a Git failure.
+/// 2. **Clear `FD_CLOEXEC` on them**, so they survive the `exec` into Git. The
+///    spawning side clears it by `dup2`ing into the slot; this is belt and
+///    braces, and it costs one syscall each.
+/// 3. **Take a process group of our own.** The daemon was given a session at
+///    election, so a force-stop signals *its* group — and a `git commit`
+///    halfway through writing an index is the one thing that must not be torn
+///    in half by that. A group of our own means the daemon can be ended
+///    without ending the write it started, which is what leaves the locks held
+///    by a live writer instead of released by a dead one.
+/// 4. **Spawn Git and wait.** Not `exec`: this process stays to be the thing
+///    the daemon waits on, and to answer the question the specification asks
+///    about descendants once Git is gone.
+///
+/// After Git exits, anything left in the group is *reported*, not killed. It
+/// holds duplicates of the same descriptors, so it holds the locks too — the
+/// specification allows "reaped or shown to retain ownership before release",
+/// and showing is the honest half: a writer that outlived Git is still a
+/// writer, and killing it would be this host deciding to corrupt a repository
+/// to make a lock look free.
+///
+/// There is no unlock anywhere in here, and no path is reopened.
+fn run_git(verb: &Verb) -> i32 {
+    let plan = match run_git_plan(verb) {
+        Ok(plan) => plan,
+        Err(message) => {
+            eprintln!("ork-service-host: {message}");
+            return RUN_GIT_UNAVAILABLE;
+        }
+    };
+
+    for slot in &plan.slots {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(*slot, &mut stat) } != 0 {
+            eprintln!(
+                "ork-service-host: descriptor slot {slot} names no open file — this git child was \
+                 to run holding the caller's locks and was handed none, so it was not run"
+            );
+            return RUN_GIT_UNAVAILABLE;
+        }
+        // Survive the exec into git. The spawning side already cleared this by
+        // dup2ing into the slot; saying it again is one syscall against a
+        // silent unfencing.
+        if unsafe { libc::fcntl(*slot, libc::F_SETFD, 0) } == -1 {
+            eprintln!(
+                "ork-service-host: could not clear FD_CLOEXEC on slot {slot}: {}",
+                std::io::Error::last_os_error()
+            );
+            return RUN_GIT_UNAVAILABLE;
+        }
+    }
+
+    // Our own process group, before the child exists, so the child is born
+    // into it. Already being a group leader makes this fail harmlessly.
+    //
+    // A group of our own is what stops a signal aimed at the daemon's group
+    // from tearing a `git commit` in half. Force-stop signals the daemon's
+    // group deliberately; the whole point of this fence is that a write which
+    // has started finishes, and its locks stay held while it does.
+    unsafe { libc::setpgid(0, 0) };
+    let group = std::process::id() as i32;
+
+    // And this runner does not leave before Git does. "The host exits only
+    // after its supervised children settle": an ordinary termination signal
+    // must not turn a live writer into an orphan whose supervisor has already
+    // reported it finished. SIGKILL still ends this process, and the locks
+    // survive that in Git's own descriptors, which is the case the lifetime
+    // test kills its way through.
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe { libc::signal(signal as libc::c_int, libc::SIG_IGN) };
+    }
+
+    let mut command = Command::new("git");
+    command
+        .args(&plan.args)
+        .current_dir(&plan.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // Git itself keeps the default dispositions: an ignored signal is
+    // inherited across `exec`, and a `git` that could not be interrupted at
+    // all would be this runner deciding something about Git that is not its
+    // to decide. Git is in our group, which no ordinary signal reaches.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(signal as libc::c_int, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("ork-service-host: running git in {}: {err}", plan.cwd);
+            return RUN_GIT_UNAVAILABLE;
+        }
+    };
+
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("ork-service-host: waiting for git: {err}");
+            return RUN_GIT_UNAVAILABLE;
+        }
+    };
+
+    // Git is gone. Is anything it started still here? Reaped first, so a
+    // zombie of our own is not mistaken for a live writer, then counted:
+    // reported, never signalled — see the header.
+    let survivors = group_survivors(group);
+    if survivors > 0 {
+        eprintln!("{RUN_GIT_SURVIVORS}{survivors} pgid={group} cwd={}", plan.cwd);
+    }
+
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => code,
+        // Killed by a signal. 128+N is the shell's convention and what every
+        // caller of a process already reads that way.
+        None => status.signal().map(|sig| 128 + sig).unwrap_or(RUN_GIT_UNAVAILABLE),
+    }
+}
+
+/// How many processes are in our group besides this one?
+///
+/// A process a Git child started and left behind is re-parented away from us
+/// when Git exits, so it stops being waitable here — but it keeps its process
+/// group, and it keeps the duplicates of the lock descriptors it inherited.
+/// The group is therefore the honest question, and `KERN_PROC_PGRP` is the one
+/// that answers it: `sysctl` reports how many bytes of `kinfo_proc` it would
+/// write, and that divided by the struct size is the membership.
+///
+/// Our own zombies are reaped first, so a child that has already exited is not
+/// counted as a live writer.
+fn group_survivors(group: i32) -> usize {
+    loop {
+        let mut status: i32 = 0;
+        if unsafe { libc::waitpid(-group, &mut status, libc::WNOHANG) } <= 0 {
+            break;
+        }
+    }
+    group_members(group).saturating_sub(1)
+}
+
+#[cfg(target_os = "macos")]
+fn group_members(group: i32) -> usize {
+    // The size of one `kinfo_proc` is asked of the kernel rather than declared
+    // here: `KERN_PROC_PID` for a process that certainly exists — this one —
+    // writes exactly one record. Nothing in this file then depends on a struct
+    // layout it cannot check.
+    let record = sysctl_bytes(&mut [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        std::process::id() as i32,
+    ]);
+    if record == 0 {
+        return 0;
+    }
+    let group_bytes =
+        sysctl_bytes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PGRP, group]);
+    group_bytes / record
+}
+
+/// How many bytes `sysctl` writes for this query, or 0 if it will not answer.
+///
+/// The buffer is real rather than a null size probe: `KERN_PROC` answers a
+/// size probe with a padded estimate, which is fine for allocating and useless
+/// for counting. Written bytes are exact.
+#[cfg(target_os = "macos")]
+fn sysctl_bytes(mib: &mut [i32; 4]) -> usize {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut len: libc::size_t = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            return len;
+        }
+        // The process table grew between sizing and reading, which on a busy
+        // machine is ordinary. Try once more with room.
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM)
+            && buf.len() < 8 * 1024 * 1024
+        {
+            buf = vec![0u8; buf.len() * 4];
+            continue;
+        }
+        return 0;
+    }
+}
+
+/// Every other platform: the waitable half only, which is all this can honestly
+/// claim without a per-platform process table read. macOS is the verified
+/// target (specification `01M21RJYQP`).
+#[cfg(not(target_os = "macos"))]
+fn group_members(group: i32) -> usize {
+    let mut status: i32 = 0;
+    // 0 means "there are children in this group and none has exited".
+    if unsafe { libc::waitpid(-group, &mut status, libc::WNOHANG) } == 0 {
+        2
+    } else {
+        1
     }
 }
