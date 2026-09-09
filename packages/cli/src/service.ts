@@ -323,6 +323,13 @@ export function renderService(report: ServiceReport): string {
     lines.push(
       `schema  ${health.localStateSchema.length === 0 ? 'none — that service reports no local-state schema' : health.localStateSchema.join(', ')}`,
     );
+    if (health.localStateMigration !== null && health.localStateMigration !== undefined) {
+      const held = health.localStateMigration;
+      lines.push(
+        `held    ${held.kind} migration ${held.migration} stopped in ${held.phase}: ${held.error} — ` +
+          'in maintenance until explicit recovery',
+      );
+    }
     lines.push(
       `pending ${health.pending.operations} operation(s), ${health.pending.commits} commit(s)`,
     );
