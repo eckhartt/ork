@@ -459,6 +459,48 @@ export const ORK_REPO_OWNED_ELSEWHERE = 'ORK_REPO_OWNED_ELSEWHERE';
 export const ORK_REPO_IDENTITY_UNSUPPORTED = 'ORK_REPO_IDENTITY_UNSUPPORTED';
 
 /**
+ * The repository's graph could not be loaded, so ordinary operations on it are
+ * refused until one can be.
+ *
+ * It is not `ORK_REPO_UNAVAILABLE`, and the difference is the whole point: the
+ * directory is still the one that was registered, so **handles stay valid**,
+ * the registration is untouched, and nothing has to be reopened. What failed
+ * is reading the graph out of it — a store reload that threw, or a Git
+ * operation that left the branch in a state this build cannot parse. The
+ * message carries the recorded reason, subscribers are told, and the next
+ * acquisition, watcher event or explicit Open retries the load: `failed` is
+ * not sticky across a successful reload (specification `01M21RJYQP`,
+ * decision 2's repository-state table, and decision 3).
+ */
+export const ORK_REPO_FAILED = 'ORK_REPO_FAILED';
+
+/**
+ * How long after its last pin a repository context is evicted.
+ *
+ * "An active operation, graph/count subscription, or verified live tether pins
+ * its context. A handle alone does not. After the final pin ends, evict the
+ * store/cache/watcher after 30 seconds" (specification `01M21RJYQP`,
+ * decision 3). Thirty seconds is long enough that a burst of CLI commands
+ * against one repository reuses one warm store, and short enough that a
+ * repository nobody is using stops holding a lock another home may want.
+ *
+ * Eviction releases *resources*, never identity: the registration, its
+ * local-state rows, the stable lock file and every handle's registration
+ * binding all survive it.
+ */
+export const REPO_EVICTION_MS = 30_000;
+
+/**
+ * A repository's state, as far as the states an open context moves between go.
+ *
+ * `ready` and `failed` are those two. The other rows of decision 2's table —
+ * `unopened`, `maintenance`, `migrate-required`, `owned-elsewhere`,
+ * `unavailable` — are conditions of a repository that has no live context, and
+ * they are reported as refusal codes rather than as a state on a subscription.
+ */
+export type RepoState = 'ready' | 'failed';
+
+/**
  * Why a service stopped, as the durable marker records it.
  *
  * `graceful` and `force` are the two intentional stops; `startup-failure` is a
@@ -787,6 +829,16 @@ export interface RepoOpenResult {
   registration: RepoRegistration;
   info: OrkInfo;
   availability: RepoRegistration['availability'];
+  /**
+   * Whether this repository's graph can be served right now.
+   *
+   * An Open of a repository whose graph will not load still answers with a
+   * handle — handles stay valid in `failed`, and a client with none could not
+   * ask for the retry that clears it — so the state has to be on the reply.
+   * `reason` carries what the load said, and is null while it is `ready`.
+   */
+  state: RepoState;
+  reason: string | null;
 }
 
 /** What `zoom` answers with: how many windows were pointed at the node. */
@@ -801,8 +853,18 @@ export interface ZoomResult {
  * branches on without parsing it.
  */
 export type RpcResponse =
-  | { ok: true; result: unknown; id?: string }
-  | { ok: false; error: { code: string; message: string; details?: unknown }; id?: string };
+  /**
+   * `sequence` is the repository graph sequence this answer was served at,
+   * present on every reply routed to a repository context.
+   *
+   * A read "may use the last completed graph while a write is running and must
+   * advertise their sequence" (specification `01M21RJYQP`, decision 3): this
+   * is that advertisement. A client holding a subscription can therefore tell
+   * whether the read it just made is older than the last event it saw, without
+   * the daemon having to make reads queue behind writes to keep them ordered.
+   */
+  | { ok: true; result: unknown; id?: string; sequence?: number }
+  | { ok: false; error: { code: string; message: string; details?: unknown }; id?: string; sequence?: number };
 
 export type ServerEvent =
   /**
@@ -1006,6 +1068,33 @@ export type ServerEvent =
       registration: string;
       sequence: number;
       snapshot: GraphSnapshot;
+    }
+  /**
+   * This repository's state changed, on every subscription that follows it.
+   *
+   * It is a repository frame — it names the subscription, the handle and the
+   * registration like the other two — but it is **not a graph event**: it
+   * carries the sequence the graph has reached rather than a new one, because
+   * no node changed. A subscriber therefore never reads it as a gap, and a
+   * subscriber that does not understand it ignores it and stays correct.
+   *
+   * `failed` means ordinary operations on this repository are answering
+   * ORK_REPO_FAILED with `reason`; `ready` after a `failed` means a reload
+   * succeeded and they are being served again (specification `01M21RJYQP`,
+   * decision 2's repository-state table).
+   */
+  | {
+      type: 'repo.state';
+      session: string;
+      generation: number;
+      handle: string;
+      subscription: string;
+      registration: string;
+      state: RepoState;
+      /** Why, where the state has a reason. Null for `ready`. */
+      reason: string | null;
+      /** Where the graph sequence stands; this frame does not advance it. */
+      sequence: number;
     }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
