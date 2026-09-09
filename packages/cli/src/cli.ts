@@ -32,7 +32,14 @@ import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.
 import { daemonSocketPath, openClient } from './open.js';
 import { BuildMismatchError, SocketClient, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
-import { refusalOf, renderService, serviceStatus, startService } from './service.js';
+import {
+  forceStopService,
+  refusalOf,
+  renderService,
+  serviceStatus,
+  startService,
+  stopService,
+} from './service.js';
 import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
 import {
   defaultSkillDirs,
@@ -486,6 +493,62 @@ daemonCommand
       else process.stdout.write(renderService(report));
       // Status reports; it does not refuse. A stopped home is the answer to
       // the question, not a failure to answer it.
+    } catch (err) {
+      fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
+
+daemonCommand
+  .command('stop')
+  .description('ask the service to drain the work it accepted, and stop')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) => {
+    const json = !!opts.json;
+    try {
+      // Progress on the specification's cadence: the first report five seconds
+      // in, and one every five seconds after that. It is printed to stderr so
+      // that `--json` stays one document on stdout while a human running the
+      // plain form still sees the drain moving.
+      const report = await stopService({
+        onProgress: ({ waitedMs, state, pending }) =>
+          process.stderr.write(
+            `draining ${Math.round(waitedMs / 1000)}s: ${pending.operations} operation(s), ` +
+              `${pending.commits} commit(s) outstanding (${state})\n`,
+          ),
+      });
+      if (json) printJson(report);
+      else if (!report.accepted) process.stdout.write(`${report.home}: no service is running\n`);
+      else
+        process.stdout.write(
+          `stopped ${report.home} after ${Math.round(report.waitedMs / 1000)}s ` +
+            `(intentional stop #${report.stop?.sequence ?? '?'})\n`,
+        );
+    } catch (err) {
+      fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
+
+/**
+ * Its own verb, not `stop --force`.
+ *
+ * The specification calls force-stop "a separately named operator action", and
+ * a name is what keeps it separate: a flag one character away from the ordinary
+ * stop is a flag somebody eventually types by accident, and this one ends
+ * accepted work with its outcome unknown. It also goes somewhere else entirely
+ * — the native host, no RPC — so making the two read as one command with an
+ * option would misdescribe what happens.
+ */
+daemonCommand
+  .command('force-stop')
+  .description('end the service without asking it: records the marker, verifies the process, signals it')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) => {
+    const json = !!opts.json;
+    try {
+      const report = await forceStopService();
+      if (json) printJson({ ...report, report: undefined, host: report.report });
+      else process.stdout.write(renderService(report.report));
+      if (!report.stopped) process.exit(1);
     } catch (err) {
       fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
     }

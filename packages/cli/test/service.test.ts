@@ -196,6 +196,7 @@ describe('what a caller branches on', () => {
     ) as NonNullable<ReturnType<typeof parseHostReport>>),
     serving: 'b',
     answering: true,
+    health: null,
   };
 
   it('is nothing at all when the service is ready', () => {
@@ -246,4 +247,79 @@ describe('ork daemon status', () => {
     expect(payload.home).toBe(homeOf({ ORK_HOME: home }));
     expect(existsSync(homeSocketPath(payload.home))).toBe(false);
   }, 30000);
+});
+
+describe('what `ork daemon status` prints', () => {
+  const health = {
+    ok: true as const,
+    control: 1,
+    epoch: 'e1',
+    build: 'b1',
+    state: 'ready' as const,
+    pid: 7,
+    startedAt: '2026-09-09T00:00:00.000Z',
+    startTime: '1788933214.494460',
+    home: '/h',
+    installation: '/versions/b1/daemon/main.mjs',
+    graphFormat: 2,
+    localStateSchema: [],
+    stop: null,
+    pending: { operations: 2, commits: 1 },
+    socket: '/h/daemon.sock',
+    repo: '/r',
+  };
+
+  const observed = parseHostReport(
+    JSON.stringify({
+      ork: 'service-host',
+      elected: false,
+      state: 'ready',
+      home: '/h',
+      socket: '/h/daemon.sock',
+      pid: 7,
+      startedAt: '2026-09-09T00:00:00.000Z',
+      build: 'b1',
+      epoch: 'e1',
+      repo: '/r',
+      log: '/h/daemon.log',
+    }),
+  )!;
+
+  const shown = (over: Record<string, unknown> = {}): string =>
+    renderService({ ...observed, serving: 'b1', answering: true, health: { ...health, ...over } } as never);
+
+  it('names every control-v1 health field, because that is what the command is for', () => {
+    const text = shown();
+    // Decision 4's list. A field printed nowhere is a field an operator has to
+    // go and read a JSON file for, which is the situation this command exists
+    // to end.
+    expect(text).toContain('control v1');
+    expect(text).toContain('epoch   e1');
+    expect(text).toContain('build   b1');
+    expect(text).toContain('state   ready');
+    expect(text).toContain('pid     7');
+    expect(text).toContain('2026-09-09T00:00:00.000Z');
+    expect(text).toContain('kernel 1788933214.494460');
+    expect(text).toContain('home    /h');
+    expect(text).toContain('install /versions/b1/daemon/main.mjs');
+    expect(text).toContain('graph 2');
+    expect(text).toContain('local state has not landed');
+    expect(text).toContain('pending 2 operation(s), 1 commit(s)');
+    expect(text).toContain('socket  /h/daemon.sock');
+    expect(text).toContain('repo    /r');
+    expect(text).toContain('stop    never');
+  });
+
+  it('leads the marker with its sequence, which is the number a window remembers', () => {
+    const text = shown({
+      stop: { sequence: 4, kind: 'force', at: 'then', reason: 'a reason', by: 'me' },
+    });
+    expect(text).toContain('stop    #4 force at then by me — a reason');
+  });
+
+  it('names the ledger steps once local state has any', () => {
+    expect(shown({ localStateSchema: ['001-initial', '002-tethers'] })).toContain(
+      'schema  001-initial, 002-tethers',
+    );
+  });
 });
