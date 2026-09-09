@@ -373,6 +373,22 @@ export class OrkStore {
    * a branch, because a stamp bumped by an ordinary write would lock an old
    * binary out of a branch nobody had migrated yet.
    */
+  /**
+   * Re-read the branch's format stamp and refuse a format this build does not
+   * support — the same gate `open` runs, on a store that is already open.
+   *
+   * The daemon holds a repository context across many commands, so the gate
+   * that ran once at open is not enough: the data branch is Git, and a pull, a
+   * `git checkout` or another machine's migration can raise the stamp under a
+   * live context. Every explicit acquisition re-runs it, which is what makes
+   * "ordinary requests are accepted only when the target repository is ready"
+   * true for the second command as well as the first (specification
+   * `01M21RJYQP`, decisions 2 and 3).
+   */
+  async revalidateFormat(): Promise<void> {
+    await this.checkManifest();
+  }
+
   private async checkManifest(): Promise<void> {
     assertFormatSupported(await this.readStamp());
   }

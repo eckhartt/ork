@@ -47,6 +47,20 @@ export const SERVICE_LOCK_FILE = 'service.lock';
 /** Service diagnostics, readable without SQLite, Git, or a live daemon. */
 export const SERVICE_FILE = 'service.json';
 
+/**
+ * The repository lock, inside the Git common directory this repository *is*.
+ *
+ * It sits beside the per-repository socket the chassis's daemon still binds
+ * (`<common>/ork/ork.sock`), because that directory is already the place a
+ * repository's machine-local scratch lives and it is shared by every linked
+ * worktree — which is exactly the set of checkouts that must share one lock.
+ * It is created once, never truncated and never unlinked in normal operation:
+ * a `flock` belongs to an open file description, and a lock file whose inode
+ * moves is a lock two processes can both believe they hold (specification
+ * `01M21RJYQP`, decision 2).
+ */
+export const REPO_LOCK_FILE = 'repo.lock';
+
 /** Where a detached daemon's stdout and stderr go once nobody holds its pipe. */
 export const DAEMON_LOG_FILE = 'daemon.log';
 
@@ -181,6 +195,16 @@ export function homeSocketPath(home: string): string {
 
 export function homeLockPath(home: string): string {
   return join(home, SERVICE_LOCK_FILE);
+}
+
+/**
+ * The lock file for one repository, given its canonical Git common directory.
+ *
+ * Its parent (`<common>/ork`) is created by whoever takes the lock; the store
+ * already puts its data worktree there.
+ */
+export function repoLockPath(gitCommonDir: string): string {
+  return join(gitCommonDir, 'ork', REPO_LOCK_FILE);
 }
 
 export function serviceFilePath(home: string): string {

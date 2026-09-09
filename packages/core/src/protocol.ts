@@ -62,8 +62,38 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
  * split is the point: this list is "things only a daemon can do".
  */
-export const DAEMON_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
+export const GLOBAL_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
+
+/**
+ * The session surface: how a client becomes a client at all.
+ *
+ * `session.open` validates the exact build and answers with a cryptographically
+ * random session ID and the daemon's epoch; every later request names that ID,
+ * and the handles a session takes out die with it. `session.close` invalidates
+ * it immediately rather than waiting for expiry (specification `01M21RJYQP`,
+ * decision 4). Neither needs a session of its own, for the obvious reason.
+ */
+export const SESSION_OPS = ['session.open', 'session.close'] as const;
+
+/**
+ * The repository surface: how a session reaches one graph.
+ *
+ * `repo.open` resolves the invoking checkout with Git, registers the
+ * repository at a verified filesystem incarnation, takes the repository lock,
+ * builds the context, and answers with an opaque handle bound to epoch,
+ * session, registration and incarnation. `repo.close` gives one back.
+ */
+export const REPO_OPS = ['repo.open', 'repo.close'] as const;
+
+/**
+ * Ops the daemon answers **itself**: the global ones above, plus the session
+ * and repository surfaces that make an ordinary graph op addressable at all.
+ */
+export const DAEMON_OPS = [...GLOBAL_OPS, ...SESSION_OPS, ...REPO_OPS] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
+export type GlobalOp = (typeof GLOBAL_OPS)[number];
+export type SessionOp = (typeof SESSION_OPS)[number];
+export type RepoOp = (typeof REPO_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -226,6 +256,58 @@ export const ORK_CONTROL_VERSION = 'ORK_CONTROL_VERSION';
  * typo.
  */
 export const ORK_CONTROL_EPOCH = 'ORK_CONTROL_EPOCH';
+
+/**
+ * A missing, expired or closed logical session.
+ *
+ * Every ordinary request names a session (specification `01M21RJYQP`, decision
+ * 4); one that names none, or names one this daemon has never issued or has
+ * already invalidated, is refused before anything is dispatched. An
+ * expired-session rejection *before admission* is definitive — nothing
+ * happened — which is why it is a code of its own and not an unknown outcome.
+ */
+export const ORK_SESSION_INVALID = 'ORK_SESSION_INVALID';
+
+/**
+ * A missing, foreign, expired or invalidated repository handle.
+ *
+ * A handle is a capability, not an identity: it belongs to one session, one
+ * registration, one incarnation and one daemon epoch, and it stops being valid
+ * the moment any of those does. Reusing another session's handle is refused
+ * with the same code as inventing one, because from the daemon's side they are
+ * the same mistake.
+ */
+export const ORK_HANDLE_INVALID = 'ORK_HANDLE_INVALID';
+
+/**
+ * The registration's identity is missing or no longer matches: the common
+ * directory was replaced, moved, or removed under a running daemon.
+ *
+ * Nothing transfers. The registration is marked unavailable, its handles are
+ * invalidated, and reaching the new directory takes an explicit Open, which
+ * creates a *new* registration (specification `01M21RJYQP`, decision 3).
+ */
+export const ORK_REPO_UNAVAILABLE = 'ORK_REPO_UNAVAILABLE';
+
+/**
+ * The repository lock at that common directory is held by another Ork home's
+ * service, so this one may not open it.
+ *
+ * One lock at each common directory is what keeps two homes from becoming two
+ * writers of one graph. It is never stolen and never waited on: the refusal
+ * names the file, and the remedy is to stop the other home's service.
+ */
+export const ORK_REPO_OWNED_ELSEWHERE = 'ORK_REPO_OWNED_ELSEWHERE';
+
+/**
+ * The platform cannot supply the incarnation fingerprint's continuity fields.
+ *
+ * Registration fails rather than weakening validation to path equality: a
+ * fingerprint that is only a path cannot tell a replaced directory from the
+ * original, which is the one thing it exists to do (specification
+ * `01M21RJYQP`, decision 3).
+ */
+export const ORK_REPO_IDENTITY_UNSUPPORTED = 'ORK_REPO_IDENTITY_UNSUPPORTED';
 
 /**
  * Why a service stopped, as the durable marker records it.
@@ -421,6 +503,70 @@ export interface RpcRequest {
   op: RpcOp;
   /** Positional arguments, matching the OrkClient method signature. */
   args: unknown[];
+  /**
+   * The request correlation ID. Correlation only, never a durable receipt: a
+   * lost reply is unknown whether or not the daemon saw this ID, and nothing
+   * deduplicates on it (specification `01M21RJYQP`, decision 4).
+   */
+  id?: string;
+  /**
+   * The logical session this request belongs to, from `session.open`. A
+   * session credential: never logged, on either side.
+   */
+  session?: string;
+  /**
+   * The repository handle an ordinary graph operation is addressed to, from
+   * `repo.open`. Global operations reject one instead of reading it as a
+   * current selection.
+   */
+  handle?: string;
+}
+
+/** What `session.open` answers with. */
+export interface SessionOpenResult {
+  /** Cryptographically random, and treated as a credential. */
+  session: string;
+  /** The daemon epoch this session — and every handle it takes — is bound to. */
+  epoch: string;
+  build: string;
+}
+
+/**
+ * A repository's incarnation fingerprint: the filesystem continuity fields
+ * that distinguish *this* directory from another one at the same path.
+ *
+ * Text, all three. They are identifiers, they exceed what a double holds on
+ * some filesystems, and nothing ever does arithmetic on them.
+ */
+export interface RepoIncarnation {
+  device: string;
+  inode: string;
+  /** High-resolution birth time, in nanoseconds since the epoch. */
+  birth: string;
+}
+
+/** Who a registration says a repository is. */
+export interface RepoRegistration {
+  /** The random registration ID local state keys everything on. */
+  id: string;
+  /** The canonical, symlink-resolved Git common directory. */
+  commonDir: string;
+  incarnation: RepoIncarnation;
+  /** The checkout that last resolved to this registration. */
+  checkout: string;
+  displayName: string;
+  availability: 'available' | 'unavailable';
+}
+
+/** What `repo.open` answers with. */
+export interface RepoOpenResult {
+  /** The daemon-issued opaque handle: epoch, session, registration, incarnation. */
+  handle: string;
+  session: string;
+  epoch: string;
+  registration: RepoRegistration;
+  info: OrkInfo;
+  availability: RepoRegistration['availability'];
 }
 
 /** What `zoom` answers with: how many windows were pointed at the node. */
@@ -435,8 +581,8 @@ export interface ZoomResult {
  * branches on without parsing it.
  */
 export type RpcResponse =
-  | { ok: true; result: unknown }
-  | { ok: false; error: { code: string; message: string; details?: unknown } };
+  | { ok: true; result: unknown; id?: string }
+  | { ok: false; error: { code: string; message: string; details?: unknown }; id?: string };
 
 export type ServerEvent =
   /**
