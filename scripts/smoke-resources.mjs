@@ -1509,6 +1509,154 @@ try {
       }
     }
 
+    // 14n. Conditional body saves through the packaged home daemon
+    //      (`01M21W85DD`). Two independent CLI processes replace one body from
+    //      one base: exactly one commits and the other is refused with
+    //      ORK_BODY_CONFLICT carrying the text it protected. Then the two
+    //      rules that make the precondition worth having — a replacement that
+    //      names no version is refused, and metadata moving in between does
+    //      not conflict a save.
+    {
+      const home = join(scratch, 'svc-body');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const bodyEnv = {
+        ...process.env,
+        ORK_HOME: home,
+        ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+      };
+      const cli = (cwd, ...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          cwd,
+          env: bodyEnv,
+        });
+      const json = (res) => {
+        try {
+          return JSON.parse(res.stdout);
+        } catch {
+          return null;
+        }
+      };
+
+      const bodyRepo = join(realpathSync(scratch), 'repo-body');
+      execFileSync('git', ['init', '--quiet', bodyRepo]);
+      execFileSync('git', ['-C', bodyRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', bodyRepo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', bodyRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      cli(bodyRepo, 'init', '--json');
+      const doc = json(cli(bodyRepo, 'create', 'doc', 'Contested body', '--body', 'the original', '--json'));
+      const read = json(cli(bodyRepo, 'body', doc.id, '--json'));
+
+      // The read carries body and version together, and the version is over
+      // the text without the serializer's terminal newline.
+      const plain = cli(bodyRepo, 'body', doc.id);
+      check(
+        'a packaged body read answers with the body and the version it is at',
+        read?.body === 'the original' &&
+          /^body-v1:[0-9a-f]{64}$/.test(read?.bodyVersion ?? '') &&
+          plain.stdout === 'the original\n',
+        `start ${JSON.stringify(started.line)}, read ${JSON.stringify(read)}, plain ${JSON.stringify(plain.stdout)}`,
+      );
+
+      // Two real processes, launched in parallel, both naming the one base.
+      const racers = await Promise.all(
+        ["warboss's edit", "nob's edit"].map(
+          (text) =>
+            new Promise((resolve) => {
+              const child = spawn(
+                BUN,
+                [
+                  join(resources, 'cli/ork.mjs'),
+                  'body',
+                  doc.id,
+                  '--text',
+                  text,
+                  '--expect-body-version',
+                  read.bodyVersion,
+                  '--json',
+                ],
+                { cwd: bodyRepo, stdio: ['ignore', 'pipe', 'pipe'], env: bodyEnv },
+              );
+              let out = '';
+              child.stdout.on('data', (c) => (out += c.toString()));
+              child.on('close', (status) => {
+                let parsed = null;
+                try {
+                  parsed = JSON.parse(out);
+                } catch {
+                  /* reported below */
+                }
+                resolve({ doc: parsed, status });
+              });
+            }),
+        ),
+      );
+      const won = racers.filter((r) => r.status === 0);
+      const lost = racers.filter((r) => r.status !== 0);
+      const landed = json(cli(bodyRepo, 'body', doc.id, '--json'));
+      check(
+        'two packaged CLI body replacements from one base have exactly one winner',
+        won.length === 1 &&
+          lost.length === 1 &&
+          lost[0]?.doc?.error?.code === 'ORK_BODY_CONFLICT' &&
+          // The refusal hands back what it protected — the winner's text.
+          lost[0]?.doc?.body === won[0]?.doc?.body &&
+          lost[0]?.doc?.expected === read.bodyVersion &&
+          landed?.body === won[0]?.doc?.body &&
+          landed?.bodyVersion === lost[0]?.doc?.bodyVersion,
+        `racers ${JSON.stringify(racers)}, landed ${JSON.stringify(landed)}`,
+      );
+
+      // A replacement that names no version at all, and the recovery the
+      // refusal points at.
+      const unconditional = cli(bodyRepo, 'body', doc.id, '--text', 'over the top', '--json');
+      const recovered = cli(
+        bodyRepo,
+        'body',
+        doc.id,
+        '--text',
+        `${landed.body} and mine`,
+        '--expect-body-version',
+        landed.bodyVersion,
+        '--json',
+      );
+      check(
+        'an unconditional replacement is refused, and the named version still works',
+        unconditional.status === 1 &&
+          json(unconditional)?.error?.code === 'ORK_PRECONDITION_REQUIRED' &&
+          recovered.status === 0 &&
+          json(cli(bodyRepo, 'body', doc.id, '--json'))?.body === `${landed.body} and mine`,
+        `unconditional ${unconditional.stdout}, recovered ${recovered.stdout}`,
+      );
+
+      // Metadata is excluded from the version: a claim taken and a status
+      // moved between the read and the save do not conflict it.
+      const ticket = json(cli(bodyRepo, 'create', 'feature', 'A ticket', '--body', 'the plan', '--json'));
+      const before = json(cli(bodyRepo, 'body', ticket.id, '--json'));
+      cli(bodyRepo, 'claim', ticket.id, '--owner', 'warboss', '--json');
+      cli(bodyRepo, 'status', ticket.id, 'active', '--json');
+      cli(bodyRepo, 'retitle', ticket.id, 'A renamed ticket', '--json');
+      const saved = cli(
+        bodyRepo,
+        'body',
+        ticket.id,
+        '--text',
+        'the plan, revised',
+        '--expect-body-version',
+        before.bodyVersion,
+        '--json',
+      );
+      check(
+        'a claim, a status and a title between read and save do not conflict the body',
+        saved.status === 0 &&
+          json(saved)?.body === 'the plan, revised' &&
+          json(saved)?.title === 'A renamed ticket',
+        `before ${JSON.stringify(before)}, saved ${saved.stdout}${saved.stderr}`,
+      );
+      stop(home);
+    }
+
     // 14m. A create whose reply is lost after it commits: exit 3, and no
     //      duplicate. The daemon's declared seam drops the answer *after* the
     //      work is done, which is exactly the state "outcome unknown"

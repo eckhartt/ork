@@ -189,10 +189,14 @@ export function NodePanel({
   // something newer (an unsaved draft, or a save the broadcast has not caught
   // up with — `observeBody` is the arbiter, exactly as for the editor).
   const readSource = useMemo(
-    () => (reading ? (observeBody(node.fm.id, node.body) ?? draftSeed(node.fm.id, node.body)) : ''),
+    () =>
+      reading
+        ? (observeBody(node.fm.id, node.body, node.bodyVersion) ??
+          draftSeed(node.fm.id, node.body))
+        : '',
     // eslint-disable-next-line react-hooks/exhaustive-deps -- draft.state and
     // draft.revision re-run this when a flush lands or a draft is discarded.
-    [reading, node.fm.id, node.body, draft.state, draft.revision],
+    [reading, node.fm.id, node.body, node.bodyVersion, draft.state, draft.revision],
   );
 
   const rows = useMemo(() => metaRows(node), [node]);
@@ -575,6 +579,7 @@ export function NodePanel({
             key={node.fm.id}
             nodeId={node.fm.id}
             body={node.body}
+            bodyVersion={node.bodyVersion}
             readOnly={false}
             autoFocus
           />

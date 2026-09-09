@@ -1,5 +1,6 @@
 import {
   STATUS_CATEGORIES,
+  bodyVersion,
   type GraphSnapshot,
   type NodeSnapshot,
   type StatusCategory,
@@ -15,6 +16,9 @@ import {
  * So: no `Math.random`, no `Date.now`. Everything here is a pure function of the
  * seed, down to the order the edges come out in.
  */
+
+/** Every generated node has an empty body, and they all name the same version. */
+const EMPTY_BODY_VERSION = bodyVersion('');
 
 /**
  * The statuses the generated graph uses. The names are the category words
@@ -247,6 +251,7 @@ export function buildSynthetic(spec: SyntheticSpec): Built {
         ...(own ? { edges: own } : {}),
       },
       body: '',
+      bodyVersion: EMPTY_BODY_VERSION,
       file: `nodes/${id}.md`,
       derived: {
         // The name is the category here, and archiving is its own axis now: a
@@ -304,6 +309,7 @@ export function addNode(snapshot: GraphSnapshot, parentFraction = 0.4): GraphSna
       parent: parent.fm.id,
     },
     body: '',
+    bodyVersion: EMPTY_BODY_VERSION,
     file: 'nodes/added.md',
     derived: {
       category: 'todo',

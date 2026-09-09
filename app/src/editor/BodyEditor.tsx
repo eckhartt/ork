@@ -44,6 +44,13 @@ export interface BodyEditorProps {
   /** Identity of the doc; changing it swaps the document and resets history. */
   nodeId: string;
   body: string;
+  /**
+   * The version that body is at (`01M21W85DD`). Every save from this editor
+   * names the version its text was written against, so the version has to
+   * travel with the body rather than be looked up when the save fires — a
+   * version fetched at write time is no precondition at all.
+   */
+  bodyVersion: string;
   readOnly: boolean;
   /** Focus on mount, caret at the start — the mode toggle's entry into edit. */
   autoFocus?: boolean;
@@ -60,7 +67,13 @@ export interface BodyEditorProps {
  * view can be destroyed at any moment — node switch, panel close, freeze — and
  * nothing typed is lost, because the buffer was never only in the view.
  */
-export function BodyEditor({ nodeId, body, readOnly, autoFocus = false }: BodyEditorProps) {
+export function BodyEditor({
+  nodeId,
+  body,
+  bodyVersion,
+  readOnly,
+  autoFocus = false,
+}: BodyEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const latestRef = useRef({ nodeId, body, readOnly });
@@ -141,7 +154,7 @@ export function BodyEditor({ nodeId, body, readOnly, autoFocus = false }: BodyEd
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const incoming = observeBody(nodeId, body);
+    const incoming = observeBody(nodeId, body, bodyVersion);
     if (incoming === null) return;
     const current = view.state.doc.toString();
     if (incoming !== current) {
@@ -151,7 +164,7 @@ export function BodyEditor({ nodeId, body, readOnly, autoFocus = false }: BodyEd
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [body]);
+  }, [body, bodyVersion]);
 
   return <div ref={hostRef} className="h-full overflow-auto" />;
 }

@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import type { NodeSnapshot } from '@ork/core/types';
+import { canonicalBody, type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 
@@ -29,10 +29,31 @@ const RETRY_MAX_MS = 30_000;
  * Rejections that waiting will not turn into a save. Retrying these is noise;
  * they go straight to the user with the text kept.
  */
-const PERMANENT = new Set(['ORK_FROZEN', 'ORK_NOT_FOUND', 'ORK_VALIDATION', 'ORK_AUTH', 'ORK_BAD_REQUEST']);
+const PERMANENT = new Set([
+  'ORK_FROZEN',
+  'ORK_NOT_FOUND',
+  'ORK_VALIDATION',
+  'ORK_AUTH',
+  'ORK_BAD_REQUEST',
+  // Waiting changes nothing about a stale precondition: the same base version
+  // would be refused every time, so a retry loop would be a spinner over a
+  // decision only a person can make (`01M21W85DD`). The text is kept and the
+  // draft is surfaced instead.
+  'ORK_BODY_CONFLICT',
+  // Likewise: a save that named no version will not grow one by waiting. It
+  // should be unreachable from here — see runSave — and is listed so that if
+  // it ever is reached it fails visibly rather than forever.
+  'ORK_PRECONDITION_REQUIRED',
+]);
 
-/** The store serializes bodies with one trailing newline; the doc has none. */
-export const docText = (body: string): string => body.replace(/\n$/, '');
+/**
+ * The one representation both sides compare: canonical body text
+ * (`01M21W85DD`). Bodies now arrive canonical from the graph, so this is
+ * usually identity; it stays because a document the user is typing in is not,
+ * and because "same text" has to mean the same thing here as it does in the
+ * version the daemon computes.
+ */
+export const docText = (body: string): string => canonicalBody(body);
 
 export type SaveState = 'clean' | 'dirty' | 'saving' | 'saved' | 'error' | 'held';
 
@@ -74,13 +95,37 @@ interface Entry {
    */
   saved: string | null;
   savedFrom: string | null;
+  /**
+   * The version of the body this node's draft is written against — the
+   * precondition every save from this entry names (`01M21W85DD`).
+   *
+   * It moves in exactly two places: `observeBody` when the graph's body is
+   * adopted as authoritative, and a successful save, which advances it to the
+   * version the daemon committed. It deliberately does *not* move while a
+   * draft is unsaved, because the whole point of it is to be the version the
+   * user's text was written from — advancing it under them would turn every
+   * conflict into a silent overwrite.
+   */
+  base: string | null;
   /** The last body this node was seen to have in the graph. */
   observed: string | null;
   status: DraftStatus;
 }
 
-/** Saves the body and answers with the text the daemon actually stored. */
-export type DraftSaver = (nodeId: string, body: string) => Promise<string>;
+/**
+ * Saves the body against the version it was written from, and answers with the
+ * text the daemon actually stored and the version that text is now at.
+ *
+ * The precondition is not optional (`01M21W85DD`): the daemon refuses a save
+ * that names none, and a saver that read the current version for itself would
+ * be an unconditional overwrite of the competing edit the precondition exists
+ * to protect.
+ */
+export type DraftSaver = (
+  nodeId: string,
+  body: string,
+  expectBodyVersion: string,
+) => Promise<{ body: string; bodyVersion: string }>;
 
 const CLEAN: DraftStatus = { state: 'clean', pending: false, error: null, revision: 0 };
 
@@ -151,6 +196,7 @@ function entryFor(nodeId: string): Entry {
       unloadSent: null,
       saved: null,
       savedFrom: null,
+      base: null,
       observed: null,
       status: CLEAN,
     };
@@ -224,14 +270,26 @@ export function materializeDraft(nodeId: string): void {
 }
 
 async function runSave(nodeId: string, entry: Entry, text: string): Promise<void> {
+  // The version this text was written against. Absent means nothing ever told
+  // this entry what body it started from, which the editor cannot happen
+  // through — observeBody runs before the first keystroke — and which must
+  // never become "save unconditionally".
+  const base = entry.base;
+  if (base === null) {
+    publish(entry, 'error', 'this editor does not know which body it is replacing — reopen the node');
+    return;
+  }
   entry.inflight = text;
   publish(entry, 'saving');
   try {
     if (!saver) throw new Error('no connection to the daemon');
-    const stored = docText(await saver(nodeId, text));
+    const committed = await saver(nodeId, text, base);
+    const stored = docText(committed.body);
     if (entry.inflight !== text) return; // discarded or superseded mid-flight
     entry.inflight = null;
     entry.attempts = 0;
+    // The committed version is what the next save from this draft replaces.
+    entry.base = committed.bodyVersion;
     // Remember what landed until the graph reflects it; observeBody retires it.
     entry.saved = stored;
     entry.savedFrom = entry.observed;
@@ -252,8 +310,18 @@ async function runSave(nodeId: string, entry: Entry, text: string): Promise<void
     entry.inflight = null;
     entry.attempts += 1;
     if (isHeld(entry)) return; // froze mid-flight; keep the hold
-    const message = (err as Error).message || 'save failed';
     const code = (err as { code?: string }).code;
+    // A conflict is not a failure of the connection or of the text — it is
+    // somebody else's edit, and the message has to say so, because the user's
+    // next move is to look at what they wrote rather than to press Retry. The
+    // recovery UI that offers their text back beside the current one is
+    // `01M21W87H9`; until then the draft is kept and surfaced as stranded,
+    // which is what makes the text recoverable at all.
+    const message =
+      code === 'ORK_BODY_CONFLICT'
+        ? 'this node was edited elsewhere while you were typing — your text is kept here, ' +
+          'unsaved, and the node now shows the other edit'
+        : (err as Error).message || 'save failed';
     publish(entry, 'error', message);
     if (!code || !PERMANENT.has(code)) {
       arm(nodeId, entry, Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), RETRY_MAX_MS));
@@ -390,7 +458,7 @@ export function draftSeed(nodeId: string, body: string): string {
  * it), or the body is neither, which means someone else wrote the node and
  * their text is authoritative.
  */
-export function observeBody(nodeId: string, body: string): string | null {
+export function observeBody(nodeId: string, body: string, version: string): string | null {
   const text = docText(body);
   // Deliberately creates the entry: the body a node had *before* an edit is
   // what tells a stale broadcast apart from someone else's write, and the
@@ -404,6 +472,11 @@ export function observeBody(nodeId: string, body: string): string | null {
     entry.saved = null;
     entry.savedFrom = null;
   }
+  // Adopted, so this is the body the next draft will be written against. The
+  // two paths that return null above leave `base` alone deliberately: a draft
+  // mid-edit is written against what the user started from, and a pre-save
+  // snapshot is older than the version the save already committed.
+  entry.base = version;
   return text;
 }
 
@@ -419,15 +492,22 @@ export function setDraftSaver(next: DraftSaver | null): void {
  * Best-effort push of everything still unsaved as the document goes away, for
  * the browser where there is no chance to await anything. `send` reports
  * whether the request was definitely queued; anything less is left unmarked
- * so the next unload event tries again. Re-sending is harmless — setBody with
- * identical text is a no-op commit.
+ * so the next unload event tries again. Re-sending is harmless — the second
+ * send names the same base version, so it either commits identical text or is
+ * refused as stale; neither can overwrite somebody else's edit.
  */
-export function flushDraftsOnUnload(send: (nodeId: string, body: string) => boolean): void {
+export function flushDraftsOnUnload(
+  send: (nodeId: string, body: string, expectBodyVersion: string) => boolean,
+): void {
   for (const [nodeId, entry] of entries) {
     const text = materialize(entry);
     if (text === null || isHeld(entry)) continue;
+    // No base, no send. The unload path cannot hear a refusal, so an
+    // unconditional beacon here would be the one write in the app that could
+    // overwrite a competing edit unseen.
+    if (entry.base === null) continue;
     if (entry.unloadSent === text) continue;
-    if (send(nodeId, text)) entry.unloadSent = text;
+    if (send(nodeId, text, entry.base)) entry.unloadSent = text;
   }
 }
 
@@ -463,15 +543,17 @@ export function useDraftTransport(): void {
   const { rpc, rpcOnUnload } = useOrk();
 
   useEffect(() => {
-    setDraftSaver(async (nodeId, body) => {
-      const snapshot = await rpc<NodeSnapshot>('setBody', [nodeId, body]);
-      return snapshot.body;
+    setDraftSaver(async (nodeId, body, expectBodyVersion) => {
+      const snapshot = await rpc<NodeSnapshot>('setBody', [nodeId, body, expectBodyVersion]);
+      return { body: snapshot.body, bodyVersion: snapshot.bodyVersion };
     });
   }, [rpc]);
 
   useEffect(() => {
     const onUnload = () =>
-      flushDraftsOnUnload((nodeId, body) => rpcOnUnload('setBody', [nodeId, body]));
+      flushDraftsOnUnload((nodeId, body, expectBodyVersion) =>
+        rpcOnUnload('setBody', [nodeId, body, expectBodyVersion]),
+      );
     // Browser only, and best effort: the desktop shell holds the window open
     // for a real flush instead (see useDraftFlushOnClose). WKWebView dispatches
     // neither of these when the window is closed or the app quits.
