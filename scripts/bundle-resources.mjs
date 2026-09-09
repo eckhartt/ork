@@ -1,15 +1,16 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Bundle the daemon and CLI into the single-file ESM artifacts the Tauri
- * bundle ships (design decision 1: the daemon runs on *system* Node, never
- * pkg-compiled). tsc stays the sole compiler — esbuild only flattens its
- * output — and the daemon dist is removed first so orphans of deleted
- * sources cannot ride into an artifact tsc would never have produced.
+ * bundle ships (the runtime ruling `01M21P31YA`: they run on the user's
+ * *system* Bun, 1.4.2 or newer, never compiled into an executable). tsc stays
+ * the sole compiler — esbuild only flattens its output — and the daemon dist
+ * is removed first so orphans of deleted sources cannot ride into an artifact
+ * tsc would never have produced.
  *
  * Output paths are load-bearing: the chassis resolves them relative to
  * BaseDirectory::Resource (app/src-tauri/src/main.rs), so a rename here is
  * a chassis change. `.mjs` is deliberate too — the resources dir carries no
- * package.json, and `.mjs` forces module mode on any system Node.
+ * package.json, and `.mjs` forces module mode.
  *
  * Run from anywhere: bun run bundle:resources
  */
@@ -62,9 +63,16 @@ for (const [entry, outfile] of bundles) {
   await build({
     entryPoints: [join(root, entry)],
     bundle: true,
+    // esbuild has no Bun platform and no Bun target: `node` is what tells it
+    // to treat `node:*` as builtins and to resolve the `node` export
+    // condition, which is exactly right for Bun, and `esnext` is what stops it
+    // downlevelling syntax for a runtime nobody is on. The minimum is Bun
+    // 1.4.2 (packages/core/src/preflight.ts), which needs no transforms at
+    // all; a `node20` target would only make the artifact older than its
+    // runtime.
     platform: 'node',
     format: 'esm',
-    target: 'node20',
+    target: 'esnext',
     // ws's optional native peers: uninstalled, and ws try/catch-guards the
     // require, so leaving them external keeps the bundle pure JS.
     external: ['bufferutil', 'utf-8-validate'],

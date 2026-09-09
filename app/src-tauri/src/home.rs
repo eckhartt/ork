@@ -21,11 +21,35 @@ use std::time::SystemTime;
 /// everything at run time: whichever build `current` names is the one it runs,
 /// so replacing the app never dangles it.
 ///
+/// It also resolves the runtime, in the order the runtime ruling
+/// (`01M21P31YA`) fixed — `ORK_BUN`, PATH, the user's own install, the package
+/// managers — and says so itself when nothing answers. It has to: a machine
+/// with no Bun on it never reaches the JavaScript preflight inside `ork.mjs`,
+/// so without this the whole prerequisite reads as `ork: not found` or a
+/// silent exec failure.
+///
 /// A raw string on purpose — `scripts/smoke-resources.mjs` lifts this text out
 /// of this file and runs it, which is what keeps the shim it smokes and the
 /// shim the chassis writes the same shim.
 pub const SHIM: &str = r#"#!/bin/sh
-exec "${ORK_NODE:-node}" "${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs" "$@"
+if [ -n "${ORK_NODE:-}" ]; then
+  echo "ork: ORK_NODE=$ORK_NODE is ignored - ork runs on Bun now. set ORK_BUN instead, and unset ORK_NODE." >&2
+fi
+ork_bun="${ORK_BUN:-}"
+if [ -z "$ork_bun" ]; then
+  for candidate in bun "$HOME/.bun/bin/bun" /opt/homebrew/bin/bun /usr/local/bin/bun /usr/bin/bun; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      ork_bun="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$ork_bun" ] || ! command -v "$ork_bun" >/dev/null 2>&1; then
+  echo "ork runs on Bun 1.4.2 or newer, and could not find it on this machine." >&2
+  echo "install Bun from https://bun.sh, or set ORK_BUN to the bun binary to use." >&2
+  exit 1
+fi
+exec "$ork_bun" "${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs" "$@"
 "#;
 
 /// The stamp file beside each version's artifacts, written by
@@ -333,12 +357,41 @@ mod tests {
     #[test]
     fn the_shim_runs_the_cli_current_names_and_honours_both_overrides() {
         assert!(SHIM.starts_with("#!/bin/sh\n"), "{SHIM}");
-        assert!(SHIM.contains("${ORK_NODE:-node}"), "the node prerequisite is overridable: {SHIM}");
+        assert!(
+            SHIM.contains("${ORK_BUN:-}"),
+            "the bun prerequisite is overridable: {SHIM}"
+        );
         assert!(
             SHIM.contains("${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs"),
             "the shim must resolve through current, not a version: {SHIM}"
         );
         assert!(SHIM.contains(r#""$@""#), "arguments must survive quoting: {SHIM}");
+    }
+
+    #[test]
+    fn the_shim_looks_for_bun_on_path_before_the_install_locations() {
+        let path_probe = SHIM.find("for candidate in bun ").expect("PATH is probed: {SHIM}");
+        let user_install = SHIM.find("$HOME/.bun/bin/bun").expect("the user's install is probed");
+        let homebrew = SHIM.find("/opt/homebrew/bin/bun").expect("the package managers are probed");
+        assert!(path_probe < user_install, "PATH comes first: {SHIM}");
+        assert!(user_install < homebrew, "the user's own install comes next: {SHIM}");
+    }
+
+    #[test]
+    fn the_shim_says_what_to_install_rather_than_execing_nothing() {
+        assert!(SHIM.contains("Bun 1.4.2 or newer"), "the version needed: {SHIM}");
+        assert!(SHIM.contains("https://bun.sh"), "where to get it: {SHIM}");
+        assert!(SHIM.contains("exit 1"), "a missing runtime must fail, not exec: {SHIM}");
+    }
+
+    #[test]
+    fn the_shim_answers_a_stale_node_override_by_name() {
+        assert!(SHIM.contains("ORK_NODE"), "the old override is answered: {SHIM}");
+        assert!(SHIM.contains("is ignored"), "and said to do nothing: {SHIM}");
+        assert!(
+            !SHIM.contains("${ORK_NODE:-node}"),
+            "but it must not be read as a runtime any more: {SHIM}"
+        );
     }
 
     // — the prune —

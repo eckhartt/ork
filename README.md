@@ -169,37 +169,37 @@ launched, and the graph is just as usable headless as it is under the app.
 
 ### Prerequisites
 
-**To run ork: node ≥ 20 and git, both on your PATH.** ork does not ship
-either. The daemon runs on system Node (never pkg-compiled), and `git` is
-where the graph lives, so both are prerequisites rather than dependencies —
-the app's job is to find them, name their versions and say plainly when it
-cannot. `ork version` reports what it found:
+**To run ork: [Bun](https://bun.sh) ≥ 1.4.2 and git, both on your PATH.** ork
+does not ship either. The daemon and the CLI run on your system Bun (never
+compiled into an executable), and `git` is where the graph lives, so both are
+prerequisites rather than dependencies — the app's job is to find them, name
+their versions and say plainly when it cannot. `ork version` reports what it
+found:
 
 ```sh
 ork version
 # cli     9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
 # daemon  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
 # home    9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/9ecccf1@…
-# node    v22.11.0  /opt/homebrew/bin/node
+# bun     1.4.2     /Users/you/.bun/bin/bun
 # git     2.51.0    /opt/homebrew/bin/git
 ```
 
 A desktop app launched from the Dock does not inherit your shell's PATH, so
-if node lives somewhere unusual (a version manager, say) the daemon spawn
-fails with `ORK_NO_NODE` naming the paths it probed. Set `ORK_NODE` to the
-node binary to use.
+if Bun lives somewhere unusual (a version manager, say) the daemon spawn
+fails with `ORK_NO_BUN` naming the paths it probed. Set `ORK_BUN` to the bun
+binary to use. Every entry point checks the runtime before it loads anything
+else, so a missing or too-old Bun says so in one line instead of failing in
+the module loader; a check on `node --version` proves nothing here, because
+Bun reports a Node release it has never run.
 
-**To build from source, additionally:** Node ≥ 22 (the packages alone run on
-≥ 20.19, but the app's dev server wants 22), git ≥ 2.42 recommended (older
+**To build from source, additionally:** git ≥ 2.42 recommended (older
 versions get a fallback `init` path), and Rust stable ≥ 1.85 for the desktop
-app.
+app. Bun installs, builds and tests the repository as well as running it, so
+there is no second runtime to have.
 
 Platforms: developed and tested on macOS; should work on Linux (unix
 sockets). Windows is untested and unlikely to work yet.
-
-Prerequisites: [Bun](https://bun.sh) 1.4.2 or later installs, builds and
-tests the repository. Until the runtime cutover lands, Node 20.19 or later
-still runs the daemon and the CLI, and Git is required throughout.
 
 ```sh
 git clone https://github.com/eckhartt/ork.git && cd ork
@@ -264,7 +264,7 @@ from the build before the app was replaced and a relaunch is the fix.
 Two terminals:
 
 ```sh
-node packages/daemon/dist/main.js --repo <path-to-your-repo>
+bun packages/daemon/dist/main.js --repo <path-to-your-repo>
 # prints {"port":…,"token":…}
 
 cd app && bun run dev

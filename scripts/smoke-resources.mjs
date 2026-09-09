@@ -1,11 +1,15 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Smoke the bundled artifacts: build them, then run each one the way the
  * chassis (or a user) would and check the contracts landed in PR #41 —
  * exactly one stdout JSON line from the daemon entries, a usage line from the
- * CLI on system Node and again straight off its shebang, which is how the
+ * CLI on system Bun and again straight off its shebang, which is how the
  * installed `ork` on a user's PATH reaches it. Exits non-zero on failure, so
  * CI can gate on it.
+ *
+ * The runtime is part of what is smoked: the packaged entries must refuse a
+ * runtime that is not Bun 1.4.2 or newer, before they load a store, and the
+ * shim must say so itself when there is no Bun to exec at all.
  *
  * Run from anywhere: bun run smoke:resources
  */
@@ -18,7 +22,28 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const resources = join(root, 'app/src-tauri/resources');
 
-execFileSync(process.execPath, [join(root, 'scripts/bundle-resources.mjs')], {
+/**
+ * The Bun everything below is spawned on. `process.execPath` is only allowed
+ * to stand for it because of the guard: this script refuses to run on anything
+ * that is not Bun, so the interpreter running it is Bun by proof rather than
+ * by assumption. Under Node the same expression would silently smoke the
+ * artifacts on the one runtime they are no longer supported on.
+ */
+if (!process.versions.bun) {
+  console.error('smoke-resources runs on Bun 1.4.2 or newer: bun scripts/smoke-resources.mjs');
+  process.exit(1);
+}
+const BUN = process.execPath;
+
+/**
+ * Runs a packaged entry with Bun taken out of `process.versions` first, and a
+ * marker printed if `@ork/core`'s store entry ever loads. The same harness the
+ * package suites use; here it is pointed at the *bundles*, where the module
+ * graph is one file and the ordering is esbuild's to preserve.
+ */
+const WRONG_RUNTIME = join(root, 'packages/core/test/fixtures/wrong-runtime.ts');
+
+execFileSync(BUN, [join(root, 'scripts/bundle-resources.mjs')], {
   cwd: root,
   stdio: 'inherit',
 });
@@ -29,9 +54,9 @@ const check = (name, ok, detail) => {
   if (!ok) failures += 1;
 };
 
-/** Run a bundle on system Node, capturing what the chassis would parse. */
+/** Run a bundle on system Bun, capturing what the chassis would parse. */
 const run = (script, ...args) =>
-  spawnSync(process.execPath, [join(resources, script), ...args], { encoding: 'utf8' });
+  spawnSync(BUN, [join(resources, script), ...args], { encoding: 'utf8' });
 
 // tmpdir(), not the repo: short paths (unix-socket sun_path budget) and no
 // chance of an ork entry ever seeing a real repository.
@@ -100,7 +125,7 @@ try {
     // cwd is the scratch non-repo on purpose: the fallback taxonomy, and no
     // chance of this smoke spawning a daemon against the real repository.
     const res = spawnSync(
-      process.execPath,
+      BUN,
       [join(resources, 'cli/ork.mjs'), 'write-skill', '--print', 'diagram-design'],
       { encoding: 'utf8', cwd: scratch },
     );
@@ -125,7 +150,7 @@ try {
     );
     // cwd is the scratch non-repo: `ork version` must work with no daemon and
     // no store, which is the situation it exists for.
-    const res = spawnSync(process.execPath, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
+    const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
       encoding: 'utf8',
       cwd: scratch,
     });
@@ -157,7 +182,7 @@ try {
     } catch {
       /* reported by the check below */
     }
-    const res = spawnSync(process.execPath, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
+    const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
       encoding: 'utf8',
       cwd: scratch,
     });
@@ -197,12 +222,13 @@ try {
       const installed = join(home, 'bin', 'ork');
       writeFileSync(installed, shim);
       chmodSync(installed, 0o755);
-      // ORK_NODE left unset on purpose: the shim's default is plain `node`,
-      // and that default is the prerequisite the whole layout rests on.
+      // ORK_BUN left unset on purpose: the shim's first move is to look for
+      // `bun` on PATH, and that is the prerequisite the whole layout rests on.
+      const onPath = `${dirname(BUN)}:${process.env.PATH ?? ''}`;
       const res = spawnSync(installed, ['--help'], {
         encoding: 'utf8',
         cwd: scratch,
-        env: { ...process.env, ORK_HOME: home, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}` },
+        env: { ...process.env, ORK_HOME: home, ORK_BUN: '', PATH: onPath },
       });
       check(
         'the shim runs ork through a populated home',
@@ -214,7 +240,7 @@ try {
       const version_res = spawnSync(installed, ['version', '--json'], {
         encoding: 'utf8',
         cwd: scratch,
-        env: { ...process.env, ORK_HOME: home, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ''}` },
+        env: { ...process.env, ORK_HOME: home, ORK_BUN: '', PATH: onPath },
       });
       let report = {};
       try {
@@ -227,7 +253,111 @@ try {
         report.home?.build === stamp,
         `home build ${JSON.stringify(report.home?.build)} is not the bundle's ${JSON.stringify(stamp)}`,
       );
+      check(
+        'the shim reports the Bun it ran on, not the Node version Bun emulates',
+        typeof report.bun?.version === 'string' &&
+          report.bun.version !== process.versions.node &&
+          /^\d+\.\d+\.\d+/.test(report.bun.version),
+        `bun row ${JSON.stringify(report.bun)}`,
+      );
+
+      // 9. The shim with no Bun to find: ORK_BUN naming nothing and a PATH
+      //    with no bun on it. The guidance has to come from the shim itself —
+      //    a machine without Bun never reaches the preflight inside ork.mjs,
+      //    so the alternative is `exec: not found` and a silent 127.
+      {
+        const res = spawnSync(installed, ['--help'], {
+          encoding: 'utf8',
+          cwd: scratch,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_BUN: join(scratch, 'no-such-bun'),
+            PATH: '/nonexistent',
+          },
+        });
+        const said = `${res.stdout ?? ''}${res.stderr ?? ''}`;
+        check(
+          'the shim refuses to exec without a Bun, naming the version and where to get it',
+          res.status !== 0 && said.includes('1.4.2') && said.includes('bun.sh') &&
+            said.includes('ORK_BUN'),
+          `exit ${res.status}, said ${JSON.stringify(said.slice(0, 300))}`,
+        );
+      }
+
+      // 10. A leftover ORK_NODE from the Node era. Nothing reads it any more,
+      //     so the shim says so and carries on rather than leaving somebody
+      //     with a deliberate-looking override that does nothing.
+      {
+        const res = spawnSync(installed, ['--help'], {
+          encoding: 'utf8',
+          cwd: scratch,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_BUN: '',
+            ORK_NODE: '/usr/local/bin/node',
+            PATH: onPath,
+          },
+        });
+        check(
+          'a stale ORK_NODE is ignored with a diagnostic naming ORK_BUN',
+          res.status === 0 &&
+            (res.stderr ?? '').includes('ORK_NODE') &&
+            (res.stderr ?? '').includes('ORK_BUN') &&
+            /^Usage:/m.test(res.stdout ?? ''),
+          `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
+        );
+      }
     }
+  }
+
+  // 11. The packaged entries on a runtime that is not Bun. The bundles are one
+  //     file each, so this is the only place the ordering can be checked where
+  //     it actually ships: the guidance must be printed, and the store inside
+  //     the bundle must never have run — proven by the absence of the
+  //     ORK_NO_REPO line the daemon and init produce the moment they reach it.
+  for (const [name, entry, shape] of [
+    ['daemon/main.mjs', 'daemon/main.mjs', 'daemon'],
+    ['daemon/init.mjs', 'daemon/init.mjs', 'init'],
+  ]) {
+    const res = spawnSync(
+      BUN,
+      [WRONG_RUNTIME, join(resources, entry), 'none', '--repo', scratch, '--no-ui'],
+      { encoding: 'utf8', cwd: scratch },
+    );
+    const lines = (res.stdout ?? '').split('\n').filter(Boolean);
+    let line = {};
+    try {
+      line = JSON.parse(lines[0] ?? '{}');
+    } catch {
+      /* reported by the check below */
+    }
+    check(
+      `${name} refuses a runtime that is not Bun 1.4.2+, before any store loads`,
+      res.status === 1 &&
+        line.ork === shape &&
+        line.error?.code === 'ORK_NO_BUN' &&
+        line.error?.message?.includes('1.4.2') &&
+        !(res.stdout ?? '').includes('CORE_LOADED') &&
+        !(res.stdout ?? '').includes('ORK_NO_REPO'),
+      `exit ${res.status}, stdout ${JSON.stringify((res.stdout ?? '').slice(0, 400))}`,
+    );
+  }
+  {
+    const res = spawnSync(BUN, [WRONG_RUNTIME, join(resources, 'cli/ork.mjs'), '1.4.1', '--help'], {
+      encoding: 'utf8',
+      cwd: scratch,
+    });
+    check(
+      'cli/ork.mjs refuses a Bun older than 1.4.2, before any store loads',
+      res.status === 1 &&
+        (res.stderr ?? '').includes('1.4.2') &&
+        (res.stderr ?? '').includes('1.4.1') &&
+        !(res.stdout ?? '').includes('CORE_LOADED') &&
+        !/^Usage:/m.test(res.stdout ?? ''),
+      `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
+    );
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

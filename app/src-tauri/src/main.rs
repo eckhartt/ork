@@ -32,8 +32,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use init::{classify_init, init_args, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
 use launch::{
-    advance, boot_repo, classify_hello, hello_timed_out, no_node_message, HelloOutcome,
-    LaunchEvent, LaunchSource, LaunchState, ORK_DAEMON, ORK_NO_NODE,
+    advance, boot_repo, classify_hello, hello_timed_out, no_bun_message, HelloOutcome,
+    LaunchEvent, LaunchSource, LaunchState, ORK_DAEMON, ORK_NO_BUN,
 };
 use recents::Recent;
 use terminal::Terminal;
@@ -132,23 +132,34 @@ fn emit_to_window<S: serde::Serialize + Clone>(
 /// Apple Silicon's first, in the same order the CLI gets linked in.
 const CHILD_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
-/// Where a Dock launch can find node, in order. Node is a prerequisite, not
-/// something ork ships (decision `01M1WGV04P`), so the chassis's whole job
-/// here is to find it and to say plainly when it cannot.
-const NODE_CANDIDATES: [&str; 3] =
-    ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+/// The Bun to spawn the daemon, the initializer and the CLI on, or every path
+/// that was tried. Bun is a prerequisite, not something ork ships (decisions
+/// `01M1WGV04P` and `01M21P31YA`), so the chassis's whole job here is to find
+/// it and to say plainly when it cannot.
+///
+/// The order — `ORK_BUN`, this process's PATH, the user's own install, the
+/// package managers — and the message both live in launch.rs, where they are
+/// `cargo test`-covered without a filesystem. This is the half that touches
+/// one: a candidate counts when it is a file that can be executed, so a `bun`
+/// directory or an unreadable stub is passed over rather than spawned.
+fn bun_binary(app: &AppHandle) -> Result<PathBuf, Vec<String>> {
+    if let Some(notice) = launch::stale_override_notice(std::env::var("ORK_NODE").ok()) {
+        eprintln!("{notice}");
+    }
+    launch::locate_bun(
+        std::env::var(launch::BUN_OVERRIDE).ok(),
+        std::env::var("PATH").ok(),
+        app.path().home_dir().ok().as_deref(),
+        &executable,
+    )
+}
 
-/// GUI apps on macOS don't inherit the shell PATH; probe the usual homes.
-fn node_binary() -> String {
-    if let Ok(node) = std::env::var("ORK_NODE") {
-        return node;
-    }
-    for candidate in NODE_CANDIDATES {
-        if Path::new(candidate).exists() {
-            return candidate.to_string();
-        }
-    }
-    "node".to_string()
+/// A path that names a file this process may execute.
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 /// Resolving `node` ourselves only gets the children started: both of them
@@ -333,7 +344,20 @@ fn await_hello(stdout: ChildStdout, deadline: Duration) -> HelloOutcome {
 /// holding the socket, and the next launch cannot start.
 fn spawn_daemon(app: &AppHandle, workspace: &Workspace, repo: &str) -> HelloOutcome {
     let failure = |message: String| HelloOutcome::Failure { code: ORK_DAEMON.into(), message };
-    let mut child = match Command::new(node_binary())
+    // Resolved before the spawn, so "there is no Bun here" is answered as
+    // itself rather than as an ENOENT from a command line that named `bun` and
+    // hoped. A Dock launch on a machine without Bun gets the install guidance
+    // in the launch gate, which is the only place that user is looking.
+    let bun = match bun_binary(app) {
+        Ok(bun) => bun,
+        Err(probed) => {
+            return HelloOutcome::Failure {
+                code: ORK_NO_BUN.into(),
+                message: no_bun_message(&probed),
+            }
+        }
+    };
+    let mut child = match Command::new(bun)
         .arg(daemon_script(app))
         .arg("--repo")
         .arg(repo)
@@ -345,13 +369,16 @@ fn spawn_daemon(app: &AppHandle, workspace: &Workspace, repo: &str) -> HelloOutc
         .spawn()
     {
         Ok(child) => child,
-        // ENOENT here is the prerequisite, not a bug: node is not installed,
-        // or not anywhere a Dock launch can see. `spawning daemon: ENOENT`
-        // named neither, so it gets its own code and the probed paths.
+        // ENOENT still reaches here when `ORK_BUN` names a binary that is not
+        // there: the override is obeyed, not validated away, so this is where
+        // that mistake surfaces — with its own code and the same guidance.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return HelloOutcome::Failure {
-                code: ORK_NO_NODE.into(),
-                message: no_node_message(&NODE_CANDIDATES),
+                code: ORK_NO_BUN.into(),
+                message: no_bun_message(&bun_binary(app).map_or_else(
+                    |probed| probed,
+                    |bun| vec![bun.display().to_string()],
+                )),
             }
         }
         Err(err) => return failure(format!("spawning daemon: {err}")),
@@ -706,7 +733,13 @@ fn relaunch_daemon(window: WebviewWindow, state: State<AppState>) -> Result<(), 
 /// git for the graph's branch, and with `create_repo` for the repository
 /// itself.
 fn run_init(app: &AppHandle, repo: &str, create_repo: bool) -> InitOutcome {
-    match Command::new(node_binary())
+    let bun = match bun_binary(app) {
+        Ok(bun) => bun,
+        Err(probed) => {
+            return InitOutcome::Failed { code: ORK_NO_BUN.into(), message: no_bun_message(&probed) }
+        }
+    };
+    match Command::new(bun)
         .arg(init_script(app))
         .args(init_args(repo, create_repo))
         .env("PATH", child_path())

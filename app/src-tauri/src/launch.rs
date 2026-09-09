@@ -4,7 +4,7 @@
 //! event emission and the webview shell stay in main.rs — which is what lets
 //! `cargo test` cover the transitions without a process tree.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The generic failure code for a daemon that broke the contract: garbage on
@@ -16,23 +16,106 @@ pub const ORK_DAEMON: &str = "ORK_DAEMON";
 /// a directory that is not a repo, "no repo yet" is the state, not an error.
 pub const ORK_NO_REPO: &str = "ORK_NO_REPO";
 
-/// There is no node to run the daemon on. Its own code because it is not a
-/// daemon failure at all: node is a prerequisite ork deliberately does not
-/// ship (decision `01M1WGV04P`), and the thing to do about it is install it,
-/// which `spawning daemon: ENOENT` told nobody.
-pub const ORK_NO_NODE: &str = "ORK_NO_NODE";
+/// There is no Bun to run the daemon on. Its own code because it is not a
+/// daemon failure at all: Bun is a prerequisite ork deliberately does not
+/// ship (decisions `01M1WGV04P` and `01M21P31YA`), and the thing to do about
+/// it is install it, which `spawning daemon: ENOENT` told nobody.
+///
+/// The same code the daemon entry itself raises when it is started on a
+/// runtime that is not Bun, so the launch gate shows one failure whichever
+/// side noticed.
+pub const ORK_NO_BUN: &str = "ORK_NO_BUN";
 
-/// What a missing node says. The probed paths are in it because the usual
-/// case is not "node is absent" but "node is somewhere a Dock launch cannot
-/// see" — a GUI app inherits LaunchServices' PATH, not the shell's — and the
-/// override is what gets someone running again in one line.
-pub fn no_node_message(probed: &[&str]) -> String {
+/// The Bun the runtime ruling (`01M21P31YA`) fixed as the minimum, and the
+/// version the spike verified. Kept in step with `MIN_BUN` in
+/// `packages/core/src/preflight.ts`.
+pub const MIN_BUN: &str = "1.4.2";
+
+/// The override that names the Bun to use — read here, in the shim, and in
+/// the JavaScript preflight.
+pub const BUN_OVERRIDE: &str = "ORK_BUN";
+
+/// Its predecessor from the Node era. Nothing reads it any more, and a
+/// machine that still has it set is one somebody configured on purpose, so it
+/// is answered rather than ignored.
+pub const STALE_OVERRIDE: &str = "ORK_NODE";
+
+/// The package-manager locations a Dock launch never hears about, after the
+/// user's own Bun install. Probed only once PATH has failed.
+pub const PACKAGE_MANAGER_BUNS: [&str; 3] =
+    ["/opt/homebrew/bin/bun", "/usr/local/bin/bun", "/usr/bin/bun"];
+
+/// Where to look for Bun once PATH has come up empty: the location Bun's own
+/// installer uses first, then the package managers.
+pub fn bun_candidates(user_home: Option<&Path>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    if let Some(home) = user_home {
+        found.push(home.join(".bun").join("bin").join("bun"));
+    }
+    found.extend(PACKAGE_MANAGER_BUNS.iter().map(PathBuf::from));
+    found
+}
+
+/// Find the Bun to spawn, in the order the runtime ruling fixed: the
+/// `ORK_BUN` override, then this process's own PATH, then the install
+/// locations above. `Err` carries everything that was tried, in order, for the
+/// message.
+///
+/// PATH comes before the candidates so a version manager or a `~/.bun` on a
+/// terminal launch wins over a stray system copy; the candidates come after it
+/// because a Dock launch inherits LaunchServices' PATH, not the shell's, and
+/// that PATH has none of them.
+pub fn locate_bun(
+    env_bun: Option<String>,
+    path: Option<String>,
+    user_home: Option<&Path>,
+    executable: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, Vec<String>> {
+    if let Some(bun) = env_bun.filter(|value| !value.is_empty()) {
+        // An explicit override is obeyed, not validated away: naming a binary
+        // that is not there is a failure worth seeing as itself.
+        return Ok(PathBuf::from(bun));
+    }
+    let mut probed: Vec<String> = Vec::new();
+    for dir in path.unwrap_or_default().split(':').filter(|dir| !dir.is_empty()) {
+        let candidate = Path::new(dir).join("bun");
+        if executable(&candidate) {
+            return Ok(candidate);
+        }
+        probed.push(candidate.display().to_string());
+    }
+    for candidate in bun_candidates(user_home) {
+        if executable(&candidate) {
+            return Ok(candidate);
+        }
+        probed.push(candidate.display().to_string());
+    }
+    Err(probed)
+}
+
+/// What a missing Bun says. The probed paths are in it because the usual case
+/// is not "Bun is absent" but "Bun is somewhere a Dock launch cannot see" — a
+/// GUI app inherits LaunchServices' PATH, not the shell's — and the override
+/// is what gets someone running again in one line.
+pub fn no_bun_message(probed: &[String]) -> String {
     format!(
-        "ork needs node 20 or newer on this machine, and could not find it.\n\
+        "ork runs on Bun {MIN_BUN} or newer, and could not find it on this machine.\n\
          probed: {}\n\
-         install node, or set ORK_NODE to the node binary to use.",
+         install Bun from https://bun.sh, or set {BUN_OVERRIDE} to the bun binary to use.",
         probed.join(", ")
     )
+}
+
+/// The diagnostic for a leftover `ORK_NODE`. It named the runtime to spawn
+/// before the Bun cutover and names nothing now; silently ignoring it strands
+/// whoever set it to get a Dock launch working, since the override is still
+/// there and still looks deliberate. `None` when there is nothing to say.
+pub fn stale_override_notice(env_node: Option<String>) -> Option<String> {
+    let stale = env_node.filter(|value| !value.is_empty())?;
+    Some(format!(
+        "ork: {STALE_OVERRIDE}={stale} is ignored — ork runs on Bun now. \
+         set {BUN_OVERRIDE} instead, and unset {STALE_OVERRIDE}."
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -185,12 +268,110 @@ pub fn boot_repo(env_repo: Option<String>, cwd: Option<&Path>) -> Option<String>
 mod tests {
     use super::*;
 
+    // — locating the runtime —
+
+    /// Nothing on this machine is executable unless it is in `present`.
+    fn only<'a>(present: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |path: &Path| present.contains(&path.display().to_string().as_str())
+    }
+
     #[test]
-    fn a_missing_node_names_the_paths_it_probed_and_the_override() {
-        let message = no_node_message(&["/opt/homebrew/bin/node", "/usr/bin/node"]);
-        assert!(message.contains("/opt/homebrew/bin/node"), "{message}");
-        assert!(message.contains("/usr/bin/node"), "{message}");
-        assert!(message.contains("ORK_NODE"), "the one-line fix must be in it: {message}");
+    fn the_override_wins_over_everything_including_a_bun_on_path() {
+        let found = locate_bun(
+            Some("/custom/bun".into()),
+            Some("/usr/bin".into()),
+            Some(Path::new("/Users/me")),
+            &only(&["/usr/bin/bun", "/Users/me/.bun/bin/bun"]),
+        );
+        assert_eq!(found.unwrap(), PathBuf::from("/custom/bun"));
+    }
+
+    #[test]
+    fn an_empty_override_is_no_override() {
+        let found = locate_bun(
+            Some(String::new()),
+            Some("/usr/bin".into()),
+            None,
+            &only(&["/usr/bin/bun"]),
+        );
+        assert_eq!(found.unwrap(), PathBuf::from("/usr/bin/bun"));
+    }
+
+    #[test]
+    fn path_is_tried_before_the_install_locations() {
+        let found = locate_bun(
+            None,
+            Some("/empty:/somewhere/bin".into()),
+            Some(Path::new("/Users/me")),
+            &only(&["/somewhere/bin/bun", "/Users/me/.bun/bin/bun", "/opt/homebrew/bin/bun"]),
+        );
+        assert_eq!(found.unwrap(), PathBuf::from("/somewhere/bin/bun"));
+    }
+
+    #[test]
+    fn the_users_own_install_is_tried_before_the_package_managers() {
+        // The Dock launch: LaunchServices' PATH has no bun in it at all.
+        let found = locate_bun(
+            None,
+            Some("/usr/bin:/bin".into()),
+            Some(Path::new("/Users/me")),
+            &only(&["/Users/me/.bun/bin/bun", "/opt/homebrew/bin/bun"]),
+        );
+        assert_eq!(found.unwrap(), PathBuf::from("/Users/me/.bun/bin/bun"));
+    }
+
+    #[test]
+    fn the_package_manager_locations_are_the_last_resort() {
+        let found = locate_bun(
+            None,
+            Some("/usr/bin".into()),
+            Some(Path::new("/Users/me")),
+            &only(&["/opt/homebrew/bin/bun"]),
+        );
+        assert_eq!(found.unwrap(), PathBuf::from("/opt/homebrew/bin/bun"));
+    }
+
+    #[test]
+    fn nothing_anywhere_reports_every_path_it_tried_in_order() {
+        let probed =
+            locate_bun(None, Some("/usr/bin".into()), Some(Path::new("/Users/me")), &only(&[]))
+                .unwrap_err();
+        assert_eq!(
+            probed,
+            vec![
+                "/usr/bin/bun".to_string(),
+                "/Users/me/.bun/bin/bun".to_string(),
+                "/opt/homebrew/bin/bun".to_string(),
+                "/usr/local/bin/bun".to_string(),
+                "/usr/bin/bun".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_bun_names_the_paths_it_probed_the_version_and_the_override() {
+        let message =
+            no_bun_message(&["/opt/homebrew/bin/bun".to_string(), "/usr/bin/bun".to_string()]);
+        assert!(message.contains("/opt/homebrew/bin/bun"), "{message}");
+        assert!(message.contains("/usr/bin/bun"), "{message}");
+        assert!(message.contains(MIN_BUN), "the version needed must be in it: {message}");
+        assert!(message.contains("bun.sh"), "where to get it must be in it: {message}");
+        assert!(message.contains(BUN_OVERRIDE), "the one-line fix must be in it: {message}");
+    }
+
+    #[test]
+    fn a_stale_node_override_is_answered_by_name() {
+        let notice = stale_override_notice(Some("/usr/local/bin/node".into())).unwrap();
+        assert!(notice.contains(STALE_OVERRIDE), "{notice}");
+        assert!(notice.contains(BUN_OVERRIDE), "it must name its replacement: {notice}");
+        assert!(notice.contains("ignored"), "it must say the old one does nothing: {notice}");
+        assert!(notice.contains("/usr/local/bin/node"), "{notice}");
+    }
+
+    #[test]
+    fn an_unset_or_empty_node_override_says_nothing() {
+        assert_eq!(stale_override_notice(None), None);
+        assert_eq!(stale_override_notice(Some(String::new())), None);
     }
 
     fn endpoint() -> UiEndpoint {
@@ -231,12 +412,12 @@ mod tests {
 
     #[test]
     fn garbage_is_generic_failure_with_raw_text() {
-        let HelloOutcome::Failure { code, message } = classify_hello(Some("node: warning\n"))
+        let HelloOutcome::Failure { code, message } = classify_hello(Some("bun: warning\n"))
         else {
             panic!("garbage must classify as failure");
         };
         assert_eq!(code, ORK_DAEMON);
-        assert_eq!(message, "node: warning");
+        assert_eq!(message, "bun: warning");
     }
 
     #[test]
@@ -341,6 +522,29 @@ mod tests {
                 source: LaunchSource::Boot,
             }
         );
+    }
+
+    #[test]
+    fn a_dock_launch_without_bun_lands_in_failed_carrying_the_guidance() {
+        // Boot degrades ORK_NO_REPO and nothing else: a machine with no Bun
+        // must show the install guidance, not the empty "no repo yet" screen.
+        let next = advance(
+            &opening(),
+            LaunchEvent::Settled {
+                outcome: HelloOutcome::Failure {
+                    code: ORK_NO_BUN.into(),
+                    message: no_bun_message(&["/usr/bin/bun".to_string()]),
+                },
+                source: LaunchSource::Boot,
+            },
+        )
+        .unwrap();
+        let LaunchState::Failed { code, message, .. } = &next else {
+            panic!("a missing Bun must surface as a failure, got {next:?}");
+        };
+        assert_eq!(code, ORK_NO_BUN);
+        assert!(message.contains(MIN_BUN), "{message}");
+        assert!(message.contains(BUN_OVERRIDE), "{message}");
     }
 
     #[test]
