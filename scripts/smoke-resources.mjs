@@ -1803,6 +1803,15 @@ try {
   // stop itself would outlive the script and keep running against a home
   // that is about to vanish — nine of them were found idling once. Read each
   // home's diagnostics for its PID and end it before the directory goes.
+  const strays = [];
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   for (const entry of readdirSync(scratch, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const doc = join(scratch, entry.name, 'service.json');
@@ -1812,9 +1821,27 @@ try {
     } catch {
       continue;
     }
-    if (typeof pid === 'number' && pid > 0) {
+    if (typeof pid === 'number' && pid > 0) strays.push(pid);
+  }
+  // SIGTERM asks for a graceful exit, which a service holding a blocked git
+  // child under the supervised runner will not finish; these homes are about
+  // to be deleted, so after a short grace anything still standing is killed.
+  for (const pid of strays) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  if (strays.length > 0) {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && strays.some((pid) => alive(pid))) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+    for (const pid of strays) {
+      if (!alive(pid)) continue;
       try {
-        process.kill(pid, 'SIGTERM');
+        process.kill(pid, 'SIGKILL');
       } catch {
         /* already gone */
       }
