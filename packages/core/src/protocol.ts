@@ -174,6 +174,13 @@ export function controlVersionOf(pathname: string): { version: number; name: str
 /** Service draining; start again after the owner releases its locks. */
 export const ORK_DRAINING = 'ORK_DRAINING';
 
+/**
+ * The home is in whole-home maintenance — fresh initialization of local
+ * state, a schema-only upgrade, or the initial cutover — and ordinary requests
+ * are not admitted until it is ready. Health and stop still answer.
+ */
+export const ORK_SERVICE_MAINTENANCE = 'ORK_SERVICE_MAINTENANCE';
+
 /** The intentional-stop sequence could not be persisted. */
 export const ORK_CONTROL_STORAGE = 'ORK_CONTROL_STORAGE';
 

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  artifactBuild,
   ORK_LOCAL_STATE_UNAVAILABLE,
   OrkStore,
   controlRoute,
@@ -58,6 +59,39 @@ let n = 0;
 const opened: OrkDaemon[] = [];
 const held: number[] = [];
 const strays: ChildProcess[] = [];
+
+/** One ordinary RPC, as this build, so the admission verdict is what answers. */
+function rpc(socketPath: string, op: string): Promise<{ ok: boolean; error?: { code: string } } | null> {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ op, args: [] });
+    const req = http.request(
+      {
+        socketPath,
+        path: '/rpc',
+        method: 'POST',
+        timeout: 5000,
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+          'x-ork-build': artifactBuild().id,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString()));
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.on('error', () => resolve(null));
+    req.end(body);
+  });
+}
 
 function control<T>(socketPath: string, path: string): Promise<{ status: number; body: T } | null> {
   return new Promise((resolve) => {
@@ -158,10 +192,19 @@ describe('an elected daemon opens this home\'s local state before it admits anyt
 
     let polling = true;
     const seen: string[] = [];
+    const refusals: string[] = [];
     const poll = (async () => {
       while (polling) {
         const answer = await control<ControlHealth>(socket, controlRoute('health'));
-        if (answer?.status === 200) seen.push(answer.body.state);
+        if (answer?.status === 200) {
+          seen.push(answer.body.state);
+          // An ordinary request during whole-home work is turned away by
+          // name — decision 4's ORK_SERVICE_MAINTENANCE, not "starting".
+          if (answer.body.state === 'maintenance') {
+            const turned = await rpc(socket, 'info');
+            if (turned?.ok === false && turned.error) refusals.push(turned.error.code);
+          }
+        }
         await new Promise((r) => setTimeout(r, 1));
       }
     })();
@@ -174,6 +217,10 @@ describe('an elected daemon opens this home\'s local state before it admits anyt
     // The state the specification says a fresh initialization runs under, seen
     // from outside while it ran.
     expect(seen, `states observed: ${[...new Set(seen)].join()}`).toContain('maintenance');
+    expect(refusals.length, 'no ordinary request was tried during maintenance').toBeGreaterThan(0);
+    expect(new Set(refusals), `refusal codes during maintenance: ${[...new Set(refusals)].join()}`).toEqual(
+      new Set(['ORK_SERVICE_MAINTENANCE']),
+    );
 
     // And the batch boundaries really were where the answers got in: a stamp
     // strictly inside the run is a health request answered between two

@@ -29,6 +29,7 @@ import {
   ORK_CONTROL_STORAGE,
   ORK_CONTROL_VERSION,
   ORK_DRAINING,
+  ORK_SERVICE_MAINTENANCE,
   ORK_SERVICE_STARTING,
   artifactBuild,
   buildMismatchDetails,
@@ -1060,6 +1061,15 @@ export class OrkDaemon {
           `the ork service for ${this.home} is draining: it is completing the work it already ` +
           'accepted and is taking no more. start again once it has released its locks ' +
           '(ork daemon start) — that will be a new service',
+      };
+    }
+    if (this.state === 'maintenance') {
+      return {
+        code: ORK_SERVICE_MAINTENANCE,
+        message:
+          `the ork service for ${this.home} is in maintenance: it is doing whole-home work on ` +
+          'local state and admits no ordinary request until that is complete. health and stop ' +
+          'still answer (ork daemon status)',
       };
     }
     return {
