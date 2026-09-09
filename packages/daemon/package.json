@@ -17,7 +17,7 @@
   },
   "scripts": {
     "build": "tsc -b",
-    "test": "tsc -b && vitest run"
+    "test": "tsc -b && bun --bun vitest run"
   },
   "dependencies": {
     "@ork/core": "*",

@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.ork.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "bun run dev",
     "devUrl": "http://localhost:1421",
-    "beforeBuildCommand": "npm --prefix .. run bundle:resources && npm run build",
+    "beforeBuildCommand": "bun ../scripts/bundle-resources.mjs && bun run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -24,7 +24,9 @@
   },
   "bundle": {
     "active": true,
-    "resources": ["resources/"],
+    "resources": [
+      "resources/"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

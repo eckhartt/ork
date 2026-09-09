@@ -11,7 +11,7 @@
  * a chassis change. `.mjs` is deliberate too — the resources dir carries no
  * package.json, and `.mjs` forces module mode on any system Node.
  *
- * Run from anywhere: npm run bundle:resources
+ * Run from anywhere: bun run bundle:resources
  */
 import { execFileSync } from 'node:child_process';
 import { cpSync, rmSync, writeFileSync } from 'node:fs';
@@ -25,7 +25,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 // sources that still exist, which is exactly the set stale files are not in.
 rmSync(join(root, 'packages/daemon/dist'), { recursive: true, force: true });
 rmSync(join(root, 'packages/daemon/tsconfig.tsbuildinfo'), { force: true });
-execFileSync('npm', ['run', 'build'], { cwd: root, stdio: 'inherit' });
+execFileSync('bun', ['run', 'build'], { cwd: root, stdio: 'inherit' });
 
 /**
  * The build stamp both artifacts carry: `<short sha>@<ISO time>`.
