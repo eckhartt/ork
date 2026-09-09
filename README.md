@@ -165,6 +165,29 @@ broadcasts every change to every client. When no daemon is running, the CLI
 opens the store directly — so `ork` works with nothing else installed or
 launched, and the graph is just as usable headless as it is under the app.
 
+### The shared service
+
+```sh
+ork daemon start     # elect one owner for this ork home, and serve
+ork daemon status    # what that owner is doing, without starting one
+```
+
+One ork home has one service. `ork daemon start` runs a small native host —
+found through the running build's own artifact manifest, never on your PATH —
+which takes a kernel advisory lock on `~/.ork/service.lock` and, if it wins,
+launches the daemon with that lock descriptor inherited, detached in a session
+of its own. Every simultaneous starter therefore ends up talking to the one
+owner: the losers report its endpoint and state rather than starting a second
+service. The lock, never the socket file, is what proves ownership, so a slow
+or wedged owner is reported and never taken over.
+
+The owner binds `~/.ork/daemon.sock` (0600, in an owner-only home) and writes
+`~/.ork/service.json` — its PID, start time, canonical home, build ID and
+state — which stays readable with no daemon running. `ORK_HOME` selects a
+different home, and each home is its own service. An exported `ORK_SOCKET`
+must name the service for the home you selected, or it is refused with
+`ORK_SOCKET_OVERRIDE_STALE` rather than quietly used.
+
 ## Getting started
 
 ### Prerequisites
@@ -264,8 +287,9 @@ nested containers, drag-to-connect, drill-in navigation, a markdown editor
 for node bodies, and frontier/blocked/needs-you accents driven by the same
 derived state the CLI reports.
 
-**Where the app installs to.** On launch the app copies its bundled CLI and
-daemon into `~/.ork/versions/<build>/` and points `~/.ork/current` at them;
+**Where the app installs to.** On launch the app copies its bundled CLI,
+daemon and native service host into `~/.ork/versions/<build>/` and points
+`~/.ork/current` at them;
 versions older than the previous one are pruned. "Install 'ork' command in
 PATH" writes a shim at `~/.ork/bin/ork` that runs whatever `current` names,
 and links to *that* from the first writable directory on your PATH — never

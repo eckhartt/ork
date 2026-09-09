@@ -398,6 +398,17 @@ mod tests {
         assert_eq!(classify_hello(Some(line)), HelloOutcome::Hello(endpoint()));
     }
 
+    /// The hello grows fields as the daemon learns to say more about itself —
+    /// `build` when builds became identities, `home` when a home became the
+    /// thing a service belongs to. The chassis reads the two keys it acts on
+    /// and ignores the rest, so a daemon of a later build is still parsed
+    /// rather than reported as garbage on the pipe.
+    #[test]
+    fn a_hello_carrying_fields_the_chassis_does_not_use_is_still_a_hello() {
+        let line = r#"{"ork":"daemon","pid":42,"socket":"/tmp/ork.sock","ui":{"port":4321,"token":"tok"},"build":"b","home":"/Users/x/.ork","state":"ready"}"#;
+        assert_eq!(classify_hello(Some(line)), HelloOutcome::Hello(endpoint()));
+    }
+
     #[test]
     fn error_line_is_failure_with_its_code() {
         let line = r#"{"ork":"daemon","error":{"code":"ORK_NOT_INITIALIZED","message":"no graph here"}}"#;

@@ -14,8 +14,8 @@
  * Run from anywhere: bun run smoke:resources
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -465,6 +465,309 @@ try {
         !/^Usage:/m.test(res.stdout ?? ''),
       `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
     );
+  }
+
+  // 14. The native service host, packaged. Election is the one thing in this
+  //     build that only exists between processes: one Ork home, one owner,
+  //     decided by a kernel advisory lock rather than by a socket file
+  //     (specification `01M21RJYQP`, decision 2). Everything below runs the
+  //     *bundled* host against the *bundled* daemon, in isolated ork homes
+  //     under this scratch directory — never the user's ~/.ork.
+  {
+    const HOST = join(resources, 'host/ork-service-host');
+    /**
+     * The user's own login-service directory, listed and never written. The
+     * specification's rule is that the service is an ordinary child inside the
+     * login session with nothing registered to restart it, and the way to keep
+     * that true is to notice the moment something appears here.
+     */
+    const loginServicesNow = () => {
+      try {
+        return readdirSync(join(homedir(), 'Library', 'LaunchAgents')).sort();
+      } catch {
+        return [];
+      }
+    };
+    const loginServicesBefore = loginServicesNow();
+    // Read here rather than borrowed from scenario 6's block scope: this
+    // section stands on its own, and the manifest is the artifact set's own.
+    const build = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8'));
+    check(
+      'the bundle carries the native service host, executable',
+      statSync(HOST).isFile() && (statSync(HOST).mode & 0o111) !== 0,
+      `mode ${statSync(HOST).mode.toString(8)}`,
+    );
+
+    // realpath: the daemon reports the repository it opened by real path, and
+    // macOS's tmpdir is a symlink, so an unresolved path fails the comparison.
+    const svcRepo = join(realpathSync(scratch), 'svc-repo');
+    execFileSync('git', ['init', '--quiet', svcRepo]);
+    execFileSync('git', ['-C', svcRepo, 'config', 'user.email', 't@t']);
+    execFileSync('git', ['-C', svcRepo, 'config', 'user.name', 't']);
+    execFileSync('git', ['-C', svcRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    spawnSync(BUN, [join(resources, 'daemon/init.mjs'), '--repo', svcRepo], { encoding: 'utf8' });
+
+    /** Run the packaged host against `home`, and read its one JSON line. */
+    const host = (home, ...args) => {
+      const res = spawnSync(HOST, args, {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ORK_HOME: home,
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        },
+      });
+      let line = null;
+      try {
+        line = JSON.parse((res.stdout ?? '').split('\n')[0]);
+      } catch {
+        /* reported by the caller's check */
+      }
+      return { line, status: res.status, stderr: res.stderr ?? '' };
+    };
+    const start = (home) => host(home, 'start', '--repo', svcRepo, '--bun', BUN);
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const stop = (home) => {
+      try {
+        const doc = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+        process.kill(doc.pid, 'SIGTERM');
+      } catch {
+        /* nothing owning it */
+      }
+    };
+
+    // 14a. Concurrent cold starts: exactly one owner, and every loser is told
+    //      where it is. Spawned genuinely in parallel, not one after another.
+    {
+      const home = join(scratch, 'svc-race');
+      mkdirSync(home, { recursive: true });
+      const racers = await Promise.all(
+        [0, 1, 2, 3].map(
+          () =>
+            new Promise((resolve) => {
+              const child = spawn(HOST, ['start', '--repo', svcRepo, '--bun', BUN], {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: {
+                  ...process.env,
+                  ORK_HOME: home,
+                  ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+                },
+              });
+              let out = '';
+              child.stdout.on('data', (c) => (out += c.toString()));
+              child.on('close', (status) => {
+                let line = null;
+                try {
+                  line = JSON.parse(out.split('\n')[0]);
+                } catch {
+                  /* reported below */
+                }
+                resolve({ line, status });
+              });
+            }),
+        ),
+      );
+      const elected = racers.filter((r) => r.line?.elected === true);
+      const owners = new Set(racers.map((r) => r.line?.pid));
+      check(
+        'concurrent cold starts elect exactly one owner, and the losers join it',
+        elected.length === 1 &&
+          owners.size === 1 &&
+          racers.every((r) => r.line?.state === 'ready' && r.status === 0),
+        `elected ${elected.length}, owners ${[...owners].join()}, ` +
+          `states ${racers.map((r) => r.line?.state).join()}`,
+      );
+      check(
+        'the elected owner binds a 0600 socket in an owner-only home',
+        (statSync(home).mode & 0o777) === 0o700 &&
+          (statSync(join(home, 'daemon.sock')).mode & 0o777) === 0o600 &&
+          (statSync(join(home, 'service.json')).mode & 0o777) === 0o600,
+        `home ${(statSync(home).mode & 0o777).toString(8)}`,
+      );
+
+      // 14b. Status through the host, on the same home, without starting one.
+      const status = host(home, 'status');
+      check(
+        'ork-service-host status reports the running owner without starting one',
+        status.status === 0 &&
+          status.line?.elected === false &&
+          status.line?.state === 'ready' &&
+          status.line?.pid === racers[0].line?.pid &&
+          status.line?.repo === svcRepo,
+        `status ${JSON.stringify(status.line)}`,
+      );
+
+      // 14c. The packaged CLI joins that same endpoint — over a socket the
+      //      host itself never opened, which is the half only the runtime can
+      //      do. And an ORK_SOCKET naming this home's service from *another*
+      //      home is refused rather than obeyed.
+      const cli = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'status', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, ORK_HOME: home },
+      });
+      let cliLine = {};
+      try {
+        cliLine = JSON.parse(cli.stdout);
+      } catch {
+        /* reported below */
+      }
+      check(
+        'the packaged ork daemon status joins the endpoint and confirms its build',
+        cli.status === 0 && cliLine.answering === true && cliLine.serving === build.id,
+        `exit ${cli.status}, stdout ${JSON.stringify((cli.stdout ?? '').slice(0, 300))}`,
+      );
+
+      const stale = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'ls', '--json'], {
+        encoding: 'utf8',
+        cwd: svcRepo,
+        env: {
+          ...process.env,
+          ORK_HOME: join(scratch, 'svc-elsewhere'),
+          ORK_SOCKET: join(home, 'daemon.sock'),
+        },
+      });
+      let staleError = {};
+      try {
+        staleError = JSON.parse(stale.stdout).error ?? {};
+      } catch {
+        /* reported below */
+      }
+      check(
+        'an ORK_SOCKET naming another home\'s service is refused, with how to clear it',
+        stale.status === 1 &&
+          staleError.code === 'ORK_SOCKET_OVERRIDE_STALE' &&
+          (staleError.message ?? '').includes('unset ORK_SOCKET'),
+        `exit ${stale.status}, stdout ${JSON.stringify((stale.stdout ?? '').slice(0, 300))}`,
+      );
+
+      // 14d. A live owner is never displaced; a stale socket from a killed one
+      //      is. The lock, not the file, is what decides.
+      const before = statSync(join(home, 'daemon.sock')).ino;
+      const joined = start(home);
+      check(
+        'a second starter joins the live owner rather than taking its socket',
+        joined.line?.elected === false &&
+          joined.line?.pid === racers[0].line?.pid &&
+          statSync(join(home, 'daemon.sock')).ino === before,
+        `joined ${JSON.stringify(joined.line)}`,
+      );
+
+      const killed = racers[0].line.pid;
+      process.kill(killed, 'SIGKILL');
+      for (let i = 0; i < 200 && alive(killed); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const succeeded = start(home);
+      check(
+        'the next owner replaces the socket a SIGKILLed one left behind',
+        succeeded.line?.elected === true &&
+          succeeded.line?.state === 'ready' &&
+          succeeded.line?.pid !== killed &&
+          statSync(join(home, 'daemon.sock')).ino !== before,
+        `succeeded ${JSON.stringify(succeeded.line)}`,
+      );
+      stop(home);
+    }
+
+    // 14e. The host outlives its starter. A starter spawns it detached and
+    //      exits at once; the service comes up anyway, in a session of its own,
+    //      with nothing registered with the system to bring it back.
+    {
+      const home = join(scratch, 'svc-outlive');
+      mkdirSync(home, { recursive: true });
+      const starter = join(scratch, 'starter.mjs');
+      writeFileSync(
+        starter,
+        [
+          "import { spawn } from 'node:child_process';",
+          'const [host, repo, bun] = process.argv.slice(2);',
+          "const child = spawn(host, ['start', '--repo', repo, '--bun', bun], {",
+          "  detached: true, stdio: ['ignore', 'ignore', 'ignore'],",
+          '});',
+          'child.unref();',
+          '',
+        ].join('\n'),
+      );
+      const ran = spawnSync(BUN, [starter, HOST, svcRepo, BUN], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ORK_HOME: home,
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        },
+      });
+      let doc = null;
+      for (let i = 0; i < 400 && doc?.state !== 'ready'; i++) {
+        try {
+          doc = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+        } catch {
+          doc = null;
+        }
+        if (doc?.state !== 'ready') await new Promise((r) => setTimeout(r, 50));
+      }
+      check(
+        'the service outlives the process that started it',
+        ran.status === 0 && doc?.state === 'ready' && alive(doc.pid),
+        `starter exit ${ran.status}, service ${JSON.stringify(doc)}`,
+      );
+      const pgid =
+        doc === null
+          ? ''
+          : spawnSync('ps', ['-o', 'pgid=', '-p', String(doc.pid)], { encoding: 'utf8' }).stdout.trim();
+      check(
+        'and runs in a process group of its own, not the starter\'s',
+        pgid !== '' && pgid !== String(ran.pid) && pgid !== String(process.pid),
+        `pgid ${JSON.stringify(pgid)}`,
+      );
+      // The other half of the same rule: the service belongs to this login
+      // session and ends with it, so nothing was registered with the system to
+      // bring it back. Read-only — the user's own directory is listed, never
+      // written — and compared against the listing taken before any host ran.
+      check(
+        'and nothing was registered with the system to restart it',
+        loginServicesNow().join('\u0000') === loginServicesBefore.join('\u0000'),
+        `before ${loginServicesBefore.join()}, after ${loginServicesNow().join()}`,
+      );
+      stop(home);
+    }
+
+    // 14f. A home whose socket path is far past the platform's 104-byte
+    //      sun_path field. Bun binds and connects on it (runtime ruling
+    //      `01M21P31YA`), so it is served rather than refused — the check this
+    //      replaces would have refused it outright.
+    {
+      const home = join(scratch, 'l'.repeat(70), 'o'.repeat(70), 'ng');
+      mkdirSync(home, { recursive: true });
+      const socket = join(home, 'daemon.sock');
+      const started = start(home);
+      const cli = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'status', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, ORK_HOME: home },
+      });
+      let line = {};
+      try {
+        line = JSON.parse(cli.stdout);
+      } catch {
+        /* reported below */
+      }
+      check(
+        'a socket path past 104 bytes binds, and the packaged CLI connects to it',
+        Buffer.byteLength(socket) > 104 &&
+          started.line?.state === 'ready' &&
+          cli.status === 0 &&
+          line.answering === true,
+        `${Buffer.byteLength(socket)} bytes, host ${JSON.stringify(started.line)}, ` +
+          `cli ${JSON.stringify((cli.stdout ?? '').slice(0, 200))}`,
+      );
+      stop(home);
+    }
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });

@@ -56,8 +56,17 @@ const running = (pid: number): boolean => {
   }
 };
 
-/** Poll until true, or throw. Keeps the waits as short as the machine allows. */
-async function until(what: string, ready: () => boolean | Promise<boolean>, ms = 5000): Promise<number> {
+/**
+ * Poll until true, or throw.
+ *
+ * The budget is a failure deadline, not an assertion: what these tests prove is
+ * that the takeover happens at all, and how long a cold daemon takes to bind is
+ * a property of the machine. It is generous because the suite runs its files in
+ * parallel and the election tests spawn real hosts and daemons of their own, so
+ * a boot that is normally a few hundred milliseconds can be several seconds
+ * when the whole suite is in flight.
+ */
+async function until(what: string, ready: () => boolean | Promise<boolean>, ms = 15000): Promise<number> {
   const start = Date.now();
   while (Date.now() - start < ms) {
     if (await ready()) return Date.now() - start;
@@ -191,7 +200,13 @@ describe('socket takeover', () => {
 
     const heir = launch([]);
     const heirIo = collect(heir);
-    await until('the successor to serve', () => daemonAlive(socketPath), 10000);
+    await until('the successor to serve', () => daemonAlive(socketPath));
+    // Serving and having *said* so are two different moments: the hello is
+    // written after the listen, so the socket answers first and the line
+    // arrives on this process's pipe some time after that. Waiting for the
+    // socket alone and then parsing the pipe is a race that only shows up when
+    // the machine is busy.
+    await until('the successor to say hello', () => heirIo.out().includes('\n'));
     expect(heirIo.err()).toBe('');
     expect(JSON.parse(heirIo.out())).toMatchObject({ pid: heir.pid, socket: socketPath });
     expect(io.err()).toBe('');
