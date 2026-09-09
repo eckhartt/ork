@@ -5,12 +5,13 @@ import { randomBytes } from 'node:crypto';
 
 import {
   ACTIVITY_FORMAT,
-  git,
-  gitOk,
+  directGit,
+  gitSeam,
   HISTORY_FORMAT,
-  lastActivityByNode,
   parseActivityLog,
   RECENCY_FORMAT,
+  type GitSeam,
+  type GitSpawn,
 } from './git.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
@@ -126,6 +127,24 @@ export interface StoreOptions {
   branch?: string;
   /** Override the data worktree location. Default: <git-common-dir>/ork/worktree. */
   worktreeDir?: string;
+  /**
+   * How this store starts Git processes. Default: as direct children of this
+   * process (`spawnGitDirectly`), which is right for library, CLI, migration
+   * and test code.
+   *
+   * The daemon passes the supervised runner instead, so that every Git child
+   * of a repository context inherits the home and repository lock descriptors
+   * and keeps both locks held until it exits — the fence that makes a daemon
+   * SIGKILL mid-commit safe (specification `01M21RJYQP`, decision 2). A store
+   * built without one is unfenced by construction, which is why the daemon's
+   * source is scanned for exactly that (`no-direct-git.test.ts`).
+   */
+  spawnGit?: GitSpawn;
+}
+
+/** The seam a set of store options asks for; the direct one by default. */
+function seamOf(opts: StoreOptions): GitSeam {
+  return opts.spawnGit === undefined ? directGit : gitSeam(opts.spawnGit);
 }
 
 export interface CreateNodeInput {
@@ -245,25 +264,35 @@ export class OrkStore {
     readonly dataDir: string,
     readonly branch: string,
     public config: OrkConfig,
+    /**
+     * Every Git child this store produces goes through here, for the store's
+     * whole life. The daemon's is the supervised runner; everyone else's is
+     * the direct spawner.
+     */
+    private readonly seam: GitSeam,
   ) {}
 
   // ── discovery / init ────────────────────────────────────────────────
 
-  static async repoRootOf(cwd: string): Promise<string> {
+  static async repoRootOf(cwd: string, seam: GitSeam = directGit): Promise<string> {
     try {
-      return await git(cwd, 'rev-parse', '--show-toplevel');
+      return await seam.git(cwd, 'rev-parse', '--show-toplevel');
     } catch {
       throw new OrkError(`not inside a git repository: ${cwd}`, 'ORK_NO_REPO');
     }
   }
 
-  private static async commonDir(repoRoot: string): Promise<string> {
-    const dir = await git(repoRoot, 'rev-parse', '--git-common-dir');
+  private static async commonDir(repoRoot: string, seam: GitSeam): Promise<string> {
+    const dir = await seam.git(repoRoot, 'rev-parse', '--git-common-dir');
     return isAbsolute(dir) ? dir : resolve(repoRoot, dir);
   }
 
-  private static async branchExists(repoRoot: string, branch: string): Promise<boolean> {
-    return gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
+  private static async branchExists(
+    repoRoot: string,
+    branch: string,
+    seam: GitSeam,
+  ): Promise<boolean> {
+    return seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
   }
 
   /** Open an initialized store. Adopts origin/<branch> on a fresh clone. */
@@ -285,10 +314,11 @@ export class OrkStore {
    */
   static async openUnchecked(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
-    const repoRoot = await OrkStore.repoRootOf(cwd);
-    if (!(await OrkStore.branchExists(repoRoot, branch))) {
-      if (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
-        await git(repoRoot, 'branch', branch, `origin/${branch}`);
+    const seam = seamOf(opts);
+    const repoRoot = await OrkStore.repoRootOf(cwd, seam);
+    if (!(await OrkStore.branchExists(repoRoot, branch, seam))) {
+      if (await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
+        await seam.git(repoRoot, 'branch', branch, `origin/${branch}`);
       } else {
         throw new OrkNotInitializedError(branch);
       }
@@ -301,10 +331,11 @@ export class OrkStore {
   /** Create the orphan data branch and seed it. Idempotent: opens if present. */
   static async init(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
-    const repoRoot = await OrkStore.repoRootOf(cwd);
+    const seam = seamOf(opts);
+    const repoRoot = await OrkStore.repoRootOf(cwd, seam);
     const hasBranch =
-      (await OrkStore.branchExists(repoRoot, branch)) ||
-      (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`));
+      (await OrkStore.branchExists(repoRoot, branch, seam)) ||
+      (await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`));
     if (hasBranch) return OrkStore.open(cwd, opts);
     const store = await OrkStore.attach(repoRoot, branch, opts, true);
     await store.seed();
@@ -318,14 +349,15 @@ export class OrkStore {
     opts: StoreOptions,
     creating: boolean,
   ): Promise<OrkStore> {
-    const common = await OrkStore.commonDir(repoRoot);
+    const seam = seamOf(opts);
+    const common = await OrkStore.commonDir(repoRoot, seam);
     const dataDir = opts.worktreeDir ?? join(common, 'ork', 'worktree');
 
     const worktreeOk = async (): Promise<boolean> => {
       if (!existsSync(join(dataDir, '.git'))) return false;
-      const head = await git(dataDir, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '');
+      const head = await seam.git(dataDir, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '');
       // An unborn orphan branch still reports its name via symbolic-ref.
-      const symbolic = await git(dataDir, 'symbolic-ref', '--short', '-q', 'HEAD').catch(() => '');
+      const symbolic = await seam.git(dataDir, 'symbolic-ref', '--short', '-q', 'HEAD').catch(() => '');
       return head === branch || symbolic === branch;
     };
 
@@ -337,20 +369,20 @@ export class OrkStore {
           'ORK_WORKTREE',
         );
       }
-      await git(repoRoot, 'worktree', 'prune');
+      await seam.git(repoRoot, 'worktree', 'prune');
       await mkdir(join(common, 'ork'), { recursive: true });
       if (creating) {
-        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch);
+        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch, seam);
       } else {
         // Adding the worktree is a permanent claim on the branch: it becomes
         // checked out under .git, where the user cannot see it, and their own
         // `git switch <branch>` is refused from then on. So a branch that only
         // shares ork's name — somebody's own 'orchestrator' — has to be turned
         // away before the claim, not after it.
-        if (!(await gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
+        if (!(await seam.gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
           throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
         }
-        await git(repoRoot, 'worktree', 'add', dataDir, branch);
+        await seam.git(repoRoot, 'worktree', 'add', dataDir, branch);
       }
       claimed = true;
     }
@@ -367,15 +399,15 @@ export class OrkStore {
         throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
       }
 
-      const store = new OrkStore(repoRoot, dataDir, branch, config);
-      if (!(await gitOk(dataDir, 'config', 'user.email'))) {
+      const store = new OrkStore(repoRoot, dataDir, branch, config, seam);
+      if (!(await seam.gitOk(dataDir, 'config', 'user.email'))) {
         store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
       }
       return store;
     } catch (err) {
       // What can only be judged after the checkout — an unparseable config.yml,
       // say — still has to hand the branch back before it reports.
-      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir);
+      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir, seam);
       throw err;
     }
   }
@@ -391,28 +423,38 @@ export class OrkStore {
     repoRoot: string,
     dataDir: string,
     branch: string,
+    seam: GitSeam,
   ): Promise<void> {
-    if (await OrkStore.gitAtLeast(repoRoot, 2, 42)) {
-      await git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
+    if (await OrkStore.gitAtLeast(repoRoot, 2, 42, seam)) {
+      await seam.git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
       return;
     }
-    await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
-    await git(dataDir, 'switch', '--orphan', branch);
+    await seam.git(repoRoot, 'worktree', 'add', '--detach', dataDir);
+    await seam.git(dataDir, 'switch', '--orphan', branch);
   }
 
   /** `git version 2.42.0`, `git version 2.39.3 (Apple Git-146)`. */
-  private static async gitAtLeast(cwd: string, major: number, minor: number): Promise<boolean> {
-    const version = /\b(\d+)\.(\d+)/.exec(await git(cwd, '--version').catch(() => ''));
+  private static async gitAtLeast(
+    cwd: string,
+    major: number,
+    minor: number,
+    seam: GitSeam,
+  ): Promise<boolean> {
+    const version = /\b(\d+)\.(\d+)/.exec(await seam.git(cwd, '--version').catch(() => ''));
     if (!version) return false;
     const [haveMajor, haveMinor] = [Number(version[1]), Number(version[2])];
     return haveMajor > major || (haveMajor === major && haveMinor >= minor);
   }
 
   /** Give back a worktree we claimed but turned out not to be able to use. */
-  private static async releaseWorktree(repoRoot: string, dataDir: string): Promise<void> {
-    if (await gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
+  private static async releaseWorktree(
+    repoRoot: string,
+    dataDir: string,
+    seam: GitSeam,
+  ): Promise<void> {
+    if (await seam.gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
     await rm(dataDir, { recursive: true, force: true }).catch(() => {});
-    await gitOk(repoRoot, 'worktree', 'prune');
+    await seam.gitOk(repoRoot, 'worktree', 'prune');
   }
 
   private async seed(): Promise<void> {
@@ -480,13 +522,13 @@ export class OrkStore {
   // ── commits ─────────────────────────────────────────────────────────
 
   private async commitAll(message: string): Promise<boolean> {
-    let status = await git(this.dataDir, 'status', '--porcelain');
+    let status = await this.seam.git(this.dataDir, 'status', '--porcelain');
     if (await this.sweepTmpResidue(status)) {
-      status = await git(this.dataDir, 'status', '--porcelain');
+      status = await this.seam.git(this.dataDir, 'status', '--porcelain');
     }
     if (status === '') return false;
-    await git(this.dataDir, 'add', '-A');
-    await git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
+    await this.seam.git(this.dataDir, 'add', '-A');
+    await this.seam.git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
     return true;
   }
 
@@ -549,7 +591,7 @@ export class OrkStore {
    */
   private async stampActivity(file: string): Promise<void> {
     if (this.cachedActivity === null || !file.startsWith('nodes/')) return;
-    const at = await git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
+    const at = await this.seam.git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
     // A date we could not read is one we must not guess at: drop the cache and
     // let the next reader rebuild it from the branch.
     if (at === '') this.cachedActivity = null;
@@ -567,7 +609,7 @@ export class OrkStore {
       // commitAll staged the write before failing, so restoring the worktree
       // alone would leave the edit in the index for the next commit to carry.
       // gitOk, not git: an unborn branch has no HEAD to reset the entry to.
-      await gitOk(this.dataDir, 'reset', '--quiet', '--', file);
+      await this.seam.gitOk(this.dataDir, 'reset', '--quiet', '--', file);
     } catch {
       // Nothing left to try; the mutation's own error is already on its way up.
     }
@@ -630,7 +672,7 @@ export class OrkStore {
    */
   async lastActivity(force = false): Promise<ReadonlyMap<string, string>> {
     if (this.cachedActivity && !force) return this.cachedActivity;
-    this.cachedActivity = await lastActivityByNode(this.dataDir).catch(() => new Map());
+    this.cachedActivity = await this.seam.lastActivityByNode(this.dataDir).catch(() => new Map());
     return this.cachedActivity;
   }
 
@@ -1169,7 +1211,7 @@ export class OrkStore {
       return {
         added: result.added,
         present: result.present,
-        commit: await git(this.dataDir, 'rev-parse', 'HEAD'),
+        commit: await this.seam.git(this.dataDir, 'rev-parse', 'HEAD'),
       };
     });
   }
@@ -1180,11 +1222,11 @@ export class OrkStore {
   async sync(): Promise<SyncResult> {
     return this.queue.run(async () => {
       const result: SyncResult = { pulled: false, pushed: false };
-      if (!(await gitOk(this.dataDir, 'remote', 'get-url', 'origin'))) {
+      if (!(await this.seam.gitOk(this.dataDir, 'remote', 'get-url', 'origin'))) {
         result.note = 'no origin remote';
         return result;
       }
-      const remoteHas = await gitOk(
+      const remoteHas = await this.seam.gitOk(
         this.dataDir,
         'rev-parse',
         '--verify',
@@ -1193,16 +1235,16 @@ export class OrkStore {
       );
       try {
         if (remoteHas) {
-          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
           result.pulled = true;
         }
         try {
-          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
           result.pushed = true;
         } catch {
-          await git(this.dataDir, 'fetch', '--quiet', 'origin');
-          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'fetch', '--quiet', 'origin');
+          await this.seam.git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
           result.pulled = true;
           result.pushed = true;
         }
@@ -1223,7 +1265,7 @@ export class OrkStore {
   /** Append-only history for a node file (the audit log is git itself). */
   async nodeHistory(id: string): Promise<string> {
     const node = await this.getNode(id);
-    return git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
+    return this.seam.git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
   }
 
   /**
@@ -1240,7 +1282,7 @@ export class OrkStore {
       );
     }
     return parseActivityLog(
-      await git(this.dataDir, 'log', '-n', String(count), `--format=${ACTIVITY_FORMAT}`),
+      await this.seam.git(this.dataDir, 'log', '-n', String(count), `--format=${ACTIVITY_FORMAT}`),
     );
   }
 
