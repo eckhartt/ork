@@ -32,6 +32,7 @@ import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.
 import { daemonSocketPath, openClient } from './open.js';
 import { BuildMismatchError, SocketClient, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
+import { refusalOf, renderService, serviceStatus, startService } from './service.js';
 import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
 import {
   defaultSkillDirs,
@@ -436,6 +437,59 @@ function writeMachine(
       : `git     ${git.version}  ${git.path ?? ''}\n`,
   );
 }
+
+/**
+ * `ork daemon` — the shared service under this Ork home.
+ *
+ * Both subcommands go through the native service host, which is what makes
+ * them safe to run simultaneously: election is a nonblocking kernel advisory
+ * `flock` on one file under the home, so any number of cold starters produce
+ * exactly one owner and every loser is told the winner's endpoint and state
+ * (specification `01M21RJYQP`, decision 2). Nothing here opens a store, and
+ * nothing here can start a second one.
+ *
+ * The host is found through this CLI's own build manifest, inside the artifact
+ * set that manifest identifies, and never on PATH — so the host that elects,
+ * the daemon it launches and this CLI are one build by construction.
+ */
+const daemonCommand = program
+  .command('daemon')
+  .description('the shared ork service under this ork home');
+
+daemonCommand
+  .command('start')
+  .description('elect one owner for this ork home and launch the service')
+  .option('--repo <path>', 'the repository the service opens (default: this checkout)')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { repo?: string; json?: boolean }) => {
+    const json = !!opts.json;
+    try {
+      const report = await startService({ repo: opts.repo ?? process.cwd() });
+      const refusal = refusalOf(report);
+      if (json) printJson(refusal === null ? report : { ...report, error: refusal });
+      else process.stdout.write(renderService(report));
+      if (refusal !== null) process.exit(1);
+    } catch (err) {
+      fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
+
+daemonCommand
+  .command('status')
+  .description('what the service under this ork home is doing, without starting one')
+  .option('--json', 'machine-readable output')
+  .action(async (opts: { json?: boolean }) => {
+    const json = !!opts.json;
+    try {
+      const report = await serviceStatus();
+      if (json) printJson(report);
+      else process.stdout.write(renderService(report));
+      // Status reports; it does not refuse. A stopped home is the answer to
+      // the question, not a failure to answer it.
+    } catch (err) {
+      fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+  });
 
 program
   .command('info')

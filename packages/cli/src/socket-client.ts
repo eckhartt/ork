@@ -46,6 +46,12 @@ export interface DaemonIdentity {
   /** `null` when the daemon predates the handshake. */
   script: string | null;
   /**
+   * The canonical Ork home the daemon belongs to, or null for one too old to
+   * say. What an explicit `ORK_SOCKET` is checked against: an override that
+   * answers for another home is refused rather than obeyed.
+   */
+  home: string | null;
+  /**
    * The op names the daemon advertised, or `undefined` for a daemon built
    * before `/health` carried them. Informational since builds must match
    * exactly — two artifacts of one build speak one op table by construction —
@@ -253,6 +259,7 @@ export class SocketClient implements OrkClient {
         build: typeof health.build === 'string' ? health.build : null,
         manifest: asBuildManifest(health.manifest) ?? null,
         script: typeof health.script === 'string' ? health.script : null,
+        home: typeof health.home === 'string' ? health.home : null,
         ops: Array.isArray(health.ops) ? health.ops.map(String) : undefined,
       };
       const client = new SocketClient(socketPath, identity);

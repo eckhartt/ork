@@ -4,7 +4,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { artifactBuild, parseConfig } from '@ork/core';
+import { artifactBuild, homeOf, parseConfig } from '@ork/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -2276,7 +2276,9 @@ describe('ork zoom', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         // A daemon a client may work with is one of the same build; anything
         // else is refused at connect before an op is composed.
-        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2324,7 +2326,9 @@ describe('ork zoom', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         // A daemon a client may work with is one of the same build; anything
         // else is refused at connect before an op is composed.
-        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2381,7 +2385,9 @@ describe('ork zoom', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         // A daemon a client may work with is one of the same build; anything
         // else is refused at connect before an op is composed.
-        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
