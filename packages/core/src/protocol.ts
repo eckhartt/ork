@@ -103,7 +103,7 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
  * split is the point: this list is "things only a daemon can do".
  */
-export const GLOBAL_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
+export const GLOBAL_OPS = ['zoom', 'tether', 'untether', 'tethers', 'ui.credentials'] as const;
 
 /**
  * The session surface: how a client becomes a client at all.
@@ -112,9 +112,17 @@ export const GLOBAL_OPS = ['zoom', 'tether', 'untether', 'tethers'] as const;
  * random session ID and the daemon's epoch; every later request names that ID,
  * and the handles a session takes out die with it. `session.close` invalidates
  * it immediately rather than waiting for expiry (specification `01M21RJYQP`,
- * decision 4). Neither needs a session of its own, for the obvious reason.
+ * decision 4). `session.open` needs no session of its own, for the obvious
+ * reason; the other two name the session they are about.
+ *
+ * `session.heartbeat` is the keep-alive: a session expires after
+ * `SESSION_EXPIRY_MS` without authenticated RPC *or* heartbeat, so a client
+ * that is doing nothing — a CLI awaiting a long operation, a window nobody is
+ * typing in — says so every `SESSION_HEARTBEAT_MS` rather than being expired
+ * out from under work it is still waiting for. Any authenticated request is a
+ * heartbeat too; this op exists for the client that has none to send.
  */
-export const SESSION_OPS = ['session.open', 'session.close'] as const;
+export const SESSION_OPS = ['session.open', 'session.close', 'session.heartbeat'] as const;
 
 /**
  * The repository surface: how a session reaches one graph.
@@ -319,6 +327,87 @@ export const ORK_SESSION_INVALID = 'ORK_SESSION_INVALID';
  * the same mistake.
  */
 export const ORK_HANDLE_INVALID = 'ORK_HANDLE_INVALID';
+
+/**
+ * The client attached to an event stream that has since been replaced.
+ *
+ * A session permits one active event WebSocket generation: attaching a
+ * replacement invalidates the older stream *before it can deliver* anything
+ * else (specification `01M21RJYQP`, decision 4). The old stream is told in
+ * these words and then closed, so a client that reconnected and is still
+ * holding the first socket learns why rather than seeing an unexplained drop.
+ */
+export const ORK_STREAM_SUPERSEDED = 'ORK_STREAM_SUPERSEDED';
+
+/**
+ * A subscription command arrived on an event stream that has not attached.
+ *
+ * "The WebSocket begins with an authenticated `session.attach` exchange and
+ * acknowledges its stream generation before accepting subscription commands."
+ * Before that exchange the socket is authenticated to the transport and to
+ * nothing else: it names no session, so nothing it asks for can be checked
+ * against one.
+ */
+export const ORK_NOT_ATTACHED = 'ORK_NOT_ATTACHED';
+
+/**
+ * A mutation was sent and no answer came back: the outcome is unknown.
+ *
+ * The one class that is neither a rejection nor a completion. "Once sent, a
+ * timeout or lost connection is unknown unless a definitive rejection was
+ * received. Never automatically replay a mutation" — so the CLI exits 3, says
+ * what to inspect, and sends nothing again. A request ID is correlation, not a
+ * receipt: nothing deduplicates on it, and state equality is not proof that a
+ * particular command ran.
+ */
+export const ORK_UNKNOWN_OUTCOME = 'ORK_UNKNOWN_OUTCOME';
+
+/**
+ * A navigation the daemon delivered and heard no result for within 5 seconds.
+ *
+ * The second unknown class, and the other exit status 3. Produced by the
+ * navigation exchange (`01M21W893A`); declared here with its sibling because
+ * the exit-status mapping is one rule about both.
+ */
+export const ORK_UNKNOWN_DELIVERY = 'ORK_UNKNOWN_DELIVERY';
+
+/** No authenticated UI session to deliver to. */
+export const ORK_NO_UI = 'ORK_NO_UI';
+
+/**
+ * This service opened no loopback listener, so it has no UI credentials to
+ * hand over — it was started with `--no-ui`.
+ *
+ * Distinct from ORK_NO_UI, which is *nobody is watching*: this one is *there
+ * is nowhere for anybody to watch from*, and the remedy is to start the
+ * service without that flag rather than to open a window.
+ */
+export const ORK_NO_UI_LISTENER = 'ORK_NO_UI_LISTENER';
+
+/**
+ * The two unknown classes, as a predicate.
+ *
+ * "CLI process exit statuses: 0 for completed, 1 for every rejected or failed
+ * outcome and for usage errors, and 3 for the two unknown classes. The
+ * identifier, not the exit status, is the precise signal."
+ */
+export function isUnknownOutcome(code: string | null | undefined): boolean {
+  return code === ORK_UNKNOWN_OUTCOME || code === ORK_UNKNOWN_DELIVERY;
+}
+
+/** Exit status for an outcome nobody can name: neither done nor refused. */
+export const EXIT_UNKNOWN = 3;
+
+/**
+ * How often a client says it is still there, and how long the daemon waits
+ * before it decides one is not (specification `01M21RJYQP`, decision 4).
+ *
+ * Four heartbeats' grace, deliberately: a client that misses one because the
+ * machine slept or a Git child hogged the loop keeps its handles, and a client
+ * that has actually gone away is reaped inside a minute.
+ */
+export const SESSION_HEARTBEAT_MS = 15_000;
+export const SESSION_EXPIRY_MS = 60_000;
 
 /**
  * The registration's identity is missing or no longer matches: the common
@@ -592,6 +681,55 @@ export interface SessionOpenResult {
   /** The daemon epoch this session — and every handle it takes — is bound to. */
   epoch: string;
   build: string;
+  /**
+   * How often to heartbeat, and how long silence is tolerated for.
+   *
+   * Handed over at open rather than hard-coded on both sides: a client
+   * heartbeats what the service it is actually talking to asked for, so the
+   * two cannot drift.
+   */
+  heartbeatMs: number;
+  expiryMs: number;
+}
+
+/**
+ * What `session.heartbeat` answers with: the session is still this service's,
+ * and here is how long it has if it says nothing further.
+ *
+ * The cadence rides on the reply rather than being a number both sides
+ * hard-code, so a client that heartbeats what it is told cannot drift from a
+ * daemon that changed its mind.
+ */
+export interface SessionHeartbeatResult {
+  session: string;
+  epoch: string;
+  /** How often to say this. */
+  heartbeatMs: number;
+  /** How long without a word before this session is expired. */
+  expiryMs: number;
+}
+
+/** What `session.close` answers with: whether it was there, and what went with it. */
+export interface SessionCloseResult {
+  closed: boolean;
+  handles: number;
+}
+
+/**
+ * The UI's loopback endpoint, as `ui.credentials` hands it over.
+ *
+ * Both fields are credentials. The bearer never appears in health output, in a
+ * log line, or in any URL a client displays; it crosses the private socket
+ * once, to the process that is about to open the window (specification
+ * `01M21RJYQP`, decisions 2 and 4).
+ */
+export interface UiCredentials {
+  port: number;
+  token: string;
+  /** The build the caller must match to use them. */
+  build: string;
+  /** The canonical Ork home this service owns. */
+  home: string;
 }
 
 /**
@@ -739,7 +877,29 @@ export type ServerEvent =
    * connect so a late window starts current. Never a graph mutation; nothing
    * about presence ever lands in node files.
    */
-  | { type: 'presence'; atc: AtcWireState; tethers: PresenceTether[] }
+  | {
+      type: 'presence';
+      atc: AtcWireState;
+      tethers: PresenceTether[];
+      /**
+       * The atc listener's connection generation, and a strictly increasing
+       * sequence within it (specification `01M21RJYQP`, decision 4).
+       *
+       * Presence is not a repository event and carries no repository
+       * sequence: it is the fleet, which is one machine-wide fact. The
+       * generation counts atc connections — a reconnect mints a new one and
+       * restarts the sequence at 1 — so a reader can tell "I missed a
+       * presence event" (a gap in the sequence) from "atc went away and came
+       * back" (a new generation), and refresh from the next settled snapshot
+       * either way rather than synthesizing anything.
+       *
+       * A daemon serving no session streams still numbers them, because the
+       * generation is a fact about the listener rather than about who is
+       * watching it.
+       */
+      generation: number;
+      sequence: number;
+    }
   /**
    * The service accepted an intentional stop and is draining: ordinary
    * admission is closed, accepted work is being completed, and this listener
@@ -760,14 +920,99 @@ export type ServerEvent =
       /** Milliseconds since the drain was accepted. */
       waitedMs: number;
     }
+  /**
+   * The event stream is attached: this socket carries session `session` at
+   * stream generation `generation`, and will accept subscription commands.
+   *
+   * The acknowledgement is the gate ("acknowledges its stream generation
+   * before accepting subscription commands"), and the generation is what the
+   * client tags its callbacks with — an event that arrives on an abandoned
+   * generation is ignored rather than applied.
+   */
+  | {
+      type: 'session.attached';
+      session: string;
+      generation: number;
+      epoch: string;
+      build: string;
+      heartbeatMs: number;
+      expiryMs: number;
+    }
+  /**
+   * This stream may not carry what was asked of it, and — where the code is
+   * ORK_STREAM_SUPERSEDED or ORK_SESSION_INVALID — will carry nothing else.
+   *
+   * A refusal rather than a silence because the client has to be able to tell
+   * "the daemon replaced me" from "the socket dropped": the first means a
+   * newer generation of this same session is live and this one must stop
+   * applying anything, the second means reconnect.
+   */
+  | {
+      type: 'stream.invalid';
+      code: string;
+      message: string;
+      /** The generation being refused, or null when none was ever assigned. */
+      generation: number | null;
+      /** The subscription the refusal is about, where it is about one. */
+      subscription: string | null;
+    }
+  /**
+   * A repository subscription's initial state: the full snapshot and the
+   * sequence it was captured at, in one repository-lane boundary.
+   *
+   * It is delivered on the stream the subscription was made on, ahead of
+   * every event of that subscription, and never split onto an independently
+   * ordered HTTP response. Every event after it carries a strictly greater
+   * sequence, so a subscriber that sees `sequence <= snapshot.sequence`, or a
+   * gap, resubscribes rather than applying part of a picture.
+   */
+  | {
+      type: 'repo.snapshot';
+      session: string;
+      generation: number;
+      handle: string;
+      subscription: string;
+      registration: string;
+      sequence: number;
+      info: OrkInfo;
+      snapshot: GraphSnapshot;
+    }
+  /** One repository change, after the snapshot and in sequence order. */
+  | {
+      type: 'repo.event';
+      session: string;
+      generation: number;
+      handle: string;
+      subscription: string;
+      registration: string;
+      sequence: number;
+      snapshot: GraphSnapshot;
+    }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */
   | { type: 'pty'; ptyId: string; data: string }
   | { type: 'pty-exit'; ptyId: string; exitCode: number };
 
-/** Client → server frames on the WebSocket (PTY input and control). */
+/**
+ * Client → server frames on the WebSocket.
+ *
+ * The first frame on an elected service's stream is `session.attach` and
+ * nothing else is accepted before its acknowledgement: a socket that has not
+ * attached names no session, so nothing it asks for could be checked against
+ * one (specification `01M21RJYQP`, decision 4).
+ */
 export type ClientEvent =
+  /** Bind this socket to a logical session, and start a stream generation. */
+  | { type: 'session.attach'; session: string }
+  /**
+   * Subscribe to a repository this session holds a handle for. The daemon
+   * answers with `repo.snapshot` on this stream, then `repo.event`s after it.
+   * `id` is the client's own subscription ID, echoed on every frame.
+   */
+  | { type: 'subscribe'; id: string; handle: string }
+  /** Give one subscription back. Idempotent. */
+  | { type: 'unsubscribe'; id: string }
   | { type: 'pty-input'; ptyId: string; data: string }
   | { type: 'pty-resize'; ptyId: string; cols: number; rows: number };
 
