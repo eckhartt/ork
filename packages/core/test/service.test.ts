@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -12,12 +12,19 @@ import {
   homeOf,
   homeSocketPath,
   orkHomeFrom,
+  laterMarker,
+  nextStopSequence,
   parseServiceDiagnostics,
+  parseStopMarker,
   processStartedAt,
   readServiceDiagnostics,
+  recordStopMarker,
   serviceFilePath,
   socketOverrideStaleMessage,
+  writeServiceDiagnostics,
+  type ServiceDiagnostics,
 } from '../src/service.js';
+import { ORK_CONTROL_STORAGE, type StopMarker } from '../src/protocol.js';
 
 /**
  * The Ork home as an address. Everything here is about two processes agreeing
@@ -97,10 +104,14 @@ describe('service diagnostics', () => {
     state: 'ready',
     pid: 4242,
     startedAt: '2026-09-09T00:00:00.000Z',
+    startTime: '1788933214.494460',
+    epoch: 'e1',
     home: '/h',
     build: 'b',
     socket: '/h/daemon.sock',
     repo: '/r',
+    stop: null,
+    pending: { operations: 0, commits: 0 },
   };
 
   it('reads a document this build wrote', () => {
@@ -172,5 +183,113 @@ describe('the stale-override refusal', () => {
     });
     expect(message).toContain('no home at all');
     expect(message).toContain('unset ORK_SOCKET');
+  });
+});
+
+describe('the intentional-stop sequence', () => {
+  let home: string;
+
+  beforeAll(async () => {
+    home = await realpath(await mkdtemp(join(tmpdir(), 'ork-stop-')));
+  });
+
+  afterAll(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const marker = (sequence: number): StopMarker => ({
+    sequence,
+    kind: 'graceful',
+    at: '2026-09-09T00:00:00.000Z',
+    reason: null,
+    by: null,
+  });
+
+  it('counts up from whatever is recorded, and never down', () => {
+    expect(nextStopSequence(null)).toBe(1);
+    expect(nextStopSequence(marker(7))).toBe(8);
+    // Two readers, two markers: the later sequence is the one that decides,
+    // because the daemon and the native host both write this file and either
+    // may be last.
+    expect(laterMarker(marker(3), marker(4))?.sequence).toBe(4);
+    expect(laterMarker(marker(4), marker(3))?.sequence).toBe(4);
+    expect(laterMarker(null, marker(1))?.sequence).toBe(1);
+    expect(laterMarker(marker(1), null)?.sequence).toBe(1);
+    expect(laterMarker(null, null)).toBeNull();
+  });
+
+  it('reads a kind this build has never heard of rather than refusing it', () => {
+    // A marker from a later build still has to suppress a restart in this one,
+    // and it can only do that if it survives the read.
+    const later = parseStopMarker({ sequence: 2, kind: 'quiesced', at: 'x', reason: 'y', by: 'z' });
+    expect(later).toMatchObject({ sequence: 2, kind: 'quiesced', reason: 'y', by: 'z' });
+    expect(parseStopMarker(null)).toBeNull();
+    expect(parseStopMarker({ kind: 'graceful' })).toBeNull();
+  });
+
+  it('records the marker durably and proves it landed', () => {
+    const first = recordStopMarker({ home, kind: 'graceful', by: 'a test' });
+    expect(first.marker.sequence).toBe(1);
+    expect(readServiceDiagnostics(home)?.stop).toMatchObject({ sequence: 1, by: 'a test' });
+    // And again: the sequence counts up across restarts, which is what makes
+    // "has it changed since I last looked?" answerable from a number alone.
+    const second = recordStopMarker({ home, kind: 'force', reason: 'because' });
+    expect(second.marker.sequence).toBe(2);
+    expect(readServiceDiagnostics(home)?.stop).toMatchObject({ sequence: 2, kind: 'force', reason: 'because' });
+  });
+
+  it('refuses with ORK_CONTROL_STORAGE where it cannot be written', async () => {
+    const shut = await realpath(await mkdtemp(join(tmpdir(), 'ork-shut-')));
+    await chmod(shut, 0o500);
+    try {
+      expect(() => recordStopMarker({ home: shut, kind: 'graceful' })).toThrow(
+        /could not be recorded/,
+      );
+      try {
+        recordStopMarker({ home: shut, kind: 'graceful' });
+      } catch (err) {
+        expect((err as { code?: string }).code).toBe(ORK_CONTROL_STORAGE);
+      }
+    } finally {
+      await chmod(shut, 0o700);
+      await rm(shut, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the whole document, atomically, and leaves no temporary file behind', async () => {
+    const doc: ServiceDiagnostics = {
+      ork: 'service',
+      version: 1,
+      state: 'ready',
+      pid: 42,
+      startedAt: '2026-09-09T00:00:00.000Z',
+      startTime: '1788933214.494460',
+      epoch: 'e',
+      home,
+      build: 'b',
+      socket: join(home, 'daemon.sock'),
+      repo: '/r',
+      stop: marker(9),
+      pending: { operations: 1, commits: 2 },
+    };
+    writeServiceDiagnostics(home, doc);
+    expect(parseServiceDiagnostics(await readFile(serviceFilePath(home), 'utf8'))).toEqual(doc);
+    const { readdirSync } = await import('node:fs');
+    expect(readdirSync(home).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+describe('the control surface', () => {
+  it('names its routes and reads a version back out of them', async () => {
+    const { CONTROL_VERSION, controlRoute, controlVersionOf } = await import('../src/protocol.js');
+    expect(controlRoute('health')).toBe('/control/v1/health');
+    expect(controlRoute('stop')).toBe('/control/v1/stop');
+    expect(controlVersionOf('/control/v1/health')).toEqual({ version: 1, name: 'health' });
+    // A version this build does not speak is still recognized as a control
+    // request — that is what lets it be refused clearly rather than 404'd.
+    expect(controlVersionOf('/control/v9/stop')).toEqual({ version: 9, name: 'stop' });
+    expect(controlVersionOf('/rpc')).toBeNull();
+    expect(controlVersionOf('/health')).toBeNull();
+    expect(controlRoute('health', 3)).toBe('/control/v3/health');
   });
 });

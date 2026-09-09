@@ -1039,4 +1039,15 @@ export class OrkStore {
   async idle(): Promise<void> {
     await this.queue.idle();
   }
+
+  /**
+   * How many commits are queued or running right now.
+   *
+   * A drain reports progress against this (specification `01M21RJYQP`,
+   * decision 2: "completes accepted operations and pending commits"), and an
+   * operator watching a stop needs to see it fall rather than a spinner.
+   */
+  get pendingWrites(): number {
+    return this.queue.depth;
+  }
 }

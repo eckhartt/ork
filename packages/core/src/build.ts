@@ -154,24 +154,9 @@ export function buildMismatchMessage(daemon: BuildParty, client: BuildParty): st
     `recover by:\n` +
     buildRecovery(daemon.script ?? null)
       .map((step) => `  - ${step}`)
-      .join('\n') +
-    `\n${TODAY}`
+      .join('\n')
   );
 }
-
-/**
- * Until the daemon lifecycle controls ship, the stop and start above are
- * performed by the app that owns the daemon.
- *
- * The three steps are the specification's, verbatim, and they are what an
- * agent branches on; this line is what a person does about them *today*. It
- * goes in the prose and not in `recovery`, so the machine-readable recovery
- * stays exactly the contract and this can be deleted the day the controls
- * exist.
- */
-const TODAY =
-  'today those two steps are: quit the ork app that spawned the daemon, ' +
-  'then launch the one you mean to run';
 
 /** The whole refusal: the sentence and the facts under it. */
 export function buildMismatchDetails(

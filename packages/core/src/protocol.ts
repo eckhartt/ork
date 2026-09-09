@@ -139,6 +139,174 @@ export type ServiceState =
   | 'stopped'
   | 'unresponsive';
 
+// ── the control surface ───────────────────────────────────────────────────
+//
+// Health and stop are the two controls that answer in every state that has a
+// listener, and across an ordinary build mismatch (specification
+// `01M21RJYQP`, decision 4). They are versioned separately from the ordinary
+// protocol precisely because they are what a client of the *wrong* build uses
+// to diagnose and undo the drift: the op table changes with a build, and
+// these may not without saying so.
+
+/** The control version this build speaks. */
+export const CONTROL_VERSION = 1;
+
+/** Where the controls live: `/control/v<version>/<name>`, on both transports. */
+export const CONTROL_PREFIX = '/control';
+
+export function controlRoute(name: 'health' | 'stop', version: number = CONTROL_VERSION): string {
+  return `${CONTROL_PREFIX}/v${version}/${name}`;
+}
+
+/**
+ * The version and name out of a control path, or null when it is not one.
+ *
+ * It answers for versions this build does not speak, which is the whole point:
+ * an unknown control version must be refused *clearly*, and that means
+ * recognizing it as a control request first rather than answering 404.
+ */
+export function controlVersionOf(pathname: string): { version: number; name: string } | null {
+  const match = /^\/control\/v(\d+)\/([a-z-]+)$/.exec(pathname);
+  if (match === null) return null;
+  return { version: Number(match[1]), name: match[2]! };
+}
+
+/** Service draining; start again after the owner releases its locks. */
+export const ORK_DRAINING = 'ORK_DRAINING';
+
+/** The intentional-stop sequence could not be persisted. */
+export const ORK_CONTROL_STORAGE = 'ORK_CONTROL_STORAGE';
+
+/**
+ * A control version this build does not speak.
+ *
+ * Not in the specification's identifier table, which names the rejections
+ * *ordinary operations* return; the refusal it fixes — "a future incompatible
+ * control version must refuse clearly and direct the user to the running
+ * installation's controls" — had no identifier of its own. It carries the
+ * running installation, because that is the thing the caller must go and use.
+ */
+export const ORK_CONTROL_VERSION = 'ORK_CONTROL_VERSION';
+
+/**
+ * A stop naming an epoch that is not the running service's.
+ *
+ * Also an addition to that table: "a control-v1 stop request names the epoch
+ * and asks for graceful stop; stale epochs fail" needs a code an agent can
+ * branch on, and answering ORK_BAD_REQUEST would make a stale epoch — which
+ * means *the service you meant to stop has already been replaced* — read as a
+ * typo.
+ */
+export const ORK_CONTROL_EPOCH = 'ORK_CONTROL_EPOCH';
+
+/**
+ * Why a service stopped, as the durable marker records it.
+ *
+ * `graceful` and `force` are the two intentional stops; `startup-failure` is a
+ * service that could not finish starting. The chassis treats all three the
+ * same way — no automatic restart until an explicit Reconnect — which is why
+ * they are one marker and not two (specification `01M21RJYQP`, decision 2).
+ */
+export type StopKind = 'graceful' | 'force' | 'startup-failure';
+
+/**
+ * The intentional-stop sequence, durably recorded in service diagnostics.
+ *
+ * `sequence` is the whole contract for a reader: an already-open UI remembers
+ * the value it last saw and stays disconnected once it changes, including when
+ * the notification was lost. It counts up across restarts — a fresh service
+ * carries the marker forward untouched, because a marker that vanished on
+ * restart would let a UI conclude nothing had happened.
+ */
+export interface StopMarker {
+  sequence: number;
+  kind: StopKind;
+  /** ISO 8601: when the marker was recorded. */
+  at: string;
+  /** Why, for a startup failure; null for an ordinary stop. */
+  reason: string | null;
+  /** What asked for it — a control caller, or the native host. */
+  by: string | null;
+}
+
+/**
+ * What is still owed when the service is asked to stop: accepted operations
+ * that have not answered, and local-state commits that have not landed.
+ *
+ * `commits` is zero until local state exists (`01M21W8154`); the field is
+ * carried now because drain progress is reported against both.
+ */
+export interface PendingCounts {
+  operations: number;
+  commits: number;
+}
+
+/**
+ * The control-v1 health reply: everything a client needs in order to say what
+ * this service is and whether it may talk to it — answered in every state
+ * that has a listener, and regardless of build.
+ */
+export interface ControlHealth {
+  ok: true;
+  /** The control version this reply speaks. */
+  control: number;
+  /** The service epoch: fresh on every start, and what a stop must name. */
+  epoch: string;
+  build: string;
+  state: ServiceState;
+  pid: number;
+  /** ISO 8601 process start time, as the process reports itself. */
+  startedAt: string;
+  /**
+   * The kernel's own process start time, `SECONDS.MICROSECONDS`, recorded at
+   * election — what a force-stop compares against the PID so a reused number
+   * is never signalled by mistake. Null where it could not be read.
+   */
+  startTime: string | null;
+  /** The canonical Ork home this service owns. */
+  home: string;
+  /** Which installation this service is running from. */
+  installation: string;
+  /** The graph format this build serves. */
+  graphFormat: number;
+  /**
+   * The local-state schema, as the set of ledger step names this build knows.
+   * Empty until local state lands (`01M21W8154`); the field is the contract.
+   */
+  localStateSchema: string[];
+  /** The intentional-stop sequence, or null where this home has never stopped. */
+  stop: StopMarker | null;
+  pending: PendingCounts;
+  socket: string;
+  repo: string | null;
+}
+
+/** A control-v1 stop: name the epoch you mean to stop. */
+export interface ControlStopRequest {
+  epoch: string;
+  /** Who is asking, for the marker. */
+  by?: string;
+}
+
+/** What a control-v1 stop answers with, once the marker is durable. */
+export interface ControlStopResult {
+  ok: true;
+  control: number;
+  /** False when the service was already draining: idempotent, not a refusal. */
+  accepted: boolean;
+  epoch: string;
+  state: ServiceState;
+  stop: StopMarker;
+  pending: PendingCounts;
+}
+
+/** How both controls shape a refusal. */
+export interface ControlError {
+  ok: false;
+  control: number;
+  error: { code: string; message: string; details?: unknown };
+}
+
 /**
  * The atc connection as a daemon-lifetime fact: `lost` means atc was here and
  * went away; `never` means it has not been seen this daemon run. Spelled here
@@ -335,6 +503,26 @@ export type ServerEvent =
    * about presence ever lands in node files.
    */
   | { type: 'presence'; atc: AtcWireState; tethers: PresenceTether[] }
+  /**
+   * The service accepted an intentional stop and is draining: ordinary
+   * admission is closed, accepted work is being completed, and this listener
+   * is going away when it is done.
+   *
+   * Broadcast to every connection, not only webviews — a CLI holding a
+   * subscription is as entitled to know the endpoint it is on is leaving as a
+   * window is. It repeats on the drain's progress cadence with the counts
+   * falling, so a client that missed the first frame still learns, and it
+   * carries the marker so a UI can remember the sequence it must not restart
+   * across (specification `01M21RJYQP`, decision 2).
+   */
+  | {
+      type: 'draining';
+      epoch: string;
+      stop: StopMarker;
+      pending: PendingCounts;
+      /** Milliseconds since the drain was accepted. */
+      waitedMs: number;
+    }
   /** Structured Agent SDK session events (build step 5). */
   | { type: 'session'; sessionId: string; event: unknown }
   /** PTY output for embedded terminals (build step 6). */

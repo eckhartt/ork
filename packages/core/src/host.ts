@@ -23,7 +23,7 @@
  * tree has no `host/` directory to copy it into; `scripts/bundle-resources.mjs`
  * is what turns the cargo output into the packaged `host/` entry.
  */
-import { accessSync, constants, readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BUILD_MANIFEST_FILE, ancestors, artifactBuild } from './artifact.js';
@@ -156,14 +156,53 @@ function searchRoots(): string[] {
   return roots;
 }
 
-/** The native service host belonging to this artifact's build, or null. */
+/**
+ * Of two paths that both exist, the one written most recently.
+ *
+ * Only a development tree can have both host profiles, and there the older one
+ * is a host from before whatever change is being run — an artifact set has
+ * exactly one, so this never fires for an installed or bundled build. Kept
+ * here rather than in the layout order because the layout order is about
+ * *where* a build keeps its host, and this is about which of two builds is
+ * the one in hand.
+ */
+export function newestOf(paths: readonly string[]): string | null {
+  let best: { path: string; at: number } | null = null;
+  for (const path of paths) {
+    let at: number;
+    try {
+      at = statSync(path).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (best === null || at > best.at) best = { path, at };
+  }
+  return best?.path ?? null;
+}
+
+/**
+ * The native service host belonging to this artifact's build, or null.
+ *
+ * In a checkout — and only there — cargo's two profiles both hold a host, and
+ * the newer of them is the one this source tree just built. Taking the layout
+ * order literally would run a `target/release` host from before the change
+ * under test, which cost a previous session an afternoon of confusing reds.
+ */
 export function serviceHostPath(): string | null {
-  return resolveServiceHost({
+  const found = resolveServiceHost({
     buildId: artifactBuild().id,
     from: searchRoots(),
     readFile: readIfPresent,
     isExecutable: executable,
   });
+  if (found === null) return null;
+  const cargo = join('app', 'src-tauri', 'target');
+  if (!found.includes(cargo)) return found;
+  const root = found.slice(0, found.indexOf(cargo));
+  const both = ['release', 'debug']
+    .map((profile) => join(root, cargo, profile, SERVICE_HOST_BIN))
+    .filter(executable);
+  return newestOf(both) ?? found;
 }
 
 /**
