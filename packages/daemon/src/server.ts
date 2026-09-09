@@ -843,7 +843,18 @@ export class OrkDaemon {
    * time this returns.
    */
   requestStop(input: { epoch?: string; by?: string | null } = {}): ControlStopResult | ControlError {
-    if (input.epoch !== undefined && input.epoch !== this.epoch) {
+    if (input.epoch === undefined) {
+      // A stop names the service it means. One that names nothing would stop
+      // whatever happens to be running now, which is the mistake the epoch
+      // exists to make impossible; read the control health and name it.
+      return this.controlRefusal(
+        ORK_CONTROL_EPOCH,
+        `this ork service is epoch ${this.epoch}, and the stop named no epoch — read the ` +
+          'control health and stop the service it names',
+        { epoch: this.epoch, named: null },
+      );
+    }
+    if (input.epoch !== this.epoch) {
       return this.controlRefusal(
         ORK_CONTROL_EPOCH,
         `this ork service is epoch ${this.epoch}, and the stop named ${input.epoch} — the ` +

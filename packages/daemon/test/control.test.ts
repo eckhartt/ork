@@ -329,7 +329,7 @@ describe.skipIf(!READY)('control-v1 health', () => {
         socketPath: daemon.socketPath,
         path: controlRoute('stop'),
         method: 'POST',
-        body: {},
+        body: { epoch: health?.body.epoch },
       });
       expect(stop?.body.ok).toBe(false);
       expect(stop?.body.error.code).toBe('ORK_CONTROL_STORAGE');
@@ -395,6 +395,28 @@ describe.skipIf(!READY)('graceful stop', () => {
       expect(refused?.status).toBe(409);
       expect(refused?.body.error.code).toBe('ORK_CONTROL_EPOCH');
       // And nothing happened: no marker, still ready, still serving.
+      expect(diagnostics(home)?.stop).toBeNull();
+      const health = await control<ControlHealth>({ socketPath: socket, path: controlRoute('health') });
+      expect(health?.body.state).toBe('ready');
+    } finally {
+      await stopService(home);
+    }
+  }, 60000);
+
+  it('refuses a stop that names no epoch at all', async () => {
+    const home = await freshHome('no-epoch');
+    try {
+      await start(home);
+      const socket = homeSocketPath(home);
+      const refused = await control<{ ok: boolean; error: { code: string; message: string } }>({
+        socketPath: socket,
+        path: controlRoute('stop'),
+        method: 'POST',
+        body: { by: 'the suite' },
+      });
+      expect(refused?.status).toBe(409);
+      expect(refused?.body.error.code).toBe('ORK_CONTROL_EPOCH');
+      expect(refused?.body.error.message).toMatch(/named no epoch/);
       expect(diagnostics(home)?.stop).toBeNull();
       const health = await control<ControlHealth>({ socketPath: socket, path: controlRoute('health') });
       expect(health?.body.state).toBe('ready');
