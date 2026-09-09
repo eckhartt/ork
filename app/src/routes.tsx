@@ -34,7 +34,7 @@ import { ROOT } from './data/graph.js';
  */
 
 function Shell() {
-  const { status, error, info, build, chassisBuild } = useOrk();
+  const { status, error, info, build, chassisBuild, stopped, reconnect } = useOrk();
   /**
    * Where the first tab opens, read off the router ONCE.
    *
@@ -91,7 +91,7 @@ function Shell() {
         <TabStrip />
         {/* Under the header, over the page: the dot says the socket is down, and
             this says what can be done about it. */}
-        {status === 'offline' && <OfflineBanner error={error} />}
+        {status === 'offline' && <OfflineBanner error={error} stopped={stopped} onReconnect={reconnect} />}
         <UnsavedDrafts />
         <main className="min-h-0 flex-1">
           <Outlet />

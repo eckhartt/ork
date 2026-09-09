@@ -97,3 +97,41 @@ describe('refusalText', () => {
     expect(refusalText({})).toContain('refused');
   });
 });
+
+/**
+ * The banner when the service was stopped on purpose. It is a different thing
+ * from "the daemon dropped": nothing is broken, nothing is being retried, and
+ * the button is the one action that resumes it (specification `01M21RJYQP`,
+ * decision 2 — only Reconnect clears the suppression).
+ */
+describe('an intentional stop', () => {
+  it('says the service is stopped rather than offline, and offers Reconnect', () => {
+    const out = notice({
+      error: null,
+      stopped: 'the ork service was stopped on purpose (intentional stop #2)',
+      onRelaunch: () => {},
+    });
+    expect(out).toContain('service stopped');
+    expect(out).not.toContain('daemon offline');
+    expect(out).toContain('intentional stop #2');
+    expect(out).toContain('Reconnect');
+    expect(out).not.toContain('Relaunch daemon');
+  });
+
+  it('shows the marker’s words in place of the dropped-socket line', () => {
+    const out = notice({ error: 'the connection dropped', stopped: 'stopped on purpose' });
+    expect(out).toContain('stopped on purpose');
+    expect(out).not.toContain('the connection dropped');
+  });
+
+  it('offers Reconnect with no chassis, because the connection owns that action', () => {
+    // Browser dev has no `relaunch_daemon` to call and still has a socket loop
+    // to resume, so the suppressed banner is the one case that offers a button
+    // without a chassis behind it.
+    vi.stubGlobal('window', {});
+    const out = renderToStaticMarkup(
+      createElement(OfflineBanner, { error: null, stopped: 'stopped on purpose', onReconnect: () => {} }),
+    );
+    expect(out).toContain('Reconnect');
+  });
+});

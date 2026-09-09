@@ -37,6 +37,7 @@ export const CONTRACT_MODULES: readonly string[] = [
   // of an IPC caller is exactly the state it exists to prevent.
   'app/src/data/chassis.ts',
   'app/src/data/dockBadge.ts',
+  'app/src/data/serviceMarker.ts',
   'app/src/launch/open.ts',
   'app/src/launch/offer.ts',
   'app/src/launch/OfflineBanner.tsx',

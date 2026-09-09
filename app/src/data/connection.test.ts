@@ -133,7 +133,7 @@ describe('openConnection', () => {
       arrive = resolve;
     });
 
-    const dispose = openConnection({
+    const { dispose } = openConnection({
       discover: () => discovery,
       onEvent: () => {},
       onOffline: () => {},
@@ -158,9 +158,9 @@ describe('openConnection', () => {
       open: recorder.open,
     };
 
-    const disposeFirst = openConnection(hooks);
+    const { dispose: disposeFirst } = openConnection(hooks);
     disposeFirst();
-    const disposeSecond = openConnection(hooks);
+    const { dispose: disposeSecond } = openConnection(hooks);
     await settle();
 
     expect(recorder.live()).toHaveLength(1);
@@ -178,9 +178,9 @@ describe('openConnection', () => {
       open: recorder.open,
     };
 
-    const disposeFirst = openConnection(hooks);
+    const { dispose: disposeFirst } = openConnection(hooks);
     disposeFirst();
-    const disposeSecond = openConnection(hooks);
+    const { dispose: disposeSecond } = openConnection(hooks);
     await settle();
 
     // A leaked socket would still be wired to onEvent, so the app would apply
@@ -195,7 +195,7 @@ describe('openConnection', () => {
 
   it('closes the live socket when disposed after connecting', async () => {
     const recorder = socketRecorder();
-    const dispose = openConnection({
+    const { dispose } = openConnection({
       discover: async () => ENDPOINT,
       onEvent: () => {},
       onOffline: () => {},
@@ -210,7 +210,7 @@ describe('openConnection', () => {
 
   it('goes offline with the reason when discovery fails', async () => {
     const offline: (string | null)[] = [];
-    const dispose = openConnection({
+    const { dispose } = openConnection({
       discover: async () => {
         throw new Error('no daemon endpoint');
       },
@@ -221,6 +221,90 @@ describe('openConnection', () => {
     await settle();
 
     expect(offline).toEqual(['no daemon endpoint']);
+    dispose();
+  });
+});
+
+/**
+ * An intentional stop, from the page's side.
+ *
+ * The rule is the specification's (`01M21RJYQP`, decision 2): an already-open
+ * window reads the intentional-stop sequence before it reconnects on its own,
+ * and stays disconnected once it changes — including when the notification was
+ * lost, which is the ordinary case, because the socket dropping is how the
+ * window found out anything was wrong. Only Reconnect resumes it.
+ */
+describe('an already-open window and an intentional stop', () => {
+  it('stops retrying when the service was stopped on purpose, and says why', async () => {
+    const recorder = socketRecorder();
+    let asked = 0;
+    let told: string | null = null;
+    const { dispose } = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+      suppressed: async () => {
+        asked += 1;
+        return 'the ork service was stopped on purpose';
+      },
+      onSuppressed: (reason) => (told = reason),
+    });
+    await settle();
+    // The first connect is not gated: a fresh page starts normally, and it is
+    // the retry after a drop that has to ask.
+    expect(recorder.sockets).toHaveLength(1);
+    expect(asked).toBe(0);
+
+    recorder.sockets[0]!.close();
+    await settle();
+    expect(asked).toBe(1);
+    expect(told).toBe('the ork service was stopped on purpose');
+    // And nothing is scheduled: no second socket, ever, until it is asked for.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(recorder.sockets).toHaveLength(1);
+    dispose();
+  });
+
+  it('retries normally when nothing was stopped on purpose', async () => {
+    const recorder = socketRecorder();
+    const { dispose } = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+      suppressed: async () => null,
+    });
+    await settle();
+    recorder.sockets[0]!.close();
+    // The ordinary retry delay is 1.5s; what matters here is that the loop was
+    // not halted, so the connect is scheduled rather than abandoned.
+    await settle();
+    expect(recorder.sockets).toHaveLength(1);
+    dispose();
+  });
+
+  it('connects again on an explicit reconnect, and nothing else', async () => {
+    const recorder = socketRecorder();
+    let suppress = true;
+    const { dispose, reconnect } = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+      suppressed: async () => (suppress ? 'stopped on purpose' : null),
+    });
+    await settle();
+    recorder.sockets[0]!.close();
+    await settle();
+    expect(recorder.sockets).toHaveLength(1);
+
+    // Reconnect, with the suppression cleared behind it — which is the
+    // chassis's half, and is why this hook answers null afterwards.
+    suppress = false;
+    reconnect();
+    await settle();
+    expect(recorder.sockets).toHaveLength(2);
     dispose();
   });
 });

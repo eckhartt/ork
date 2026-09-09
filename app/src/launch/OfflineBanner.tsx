@@ -40,23 +40,30 @@ export function OfflineNotice({
   onRelaunch = null,
   pending = false,
   refusal = null,
+  stopped = null,
 }: {
   error: string | null;
   /** The ask, or null where there is no chassis to ask. */
   onRelaunch?: (() => void) | null;
   pending?: boolean;
   refusal?: string | null;
+  /**
+   * The service was stopped on purpose — or its marker could not be read — so
+   * this window has stopped trying and says so. The wording is the marker's,
+   * from `suppressionNotice`; nothing about it is decided here.
+   */
+  stopped?: string | null;
 }) {
   return (
     <div className="flex items-center gap-2 border-b border-ink-800 bg-ink-850 px-3 py-1 text-[11px]">
       <span className="shrink-0" style={{ color: 'var(--color-danger)' }}>
-        daemon offline
+        {stopped === null ? 'daemon offline' : 'service stopped'}
       </span>
       {/* The connection's own reason where it has one. A socket that simply
           dropped gives none, and what the reader needs then is what the graph
           under this line still is. */}
       <span className="truncate text-ink-400">
-        {error ?? 'the connection dropped — this is the last graph it sent'}
+        {stopped ?? error ?? 'the connection dropped — this is the last graph it sent'}
       </span>
       {onRelaunch && (
         <>
@@ -69,10 +76,14 @@ export function OfflineNotice({
             type="button"
             disabled={pending}
             onClick={onRelaunch}
-            title="Start the daemon for this repo again. The window reloads when it comes up."
+            title={
+              stopped === null
+                ? 'Start the daemon for this repo again. The window reloads when it comes up.'
+                : 'Reconnect to the ork service. Nothing restarts it until you ask.'
+            }
             className="ml-auto shrink-0 rounded border border-ink-700 px-1.5 py-0.5 text-ink-200 hover:text-ink-50 disabled:opacity-40"
           >
-            Relaunch daemon
+            {stopped === null ? 'Relaunch daemon' : 'Reconnect'}
           </button>
         </>
       )}
@@ -80,7 +91,17 @@ export function OfflineNotice({
   );
 }
 
-export function OfflineBanner({ error }: { error: string | null }) {
+export function OfflineBanner({
+  error,
+  stopped = null,
+  onReconnect = null,
+}: {
+  error: string | null;
+  /** Why this window stopped retrying, where it did. */
+  stopped?: string | null;
+  /** Explicit Reconnect, from the connection. Only this clears a suppression. */
+  onReconnect?: (() => void) | null;
+}) {
   const [pending, setPending] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   // Browser dev has no chassis and no daemon of its own to respawn — same
@@ -88,6 +109,16 @@ export function OfflineBanner({ error }: { error: string | null }) {
   const chassis = '__TAURI_INTERNALS__' in window;
 
   const relaunch = () => {
+    // A suppressed window is a different ask: the service was stopped on
+    // purpose, so the button is Reconnect and it clears the suppression before
+    // anything reconnects. That is the whole of "only Reconnect clears their
+    // suppression" (specification `01M21RJYQP`, decision 2) — nothing else in
+    // this window may.
+    if (stopped !== null && onReconnect !== null) {
+      setRefusal(null);
+      onReconnect();
+      return;
+    }
     // Disabled from the click rather than from the launch state: an open in
     // flight is the one thing `relaunch_daemon` refuses, and the states that
     // end one — a hello, or a failure — both replace this document. Nothing
@@ -103,7 +134,10 @@ export function OfflineBanner({ error }: { error: string | null }) {
   return (
     <OfflineNotice
       error={error}
-      onRelaunch={chassis ? relaunch : null}
+      stopped={stopped}
+      // A suppressed window offers Reconnect even with no chassis to relaunch
+      // through, because Reconnect is the connection's own action.
+      onRelaunch={chassis || stopped !== null ? relaunch : null}
       pending={pending}
       refusal={refusal}
     />

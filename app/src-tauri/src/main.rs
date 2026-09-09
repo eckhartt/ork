@@ -74,6 +74,14 @@ const WINDOW_CASCADE: f64 = 32.0;
 struct AppState {
     /// One workspace per open window, by label.
     workspaces: Registry,
+    /// The intentional-stop sequence this chassis last adopted, and whether an
+    /// automatic restart is currently refused because it changed.
+    ///
+    /// Application-wide rather than per window: the marker describes the home's
+    /// one service, and every window in this chassis addresses that same home
+    /// (specification `01M21RJYQP`, decision 2).
+    stop_sequence: Mutex<Option<i64>>,
+    stop_suppressed: Mutex<bool>,
     /// The quit in flight, if any. Quit asks every workspace at once and goes
     /// when the last of them has answered, so it is held here rather than in
     /// any one of them.
@@ -331,6 +339,152 @@ fn daemon_script(app: &AppHandle) -> PathBuf {
     }
     // Dev layout: monorepo sibling.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/daemon/dist/main.js")
+}
+
+/// The native service host, resolved exactly the way the daemon script is.
+///
+/// The chassis needs it for one thing in this slice: reading the service
+/// diagnostics before it restarts anything. That read must work with no
+/// SQLite, no Git and no live daemon (specification `01M21RJYQP`, decision 2),
+/// which is exactly what the host's `status` is — a lock probe, a file read and
+/// a `kill(pid, 0)`.
+///
+/// `None` where this build has no host beside it: a checkout that has never run
+/// cargo. The caller treats that as an unreadable marker, which suppresses
+/// automatic restart, because "I could not look" is not evidence that nothing
+/// happened.
+fn service_host_bin(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("ORK_SERVICE_HOST_BIN") {
+        return Some(path.into());
+    }
+    if let Some(installed) = installed_script(app, home::service_host) {
+        return Some(installed);
+    }
+    if let Ok(bundled) = app
+        .path()
+        .resolve("resources/host/ork-service-host", tauri::path::BaseDirectory::Resource)
+    {
+        if bundled.exists() {
+            return Some(bundled);
+        }
+    }
+    for profile in ["release", "debug"] {
+        let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(profile)
+            .join(home::SERVICE_HOST_BIN);
+        if built.exists() {
+            return Some(built);
+        }
+    }
+    None
+}
+
+/// What the chassis knows about this home's service, and whether that forbids
+/// bringing it back automatically.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceMarker {
+    /// Could the diagnostics be read at all? False suppresses on its own.
+    readable: bool,
+    /// The state the host observed: `ready`, `draining`, `stopped`, …
+    state: String,
+    home: String,
+    /// The intentional-stop sequence, where one has ever been recorded.
+    sequence: Option<i64>,
+    kind: Option<String>,
+    reason: Option<String>,
+    /// Is automatic restart suppressed until an explicit Reconnect?
+    suppressed: bool,
+    /// Why it could not be read, where it could not.
+    note: Option<String>,
+}
+
+/// Ask the host what this home's service is doing, and decide whether an
+/// automatic restart is allowed.
+///
+/// This is the read the specification puts *before* any automatic restart. The
+/// page calls it before each retry of a dropped connection; a suppression is
+/// sticky until `service_reconnect`, so a lost notification cannot un-suppress
+/// it and neither can a later poll that happens to read a fresher file.
+#[tauri::command]
+fn service_marker(app: AppHandle, state: State<AppState>) -> ServiceMarker {
+    let observed = read_service_marker(&app);
+    let mut remembered = state.stop_sequence.lock().unwrap();
+    let mut suppressed = state.stop_suppressed.lock().unwrap();
+    if service_host::suppresses(*remembered, observed.sequence, observed.readable) {
+        *suppressed = true;
+    }
+    // Remembered only while nothing is suppressed: adopting a sequence we are
+    // refusing to restart across would clear the refusal on the next poll.
+    if !*suppressed {
+        *remembered = observed.sequence;
+    }
+    ServiceMarker { suppressed: *suppressed, ..observed }
+}
+
+/// Explicit Reconnect: the one thing that clears a suppression.
+///
+/// It adopts whatever is recorded now as the sequence to watch from, so the
+/// next intentional stop suppresses again. Nothing else in the chassis writes
+/// these two values.
+#[tauri::command]
+fn service_reconnect(app: AppHandle, state: State<AppState>) -> ServiceMarker {
+    let observed = read_service_marker(&app);
+    *state.stop_sequence.lock().unwrap() = observed.sequence;
+    *state.stop_suppressed.lock().unwrap() = false;
+    ServiceMarker { suppressed: false, ..observed }
+}
+
+/// Run `ork-service-host status` and read its one line. No RPC, no store.
+fn read_service_marker(app: &AppHandle) -> ServiceMarker {
+    let home = std::env::var("ORK_HOME").unwrap_or_default();
+    let Some(host) = service_host_bin(app) else {
+        return ServiceMarker {
+            readable: false,
+            state: "unknown".into(),
+            home,
+            note: Some("this build has no native service host beside it to read diagnostics with".into()),
+            ..Default::default()
+        };
+    };
+    let output = Command::new(&host).arg("status").env("PATH", child_path()).output();
+    let Ok(output) = output else {
+        return ServiceMarker {
+            readable: false,
+            state: "unknown".into(),
+            home,
+            note: Some(format!("running {}: failed", host.display())),
+            ..Default::default()
+        };
+    };
+    let line = String::from_utf8_lossy(&output.stdout);
+    let Some(doc) = line
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    else {
+        return ServiceMarker {
+            readable: false,
+            state: "unknown".into(),
+            home,
+            note: Some("the service host said nothing this build understands".into()),
+            ..Default::default()
+        };
+    };
+    let text = |key: &str| {
+        doc.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    ServiceMarker {
+        readable: true,
+        state: text("state").unwrap_or_else(|| "unknown".into()),
+        home: text("home").unwrap_or(home),
+        sequence: doc.get("stopSequence").and_then(serde_json::Value::as_i64),
+        kind: text("stopKind"),
+        reason: text("stopReason"),
+        suppressed: false,
+        note: None,
+    }
 }
 
 /// The one-shot initializer, resolved exactly the way the daemon script is —
@@ -1401,6 +1555,8 @@ fn main() {
             recent_repos,
             relaunch_daemon,
             remove_recent,
+            service_marker,
+            service_reconnect,
             set_badge,
             terminal_endpoint
         ])

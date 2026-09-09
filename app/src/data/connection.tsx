@@ -17,6 +17,7 @@ import type {
   ServerEvent,
 } from '@ork/core/types';
 import { appBuildId } from './buildManifest';
+import { readServiceMarker, reconnectService, suppressionNotice } from './serviceMarker';
 
 /**
  * The daemon API is the sole data plane (design decision 15); the webview
@@ -81,6 +82,26 @@ export interface ConnectionHooks {
   /** Went offline; the message is the reason, or null when the socket just dropped. */
   onOffline: (error: string | null) => void;
   open?: (url: string) => Socket;
+  /**
+   * Asked before every automatic retry: may this window bring the connection
+   * back on its own?
+   *
+   * A non-null answer stops the retry loop dead and is shown to the reader.
+   * That is the specification's rule about an intentional stop (`01M21RJYQP`,
+   * decision 2): an existing UI remembers the intentional-stop sequence and
+   * stays disconnected once it changes, so nothing here may reconnect without
+   * first reading what happened to the service. Only `reconnect` resumes.
+   */
+  suppressed?: () => Promise<string | null>;
+  /** The retry loop stopped, with the reason to show. */
+  onSuppressed?: (reason: string) => void;
+}
+
+/** A connection in flight: how to end it, and how to resume a suppressed one. */
+export interface ConnectionHandle {
+  dispose: () => void;
+  /** Explicit Reconnect. The one thing that clears a suppression. */
+  reconnect: () => void;
 }
 
 const RETRY_AFTER_CLOSE = 1500;
@@ -97,13 +118,33 @@ const RETRY_AFTER_DISCOVERY = 2500;
  * every broadcast it receives. StrictMode mounts twice on every development
  * load, so that is not an edge case there; it is the default.
  */
-export function openConnection(hooks: ConnectionHooks): () => void {
+export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
   const open = hooks.open ?? ((url: string) => new WebSocket(url) as unknown as Socket);
   let disposed = false;
   let ws: Socket | null = null;
   let retry: ReturnType<typeof setTimeout> | null = null;
+  let halted = false;
+
+  /**
+   * Schedule the next attempt — unless the service was stopped on purpose, in
+   * which case there is no next attempt until somebody asks for one. The check
+   * is here, on the retry path, and not on the first connect: a fresh page is
+   * allowed to start normally, and it is the *already-open* window that has to
+   * respect a stop.
+   */
+  const again = async (after: number) => {
+    const reason = (await hooks.suppressed?.()) ?? null;
+    if (disposed) return;
+    if (reason !== null) {
+      halted = true;
+      hooks.onSuppressed?.(reason);
+      return;
+    }
+    retry = setTimeout(connect, after);
+  };
 
   const connect = async () => {
+    if (disposed || halted) return;
     try {
       const endpoint = await hooks.discover();
       if (disposed) return;
@@ -119,21 +160,29 @@ export function openConnection(hooks: ConnectionHooks): () => void {
       socket.onclose = () => {
         if (disposed) return;
         hooks.onOffline(null);
-        retry = setTimeout(connect, RETRY_AFTER_CLOSE);
+        void again(RETRY_AFTER_CLOSE);
       };
       socket.onerror = () => socket.close();
     } catch (err) {
       if (disposed) return;
       hooks.onOffline((err as Error).message);
-      retry = setTimeout(connect, RETRY_AFTER_DISCOVERY);
+      void again(RETRY_AFTER_DISCOVERY);
     }
   };
   void connect();
 
-  return () => {
-    disposed = true;
-    if (retry) clearTimeout(retry);
-    ws?.close();
+  return {
+    dispose: () => {
+      disposed = true;
+      if (retry) clearTimeout(retry);
+      ws?.close();
+    },
+    reconnect: () => {
+      if (disposed) return;
+      halted = false;
+      if (retry) clearTimeout(retry);
+      void connect();
+    },
   };
 }
 
@@ -151,6 +200,14 @@ export interface OrkConnection {
    * stay on screen while they act on them.
    */
   buildMismatch: string | null;
+  /**
+   * The service was stopped on purpose — or its marker could not be read — so
+   * this window has stopped trying to reconnect and is waiting to be told to.
+   * Null while the connection is retrying normally.
+   */
+  stopped: string | null;
+  /** Explicit Reconnect: clear the suppression and connect again. */
+  reconnect: () => void;
   snapshot: GraphSnapshot | null;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
   /**
@@ -185,13 +242,14 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const [build, setBuild] = useState<BuildManifest | null>(null);
   const [chassisBuild, setChassisBuild] = useState<string | null>(null);
   const [buildMismatch, setBuildMismatch] = useState<string | null>(null);
+  const [stopped, setStopped] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
   const endpointRef = useRef<Endpoint | null>(null);
   const listenersRef = useRef(new Set<(event: ServerEvent) => void>());
+  const handleRef = useRef<ConnectionHandle | null>(null);
 
-  useEffect(
-    () =>
-      openConnection({
+  useEffect(() => {
+    const handle = openConnection({
         discover: async () => {
           const endpoint = endpointRef.current ?? (await discoverEndpoint());
           endpointRef.current = endpoint;
@@ -231,9 +289,35 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           setStatus('offline');
           if (message !== null) setError(message);
         },
-      }),
-    [],
-  );
+        // The read the specification puts before any automatic restart. It
+        // costs one chassis call per retry, on a connection that is already
+        // down; a browser dev page has no chassis and is never suppressed.
+        suppressed: async () => {
+          const marker = await readServiceMarker();
+          if (marker === null || !marker.suppressed) return null;
+          return suppressionNotice(marker);
+        },
+        onSuppressed: (reason) => {
+          setStatus('offline');
+          setStopped(reason);
+          setError(reason);
+        },
+      });
+    handleRef.current = handle;
+    return () => {
+      handleRef.current = null;
+      handle.dispose();
+    };
+  }, []);
+
+  // Explicit Reconnect. It clears the chassis's suppression first — that is
+  // what "only Reconnect clears their suppression" means — and only then asks
+  // the socket loop to try again.
+  const reconnect = useCallback(() => {
+    setStopped(null);
+    setStatus('connecting');
+    void reconnectService().finally(() => handleRef.current?.reconnect());
+  }, []);
 
   // Stable identity on purpose: unload handlers are registered once and must
   // not be torn down and re-added on every broadcast.
@@ -272,6 +356,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       build,
       chassisBuild,
       buildMismatch,
+      stopped,
+      reconnect,
       snapshot,
       rpc: async <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => {
         const endpoint = endpointRef.current;
@@ -297,7 +383,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         return () => listenersRef.current.delete(listener);
       },
     }),
-    [status, error, info, build, chassisBuild, buildMismatch, snapshot, rpcOnUnload],
+    [status, error, info, build, chassisBuild, buildMismatch, stopped, reconnect, snapshot, rpcOnUnload],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
