@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as YAML from 'yaml';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { bodyVersion } from '../src/body.js';
 import { DirectClient } from '../src/client.js';
 import { MANIFEST_FORMAT, MIN_MANIFEST_FORMAT } from '../src/defaults.js';
 import { git, gitOk, parseNodeHistory } from '../src/git.js';
@@ -337,14 +338,14 @@ describe('node lifecycle', () => {
       title: 'Use Tauri',
       status: 'deciding',
     });
-    await store.setBody(dec.fm.id, 'Locked on spike evidence.');
+    await store.setBody(dec.fm.id, 'Locked on spike evidence.', bodyVersion(''));
     await store.setStatus(dec.fm.id, 'ruled');
-    await expect(store.setBody(dec.fm.id, 'rewrite history')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setBody(dec.fm.id, 'rewrite history', bodyVersion('Locked on spike evidence.'))).rejects.toThrow(OrkFrozenError);
     await expect(store.setTitle(dec.fm.id, 'nope')).rejects.toThrow(OrkFrozenError);
     await expect(store.setStatus(dec.fm.id, 'deciding')).rejects.toThrow(OrkFrozenError);
     // The refusal names what the node actually is, not what decisions used to
     // be called, and still says what to do instead.
-    const err = await store.setBody(dec.fm.id, 'x').catch((e: OrkError) => e);
+    const err = await store.setBody(dec.fm.id, 'x', bodyVersion('Locked on spike evidence.')).catch((e: OrkError) => e);
     expect((err as OrkError).message).toMatch(/^decision \S+ is ruled and frozen/);
     expect((err as OrkError).message).toMatch(/supersede it with a new decision/);
     await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
@@ -369,15 +370,15 @@ describe('node lifecycle', () => {
     // and editing a dead question into a live one is the same forgery.
     const moot = await store.createNode({ type: 'decision', title: 'Ship on Tuesday?' });
     await store.setStatus(moot.fm.id, 'moot');
-    await expect(store.setBody(moot.fm.id, 'actually')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setBody(moot.fm.id, 'actually', bodyVersion(''))).rejects.toThrow(OrkFrozenError);
 
     // `living` is a done-category status, but doc is not a freezing type — a
     // current document stays editable forever, which is why the word exists.
     const glossary = await store.createNode({ type: 'doc', title: 'glossary' });
     await store.setStatus(glossary.fm.id, 'living');
-    expect((await store.setBody(glossary.fm.id, 'a current definition')).body).toBe(
-      'a current definition',
-    );
+    expect(
+      (await store.setBody(glossary.fm.id, 'a current definition', bodyVersion(''))).body,
+    ).toBe('a current definition');
     expect((await store.setTitle(glossary.fm.id, 'the glossary')).fm.title).toBe('the glossary');
   });
 
@@ -434,7 +435,9 @@ describe('node lifecycle', () => {
       const dec = await store.createNode({ type: 'decision', title: 'frozen', status: 'ruled' });
       expect((await store.archive(dec.fm.id)).fm.archived).toBe(true);
       // Still frozen while it is away: archiving is not a way in.
-      await expect(store.setBody(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
+      await expect(store.setBody(dec.fm.id, 'x', bodyVersion(''))).rejects.toThrow(
+        OrkFrozenError,
+      );
       await expect(store.setTitle(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
       await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
       await expect(store.setStatus(dec.fm.id, 'moot')).rejects.toThrow(OrkFrozenError);
@@ -610,14 +613,15 @@ describe('app-authored records', () => {
 
   it('refuses setBody, setTitle and retype once written', async () => {
     const record = await sessionRecord();
-    await expect(store.setBody(record.fm.id, 'rewrote the audit record')).rejects.toThrow(
+    await expect(store.setBody(record.fm.id, 'rewrote the audit record', bodyVersion(summary))).rejects.toThrow(
       OrkAppAuthoredError,
     );
     await expect(store.setTitle(record.fm.id, 'never happened')).rejects.toThrow(OrkAppAuthoredError);
     await expect(store.retype(record.fm.id, 'doc')).rejects.toThrow(OrkAppAuthoredError);
     // Refused, not half-applied: the record on disk is the one the app wrote.
-    // (Bodies come back from disk with the serializer's trailing newline.)
-    expect((await store.load(true)).get(record.fm.id)?.body.trim()).toBe(summary);
+    // Bodies come back from disk canonical now (`01M21W85DD`), so this is an
+    // exact comparison rather than a trimmed one.
+    expect((await store.load(true)).get(record.fm.id)?.body).toBe(summary);
   });
 
   it('refuses retype into the type, so a hand-written node cannot become one', async () => {
@@ -628,7 +632,7 @@ describe('app-authored records', () => {
 
   it('carries the frozen code, so clients already treat it as permanent', async () => {
     const record = await sessionRecord();
-    const err = await store.setBody(record.fm.id, 'nope').catch((e: OrkError) => e);
+    const err = await store.setBody(record.fm.id, 'nope', bodyVersion(summary)).catch((e: OrkError) => e);
     expect(err).toBeInstanceOf(OrkAppAuthoredError);
     expect((err as OrkError).code).toBe('ORK_FROZEN');
     expect((err as OrkError).message).toMatch(/'session' records are app-authored/);
@@ -666,12 +670,14 @@ describe('app-authored records', () => {
     await store.invalidate();
 
     const receipt = await store.createNode({ type: 'receipt', title: 'issued', body: 'as issued' });
-    await expect(store.setBody(receipt.fm.id, 'reissued')).rejects.toThrow(OrkAppAuthoredError);
+    await expect(store.setBody(receipt.fm.id, 'reissued', bodyVersion('as issued'))).rejects.toThrow(OrkAppAuthoredError);
     // Bindings are graph wiring, not the record's text — still allowed.
     expect((await store.setBindings(receipt.fm.id, { pr: 7 })).fm.bindings?.pr).toBe(7);
 
     const memo = await store.createNode({ type: 'memo', title: 'ordinary' });
-    expect((await store.setBody(memo.fm.id, 'edited freely')).body).toBe('edited freely');
+    expect((await store.setBody(memo.fm.id, 'edited freely', bodyVersion(''))).body).toBe(
+      'edited freely',
+    );
   });
 });
 

@@ -231,6 +231,25 @@ export interface UiEndpoint {
   token: string;
 }
 
+/**
+ * How a thrown error becomes the RPC envelope's refusal.
+ *
+ * `details` is the machine-readable half of a refusal that has one — today the
+ * body conflict's current body and version (`01M21W85DD`), which a client has
+ * to have in the same breath as the refusal if it is to reconcile rather than
+ * merely fail. The envelope has always declared the field
+ * (`RpcResponse`); this is the first thrower to fill it, and every catch site
+ * goes through here so the next one is free.
+ */
+const refusalOf = (e: Error & { code?: string; details?: unknown }) => {
+  const error: { code: string; message: string; details?: unknown } = {
+    code: e.code ?? 'ORK_ERROR',
+    message: e.message,
+  };
+  if (e.details !== undefined) error.details = e.details;
+  return error;
+};
+
 const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
 const isDaemonOp = (op: string): op is DaemonOp => (DAEMON_OPS as readonly string[]).includes(op);
 /**
@@ -1501,14 +1520,14 @@ export class OrkDaemon {
             if (MUTATING_OPS.has(op)) context.markChanged();
             return { ok: true, result } satisfies RpcResponse;
           } catch (err) {
-            const e = err as Error & { code?: string };
-            return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+            const e = err as Error & { code?: string; details?: unknown };
+            return { ok: false, error: refusalOf(e) };
           }
         }),
       );
     } catch (err) {
-      const e = err as Error & { code?: string };
-      return answer({ ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } });
+      const e = err as Error & { code?: string; details?: unknown };
+      return answer({ ok: false, error: refusalOf(e) });
     }
   }
 
@@ -1551,8 +1570,8 @@ export class OrkDaemon {
         }
         return { ok: true, result };
       } catch (err) {
-        const e = err as Error & { code?: string };
-        return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+        const e = err as Error & { code?: string; details?: unknown };
+        return { ok: false, error: refusalOf(e) };
       }
     });
   }
@@ -1823,8 +1842,8 @@ export class OrkDaemon {
           },
         };
       }
-      const e = err as Error & { code?: string };
-      return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+      const e = err as Error & { code?: string; details?: unknown };
+      return { ok: false, error: refusalOf(e) };
     }
   }
 

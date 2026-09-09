@@ -27,6 +27,25 @@ export interface ClaimInfoResult {
   token: string | null;
 }
 
+/**
+ * The machine-readable half of an `ORK_BODY_CONFLICT`, as it rides the RPC
+ * error envelope's `details`.
+ *
+ * The refusal has to carry the current body: a caller that only learned it
+ * lost would have to read again to find out what it nearly destroyed, and an
+ * editor reconciling a draft needs the competing text in the same breath as
+ * the refusal, not one round trip later.
+ */
+export interface BodyConflictDetails {
+  id: string;
+  /** The canonical body as it stands. */
+  body: string;
+  /** The version that body is at — what the next save must expect. */
+  bodyVersion: string;
+  /** The version the refused save named. */
+  expected: string;
+}
+
 /** What a release answers with: the node, who held it, and whether it was forced. */
 export interface ReleaseResult {
   node: NodeSnapshot;

@@ -73,6 +73,10 @@ describe('the @ork/core/types entry', () => {
     // and that is only possible on this side of the line. It takes an
     // `OrkConfig` type-only, so the YAML parser stays out of the closure.
     expect(modulesIn(closure)).toEqual([
+      // Canonical body text and body versions: the snapshot carries them and
+      // the editor compares against them, so both sides compute them one way.
+      // It imports nothing at all, which is why its SHA-256 is longhand.
+      'body.ts',
       'browser.ts',
       // Build identity: the webview names its own build and reads the
       // daemon's, so the manifest shape and the mismatch vocabulary are shared

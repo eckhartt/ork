@@ -32,7 +32,16 @@ export interface OrkClient {
   removeEdge(id: string, edge: EdgeSpec): Promise<NodeSnapshot>;
   setBindings(id: string, patch: Record<string, number | string | null>): Promise<NodeSnapshot>;
   setMeta(id: string, patch: Record<string, unknown>): Promise<NodeSnapshot>;
-  setBody(id: string, body: string): Promise<NodeSnapshot>;
+  /**
+   * Replace the body, naming the version it replaces (`01M21W85DD`).
+   *
+   * `expectBodyVersion` is required, not optional: a save that names none is
+   * refused with `ORK_PRECONDITION_REQUIRED`, and one that names a version the
+   * node has moved past is refused with `ORK_BODY_CONFLICT` carrying the
+   * current body and version. The reply's `bodyVersion` is what the next save
+   * from the same caller must expect.
+   */
+  setBody(id: string, body: string, expectBodyVersion: string): Promise<NodeSnapshot>;
   /** Take the claim, or fail with ORK_CLAIM_CONFLICT naming who holds it. */
   claim(id: string, owner: string): Promise<ClaimResult>;
   /** Read the claim: the recovery path after an acquisition whose reply was lost. */
@@ -132,8 +141,8 @@ export class DirectClient implements OrkClient {
     return this.view((await this.store.setMeta(id, patch)).fm.id);
   }
 
-  async setBody(id: string, body: string): Promise<NodeSnapshot> {
-    return this.view((await this.store.setBody(id, body)).fm.id);
+  async setBody(id: string, body: string, expectBodyVersion: string): Promise<NodeSnapshot> {
+    return this.view((await this.store.setBody(id, body, expectBodyVersion)).fm.id);
   }
 
   async claim(id: string, owner: string): Promise<ClaimResult> {

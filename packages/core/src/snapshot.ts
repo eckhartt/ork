@@ -1,3 +1,4 @@
+import { bodyVersion } from './body.js';
 import type { Graph } from './graph.js';
 import { statusFactsOf, type StatusCategory } from './status.js';
 import type { NodeFrontmatter, ParseProblem } from './types.js';
@@ -33,7 +34,23 @@ export function activityKeyOf(file: string): string {
  */
 export interface NodeSnapshot {
   fm: NodeFrontmatter;
+  /**
+   * The canonical body: CRLF normalized, no trailing whitespace, no terminal
+   * newline. This is what `parseNodeFile` now returns, so a snapshot's body is
+   * byte-identical to the text `bodyVersion` below was computed over.
+   */
   body: string;
+  /**
+   * `body-v1:` plus the SHA-256 of that text — what a save must expect
+   * (`01M21W85DD`).
+   *
+   * On the snapshot rather than in `derived` because it is a fact about the
+   * body sitting beside it, not a fact derived from the node's place in the
+   * graph. Metadata is excluded from it by construction: a claim taken or a
+   * title changed leaves this untouched, which is what lets an editor hold a
+   * draft across those edits.
+   */
+  bodyVersion: string;
   file: string;
   derived: {
     /**
@@ -156,6 +173,7 @@ export function toSnapshot(
     nodes: graph.all().map((node) => ({
       fm: node.fm,
       body: node.body,
+      bodyVersion: bodyVersion(node.body),
       file: node.file,
       derived: {
         category: graph.categoryOf(node.fm.id),

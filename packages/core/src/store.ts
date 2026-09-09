@@ -13,6 +13,7 @@ import {
   type GitSeam,
   type GitSpawn,
 } from './git.js';
+import { bodyVersion, canonicalBody } from './body.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
@@ -47,12 +48,14 @@ import {
   CLAIM_KEY,
   CLAIM_TOKEN_KEY,
   OrkAppAuthoredError,
+  OrkBodyConflictError,
   OrkClaimConflictError,
   OrkClaimTokenMismatchError,
   OrkError,
   OrkFormatError,
   OrkFrozenError,
   OrkNotInitializedError,
+  OrkPreconditionRequiredError,
   PROTECTED_META_KEYS,
   type EdgeSpec,
   type NodeFrontmatter,
@@ -776,7 +779,10 @@ export class OrkStore {
         }
       }
       const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
-      const node: OrkNode = { fm, body: (input.body ?? '').replace(/\s+$/, ''), file };
+      // Canonical here and not merely trimmed: what the reply carries has to
+      // be byte-identical to what a read of the file will return, or the
+      // version a caller computes from the reply is a version of nothing.
+      const node: OrkNode = { fm, body: canonicalBody(input.body ?? ''), file };
       await this.writeAndCommit(
         file,
         serializeNodeFile(node.fm, node.body),
@@ -837,7 +843,7 @@ export class OrkStore {
         if (!graph.has(edge.to)) throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
       }
 
-      const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
+      const node: OrkNode = { file: existing.file, body: canonicalBody(draft.body), fm };
       await this.writeAndCommit(
         node.file,
         serializeNodeFile(node.fm, node.body),
@@ -1075,11 +1081,41 @@ export class OrkStore {
     return { node, owner, forced: true };
   }
 
-  async setBody(id: string, body: string): Promise<OrkNode> {
+  /**
+   * Replace the body, but only the body this caller read.
+   *
+   * The precondition is not optional (`01M21W85DD`): `expectBodyVersion` names
+   * the version the new text was written against, and a save that names none
+   * is refused rather than completed, because a write that reads the current
+   * version for itself would overwrite exactly the competing edit the
+   * precondition exists to protect.
+   *
+   * The load, the comparison, the validation and the commit are one
+   * `patchNode`, and therefore one queued mutation: there is nothing to
+   * interleave between reading the current body and writing over it, so two
+   * replacements from one base produce one commit and one `ORK_BODY_CONFLICT`.
+   * The same queue is why a claim taken or a status moved in between changes
+   * nothing here — those commits do not touch the body, so the version they
+   * leave behind is the version this caller read.
+   */
+  async setBody(id: string, body: string, expectBodyVersion: string): Promise<OrkNode> {
     return this.patchNode(
       id,
       `node: body ${id}`,
       (node) => {
+        // `node.body` is the body as loaded a moment ago inside this mutation,
+        // canonical since `parseNodeFile` made it so. Comparing versions
+        // rather than text keeps one rule in one place.
+        const current = bodyVersion(node.body);
+        // Absent covers the wire as well as the type: RPC args arrive as an
+        // array, and a client that sends two of them is a client that named no
+        // precondition — which is the refusal, not a default.
+        if (typeof expectBodyVersion !== 'string' || expectBodyVersion === '') {
+          throw new OrkPreconditionRequiredError(id, current);
+        }
+        if (expectBodyVersion !== current) {
+          throw new OrkBodyConflictError(id, node.body, current, expectBodyVersion);
+        }
         node.body = body;
       },
       { rewritesRecord: true },

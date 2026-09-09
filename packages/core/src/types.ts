@@ -113,6 +113,20 @@ export const ORK_CLAIM_CONFLICT = 'ORK_CLAIM_CONFLICT';
 /** Release token absent or stale; the claim is untouched. */
 export const ORK_CLAIM_TOKEN_MISMATCH = 'ORK_CLAIM_TOKEN_MISMATCH';
 
+/**
+ * A body save whose precondition names a version the node has moved past.
+ *
+ * Beside the claim codes, and for the same reason: the store throws it, inside
+ * the same queued mutation that would otherwise have committed. It carries the
+ * current body and version (specification `01M21RJYQP`, decision 4's
+ * identifier table), which is what makes it recoverable rather than merely
+ * refused.
+ */
+export const ORK_BODY_CONFLICT = 'ORK_BODY_CONFLICT';
+
+/** A body replacement that named no expected version. */
+export const ORK_PRECONDITION_REQUIRED = 'ORK_PRECONDITION_REQUIRED';
+
 export interface OrkNode {
   fm: NodeFrontmatter;
   body: string;
@@ -238,5 +252,64 @@ export class OrkClaimTokenMismatchError extends OrkError {
       ORK_CLAIM_TOKEN_MISMATCH,
     );
     this.name = 'OrkClaimTokenMismatchError';
+  }
+}
+
+/**
+ * A body replacement whose expected version is not the version the node has.
+ *
+ * The load, the comparison and the commit happen inside one queued mutation,
+ * so this refusal means nothing was written: the body it names is still the
+ * body that is there. It carries that body and its version, because the whole
+ * point of refusing is that the loser can now see what it was about to
+ * destroy — an editor reconciles against it, and a session reads it, edits
+ * again, and saves against the version this refusal named.
+ */
+export class OrkBodyConflictError extends OrkError {
+  constructor(
+    readonly id: string,
+    /** The body as it stands, canonical. */
+    readonly body: string,
+    /** The version that body is at — what the next save must expect. */
+    readonly bodyVersion: string,
+    readonly expected: string,
+  ) {
+    super(
+      `${id} has been edited since you read it: you expected ${expected} and it is at ` +
+        `${bodyVersion} — nothing was written. Read the body again, redo your edit on top of ` +
+        'it, and save against the version you just read.',
+      ORK_BODY_CONFLICT,
+    );
+    this.name = 'OrkBodyConflictError';
+  }
+
+  /** The machine-readable half of the refusal, as it rides the RPC envelope. */
+  get details(): { id: string; body: string; bodyVersion: string; expected: string } {
+    return { id: this.id, body: this.body, bodyVersion: this.bodyVersion, expected: this.expected };
+  }
+}
+
+/**
+ * A body replacement that named no version at all.
+ *
+ * Refused rather than helpfully completed. "The CLI must not invisibly read
+ * the latest version immediately before overwriting it" — a write that reads
+ * the current version for you is an unconditional write wearing a
+ * precondition's clothes, and it would overwrite exactly the competing edit
+ * the precondition exists to protect.
+ */
+export class OrkPreconditionRequiredError extends OrkError {
+  constructor(
+    readonly id: string,
+    /** What to name once the body has been read. */
+    readonly bodyVersion: string,
+  ) {
+    super(
+      `${id}: a body replacement must say which body it replaces. Read the node first ` +
+        '(`ork body <ref> --json` answers with `body` and `bodyVersion`), then save with ' +
+        '`--expect-body-version <version>`. Nothing was written.',
+      ORK_PRECONDITION_REQUIRED,
+    );
+    this.name = 'OrkPreconditionRequiredError';
   }
 }

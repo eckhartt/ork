@@ -18,7 +18,9 @@ describe('parseNodeFile', () => {
     const text = serializeNodeFile(FM, 'Body line one.\n\nBody line two.');
     const { fm, body } = parseNodeFile(text);
     expect(fm).toEqual(FM);
-    expect(body).toBe('Body line one.\n\nBody line two.\n');
+    // Canonical: the serializer's terminal newline is not part of the body
+    // (`01M21W85DD`), so what a read returns is what a version is taken over.
+    expect(body).toBe('Body line one.\n\nBody line two.');
     expect(serializeNodeFile(fm as unknown as NodeFrontmatter, body)).toBe(text);
   });
 
@@ -31,7 +33,7 @@ describe('parseNodeFile', () => {
     const text = serializeNodeFile(FM, 'Body.');
     const { fm, body } = parseNodeFile('\uFEFF' + text.replace(/\n/g, '\r\n'));
     expect(fm).toEqual(FM);
-    expect(body).toBe('Body.\n');
+    expect(body).toBe('Body.');
   });
 
   it('rejects non-mapping frontmatter', () => {

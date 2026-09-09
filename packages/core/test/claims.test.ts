@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { bodyVersion } from '../src/body.js';
 import { DirectClient } from '../src/client.js';
 import { git } from '../src/git.js';
 import { OrkStore } from '../src/store.js';
@@ -256,9 +257,9 @@ describe('the rules that still apply', () => {
     // move, so it behaves exactly as `setMeta` does and nothing new is
     // invented here; what must not change is that rewriting one is refused.
     const record = await store.createNode({ type: 'session', title: 'a close-out' });
-    await expect(store.setBody(record.fm.id, 'rewritten')).rejects.toBeInstanceOf(
-      OrkAppAuthoredError,
-    );
+    await expect(
+      store.setBody(record.fm.id, 'rewritten', bodyVersion('')),
+    ).rejects.toBeInstanceOf(OrkAppAuthoredError);
     const held = await store.acquireClaim(record.fm.id, 'warboss');
     expect(held.owner).toBe('warboss');
     await store.releaseClaim(record.fm.id, held.token);
