@@ -131,7 +131,16 @@ describe('followListener', () => {
   it('ignores every other server event', () => {
     const state = handlers();
     const others: ServerEvent[] = [
-      { type: 'graph', snapshot: { nodes: [], problems: [] } },
+      {
+        type: 'repo.event',
+        session: 's',
+        generation: 1,
+        handle: 'h',
+        subscription: 's1',
+        registration: 'r',
+        sequence: 1,
+        snapshot: { nodes: [], problems: [] },
+      },
       { type: 'zoom', id: KNOWN, newTab: true },
       { type: 'session', sessionId: 's', event: null },
       { type: 'pty', ptyId: 'p', data: 'x' },

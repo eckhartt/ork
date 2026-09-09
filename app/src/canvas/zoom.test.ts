@@ -44,7 +44,16 @@ describe('zoomActionFor', () => {
 
   it('ignores every other server event', () => {
     const others: ServerEvent[] = [
-      { type: 'graph', snapshot: { nodes: [], problems: [] } },
+      {
+        type: 'repo.event',
+        session: 's',
+        generation: 1,
+        handle: 'h',
+        subscription: 's1',
+        registration: 'r',
+        sequence: 1,
+        snapshot: { nodes: [], problems: [] },
+      },
       // A follow is the zoom's sibling, not its business: it has its own
       // listener with its own rules (no frame on an existing tab).
       { type: 'follow', id: KNOWN },
@@ -163,7 +172,16 @@ describe('zoomListener', () => {
 
   it('does nothing for an event that is not a zoom', () => {
     const state = handlers();
-    zoomListener(() => state)({ type: 'graph', snapshot: { nodes: [], problems: [] } });
+    zoomListener(() => state)({
+        type: 'repo.event',
+        session: 's',
+        generation: 1,
+        handle: 'h',
+        subscription: 's1',
+        registration: 'r',
+        sequence: 1,
+        snapshot: { nodes: [], problems: [] },
+      });
     expect(state.raised).toEqual([]);
     expect(state.selected).toEqual([]);
     expect(state.opened).toEqual([]);

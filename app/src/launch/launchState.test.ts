@@ -15,11 +15,7 @@ import {
  * nothing else, and a failure the page can fix is offered rather than reported.
  */
 
-const RUNNING: LaunchState = {
-  state: 'running',
-  path: '/work/ork',
-  endpoint: { port: 4321, token: 'tok' },
-};
+const RUNNING: LaunchState = { state: 'running', path: '/work/ork' };
 
 const failed = (code: string, over: Partial<LaunchFailure> = {}): LaunchFailure => ({
   state: 'failed',

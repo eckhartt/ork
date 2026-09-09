@@ -40,8 +40,6 @@ export const CONTRACT_MODULES: readonly string[] = [
   'app/src/data/serviceMarker.ts',
   'app/src/launch/open.ts',
   'app/src/launch/offer.ts',
-  'app/src/launch/OfflineBanner.tsx',
-  'app/src/launch/LaunchGate.tsx',
   'app/src/launch/Recents.tsx',
   'app/src/canvas/TerminalPane.tsx',
   'app/src/editor/drafts.ts',

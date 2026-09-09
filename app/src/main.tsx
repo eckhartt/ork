@@ -8,17 +8,21 @@ import { LaunchGate } from './launch/LaunchGate.js';
 import { router } from './routes.js';
 import './styles.css';
 
-// Everything the graph needs — the connection, the dock badge, the router —
-// mounts inside the gate, so a launch that opened no repo builds none of it.
-// The flush responder stays outside: the chassis asks whatever page is up.
+// The connection is outermost, because it is what *knows* where the repository
+// stands: it joins this home's shared service, opens the launch target on it,
+// and the gate reads the answer. A window with no repository still holds a live
+// session — the welcome page is a session with nothing subscribed, not a window
+// with nothing connected. The dock badge and the router mount inside the gate,
+// so a launch that opened no repository builds neither. The flush responder
+// stays outside both: the chassis asks whatever page is up.
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <DraftFlush />
-    <LaunchGate>
-      <OrkProvider>
+    <OrkProvider>
+      <LaunchGate>
         <DockBadge />
         <RouterProvider router={router} />
-      </OrkProvider>
-    </LaunchGate>
+      </LaunchGate>
+    </OrkProvider>
   </StrictMode>,
 );

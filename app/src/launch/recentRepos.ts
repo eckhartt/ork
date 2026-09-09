@@ -48,26 +48,6 @@ export function recentsIntent(key: string): RecentsIntent | null {
   return null;
 }
 
-/** The modifier state an event carries, as much of it as the list reads. */
-export interface Modifiers {
-  metaKey?: boolean;
-  ctrlKey?: boolean;
-  shiftKey?: boolean;
-}
-
-/**
- * Whether this open should spawn a workspace rather than replace this window's
- * repo (decision `01M11DYFC3`, rule 5).
- *
- * Plain is replace, because that is the habit a single-window app taught and
- * the one most opens still want. Cmd, Ctrl or Shift spawns — the same three
- * that open a link in a new window everywhere else — and so does a right
- * click, which the caller passes as `spawns` outright.
- */
-export function spawnsWorkspace(modifiers: Modifiers): boolean {
-  return Boolean(modifiers.metaKey || modifiers.ctrlKey || modifiers.shiftKey);
-}
-
 /**
  * The entry an open at `index` acts on, or null. A missing path has nothing to
  * open, and refusing here — rather than at the click — is what keeps the greyed

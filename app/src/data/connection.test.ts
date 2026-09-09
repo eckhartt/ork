@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ServerEvent } from '@ork/core/types';
-import { BUILD_PARAM, abandonedReply, openConnection, type Endpoint } from './connection';
+import {
+  BUILD_PARAM,
+  RETRY_LADDER,
+  abandonedReply,
+  openConnection,
+  retryDelay,
+  type Endpoint,
+} from './connection';
 import { appBuildId } from './buildManifest';
 
 /**
@@ -57,18 +64,23 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 /**
  * The three builds the status area draws: this page's own, from the manifest
  * vite injected; the chassis's, which rides on the bootstrap the discovery
- * hands back; and the daemon's, which rides on `hello`. The provider reads
- * them from exactly these three places, so this pins that all three are there
- * to be read.
+ * hands back; and the service's, which rides on the attach acknowledgement.
+ * The provider reads them from exactly these three places, so this pins that
+ * all three are there to be read.
  */
 describe('the builds the connection carries', () => {
-  it('carries the daemon build on the hello frame', async () => {
+  it('carries the service build on the attach acknowledgement', async () => {
+    // There is no `hello` frame any more: the service serves many repositories
+    // and says nothing about one until a client names a session and a handle,
+    // so the build rides the acknowledgement of the attach that named the
+    // session (specification `01M21RJYQP`, decision 4).
     const recorder = socketRecorder();
     let seen: string | null = null;
     openConnection({
       discover: async () => ENDPOINT,
+      attach: async () => ({ session: 'sess', handles: [] }),
       onEvent: (event) => {
-        if (event.type === 'hello') seen = event.build;
+        if (event.type === 'session.attached') seen = event.build;
       },
       onOffline: () => {},
       open: recorder.open,
@@ -76,10 +88,13 @@ describe('the builds the connection carries', () => {
     await settle();
     recorder.sockets[0]!.onmessage!({
       data: JSON.stringify({
-        type: 'hello',
-        info: {},
-        snapshot: {},
+        type: 'session.attached',
+        session: 'sess',
+        generation: 1,
+        epoch: 'e',
         build: '9ab12cd@2026-08-27T12:47:00Z',
+        heartbeatMs: 15_000,
+        expiryMs: 60_000,
       }),
     });
     expect(seen).toBe('9ab12cd@2026-08-27T12:47:00Z');
@@ -197,9 +212,9 @@ describe('openConnection', () => {
     // A leaked socket would still be wired to onEvent, so the app would apply
     // every snapshot twice.
     for (const socket of recorder.sockets) {
-      socket.onmessage?.({ data: JSON.stringify({ type: 'graph' }) });
+      socket.onmessage?.({ data: JSON.stringify({ type: 'draining' }) });
     }
-    expect(seen).toEqual(['graph']);
+    expect(seen).toEqual(['draining']);
 
     disposeSecond();
   });
@@ -482,7 +497,7 @@ describe('the event stream', () => {
       subscription: 's1', registration: 'reg-1', sequence: 2, info: {},
       snapshot: { nodes: [{ fm: { id: 'N1' } }] },
     });
-    socket.deliver({ type: 'graph', snapshot: { nodes: [] } });
+    socket.deliver({ type: 'draining' });
     expect(events).toHaveLength(seen);
     handle.dispose();
   });
@@ -527,9 +542,10 @@ describe('the event stream', () => {
     expect(socket.closed).toBe(true);
   });
 
-  it('says hello the old way when there is no session surface to attach to', async () => {
-    // The per-repository daemon the chassis still spawns. No attach hook, no
-    // attach frame, and the hello arrives exactly as it always has.
+  it('sends nothing at all when there is nothing to attach with', async () => {
+    // No attach hook: no attach frame, and no subscription. The socket stays
+    // open and silent, which is exactly what a service with nothing to say
+    // about a repository this client never named looks like.
     const recorder = socketRecorder();
     const events: ServerEvent[] = [];
     openConnection({
@@ -540,8 +556,115 @@ describe('the event stream', () => {
     });
     await settle();
     expect(recorder.sockets[0]!.sent).toEqual([]);
-    recorder.sockets[0]!.deliver({ type: 'hello', info: {}, snapshot: {}, build: appBuildId });
-    expect(events.map((event) => event.type)).toEqual(['hello']);
+    recorder.sockets[0]!.deliver({ type: 'draining' });
+    expect(events.map((event) => event.type)).toEqual(['draining']);
+  });
+
+  it('attaches with a session and no handles, for a window with no repository', async () => {
+    // A launch with no repository still holds a live session on a live
+    // service: it has nothing to subscribe to, and that is the welcome page
+    // rather than a failure.
+    const recorder = socketRecorder();
+    openConnection({
+      discover: async () => ENDPOINT,
+      attach: async () => ({ session: 'sess', handles: [] }),
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+    });
+    await settle();
+    const socket = recorder.sockets[0]!;
+    expect(socket.sent).toEqual([{ type: 'session.attach', session: 'sess' }]);
+    socket.deliver({
+      type: 'session.attached',
+      session: 'sess',
+      generation: 1,
+      epoch: 'e',
+      build: appBuildId,
+      heartbeatMs: 15_000,
+      expiryMs: 60_000,
+    });
+    // Acknowledged, and still nothing subscribed.
+    expect(socket.sent).toHaveLength(1);
+  });
+});
+
+describe('the retry ladder', () => {
+  it('is 250 ms, 1 s, 2 s, then 5 s for every attempt after', () => {
+    // "delays of 250 ms, 1 s, 2 s, then 5 s between attempts while open"
+    // (specification `01M21RJYQP`, decision 2). The last rung stands for every
+    // attempt after it: the sequence is bounded by the marker, not by running
+    // out of rungs.
+    expect([0, 1, 2, 3].map(retryDelay)).toEqual([250, 1000, 2000, 5000]);
+    expect(retryDelay(4)).toBe(5000);
+    expect(retryDelay(99)).toBe(5000);
+    expect(retryDelay(-1)).toBe(250);
+  });
+
+  it('walks the ladder while a connection keeps failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const recorder = socketRecorder();
+      openConnection({
+        discover: async () => ENDPOINT,
+        onEvent: () => {},
+        onOffline: () => {},
+        open: recorder.open,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const waits: number[] = [];
+      for (const delay of RETRY_LADDER) {
+        recorder.sockets.at(-1)!.close();
+        await vi.advanceTimersByTimeAsync(0);
+        const before = recorder.sockets.length;
+        // A rung short of the delay opens nothing; the delay itself opens one.
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(recorder.sockets.length, `attempt after ${delay}ms`).toBe(before);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(recorder.sockets.length).toBe(before + 1);
+        waits.push(delay);
+      }
+      expect(waits).toEqual([...RETRY_LADDER]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts the ladder again once an attach is acknowledged', async () => {
+    vi.useFakeTimers();
+    try {
+      const recorder = socketRecorder();
+      openConnection({
+        discover: async () => ENDPOINT,
+        attach: async () => ({ session: 'sess', handles: [] }),
+        onEvent: () => {},
+        onOffline: () => {},
+        open: recorder.open,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      // Fail twice, so the next wait would be the third rung…
+      for (let i = 0; i < 2; i += 1) {
+        recorder.sockets.at(-1)!.close();
+        await vi.advanceTimersByTimeAsync(retryDelay(i));
+      }
+      // …then attach successfully, which says this attempt worked.
+      recorder.sockets.at(-1)!.deliver({
+        type: 'session.attached',
+        session: 'sess',
+        generation: 1,
+        epoch: 'e',
+        build: appBuildId,
+        heartbeatMs: 15_000,
+        expiryMs: 60_000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const before = recorder.sockets.length;
+      recorder.sockets.at(-1)!.close();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(recorder.sockets.length, 'a window that was up retries in 250ms').toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

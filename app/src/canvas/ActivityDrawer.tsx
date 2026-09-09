@@ -120,7 +120,7 @@ export function ActivityDrawer({
     };
     refresh();
     const unsubscribe = subscribeRef.current((event) => {
-      if (event.type === 'graph' || event.type === 'hello') refresh();
+      if (event.type === 'repo.snapshot' || event.type === 'repo.event') refresh();
     });
     return () => {
       cancelled = true;

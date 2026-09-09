@@ -1,7 +1,7 @@
 /**
  * The two opens the welcome page can ask for that are not a row of the recents
- * list: the native folder picker behind Choose…, and Try again on a repo whose
- * open failed.
+ * list: the native folder picker behind Choose…, and Try again on a repository
+ * whose open failed.
  *
  * Both end in the chassis's `open_repo`, and both are split from the page the
  * way `createGraph` is next door — what a button does is then pinnable without
@@ -9,6 +9,9 @@
  * state from the moment the chassis takes it, and the same dialog hangs off
  * File > Open Repo… for the same reason — the picker belongs to the chassis,
  * not to the page.
+ *
+ * There is no open-in-a-new-window verb any more. One window per canonical Ork
+ * home (specification `01M21RJYQP`, decision 7), so every open is this one.
  */
 
 /** The chassis, as much of it as this module asks for. */
@@ -31,25 +34,6 @@ export async function openRepo(path: string, invoke: ChassisInvoke): Promise<voi
     await invoke('open_repo', { path });
   } catch {
     // See above: the launch state is the report.
-  }
-}
-
-/**
- * Ask the chassis to open `path` in a workspace of its own — the spawn half of
- * decision `01M11DYFC3` (rules 1 and 5).
- *
- * Nothing comes back and nothing is reported. The new window carries its own
- * launch state and tells its own story; a repo another window already has open
- * brings that window forward instead, which the user sees happen.
- */
-export async function openRepoInNewWindow(
-  path: string,
-  invoke: ChassisInvoke,
-): Promise<void> {
-  try {
-    await invoke('open_repo_in_new_window', { path });
-  } catch {
-    // Nothing to say here either: the window that opens is the report.
   }
 }
 
