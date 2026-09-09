@@ -1631,6 +1631,27 @@ try {
     }
   }
 } finally {
+  // Every service this run elected lives under scratch, and any it did not
+  // stop itself would outlive the script and keep running against a home
+  // that is about to vanish — nine of them were found idling once. Read each
+  // home's diagnostics for its PID and end it before the directory goes.
+  for (const entry of readdirSync(scratch, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const doc = join(scratch, entry.name, 'service.json');
+    let pid = null;
+    try {
+      pid = JSON.parse(readFileSync(doc, 'utf8')).pid;
+    } catch {
+      continue;
+    }
+    if (typeof pid === 'number' && pid > 0) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    }
+  }
   rmSync(scratch, { recursive: true, force: true });
 }
 
