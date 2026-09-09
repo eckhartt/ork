@@ -105,7 +105,39 @@ export interface HealthInfo {
   script: string;
   /** Every op this daemon dispatches: its own `ALL_OPS`. */
   ops: string[];
+  /**
+   * The canonical Ork home this daemon belongs to.
+   *
+   * This is what an explicit `ORK_SOCKET` is checked against: an override that
+   * answers is not thereby the right service, and comparing the home it
+   * reports with the home the client selected is the only way to tell
+   * (specification `01M21RJYQP`, decision 2). Always present — a
+   * per-repository daemon has a home too; it simply does not own its lock yet.
+   */
+  home: string;
+  /** The service state, as far as this slice observes it. */
+  state: ServiceState;
 }
+
+/**
+ * The states the shared service moves through (specification `01M21RJYQP`,
+ * decision 2). `maintenance` arrives with local state (`01M21W8154`) and
+ * `draining` with the lifecycle controls (`01M21W800G`); both are spelled now
+ * so a `service.json` or a health reply from a later build parses in this one
+ * rather than failing.
+ *
+ * `unresponsive` is never written by a service about itself — it is the
+ * verdict an observer reaches about an owner that holds the lock and is not
+ * answering. A slow health reply is not that verdict, and never authorizes
+ * taking the home over: the lock is the only ownership proof.
+ */
+export type ServiceState =
+  | 'starting'
+  | 'ready'
+  | 'maintenance'
+  | 'draining'
+  | 'stopped'
+  | 'unresponsive';
 
 /**
  * The atc connection as a daemon-lifetime fact: `lost` means atc was here and

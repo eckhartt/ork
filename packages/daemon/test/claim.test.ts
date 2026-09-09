@@ -2,9 +2,9 @@ import http from 'node:http';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { assertSocketPathFits, daemonAlive, listenClaimed, unlinkClaimed } from '../src/claim.js';
+import { daemonAlive, listenClaimed, unlinkClaimed } from '../src/claim.js';
 
 /**
  * The claim protocol on its own. The process-level tests in lifecycle.test.ts
@@ -97,53 +97,34 @@ describe('listenClaimed', () => {
   });
 });
 
-describe('sun_path length', () => {
+describe('socket path length', () => {
   /**
-   * Stated here rather than imported so that changing the constant in claim.ts
-   * has to be a deliberate edit in two places. `sun_path` holds 104 bytes on
-   * darwin and 108 on Linux, less one for the terminator.
+   * `sun_path` holds 104 bytes on darwin. The runtime binds and connects past
+   * it (runtime ruling `01M21P31YA`, "Socket path length"), so the check that
+   * used to refuse a long path is gone and this is what stands in its place:
+   * proof that a path well over the field really does bind, really does serve,
+   * and really is reachable by connect(2) from this same runtime.
+   *
+   * Both halves matter. A bind that silently truncated would leave the daemon
+   * listening on a *prefix* of the name it reports, and `daemonAlive` — which
+   * connects to the full name — would be the thing that noticed.
    */
-  const LIMIT = process.platform === 'darwin' ? 103 : 107;
-
-  /** A socket path of exactly `bytes`, in its own dir so nothing else is in it. */
   async function pathOfLength(bytes: number): Promise<string> {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'orkl')));
     const room = bytes - dir.length - 1;
-    // A tmpdir deep enough to leave no room would make the test meaningless.
     expect(room).toBeGreaterThan(0);
     return join(dir, 'k'.repeat(room));
   }
 
-  it('accepts a path at the limit, and really can serve on it', async () => {
-    const socket = await pathOfLength(LIMIT);
-    assertSocketPathFits(socket);
+  it('binds and serves a socket path well past 104 bytes', async () => {
+    const socket = await pathOfLength(160);
+    expect(Buffer.byteLength(socket)).toBeGreaterThan(104);
 
-    // The end-to-end pin. Binding goes through the scratch name the claim
-    // generates, and reaching /health goes through connect(2) on the public
-    // name — so a scratch format that outgrew the budget stops being a bind
-    // that dies past the check, and becomes a failure here instead.
     await expect(listenClaimed(server(), socket)).resolves.toBeGreaterThan(0);
     expect(await daemonAlive(socket)).toBe(true);
-  });
-
-  it('refuses one byte over, naming the limit, the length and the path', async () => {
-    const socket = await pathOfLength(LIMIT + 1);
-    expect(() => assertSocketPathFits(socket)).toThrow(
-      new RegExp(`socket path is ${LIMIT + 1} bytes, over the ${LIMIT}-byte limit`),
-    );
-    expect(() => assertSocketPathFits(socket)).toThrow(socket);
-  });
-
-  it('rejects the claim without binding anything', async () => {
-    const socket = await pathOfLength(LIMIT + 1);
-    const loser = server();
-
-    await expect(listenClaimed(loser, socket)).rejects.toThrow('over the');
-
-    // The whole point: no bind was attempted, so there is no truncated name
-    // sitting in the directory for the next daemon to collide with.
-    expect(loser.listening).toBe(false);
-    expect(await readdir(dirname(socket))).toEqual([]);
+    // Not a truncated prefix sitting beside the real name: exactly one entry,
+    // and it is the one that was asked for.
+    expect(await readdir(dirname(socket))).toEqual([basename(socket)]);
   });
 });
 

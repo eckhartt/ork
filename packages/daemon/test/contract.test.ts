@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { OrkStore, artifactBuild } from '@ork/core';
+import { OrkStore, artifactBuild, homeOf } from '@ork/core';
 import { daemonAlive } from '../src/claim.js';
 
 /**
@@ -151,13 +151,16 @@ describe('daemon startup contract', () => {
     // Exact, not matchObject: the failure line must not have leaked into the
     // hello, and the hello must not have grown keys the chassis never agreed
     // to. `ui` is explicitly null under --no-ui, and that is part of the shape;
-    // `build` is this artifact's build ID, which every entry now names.
+    // `build` is this artifact's build ID, which every entry now names, and
+    // `home` is the canonical ork home it belongs to — the value a client
+    // compares an explicit ORK_SOCKET against.
     expect(line(out)).toEqual({
       ork: 'daemon',
       pid: child.pid,
       socket: socketPath,
       ui: null,
       build: BUILD,
+      home: homeOf(),
     });
 
     child.kill('SIGTERM');

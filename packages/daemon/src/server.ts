@@ -1,5 +1,6 @@
 import http from 'node:http';
-import { mkdir } from 'node:fs/promises';
+import { chmod, mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { fstatSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -9,6 +10,10 @@ import {
   OrkStore,
   socketPathFor,
   git,
+  homeOf,
+  homeSocketPath,
+  processStartedAt,
+  serviceFilePath,
   ALL_OPS,
   CLIENT_OPS,
   DAEMON_OPS,
@@ -24,6 +29,8 @@ import {
   type RpcRequest,
   type RpcResponse,
   type ServerEvent,
+  type ServiceDiagnostics,
+  type ServiceState,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
@@ -32,6 +39,29 @@ import { TetherTable, TetheredError } from './tethers.js';
 export interface DaemonOptions {
   repoRoot: string;
   socketPath?: string;
+  /**
+   * The canonical Ork home this daemon belongs to. Defaults to the one this
+   * process's environment selects; the native service host passes the home it
+   * canonicalized and locked, so the two can never disagree.
+   */
+  home?: string;
+  /**
+   * The descriptor slot the elected home lock arrived in.
+   *
+   * Present means this process **is** the elected owner of `home`: the native
+   * service host won a nonblocking `flock` on `<home>/service.lock`, spawned
+   * this daemon with that descriptor duplicated into an explicit slot, and
+   * exited. `flock` locks belong to the open file description, not the
+   * process, so the host's own copy going away with it changes nothing — this
+   * descriptor is the lock, and it is held for as long as this process lives
+   * (specification `01M21RJYQP`, decision 2; runtime ruling `01M21P31YA`,
+   * "Locks").
+   *
+   * Absent means the per-repository daemon the chassis still spawns directly,
+   * which claims a repository-relative socket instead. That path retires with
+   * The chassis joins the shared daemon (`01M21W8639`).
+   */
+  homeLockFd?: number;
   /**
    * Loopback TCP listener for the webview client. The Unix socket carries
    * the full API for processes (CLI, workers, planner); WKWebView cannot
@@ -130,6 +160,30 @@ function parseTarget(target: string | undefined): URL | null {
 export const BUILD_HEADER = 'x-ork-build';
 export const BUILD_PARAM = 'build';
 
+/**
+ * Prove the elected home lock actually arrived in the slot we were told.
+ *
+ * `fstat` on the descriptor is the whole check: a slot holding nothing throws
+ * EBADF, and there is nothing else the daemon can ask — `flock` state is not
+ * readable, and asking for the lock again on this same open file description
+ * would succeed whether or not we hold it (a second `flock` on a descriptor
+ * one already holds is an upgrade, not a contest). So this proves the
+ * descriptor is open and inherited; the host's own successful `flock` before
+ * the spawn is what proves it is the lock.
+ */
+export function assertHoldsLock(fd: number): void {
+  try {
+    fstatSync(fd);
+  } catch {
+    throw new Error(
+      `--home-lock-fd ${fd} names no open descriptor: this daemon was told it holds the ` +
+        'elected home lock and does not. it must not serve a home it has not won',
+    );
+  }
+}
+
+const inodeOf = async (path: string): Promise<number> => (await stat(path)).ino;
+
 /** What the client said it is, from whichever place it could say it. */
 function clientBuildOf(req: http.IncomingMessage, url: URL): string | null {
   const header = req.headers[BUILD_HEADER];
@@ -154,6 +208,16 @@ export class OrkDaemon {
   private uiSockets = new Set<WebSocket>();
   /** The inode we published at socketPath; what makes our unlink on the way out ours. */
   private socketIno = 0;
+  /**
+   * The elected home this daemon owns, and the descriptor the lock arrived in
+   * — or null for the per-repository daemon the chassis still spawns, which
+   * owns no home lock and writes no diagnostics.
+   */
+  private elected: { home: string; lockFd: number } | null = null;
+  /** The canonical Ork home this daemon reports on `/health`, elected or not. */
+  readonly home: string;
+  /** What `/health` and `service.json` call this service right now. */
+  private state: ServiceState = 'starting';
   /**
    * This daemon's own build, read off the artifact it is running from — never
    * from the environment (`@ork/core/artifact.ts`). Every ordinary request
@@ -195,6 +259,10 @@ export class OrkDaemon {
     private uiServer: http.Server | null,
     opts?: DaemonOptions,
   ) {
+    this.home = opts?.home ?? homeOf();
+    if (opts?.homeLockFd !== undefined) {
+      this.elected = { home: this.home, lockFd: opts.homeLockFd };
+    }
     // The path is resolved once, at construction: ORK_ATC_EVENTS_SOCKET
     // trumps atc's own rule, and the fallback chain lives in atc.ts.
     this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
@@ -206,13 +274,29 @@ export class OrkDaemon {
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
+    const home = opts.home ?? homeOf();
+    const elected = opts.homeLockFd !== undefined;
+    // Loud, and early: an elected daemon that was handed a slot holding
+    // nothing is one that believes it owns a home and does not. There is no
+    // recovering from that — a second daemon could win the real lock and open
+    // a second store for the same home, which is the one thing this design
+    // exists to prevent.
+    if (elected) assertHoldsLock(opts.homeLockFd!);
+
     const store = await OrkStore.open(opts.repoRoot);
     const client = new DirectClient(store);
     const common = await git(opts.repoRoot, 'rev-parse', '--git-common-dir');
     const socketPath =
-      opts.socketPath ?? socketPathFor(isAbsolute(common) ? common : resolve(opts.repoRoot, common));
+      opts.socketPath ??
+      (elected
+        ? homeSocketPath(home)
+        : socketPathFor(isAbsolute(common) ? common : resolve(opts.repoRoot, common)));
 
     await mkdir(dirname(socketPath), { recursive: true });
+    // Owner-only, and re-asserted on every start rather than only on create: a
+    // home that was widened by hand or by an umask is narrowed again before
+    // anything is bound inside it.
+    if (elected) await chmod(home, 0o700).catch(() => {});
 
     const daemon = new OrkDaemon(
       store,
@@ -227,10 +311,28 @@ export class OrkDaemon {
     // empty table a restart is about to refill.
     await daemon.tethers.load();
 
-    // Takes the name over from a daemon that died without cleaning up, and
-    // refuses if one is still serving it. See claim.ts for why this is not
-    // simply "unlink the stale file and bind".
-    daemon.socketIno = await listenClaimed(daemon.unixServer, socketPath);
+    if (elected) {
+      // Holding the home lock is what makes this safe, and is the whole reason
+      // the lock rather than the socket file is the ownership proof: no live
+      // owner of this home can exist, so a `daemon.sock` still sitting here is
+      // by construction the leftover of an abnormal exit. Unlink it and bind a
+      // fresh one. The per-repository claim protocol in claim.ts — bind a
+      // scratch name, link(2) the public one, elect a cleaner by inode — was
+      // the answer to this question *without* a lock, and is retired from this
+      // path (specification `01M21RJYQP`, decision 2).
+      await unlink(socketPath).catch(() => {});
+      await new Promise<void>((ok, no) => {
+        daemon.unixServer.once('error', no);
+        daemon.unixServer.listen(socketPath, ok);
+      });
+      await chmod(socketPath, 0o600);
+      daemon.socketIno = await inodeOf(socketPath);
+    } else {
+      // Takes the name over from a daemon that died without cleaning up, and
+      // refuses if one is still serving it. See claim.ts for why this is not
+      // simply "unlink the stale file and bind".
+      daemon.socketIno = await listenClaimed(daemon.unixServer, socketPath);
+    }
     daemon.attachWs(daemon.unixServer, false);
 
     if (daemon.uiServer) {
@@ -252,7 +354,43 @@ export class OrkDaemon {
     });
     daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
     daemon.atc.start();
+    daemon.state = 'ready';
+    // Last, because it announces readiness: the native host and the chassis
+    // both learn that this home is served by reading this file, and it must
+    // not say ready before the socket is bound and answering.
+    await daemon.writeDiagnostics();
     return daemon;
+  }
+
+  /**
+   * The diagnostics an observer can read without SQLite, Git, or a live
+   * daemon — which is exactly when they are needed. Owner-only, written whole
+   * and renamed into place so a reader never sees half a document.
+   *
+   * Only the elected owner writes them: a per-repository daemon does not own
+   * the home and must not describe itself as its service.
+   */
+  private async writeDiagnostics(): Promise<void> {
+    if (this.elected === null) return;
+    const doc: ServiceDiagnostics = {
+      ork: 'service',
+      version: 1,
+      state: this.state,
+      pid: process.pid,
+      startedAt: processStartedAt(),
+      home: this.elected.home,
+      build: this.build.id,
+      socket: this.socketPath,
+      repo: this.store.repoRoot,
+    };
+    const target = serviceFilePath(this.elected.home);
+    const temp = `${target}.${process.pid}.tmp`;
+    try {
+      await writeFile(temp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
+      await rename(temp, target);
+    } catch {
+      await unlink(temp).catch(() => {});
+    }
   }
 
   // ── http ────────────────────────────────────────────────────────────
@@ -352,6 +490,11 @@ export class OrkDaemon {
         manifest: this.build,
         script: process.argv[1] ?? '',
         ops: [...ALL_OPS],
+        // The home is what an explicit ORK_SOCKET is checked against: a
+        // client compares the home it selected with the home the service on
+        // the far end reports, and refuses the override when they differ.
+        home: this.home,
+        state: this.state,
       };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(health));
@@ -879,6 +1022,19 @@ export class OrkDaemon {
     await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
     if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
     await this.store.idle();
-    await unlinkClaimed(this.socketPath, this.socketIno);
+    if (this.elected === null) {
+      await unlinkClaimed(this.socketPath, this.socketIno);
+    } else {
+      // The lock is ownership, and it is released by this process exiting —
+      // there is no unlock here and there must not be, because a Git child
+      // holding a duplicate of the descriptor may still be writing
+      // (`01M21W84HX`). The socket file is only a name: drop it while it is
+      // still ours, and leave the lock file's inode alone, always.
+      if ((await stat(this.socketPath).then((s) => s.ino, () => -1)) === this.socketIno) {
+        await unlink(this.socketPath).catch(() => {});
+      }
+      this.state = 'stopped';
+      await this.writeDiagnostics();
+    }
   }
 }

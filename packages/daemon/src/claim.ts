@@ -4,7 +4,16 @@ import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 /**
- * Claiming the daemon socket path.
+ * Claiming the daemon socket path — the *per-repository* daemon's socket, and
+ * only that one.
+ *
+ * The elected home daemon does not come through here at all. It holds a
+ * kernel advisory `flock` on `<home>/service.lock`, which means no live owner
+ * of that home can exist, which means a `daemon.sock` still sitting there is
+ * the leftover of an abnormal exit by construction: unlink it and bind. This
+ * whole protocol is the answer to the same question asked *without* a lock,
+ * and it retires with the per-repository daemon the chassis still spawns
+ * (The chassis joins the shared daemon, `01M21W8639`).
  *
  * A daemon that dies by SIGKILL — the chassis being torn down, a kernel OOM —
  * never runs stop(), so its socket file outlives it. The next daemon has to
@@ -26,16 +35,6 @@ import { randomBytes } from 'node:crypto';
 
 /** How many passes at the claim before we call the contention pathological. */
 const ATTEMPTS = 24;
-
-/**
- * Capacity of `sun_path` in `struct sockaddr_un`: 104 bytes on darwin, 108 on
- * Linux. The last byte is reserved for the terminator — darwin's kernel does
- * accept a path filling the field exactly, since BSD carries the length in
- * `sun_len`, but libuv is not guaranteed to copy one in, so the portable bound
- * is the one worth holding the daemon to.
- */
-const SUN_PATH_BYTES = process.platform === 'darwin' ? 104 : 108;
-const MAX_SOCKET_BYTES = SUN_PATH_BYTES - 1;
 
 /** Bytes in the scratch basename below. Hex, so two per random byte. */
 const SCRATCH_BYTES = 8;
@@ -72,44 +71,18 @@ const tryLink = async (from: string, to: string): Promise<boolean> => {
 
 /**
  * The name a starting daemon binds before it claims the public one. Named
- * beside the real socket rather than derived from it, and a fixed width — the
- * same width as 'ork.sock' — so that a path the public name fits in is a path
- * this one fits in too. `assertSocketPathFits` measures rather than assumes
- * that, so widening this costs socket-path headroom, not correctness.
+ * beside the real socket rather than derived from it.
+ *
+ * There is no length check here, or anywhere. `sun_path` holds 104 bytes on
+ * darwin, and the runtime binds and connects past it (runtime ruling
+ * `01M21P31YA`, "Socket path length"); the only clients of these sockets are
+ * artifacts on that same runtime, and the webview, which reaches the daemon
+ * over loopback rather than the socket. The check this replaced refused a home
+ * or a repository at a long path outright, and refusing something that works
+ * is worse than the truncation it was written against.
  */
 function scratchPathFor(socketPath: string): string {
   return join(dirname(socketPath), randomBytes(SCRATCH_BYTES / 2).toString('hex'));
-}
-
-/**
- * Refuse a socket path too long for `sun_path` before anything tries to bind
- * it.
- *
- * libuv does not reject an over-length path — it silently truncates it, so the
- * daemon binds a name that is a *prefix* of the one it reports, and the next
- * daemon to start in the same repo truncates to that same prefix and fails
- * EADDRINUSE. That error reads exactly like "another ork daemon is already
- * serving this repo" while nothing is serving at all, and it names a path that
- * was never bound. Saying what is actually wrong costs one length comparison.
- *
- * The budget is measured against the longest name the claim can generate, not
- * against `socketPath` alone: a check the public name passes and the scratch
- * bind then dies on has only moved the misleading error one step deeper. The
- * grave names are deliberately not counted — they are only ever link(2),
- * stat(2) and unlink(2) targets, bounded by PATH_MAX rather than by sun_path.
- */
-export function assertSocketPathFits(socketPath: string): void {
-  const bytes = Buffer.byteLength(socketPath);
-  // Measured from the generator itself rather than assumed, so changing the
-  // scratch format cannot silently outgrow this check.
-  const overhead = Buffer.byteLength(scratchPathFor(socketPath)) - bytes;
-  const limit = MAX_SOCKET_BYTES - Math.max(overhead, 0);
-  if (bytes <= limit) return;
-  throw new Error(
-    `socket path is ${bytes} bytes, over the ${limit}-byte limit for a unix socket on ` +
-      `${process.platform} (sun_path holds ${SUN_PATH_BYTES}): ${socketPath} — ` +
-      `move the repository to a shorter path`,
-  );
 }
 
 /**
@@ -136,8 +109,6 @@ export async function daemonAlive(socketPath: string): Promise<boolean> {
  * live daemon holds it.
  */
 export async function listenClaimed(server: http.Server, socketPath: string): Promise<number> {
-  // The one place this daemon binds, so the one place the length has to hold.
-  assertSocketPathFits(socketPath);
   const scratch = scratchPathFor(socketPath);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
