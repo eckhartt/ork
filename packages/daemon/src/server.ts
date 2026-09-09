@@ -24,6 +24,7 @@ import {
   DAEMON_OPS,
   MANIFEST_FORMAT,
   NOTHING_PENDING,
+  OrkError,
   ORK_BUILD_MISMATCH,
   ORK_CONTROL_EPOCH,
   ORK_CONTROL_STORAGE,
@@ -31,6 +32,7 @@ import {
   ORK_DRAINING,
   ORK_SERVICE_MAINTENANCE,
   ORK_SERVICE_STARTING,
+  GLOBAL_OPS,
   artifactBuild,
   buildMismatchDetails,
   buildMismatchMessage,
@@ -52,6 +54,7 @@ import {
   type StopMarker,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
+import { RepositoryRegistry } from './repo/registry.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
 import { TetherTable, TetheredError } from './tethers.js';
@@ -59,7 +62,20 @@ import { LocalState } from './state/localState.js';
 import { noteControlHealth } from './state/progress.js';
 
 export interface DaemonOptions {
-  repoRoot: string;
+  /**
+   * The repository this daemon serves — required of the per-repository daemon
+   * the chassis still spawns, and a **hint** to the elected one.
+   *
+   * The elected service opens repositories through `repo.open`, one context
+   * per registration, so it needs no repository at start and opens none from
+   * this: a store opened here would be a second `OrkStore` on a graph a
+   * handle-addressed context also owns, which is two write queues on one
+   * repository — the exact thing the design exists to prevent. It is kept, and
+   * recorded in the diagnostics, because the native host passes it and because
+   * a reader of `service.json` is entitled to know which checkout started the
+   * service (specification `01M21RJYQP`, decision 3).
+   */
+  repoRoot?: string;
   socketPath?: string;
   /**
    * The canonical Ork home this daemon belongs to. Defaults to the one this
@@ -181,6 +197,12 @@ export interface UiEndpoint {
 
 const isClientOp = (op: string): op is ClientOp => (CLIENT_OPS as readonly string[]).includes(op);
 const isDaemonOp = (op: string): op is DaemonOp => (DAEMON_OPS as readonly string[]).includes(op);
+/**
+ * The daemon's own ops that are about the *machine*, not about one repository
+ * — and which therefore reject a handle rather than reading it as a current
+ * selection (specification `01M21RJYQP`, decision 4).
+ */
+const isGlobalOp = (op: string): boolean => (GLOBAL_OPS as readonly string[]).includes(op);
 
 /**
  * The request-target, or null when it is not one a URL can be built from.
@@ -319,6 +341,11 @@ export class OrkDaemon {
   private elected: { home: string; lockFd: number } | null = null;
   /** The canonical Ork home this daemon reports on `/health`, elected or not. */
   readonly home: string;
+  /**
+   * The `--repo` the service was started with. A fact about the launch, never
+   * an open repository: the elected daemon opens none from it.
+   */
+  private readonly repoHint: string | null;
   /** What `/health` and `service.json` call this service right now. */
   private state: ServiceState = 'starting';
   /**
@@ -386,15 +413,26 @@ export class OrkDaemon {
   private presenceTimer: NodeJS.Timeout | null = null;
   private presenceDirty = false;
 
+  /**
+   * The registry: logical sessions, the handles they hold, and the repository
+   * contexts those handles address. The elected service's whole graph surface
+   * goes through it (specification `01M21RJYQP`, decisions 3 and 4).
+   */
+  readonly registry = new RepositoryRegistry(this.epoch, () => this.localState);
+  /**
+   * The repository the *per-repository* daemon serves, and null in the elected
+   * one, which serves repositories through `repo.open` instead.
+   */
   private constructor(
-    readonly store: OrkStore,
-    private client: DirectClient,
+    readonly store: OrkStore | null,
+    private client: DirectClient | null,
     readonly socketPath: string,
     private unixServer: http.Server,
     private uiServer: http.Server | null,
     opts?: DaemonOptions,
   ) {
     this.home = opts?.home ?? homeOf();
+    this.repoHint = opts?.repoRoot ?? null;
     if (opts?.homeLockFd !== undefined) {
       this.elected = { home: this.home, lockFd: opts.homeLockFd };
     }
@@ -421,14 +459,30 @@ export class OrkDaemon {
     // exists to prevent.
     if (elected) assertHoldsLock(opts.homeLockFd!, home);
 
-    const store = await OrkStore.open(opts.repoRoot);
-    const client = new DirectClient(store);
-    const common = await git(opts.repoRoot, 'rev-parse', '--git-common-dir');
-    const socketPath =
-      opts.socketPath ??
-      (elected
-        ? homeSocketPath(home)
-        : socketPathFor(isAbsolute(common) ? common : resolve(opts.repoRoot, common)));
+    // The elected service opens no repository at start. `--repo` is a hint it
+    // records and nothing more; every graph it serves arrives through
+    // `repo.open`, with its own registration, its own lock and its own context
+    // (specification `01M21RJYQP`, decision 3). The per-repository daemon the
+    // chassis still spawns is unchanged: one store, the one it was given.
+    let store: OrkStore | null = null;
+    let client: DirectClient | null = null;
+    let socketPath: string;
+    if (elected) {
+      socketPath = opts.socketPath ?? homeSocketPath(home);
+    } else {
+      const repoRoot = opts.repoRoot;
+      if (repoRoot === undefined) {
+        throw new OrkError(
+          'a per-repository ork daemon must be told which repository to serve (--repo)',
+          'ORK_NO_REPO',
+        );
+      }
+      store = await OrkStore.open(repoRoot);
+      client = new DirectClient(store);
+      const common = await git(repoRoot, 'rev-parse', '--git-common-dir');
+      socketPath =
+        opts.socketPath ?? socketPathFor(isAbsolute(common) ? common : resolve(repoRoot, common));
+    }
 
     await mkdir(dirname(socketPath), { recursive: true });
     // Owner-only, and re-asserted on every start rather than only on create: a
@@ -527,7 +581,9 @@ export class OrkDaemon {
       });
     }
 
-    daemon.watch();
+    // Only the per-repository daemon watches here: a handle-addressed context
+    // owns its own watcher (`repo/context.ts`).
+    if (daemon.store !== null) daemon.watch();
     daemon.atc.on('change', () => {
       daemon.scheduleTetherReconcile();
       daemon.schedulePresenceBroadcast();
@@ -581,7 +637,7 @@ export class OrkDaemon {
       home: this.elected?.home ?? this.home,
       build: this.build.id,
       socket: this.socketPath,
-      repo: this.store.repoRoot,
+      repo: this.store?.repoRoot ?? this.repoHint,
       stop: this.stopMarker,
       pending: this.pending(),
     };
@@ -598,7 +654,13 @@ export class OrkDaemon {
   private pending(): PendingCounts {
     return {
       operations: this.pendingOps,
-      commits: this.store.pendingWrites + (this.localState?.pending ?? 0),
+      // Summed across every open repository context, not just one: the elected
+      // service holds as many write queues as it has repositories open, and a
+      // drain waits for all of them (the half `01M21W800G` left here).
+      commits:
+        (this.store?.pendingWrites ?? 0) +
+        this.registry.pendingWrites +
+        (this.localState?.pending ?? 0),
     };
   }
 
@@ -694,7 +756,9 @@ export class OrkDaemon {
       const health: HealthInfo = {
         ok: true,
         pid: process.pid,
-        branch: this.store.branch,
+        // The elected service serves no single branch: its repositories arrive
+        // through `repo.open`, each with its own. Empty is "ask a handle".
+        branch: this.store?.branch ?? '',
         build: this.build.id,
         manifest: this.build,
         script: process.argv[1] ?? '',
@@ -758,10 +822,21 @@ export class OrkDaemon {
       });
       req.on('end', () => {
         if (refused) return;
-        void this.handleRpc(Buffer.concat(chunks).toString('utf8')).then((response) => {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify(response));
-        });
+        void this.handleRpc(Buffer.concat(chunks).toString('utf8'))
+          .catch((err: Error & { code?: string }) => {
+            // The backstop, and it is load-bearing rather than defensive: an
+            // unhandled rejection here is an unhandled rejection in the
+            // process, which on this runtime ends the daemon — so a dispatch
+            // bug would take the service down instead of failing one request.
+            return {
+              ok: false,
+              error: { code: err.code ?? 'ORK_ERROR', message: err.message },
+            } satisfies RpcResponse;
+          })
+          .then((response) => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(response));
+          });
       });
       return;
     }
@@ -804,7 +879,7 @@ export class OrkDaemon {
       stop: this.stopMarker,
       pending: this.pending(),
       socket: this.socketPath,
-      repo: this.store.repoRoot,
+      repo: this.store?.repoRoot ?? this.repoHint,
     };
   }
 
@@ -1033,9 +1108,16 @@ export class OrkDaemon {
    * rather than taken once.
    */
   private async completeDrain(): Promise<void> {
-    while (this.pendingOps > 0 || this.store.pendingWrites > 0) {
-      await this.store.idle();
-      if (this.pendingOps > 0) await new Promise((done) => setTimeout(done, 25));
+    while (this.pendingOps > 0 || this.pending().commits > 0) {
+      await this.store?.idle();
+      // Every open repository's queue, not just one: the elected service holds
+      // as many as it has repositories open, and the drain owes all of them.
+      await this.registry.idle();
+      // A short wait rather than a hot spin: local state's own queue is the one
+      // counter with nothing here to await on, and it empties on its own.
+      if (this.pendingOps > 0 || this.pending().commits > 0) {
+        await new Promise((done) => setTimeout(done, 25));
+      }
     }
     if (this.draining?.timer) clearInterval(this.draining.timer);
     this.draining = null;
@@ -1097,15 +1179,140 @@ export class OrkDaemon {
     // true at once (specification `01M21RJYQP`, decision 2).
     const closed = this.admissionRefusal();
     if (closed !== null) return { ok: false, error: closed };
-    // Answered here, before the store is consulted: these ops drive the
-    // windows this daemon is serving and there is no client method behind them.
-    if (isDaemonOp(op)) return this.accept(() => this.handleDaemonOp(op, request.args));
-    if (!isClientOp(op)) return unknown;
+    // The per-repository daemon the chassis still spawns has no session
+    // surface and no registry: it serves the one repository it was started
+    // with, exactly as it does today, and retires when the chassis joins the
+    // shared daemon (`01M21W8639`). Everything below this line is the elected
+    // service's contract.
+    if (this.elected === null) return this.handleLegacyRpc(op, request.args);
+    return this.handleSessionRpc(op, request);
+  }
 
+  /**
+   * The elected service's dispatch: a session, then a handle, then the store.
+   *
+   * "Every ordinary request carries a request correlation ID and session ID;
+   * repository operations additionally require a daemon-issued opaque random
+   * handle" (specification `01M21RJYQP`, decision 4). So the order here is not
+   * a style: a request with no session never reaches a repository, a global
+   * operation never reads a handle as a selection, and a graph operation never
+   * runs without one context's fingerprint having been validated first.
+   *
+   * The correlation ID is carried and echoed, never acted on and never used to
+   * deduplicate: "request IDs are correlation only, not durable receipts".
+   */
+  private async handleSessionRpc(op: string, request: RpcRequest): Promise<RpcResponse> {
+    const correlation = typeof request.id === 'string' ? request.id : undefined;
+    const answer = (response: RpcResponse): RpcResponse =>
+      correlation === undefined ? response : { ...response, id: correlation };
+    try {
+      // The one op with no session behind it, for the obvious reason. The
+      // build was validated before the body was even read.
+      if (op === 'session.open') {
+        const session = this.registry.openSession();
+        return answer({
+          ok: true,
+          result: { session: session.id, epoch: this.epoch, build: this.build.id },
+        });
+      }
+      const session = this.registry.requireSession(request.session);
+      if (op === 'session.close') {
+        const closed = this.registry.closeSession(session.id);
+        return answer({ ok: true, result: closed });
+      }
+      if (op === 'repo.open') {
+        const [input] = request.args;
+        const asked = (input ?? {}) as { checkout?: unknown; init?: unknown };
+        if (typeof asked.checkout !== 'string' || asked.checkout.length === 0) {
+          return answer({
+            ok: false,
+            error: { code: 'ORK_BAD_REQUEST', message: 'repo.open takes the invoking checkout' },
+          });
+        }
+        // Awaited inside the try, not returned out of it: a `repo.open` that
+        // refuses — owned elsewhere, identity unsupported, unavailable — must
+        // become a typed RPC refusal, and a rejection returned past this catch
+        // would instead escape as an unhandled rejection.
+        return await this.accept(async () =>
+          answer({
+            ok: true,
+            result: await this.registry.open(session, {
+              checkout: asked.checkout as string,
+              ...(asked.init === true ? { init: true } : {}),
+            }),
+          }),
+        );
+      }
+      if (op === 'repo.close') {
+        const [handle] = request.args;
+        const released =
+          typeof handle === 'string' ? this.registry.releaseHandle(session, handle) : false;
+        return answer({ ok: true, result: { released } });
+      }
+      if (isGlobalOp(op)) {
+        // "Global preferences and application state use distinct global
+        // operations and reject a repository handle instead of interpreting it
+        // as current selection."
+        this.registry.rejectHandle(request.handle);
+        return answer(await this.accept(() => this.handleDaemonOp(op as DaemonOp, request.args)));
+      }
+      if (!isClientOp(op)) {
+        return answer({
+          ok: false,
+          error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${op}'` },
+        });
+      }
+      // Routed by handle to its context, and validated under repository
+      // ownership before the store is touched.
+      const context = this.registry.requireHandle(session, request.handle);
+      return answer(
+        await this.accept(async () => {
+          try {
+            const result = await context.run(async () => {
+              const method = context.client[op] as (...a: unknown[]) => Promise<unknown>;
+              return method.apply(context.client, request.args);
+            });
+            return { ok: true, result } satisfies RpcResponse;
+          } catch (err) {
+            const e = err as Error & { code?: string };
+            return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+          }
+        }),
+      );
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      return answer({ ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } });
+    }
+  }
+
+  /** The per-repository daemon's dispatch, unchanged. Retires with `01M21W8639`. */
+  private async handleLegacyRpc(op: string, args: unknown[]): Promise<RpcResponse> {
+    if (isDaemonOp(op)) {
+      if (!isGlobalOp(op)) {
+        return {
+          ok: false,
+          error: {
+            code: 'ORK_BAD_REQUEST',
+            message: `'${op}' needs the elected home service; this is a per-repository daemon`,
+          },
+        };
+      }
+      return this.accept(() => this.handleDaemonOp(op as DaemonOp, args));
+    }
+    if (!isClientOp(op)) {
+      return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${op}'` } };
+    }
+    const client = this.client;
+    if (client === null) {
+      return {
+        ok: false,
+        error: { code: 'ORK_NO_REPO', message: 'this daemon serves no repository' },
+      };
+    }
     return this.accept(async () => {
       try {
-        const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
-        const result = await method.apply(this.client, request.args);
+        const method = client[op] as (...a: unknown[]) => Promise<unknown>;
+        const result = await method.apply(client, args);
         // Mutations broadcast promptly; the watcher is the belt-and-braces path
         // for edits that bypass the daemon (hand edits, pulls, second machines).
         // writeLayout is canvas workspace state (view mode, saved layout), not
@@ -1157,6 +1364,13 @@ export class OrkDaemon {
    */
   private async handleDaemonOp(op: DaemonOp, args: unknown[]): Promise<RpcResponse> {
     switch (op) {
+      case 'session.open':
+      case 'session.close':
+      case 'repo.open':
+      case 'repo.close':
+        // Answered by `handleSessionRpc`, which is where the session and the
+        // registry are. Unreachable, and typed so the compiler agrees.
+        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is not a global op` } };
       case 'tether': {
         const [node, atcId, retether] = args;
         if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
@@ -1312,8 +1526,16 @@ export class OrkDaemon {
         // best-effort: the id alone still names it if the resolve fails.
         let held = err.heldNode;
         try {
-          const heldNode = await this.client.resolve(err.heldNode);
-          held = `${err.heldNode.slice(0, 10).toLowerCase()} — ${heldNode.fm.title}`;
+          // Whichever store can answer: the per-repository daemon's own, or
+          // the first repository this service has open. Tethers are still
+          // machine-local and repository-unqualified — qualifying them is
+          // `01M21W8639`'s — so any of them resolving the id is a better
+          // message, and none of them resolving it is not an error.
+          const client = this.client ?? this.registry.contextsOpen[0]?.client ?? null;
+          if (client !== null) {
+            const heldNode = await client.resolve(err.heldNode);
+            held = `${err.heldNode.slice(0, 10).toLowerCase()} — ${heldNode.fm.title}`;
+          }
         } catch {
           /* the bare id it is */
         }
@@ -1489,11 +1711,17 @@ export class OrkDaemon {
   }
 
   private async hello(ws: WebSocket, ui: boolean): Promise<void> {
+    const client = this.client;
+    // The elected service has no single repository to say hello about: a
+    // subscriber names one with a handle, and repository-qualified
+    // subscriptions are `01M21W837V`. Until then the socket stays open and
+    // silent rather than announcing a graph this daemon does not have.
+    if (client === null) return;
     try {
       const event: ServerEvent = {
         type: 'hello',
-        info: await this.client.info(),
-        snapshot: await this.client.snapshot(),
+        info: await client.info(),
+        snapshot: await client.snapshot(),
         build: this.build.id,
         manifest: this.build,
       };
@@ -1540,8 +1768,10 @@ export class OrkDaemon {
     this.broadcastTimer = setTimeout(() => {
       this.broadcastTimer = null;
       void (async () => {
+        const client = this.client;
+        if (client === null || this.store === null) return;
         await this.store.invalidate();
-        this.broadcast({ type: 'graph', snapshot: await this.client.snapshot() });
+        this.broadcast({ type: 'graph', snapshot: await client.snapshot() });
       })();
     }, 120);
   }
@@ -1549,6 +1779,7 @@ export class OrkDaemon {
   // ── file watching ───────────────────────────────────────────────────
 
   private watch(): void {
+    if (this.store === null) return;
     // The worktree lives UNDER the host repo's .git dir, so ignore rules must
     // be relative to dataDir: only the worktree's own `.git` link is skipped.
     const gitLink = join(this.store.dataDir, '.git');
@@ -1577,7 +1808,11 @@ export class OrkDaemon {
     for (const ws of this.sockets) ws.terminate();
     await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
     if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
-    await this.store.idle();
+    await this.store?.idle();
+    // Every repository context: watchers down, queues drained, repository
+    // locks released with the descriptors that hold them. The lock *files*
+    // stay where they are, always.
+    await this.registry.close();
     // Local state closes after the store is idle and before the socket name is
     // dropped: the driver's own destroy waits out the turn in flight, so a
     // commit this service accepted is never cut off by the close that follows
