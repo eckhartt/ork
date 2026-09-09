@@ -768,6 +768,187 @@ try {
       );
       stop(home);
     }
+
+    // 14g. The lifecycle, on the packaged artifacts: `ork daemon stop` drains
+    //      and records the marker, a fresh start carries that marker forward
+    //      and mints a new epoch, and `ork daemon status` prints every
+    //      control-v1 health field (specification `01M21RJYQP`, decision 2 and
+    //      decision 4).
+    {
+      const home = join(scratch, 'svc-stop');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const cli = (...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+        });
+
+      const status = cli('daemon', 'status');
+      const fields = [
+        'control v1',
+        'epoch   ',
+        'build   ',
+        'install ',
+        'format  graph',
+        'schema  ',
+        'pending ',
+        'stop    ',
+      ];
+      check(
+        'ork daemon status prints every control-v1 health field',
+        status.status === 0 && fields.every((field) => (status.stdout ?? '').includes(field)),
+        `exit ${status.status}: ${JSON.stringify((status.stdout ?? '') + (status.stderr ?? ''))}`,
+      );
+
+      const stopped = cli('daemon', 'stop', '--json');
+      let report = {};
+      try {
+        report = JSON.parse(stopped.stdout);
+      } catch {
+        /* reported below */
+      }
+      let doc = null;
+      try {
+        doc = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      } catch {
+        /* reported below */
+      }
+      check(
+        'ork daemon stop drains the service and records the intentional-stop sequence',
+        stopped.status === 0 &&
+          report.stopped === true &&
+          doc?.stop?.sequence === 1 &&
+          doc?.stop?.kind === 'graceful' &&
+          !alive(started.line?.pid ?? -1),
+        `exit ${stopped.status}, report ${JSON.stringify(report)}, doc ${JSON.stringify(doc?.stop)}`,
+      );
+
+      // A fresh service is a new epoch, and the marker is history it carries.
+      const again = start(home);
+      let after = null;
+      try {
+        after = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      } catch {
+        /* reported below */
+      }
+      check(
+        'a fresh service starts a new epoch and carries the stop marker forward',
+        again.line?.state === 'ready' &&
+          after?.epoch !== started.line?.epoch &&
+          after?.stop?.sequence === 1,
+        `first ${started.line?.epoch}, second ${after?.epoch}, marker ${JSON.stringify(after?.stop)}`,
+      );
+
+      // 14h. Force-stop, from a CLI of another build. It records the marker
+      //      first, verifies the target by PID and kernel start time, and
+      //      signals the process group — none of which goes near the RPC
+      //      handshake, which is exactly why it works across a mismatch.
+      //
+      //      The other build is the checkout's own CLI with the root manifest
+      //      rewritten for the length of this scenario, the same device
+      //      scenario 6 uses: two real artifacts that genuinely disagree,
+      //      rather than a flag saying they do.
+      const rootBuild = join(root, 'ork-build.json');
+      const savedRoot = readFileSync(rootBuild, 'utf8');
+      const otherBuild = { ...JSON.parse(savedRoot), id: '99999999-8888-4777-8666-555555555555' };
+      let mismatched;
+      let forced = {};
+      try {
+        writeFileSync(rootBuild, JSON.stringify(otherBuild, null, 2));
+        // Proof the two really disagree: an ordinary command through this CLI
+        // is refused by the running service.
+        const refused = spawnSync(BUN, [join(root, 'packages/cli/dist/main.js'), 'ls', '--json'], {
+          encoding: 'utf8',
+          cwd: svcRepo,
+          env: { ...process.env, ORK_HOME: home, ORK_SOCKET: join(home, 'daemon.sock') },
+        });
+        let refusal = {};
+        try {
+          refusal = JSON.parse(refused.stdout).error ?? {};
+        } catch {
+          /* reported below */
+        }
+        check(
+          'an ordinary command from that other build is refused by the running service',
+          refused.status === 1 && refusal.code === 'ORK_BUILD_MISMATCH',
+          `exit ${refused.status}, stdout ${JSON.stringify((refused.stdout ?? '').slice(0, 300))}`,
+        );
+        mismatched = spawnSync(
+          BUN,
+          [join(root, 'packages/cli/dist/main.js'), 'daemon', 'force-stop', '--json'],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              ORK_HOME: home,
+              ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+            },
+          },
+        );
+        try {
+          forced = JSON.parse(mismatched.stdout);
+        } catch {
+          /* reported below */
+        }
+      } finally {
+        writeFileSync(rootBuild, savedRoot);
+      }
+      let marked = null;
+      try {
+        marked = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      } catch {
+        /* reported below */
+      }
+      check(
+        'ork daemon force-stop ends the service from a CLI of another build',
+        mismatched.status === 0 &&
+          forced.stopped === true &&
+          marked?.stop?.sequence === 2 &&
+          marked?.stop?.kind === 'force' &&
+          !alive(again.line?.pid ?? -1),
+        `exit ${mismatched.status}, report ${JSON.stringify(forced)}, marker ${JSON.stringify(marked?.stop)}`,
+      );
+
+      // And the identity really was checked: the diagnostics record the
+      // kernel's own start time for that PID, in the form the host reads back.
+      check(
+        'the diagnostics carry the kernel start time a force-stop verifies against',
+        typeof marked?.startTime === 'string' && /^\d+\.\d{6}$/.test(marked.startTime),
+        `startTime ${JSON.stringify(marked?.startTime)}`,
+      );
+      stop(home);
+    }
+
+    // 14i. A service that cannot finish starting records why, and lets go.
+    //      An unbindable socket — a directory sitting on the name — is the
+    //      specification's own example, and the marker is what stops an
+    //      already-open window restarting it forever.
+    {
+      const home = join(scratch, 'svc-startup-failure');
+      mkdirSync(join(home, 'daemon.sock'), { recursive: true });
+      const failed = host(home, 'start', '--repo', svcRepo, '--bun', BUN, '--wait-ms', '4000');
+      let doc = null;
+      try {
+        doc = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+      } catch {
+        /* reported below */
+      }
+      const observed = host(home, 'status');
+      check(
+        'a service that cannot start records a startup-failure marker with its reason',
+        failed.status === 1 &&
+          doc?.stop?.kind === 'startup-failure' &&
+          typeof doc?.stop?.reason === 'string' &&
+          doc.stop.reason.length > 0,
+        `start ${JSON.stringify(failed.line)}, marker ${JSON.stringify(doc?.stop)}`,
+      );
+      check(
+        'and releases its locks, so the home reads as stopped',
+        observed.line?.state === 'stopped' && observed.line?.stopKind === 'startup-failure',
+        `status ${JSON.stringify(observed.line)}`,
+      );
+    }
   }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
