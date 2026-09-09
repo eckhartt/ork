@@ -26,5 +26,5 @@ import { join } from 'node:path';
  */
 const box = realpathSync(mkdtempSync(join(tmpdir(), 'ork-test-home-')));
 
-process.env.ORK_HOME ??= join(box, 'home');
-process.env.ORK_ATC_EVENTS_SOCKET ??= join(box, 'no-atc.sock');
+process.env.ORK_HOME = join(box, 'home');
+process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');

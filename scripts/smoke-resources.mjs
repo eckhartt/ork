@@ -84,6 +84,15 @@ function firstLine(child, ms = 15_000) {
 // tmpdir(), not the repo: short paths (unix-socket sun_path budget) and no
 // chance of an ork entry ever seeing a real repository.
 const scratch = mkdtempSync(join(tmpdir(), 'ork-smoke-'));
+// Every spawn below inherits this environment, so no scenario — however it
+// is written — can elect a service in the user's real Ork home or announce
+// itself to the user's real atc. A scenario that needs its own home overrides
+// these on its own spawn; one that forgets still lands in scratch. This is
+// the same guard scripts/test-home.mjs gives the test suites, for the same
+// reason: since the CLI stopped opening stores directly, any command it runs
+// is an election.
+process.env.ORK_HOME = join(scratch, 'default-home');
+process.env.ORK_ATC_EVENTS_SOCKET = join(scratch, 'default-no-atc.sock');
 try {
   // 1. Daemon on a directory that is not a git repo: one JSON line naming
   //    ORK_NO_REPO on stdout, exit 1.
