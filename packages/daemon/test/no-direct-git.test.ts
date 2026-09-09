@@ -43,24 +43,20 @@ async function sources(): Promise<Array<{ file: string; text: string }>> {
 }
 
 /**
- * The named exceptions, each with the number of calls it is allowed and the
- * reason it has them. A *second* one cannot appear without this test failing,
- * which is the whole point of counting rather than listing.
+ * The named exceptions: **none**.
  *
- * - **`initialize.ts`** is `ork-init`, a one-shot process the chassis spawns
- *   when the daemon reports ORK_NOT_INITIALIZED. It holds no home lock and no
- *   repository lock, because it runs before there is a service to hold either;
- *   there is nothing for its children to inherit. It goes when the chassis
- *   joins the shared daemon (`01M21W8639`) and init runs through the
- *   coordinator.
- * - **`server.ts`** has one, deriving the socket path for the *per-repository*
- *   daemon the chassis still spawns — the branch that only runs when this
- *   process holds no home lock at all. Same ticket retires it.
+ * There were two. `initialize.ts` was `ork-init`, the one-shot the chassis
+ * spawned when the daemon reported ORK_NOT_INITIALIZED, and `server.ts` had one
+ * call deriving the socket path for the per-repository daemon. Both belonged to
+ * the path where a process served a graph while holding no lock, and both went
+ * with it when the chassis joined the shared daemon (`01M21W8639`): init runs
+ * through the coordinator now, and there is only one shape of daemon.
+ *
+ * So the allowance is empty, and stays empty. An exception added here is a
+ * claim that some daemon-owned Git child may run unfenced, and there is no such
+ * child left to be the reason for one.
  */
-const ALLOWED: Record<string, { calls: number; why: string }> = {
-  'initialize.ts': { calls: 2, why: 'the one-shot ork-init entry, which holds no lock to inherit' },
-  'server.ts': { calls: 1, why: 'the per-repository daemon socket path; retires with 01M21W8639' },
-};
+const ALLOWED: Record<string, { calls: number; why: string }> = {};
 
 /** `git(`, `gitOk(` or `lastActivityByNode(` as a bare call, not `seam.git(`. */
 const BARE_CALL = /(?<![.\w])(?:git|gitOk|lastActivityByNode)\(/g;
@@ -91,9 +87,6 @@ describe('no daemon code spawns git outside the supervised runner', () => {
     for (const { file, text } of await sources()) {
       const opens = text.match(/OrkStore\.(?:open|init|openUnchecked)\b/g) ?? [];
       if (opens.length === 0) continue;
-      // The two named exceptions above, for the same two reasons: neither
-      // branch holds a lock there is anything to inherit from.
-      if (file === 'initialize.ts' || file === 'server.ts') continue;
       expect(
         text,
         `${file} builds an OrkStore; it must pass spawnGit so the store's git children are fenced`,

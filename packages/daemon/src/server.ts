@@ -1,15 +1,10 @@
 import http from 'node:http';
 import { chmod, mkdir, stat, unlink } from 'node:fs/promises';
 import { fstatSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
-import chokidar, { type FSWatcher } from 'chokidar';
 import {
-  DirectClient,
-  OrkStore,
-  socketPathFor,
-  git,
   homeOf,
   homeLockPath,
   homeSocketPath,
@@ -62,7 +57,6 @@ import {
   type StopMarker,
   type UiCredentials,
 } from '@ork/core';
-import { listenClaimed, unlinkClaimed } from './claim.js';
 import { RepositoryRegistry, type Session } from './repo/registry.js';
 import { supervisionFor, type Supervision } from './repo/runner.js';
 import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
@@ -74,12 +68,11 @@ import { noteControlHealth } from './state/progress.js';
 
 export interface DaemonOptions {
   /**
-   * The repository this daemon serves — required of the per-repository daemon
-   * the chassis still spawns, and a **hint** to the elected one.
+   * The checkout that started this service — a **hint**, and nothing else.
    *
-   * The elected service opens repositories through `repo.open`, one context
-   * per registration, so it needs no repository at start and opens none from
-   * this: a store opened here would be a second `OrkStore` on a graph a
+   * The service opens repositories through `repo.open`, one context per
+   * registration, so it needs no repository at start and opens none from this:
+   * a store opened here would be a second `OrkStore` on a graph a
    * handle-addressed context also owns, which is two write queues on one
    * repository — the exact thing the design exists to prevent. It is kept, and
    * recorded in the diagnostics, because the native host passes it and because
@@ -415,8 +408,6 @@ function clientBuildOf(req: http.IncomingMessage, url: URL): string | null {
 }
 
 export class OrkDaemon {
-  private watcher: FSWatcher | null = null;
-  private broadcastTimer: NodeJS.Timeout | null = null;
   private sockets = new Set<WebSocket>();
   /**
    * The subset of `sockets` that arrived on the loopback UI listener — the
@@ -432,12 +423,16 @@ export class OrkDaemon {
   /** The inode we published at socketPath; what makes our unlink on the way out ours. */
   private socketIno = 0;
   /**
-   * The elected home this daemon owns, and the descriptor the lock arrived in
-   * — or null for the per-repository daemon the chassis still spawns, which
-   * owns no home lock and writes no diagnostics.
+   * The elected home this daemon owns, and the descriptor the lock arrived in.
+   *
+   * Not optional. A daemon that holds no home lock has no business serving a
+   * graph: it is the second writer the whole design exists to prevent, and the
+   * per-repository daemon the chassis used to spawn was exactly that shape.
+   * `start` refuses without a lock slot, so by the time this field exists it
+   * names a home this process has won (specification `01M21RJYQP`, decision 2).
    */
-  private elected: { home: string; lockFd: number } | null = null;
-  /** The canonical Ork home this daemon reports on `/health`, elected or not. */
+  private readonly elected: { home: string; lockFd: number };
+  /** The canonical Ork home this daemon reports on `/health`. */
   readonly home: string;
   /**
    * The `--repo` the service was started with. A fact about the launch, never
@@ -558,18 +553,14 @@ export class OrkDaemon {
    * one, which serves repositories through `repo.open` instead.
    */
   private constructor(
-    readonly store: OrkStore | null,
-    private client: DirectClient | null,
     readonly socketPath: string,
     private unixServer: http.Server,
     private uiServer: http.Server | null,
-    opts?: DaemonOptions,
+    opts: DaemonOptions & { homeLockFd: number },
   ) {
-    this.home = opts?.home ?? homeOf();
-    this.repoHint = opts?.repoRoot ?? null;
-    if (opts?.homeLockFd !== undefined) {
-      this.elected = { home: this.home, lockFd: opts.homeLockFd };
-    }
+    this.home = opts.home ?? homeOf();
+    this.repoHint = opts.repoRoot ?? null;
+    this.elected = { home: this.home, lockFd: opts.homeLockFd };
     // The path is resolved once, at construction: ORK_ATC_EVENTS_SOCKET
     // trumps atc's own rule, and the fallback chain lives in atc.ts.
     this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
@@ -602,80 +593,62 @@ export class OrkDaemon {
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
     const home = opts.home ?? homeOf();
-    const elected = opts.homeLockFd !== undefined;
-    // Loud, and early: an elected daemon that was handed a slot holding
-    // nothing is one that believes it owns a home and does not. There is no
-    // recovering from that — a second daemon could win the real lock and open
-    // a second store for the same home, which is the one thing this design
-    // exists to prevent.
-    if (elected) assertHoldsLock(opts.homeLockFd!, home);
-
-    // The elected service opens no repository at start. `--repo` is a hint it
-    // records and nothing more; every graph it serves arrives through
-    // `repo.open`, with its own registration, its own lock and its own context
-    // (specification `01M21RJYQP`, decision 3). The per-repository daemon the
-    // chassis still spawns is unchanged: one store, the one it was given.
-    let store: OrkStore | null = null;
-    let client: DirectClient | null = null;
-    let socketPath: string;
-    if (elected) {
-      socketPath = opts.socketPath ?? homeSocketPath(home);
-    } else {
-      const repoRoot = opts.repoRoot;
-      if (repoRoot === undefined) {
-        throw new OrkError(
-          'a per-repository ork daemon must be told which repository to serve (--repo)',
-          'ORK_NO_REPO',
-        );
-      }
-      store = await OrkStore.open(repoRoot);
-      client = new DirectClient(store);
-      const common = await git(repoRoot, 'rev-parse', '--git-common-dir');
-      socketPath =
-        opts.socketPath ?? socketPathFor(isAbsolute(common) ? common : resolve(repoRoot, common));
+    // There is one shape of daemon: the elected owner of an Ork home. The
+    // per-repository daemon the chassis used to spawn — one store, one socket
+    // beside the repository, no home lock and nothing excluding a second of it
+    // — is gone, and with it the only way a graph could be served by a process
+    // that had won nothing (specification `01M21RJYQP`, decision 2).
+    if (opts.homeLockFd === undefined) {
+      throw new OrkError(
+        'an ork daemon serves the home it holds the lock on: start it through the native ' +
+          'service host, which elects an owner and hands the lock down (--home-lock-fd)',
+        'ORK_NO_HOME_LOCK',
+      );
     }
+    // Loud, and early: a daemon handed a slot holding nothing is one that
+    // believes it owns a home and does not. There is no recovering from that —
+    // a second daemon could win the real lock and open a second store for the
+    // same home, which is the one thing this design exists to prevent.
+    assertHoldsLock(opts.homeLockFd, home);
+
+    // The service opens no repository at start. `--repo` is a hint it records
+    // and nothing more; every graph it serves arrives through `repo.open`,
+    // with its own registration, its own lock and its own context
+    // (specification `01M21RJYQP`, decision 3).
+    const socketPath = opts.socketPath ?? homeSocketPath(home);
 
     await mkdir(dirname(socketPath), { recursive: true });
     // Owner-only, and re-asserted on every start rather than only on create: a
     // home that was widened by hand or by an umask is narrowed again before
     // anything is bound inside it.
-    if (elected) await chmod(home, 0o700).catch(() => {});
+    await chmod(home, 0o700).catch(() => {});
 
     const daemon = new OrkDaemon(
-      store,
-      client,
       socketPath,
       http.createServer((req, res) => daemon.handleHttp(req, res, false)),
       opts.ui ? http.createServer((req, res) => daemon.handleHttp(req, res, true)) : null,
-      opts,
+      { ...opts, homeLockFd: opts.homeLockFd },
     );
 
     // Before the socket serves: a `tethers` op must never answer from an
     // empty table a restart is about to refill.
     await daemon.tethers.load();
 
-    if (elected) {
-      // Holding the home lock is what makes this safe, and is the whole reason
-      // the lock rather than the socket file is the ownership proof: no live
-      // owner of this home can exist, so a `daemon.sock` still sitting here is
-      // by construction the leftover of an abnormal exit. Unlink it and bind a
-      // fresh one. The per-repository claim protocol in claim.ts — bind a
-      // scratch name, link(2) the public one, elect a cleaner by inode — was
-      // the answer to this question *without* a lock, and is retired from this
-      // path (specification `01M21RJYQP`, decision 2).
-      await unlink(socketPath).catch(() => {});
-      await new Promise<void>((ok, no) => {
-        daemon.unixServer.once('error', no);
-        daemon.unixServer.listen(socketPath, ok);
-      });
-      await chmod(socketPath, 0o600);
-      daemon.socketIno = await inodeOf(socketPath);
-    } else {
-      // Takes the name over from a daemon that died without cleaning up, and
-      // refuses if one is still serving it. See claim.ts for why this is not
-      // simply "unlink the stale file and bind".
-      daemon.socketIno = await listenClaimed(daemon.unixServer, socketPath);
-    }
+    // Holding the home lock is what makes this safe, and is the whole reason
+    // the lock rather than the socket file is the ownership proof: no live
+    // owner of this home can exist, so a `daemon.sock` still sitting here is
+    // by construction the leftover of an abnormal exit. Unlink it and bind a
+    // fresh one. The claim protocol this replaced — bind a scratch name,
+    // link(2) the public one, elect a cleaner by inode — was the answer to the
+    // same question asked *without* a lock, and went with the daemon that had
+    // none (specification `01M21RJYQP`, decision 2).
+    await unlink(socketPath).catch(() => {});
+    await new Promise<void>((ok, no) => {
+      daemon.unixServer.once('error', no);
+      daemon.unixServer.listen(socketPath, ok);
+    });
+    await chmod(socketPath, 0o600);
+    daemon.socketIno = await inodeOf(socketPath);
     daemon.attachWs(daemon.unixServer, false);
 
     if (daemon.uiServer) {
@@ -690,7 +663,7 @@ export class OrkDaemon {
       daemon.attachWs(daemon.uiServer, true);
     }
 
-    if (elected) {
+    {
       // The identity a force-stop will check, recorded now, at election
       // (specification `01M21RJYQP`, decision 2). Asked of the native host
       // because the kernel's answer lives in a C struct the runtime cannot
@@ -719,9 +692,8 @@ export class OrkDaemon {
       // requests are refused until ready either way (specification
       // `01M21RJYQP`, decisions 2 and 6).
       //
-      // Only the elected owner does this: the home lock is what makes one
-      // process the sole writer of `state.sqlite3`, and a per-repository
-      // daemon holds none.
+      // The home lock is what makes one process the sole writer of
+      // `state.sqlite3`, and this process holds it.
       try {
         daemon.localState = await LocalState.open({
           home,
@@ -744,9 +716,6 @@ export class OrkDaemon {
       }
     }
 
-    // Only the per-repository daemon watches here: a handle-addressed context
-    // owns its own watcher (`repo/context.ts`).
-    if (daemon.store !== null) daemon.watch();
     daemon.atc.on('change', () => {
       daemon.scheduleTetherReconcile();
       daemon.schedulePresenceBroadcast();
@@ -769,11 +738,10 @@ export class OrkDaemon {
    * daemon — which is exactly when they are needed. Owner-only, written whole
    * and renamed into place so a reader never sees half a document.
    *
-   * Only the elected owner writes them: a per-repository daemon does not own
-   * the home and must not describe itself as its service.
+   * The owner of the home writes them, which is this process and nothing else:
+   * the home lock is what makes that true.
    */
   private writeDiagnostics(): void {
-    if (this.elected === null) return;
     // The marker is merged rather than written from memory, and by sequence
     // rather than by recency: the native host writes this same file when it
     // force-stops, and the later sequence is the one that must survive
@@ -803,7 +771,7 @@ export class OrkDaemon {
       home: this.elected?.home ?? this.home,
       build: this.build.id,
       socket: this.socketPath,
-      repo: this.store?.repoRoot ?? this.repoHint,
+      repo: this.repoHint,
       stop: this.stopMarker,
       pending: this.pending(),
     };
@@ -823,10 +791,7 @@ export class OrkDaemon {
       // Summed across every open repository context, not just one: the elected
       // service holds as many write queues as it has repositories open, and a
       // drain waits for all of them (the half `01M21W800G` left here).
-      commits:
-        (this.store?.pendingWrites ?? 0) +
-        this.registry.pendingWrites +
-        (this.localState?.pending ?? 0),
+      commits: this.registry.pendingWrites + (this.localState?.pending ?? 0),
     };
   }
 
@@ -922,9 +887,9 @@ export class OrkDaemon {
       const health: HealthInfo = {
         ok: true,
         pid: process.pid,
-        // The elected service serves no single branch: its repositories arrive
+        // The service serves no single branch: its repositories arrive
         // through `repo.open`, each with its own. Empty is "ask a handle".
-        branch: this.store?.branch ?? '',
+        branch: '',
         build: this.build.id,
         manifest: this.build,
         script: process.argv[1] ?? '',
@@ -1057,7 +1022,7 @@ export class OrkDaemon {
       stop: this.stopMarker,
       pending: this.pending(),
       socket: this.socketPath,
-      repo: this.store?.repoRoot ?? this.repoHint,
+      repo: this.repoHint,
     };
   }
 
@@ -1193,17 +1158,6 @@ export class OrkDaemon {
         pending: this.pending(),
       };
     }
-    if (this.elected === null) {
-      // The per-repository daemon the chassis still spawns owns no home and no
-      // diagnostics, so it has nowhere to record an intentional stop — and a
-      // stop it cannot record is one it must not perform. It retires with
-      // `01M21W8639`.
-      return this.controlRefusal(
-        ORK_CONTROL_STORAGE,
-        'this daemon is not the elected owner of an ork home, so it has no service diagnostics ' +
-          'to record an intentional stop in — it is supervised by whatever spawned it',
-      );
-    }
     let marker: StopMarker;
     try {
       marker = recordStopMarker({
@@ -1246,7 +1200,6 @@ export class OrkDaemon {
    * `supervisionFor` refuses rather than letting Git run unfenced.
    */
   private supervision(): Supervision | null {
-    if (this.elected === null) return null;
     if (this.supervisor === null) {
       this.supervisor = supervisionFor({
         homeLockFd: this.elected.lockFd,
@@ -1338,7 +1291,6 @@ export class OrkDaemon {
    */
   private async completeDrain(): Promise<void> {
     while (this.pendingOps > 0 || this.pending().commits > 0) {
-      await this.store?.idle();
       // Every open repository's queue, not just one: the elected service holds
       // as many as it has repositories open, and the drain owes all of them.
       await this.registry.idle();
@@ -1424,12 +1376,6 @@ export class OrkDaemon {
     // true at once (specification `01M21RJYQP`, decision 2).
     const closed = this.admissionRefusal();
     if (closed !== null) return { ok: false, error: closed };
-    // The per-repository daemon the chassis still spawns has no session
-    // surface and no registry: it serves the one repository it was started
-    // with, exactly as it does today, and retires when the chassis joins the
-    // shared daemon (`01M21W8639`). Everything below this line is the elected
-    // service's contract.
-    if (this.elected === null) return this.handleLegacyRpc(op, request.args, ui);
     return this.handleSessionRpc(op, request, ui);
   }
 
@@ -1569,51 +1515,6 @@ export class OrkDaemon {
       const e = err as Error & { code?: string; details?: unknown };
       return answer({ ok: false, error: refusalOf(e) });
     }
-  }
-
-  /** The per-repository daemon's dispatch, unchanged. Retires with `01M21W8639`. */
-  private async handleLegacyRpc(op: string, args: unknown[], ui = false): Promise<RpcResponse> {
-    if (isDaemonOp(op)) {
-      if (op === 'ui.credentials') return this.uiCredentials(ui);
-      if (!isGlobalOp(op)) {
-        return {
-          ok: false,
-          error: {
-            code: 'ORK_BAD_REQUEST',
-            message: `'${op}' needs the elected home service; this is a per-repository daemon`,
-          },
-        };
-      }
-      return this.accept(() => this.handleDaemonOp(op as DaemonOp, args));
-    }
-    if (!isClientOp(op)) {
-      return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${op}'` } };
-    }
-    const client = this.client;
-    if (client === null) {
-      return {
-        ok: false,
-        error: { code: 'ORK_NO_REPO', message: 'this daemon serves no repository' },
-      };
-    }
-    return this.accept(async () => {
-      try {
-        const method = client[op] as (...a: unknown[]) => Promise<unknown>;
-        const result = await method.apply(client, args);
-        // Mutations broadcast promptly; the watcher is the belt-and-braces path
-        // for edits that bypass the daemon (hand edits, pulls, second machines).
-        // writeLayout is canvas workspace state (view mode, saved layout), not
-        // graph data — broadcasting it would cost every client a redundant
-        // relayout for a change that alters no node.
-        if (!['info', 'snapshot', 'resolve', 'claimInfo', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory', 'activityLog'].includes(op)) {
-          this.scheduleBroadcast();
-        }
-        return { ok: true, result };
-      } catch (err) {
-        const e = err as Error & { code?: string; details?: unknown };
-        return { ok: false, error: refusalOf(e) };
-      }
-    });
   }
 
   /**
@@ -1861,12 +1762,11 @@ export class OrkDaemon {
         // best-effort: the id alone still names it if the resolve fails.
         let held = err.heldNode;
         try {
-          // Whichever store can answer: the per-repository daemon's own, or
-          // the first repository this service has open. Tethers are still
-          // machine-local and repository-unqualified — qualifying them is
-          // `01M21W8639`'s — so any of them resolving the id is a better
-          // message, and none of them resolving it is not an error.
-          const client = this.client ?? this.registry.contextsOpen[0]?.client ?? null;
+          // Whichever open repository can answer. Tethers are still
+          // machine-local and repository-unqualified — qualifying them is the
+          // switcher's (`01M21W86J6`) — so any of them resolving the id is a
+          // better message, and none of them resolving it is not an error.
+          const client = this.registry.contextsOpen[0]?.client ?? null;
           if (client !== null) {
             const heldNode = await client.resolve(err.heldNode);
             held = `${err.heldNode.slice(0, 10).toLowerCase()} — ${heldNode.fm.title}`;
@@ -2077,14 +1977,11 @@ export class OrkDaemon {
         };
         ws.on('close', drop);
         ws.on('error', drop);
-        // The elected service's socket is silent until it is attached: it
-        // serves many repositories and has nothing to say about one until a
-        // client names a session and a handle. The per-repository daemon the
-        // chassis still spawns says hello with its one graph, unchanged.
-        if (this.elected !== null) {
-          ws.on('message', (raw: unknown) => this.onStreamFrame(ws, ui, attached, raw));
-        }
-        void this.hello(ws, ui);
+        // The socket is silent until it is attached: this service serves many
+        // repositories and has nothing to say about one until a client names a
+        // session and a handle. There is no `hello` frame any more — the
+        // daemon that had one graph to announce is gone.
+        ws.on('message', (raw: unknown) => this.onStreamFrame(ws, ui, attached, raw));
       });
     });
   }
@@ -2187,33 +2084,6 @@ export class OrkDaemon {
     ws.send(JSON.stringify(event));
   }
 
-  private async hello(ws: WebSocket, ui: boolean): Promise<void> {
-    const client = this.client;
-    // The elected service has no single repository to say hello about: a
-    // subscriber names one with a handle, and repository-qualified
-    // subscriptions are `01M21W837V`. Until then the socket stays open and
-    // silent rather than announcing a graph this daemon does not have.
-    if (client === null) return;
-    try {
-      const event: ServerEvent = {
-        type: 'hello',
-        info: await client.info(),
-        snapshot: await client.snapshot(),
-        build: this.build.id,
-        manifest: this.build,
-      };
-      ws.send(JSON.stringify(event));
-      // A window connecting mid-flight starts current: the presence snapshot
-      // rides right behind the hello, in every atc state — `never` included,
-      // which is exactly what tells a non-atc window there is nothing to
-      // warn about. Webviews only, like every presence broadcast: nothing
-      // draws on the unix socket.
-      if (ui) ws.send(JSON.stringify(this.presenceEvent()));
-    } catch {
-      ws.close();
-    }
-  }
-
   broadcast(event: ServerEvent): void {
     const frame = JSON.stringify(event);
     for (const ws of this.sockets) {
@@ -2222,27 +2092,18 @@ export class OrkDaemon {
   }
 
   /**
-   * Send to the connected webviews only, and report how many took it.
+   * Send to the attached webview streams only, and report how many took it.
    *
    * The count is the answer to a real question — `ork zoom` has to fail when
-   * it is zero — so it is returned rather than logged. Every open window of
-   * this repo gets the frame: one repo is one workspace today, and a second
-   * window seeing the same node is the benign case if that ever changes.
+   * it is zero — so it is returned rather than logged.
+   *
+   * *Streams*, not sockets: a socket that has not attached names no session,
+   * and one whose generation was replaced is a stream the client has already
+   * been told to abandon. Delivering to either would be delivering to somebody
+   * who must not apply it.
    */
   broadcastUi(event: ServerEvent): number {
-    // The elected service addresses *streams*, not sockets: a socket that has
-    // not attached names no session, and one whose generation was replaced is
-    // a stream the client has already been told to abandon. Delivering to
-    // either would be delivering to somebody who must not apply it.
-    if (this.elected !== null) return this.registry.broadcastStreams(event, true);
-    const frame = JSON.stringify(event);
-    let delivered = 0;
-    for (const ws of this.uiSockets) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      ws.send(frame);
-      delivered += 1;
-    }
-    return delivered;
+    return this.registry.broadcastStreams(event, true);
   }
 
   /**
@@ -2259,41 +2120,9 @@ export class OrkDaemon {
    * ticket's (`01M21W893A`); what is settled here is who receives it.
    */
   private navigateUi(event: ServerEvent): number {
-    if (this.elected === null) return this.broadcastUi(event);
     const stream = this.registry.newestUiStream;
     if (stream === null) return 0;
     return stream.send(event) ? 1 : 0;
-  }
-
-  private scheduleBroadcast(): void {
-    if (this.broadcastTimer) return;
-    this.broadcastTimer = setTimeout(() => {
-      this.broadcastTimer = null;
-      void (async () => {
-        const client = this.client;
-        if (client === null || this.store === null) return;
-        await this.store.invalidate();
-        this.broadcast({ type: 'graph', snapshot: await client.snapshot() });
-      })();
-    }, 120);
-  }
-
-  // ── file watching ───────────────────────────────────────────────────
-
-  private watch(): void {
-    if (this.store === null) return;
-    // The worktree lives UNDER the host repo's .git dir, so ignore rules must
-    // be relative to dataDir: only the worktree's own `.git` link is skipped.
-    const gitLink = join(this.store.dataDir, '.git');
-    this.watcher = chokidar.watch(this.store.dataDir, {
-      ignored: (path: string) => path === gitLink || path.startsWith(gitLink + '/'),
-      ignoreInitial: true,
-      awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 30 },
-    });
-    const onChange = () => this.scheduleBroadcast();
-    this.watcher.on('add', onChange);
-    this.watcher.on('change', onChange);
-    this.watcher.on('unlink', onChange);
   }
 
   // ── lifecycle ───────────────────────────────────────────────────────
@@ -2307,12 +2136,9 @@ export class OrkDaemon {
     if (this.followTimer) clearTimeout(this.followTimer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
-    if (this.broadcastTimer) clearTimeout(this.broadcastTimer);
-    await this.watcher?.close();
     for (const ws of this.sockets) ws.terminate();
     await new Promise<void>((resolve) => this.unixServer.close(() => resolve()));
     if (this.uiServer) await new Promise<void>((resolve) => this.uiServer!.close(() => resolve()));
-    await this.store?.idle();
     // Every repository context: watchers down, queues drained, repository
     // locks released with the descriptors that hold them. The lock *files*
     // stay where they are, always.
@@ -2322,19 +2148,15 @@ export class OrkDaemon {
     // commit this service accepted is never cut off by the close that follows
     // it.
     await this.localState?.close().catch(() => {});
-    if (this.elected === null) {
-      await unlinkClaimed(this.socketPath, this.socketIno);
-    } else {
-      // The lock is ownership, and it is released by this process exiting —
-      // there is no unlock here and there must not be, because a Git child
-      // holding a duplicate of the descriptor may still be writing
-      // (`01M21W84HX`). The socket file is only a name: drop it while it is
-      // still ours, and leave the lock file's inode alone, always.
-      if ((await stat(this.socketPath).then((s) => s.ino, () => -1)) === this.socketIno) {
-        await unlink(this.socketPath).catch(() => {});
-      }
-      this.state = 'stopped';
-      this.writeDiagnostics();
+    // The lock is ownership, and it is released by this process exiting —
+    // there is no unlock here and there must not be, because a Git child
+    // holding a duplicate of the descriptor may still be writing
+    // (`01M21W84HX`). The socket file is only a name: drop it while it is
+    // still ours, and leave the lock file's inode alone, always.
+    if ((await stat(this.socketPath).then((s) => s.ino, () => -1)) === this.socketIno) {
+      await unlink(this.socketPath).catch(() => {});
     }
+    this.state = 'stopped';
+    this.writeDiagnostics();
   }
 }

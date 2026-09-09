@@ -73,9 +73,56 @@ describe('no production CLI code opens a store directly', () => {
     expect(open).toContain('connectHomeService');
     expect(open).toContain('openSession');
     expect(open).toContain('openRepo');
-    // And the per-repository socket the chassis's daemon binds is not one of
-    // the places the CLI looks: joining it would be a second service able to
-    // write one graph with no lock between them. It retires with `01M21W8639`.
+    // And there is no second endpoint to look at. The per-repository socket a
+    // chassis-spawned daemon used to bind is gone from the whole build — the
+    // daemon that bound it is gone — so this asserts the symbol has no
+    // definition left anywhere rather than merely that this file avoids it.
     expect(open).not.toContain('socketPathFor');
+    const protocol = await readFile(
+      join(SRC, '..', '..', 'core', 'src', 'protocol.ts'),
+      'utf8',
+    );
+    expect(
+      protocol,
+      'socketPathFor derives the per-repository socket path; nothing binds or connects to one',
+    ).not.toContain('socketPathFor');
+  });
+
+  it('leaves the chassis no socket client of its own', async () => {
+    // "The native chassis never opens daemon.sock itself: it obtains the UI
+    // credentials … by spawning the packaged CLI on Bun in a credentials mode"
+    // (specification `01M21RJYQP`, decision 2). The credentials come from this
+    // CLI, in this mode, and the proof that the chassis has no socket client is
+    // in `app/src-tauri`: no `UnixStream`, and no `daemon.sock`.
+    const chassis = join(SRC, '..', '..', '..', 'app', 'src-tauri', 'src');
+    const rust = (await readdir(chassis, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.rs'))
+      .map((entry) => join(entry.parentPath, entry.name));
+    expect(rust.length, 'the chassis sources were not found').toBeGreaterThan(5);
+    for (const file of rust) {
+      // Comments stripped first: these files *say* why the chassis has no
+      // socket client, and a scan that read prose as code could never pass.
+      const text = (await readFile(file, 'utf8'))
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('//'))
+        .join('\n');
+      // Nothing in the chassis speaks a unix socket at all — not the app, not
+      // the native host. The host's own verdict is a lock probe, a file read
+      // and a kill(pid, 0), which is why it works with the socket broken.
+      expect(text, `${file} opens a unix socket`).not.toMatch(
+        /os::unix::net|UnixStream|UnixDatagram/,
+      );
+    }
+    // And the app binary never so much as derives the socket's path: the name
+    // belongs to the host module, which only asks whether the file exists.
+    const app = await readFile(join(chassis, 'main.rs'), 'utf8');
+    expect(app, 'the chassis derives the daemon socket path').not.toMatch(
+      /home_socket\(|DAEMON_SOCKET/,
+    );
+    // And the credentials mode is a real command of this CLI, which is what
+    // the chassis runs instead.
+    const cli = await readFile(join(SRC, 'cli.ts'), 'utf8');
+    expect(cli).toContain("command('ui-credentials')");
+    expect(cli).toContain('uiCredentials()');
   });
 });

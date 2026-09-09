@@ -56,7 +56,6 @@ console.log(`build ${manifest.id} (${manifest.label})`);
 
 const bundles = [
   ['packages/daemon/dist/main.js', 'app/src-tauri/resources/daemon/main.mjs'],
-  ['packages/daemon/dist/init.js', 'app/src-tauri/resources/daemon/init.mjs'],
   ['packages/cli/dist/main.js', 'app/src-tauri/resources/cli/ork.mjs'],
 ];
 

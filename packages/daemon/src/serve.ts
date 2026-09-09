@@ -7,28 +7,32 @@ import { failureCode, repoRootFrom } from './entry.js';
  * first — nothing here may be imported before that gate has passed, which is
  * why this is a separate module at all.
  *
- * Spawned by the Tauri chassis on the user's own Bun (never pkg-compiled), or
- * run by hand for headless use:
+ * Launched by the native service host on the user's own Bun (never
+ * pkg-compiled), which is the only thing that launches it:
  *
- *   ork-daemon --repo /path/to/repo [--no-ui] [--supervised]
- *              [--home <dir> --home-lock-fd <n>]
+ *   ork-daemon --home <dir> --home-lock-fd <n> [--repo <hint>] [--no-ui]
+ *              [--supervised]
  *
- * `--home-lock-fd` is how the native service host hands over the election it
- * won: the descriptor in that slot holds a `flock` on `<home>/service.lock`,
- * and holding it is what makes this process the one owner of that home
- * (specification `01M21RJYQP`, decision 2). With it the daemon binds
- * `<home>/daemon.sock` and writes `<home>/service.json`; without it, it is the
- * per-repository daemon the chassis still spawns and claims a repository-
- * relative socket, which retires with `01M21W8639`.
+ * `--home-lock-fd` is how the host hands over the election it won: the
+ * descriptor in that slot holds a `flock` on `<home>/service.lock`, and
+ * holding it is what makes this process the one owner of that home
+ * (specification `01M21RJYQP`, decision 2). It is not optional — a daemon that
+ * holds no home lock is the second writer this design exists to prevent, and
+ * `OrkDaemon.start` refuses without one.
+ *
+ * `--repo` is a hint, recorded in the diagnostics so a reader of
+ * `service.json` knows which checkout started the service. No repository is
+ * opened from it; every graph this service serves arrives through `repo.open`.
  *
  * Prints exactly one JSON line on stdout either way: the hello once listening
- * ({ork:'daemon',pid,socket,ui,build}), which the chassis parses to hand the
- * webview its loopback endpoint, or the failure line ({ork:'daemon',build,
- * error:{code,message}}) before exiting 1, which tells it *why* — an
- * ORK_NOT_INITIALIZED is an init away from working, an ORK_NO_REPO is not.
+ * ({ork:'daemon',pid,socket,build,home}), or the failure line
+ * ({ork:'daemon',build,error:{code,message}}) before exiting 1.
  *
- * `build` is this artifact's own build ID, from its manifest. Additive to the
- * line the chassis already parses, and the same value /health advertises.
+ * The hello carries no credentials. The host points this process's stdout at
+ * `<home>/daemon.log` and walks away, so a bearer printed here would sit on
+ * disk for as long as that log does; the chassis asks for the loopback
+ * endpoint over the private socket instead, through the CLI's credentials mode
+ * (`ork ui-credentials`).
  */
 const args = process.argv.slice(2);
 const repoRoot = repoRootFrom(args);
@@ -107,18 +111,6 @@ try {
       ork: 'daemon',
       pid: process.pid,
       socket: daemon.socketPath,
-      // The bearer is a credential, and an elected daemon's stdout is a *log
-      // file*: the native service host points it at `<home>/daemon.log` and
-      // walks away, so a token printed here would sit on disk for as long as
-      // that log does (specification `01M21RJYQP`, decision 4; testing gate
-      // 13). The elected service hands its endpoint over the private socket
-      // instead, through the CLI's credentials mode — `ork ui-credentials` —
-      // which is the exchange the chassis was always going to use.
-      //
-      // The per-repository daemon the chassis still spawns keeps it: there
-      // stdout is a pipe the chassis is reading, not a file, and that path
-      // retires with `01M21W8639`.
-      ui: homeLockFd === undefined ? daemon.uiEndpoint : null,
       build: daemon.build.id,
       home: daemon.home,
     }) + '\n',
@@ -151,22 +143,19 @@ try {
   // restarting it forever: the chassis treats it exactly like an intentional
   // stop, so the restart sequence is bounded and the reason is on screen.
   //
-  // Only when elected — a per-repository daemon owns no home and must not
-  // describe itself as its service — and best effort: a home that cannot be
-  // written is itself one of the failures this records, and there is nothing
-  // further to do about it than say so on stderr.
-  if (homeLockFd !== undefined) {
-    try {
-      recordStopMarker({
-        home,
-        kind: 'startup-failure',
-        reason: `${code}: ${message}`,
-        by: 'ork-daemon',
-        patch: { state: 'stopped', pid: process.pid, home, build: artifactBuild().id },
-      });
-    } catch (marker) {
-      process.stderr.write(`ork-daemon: could not record the startup failure: ${(marker as Error).message}\n`);
-    }
+  // Best effort: a home that cannot be written is itself one of the failures
+  // this records, and there is nothing further to do about it than say so on
+  // stderr.
+  try {
+    recordStopMarker({
+      home,
+      kind: 'startup-failure',
+      reason: `${code}: ${message}`,
+      by: 'ork-daemon',
+      patch: { state: 'stopped', pid: process.pid, home, build: artifactBuild().id },
+    });
+  } catch (marker) {
+    process.stderr.write(`ork-daemon: could not record the startup failure: ${(marker as Error).message}\n`);
   }
   // Stdout gets the structured line the chassis parses; stderr keeps the
   // human-readable one it forwards to its own log.

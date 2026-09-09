@@ -58,7 +58,7 @@ export interface ReleaseResult {
  * client (design decision 15). RPC rides POST /rpc; events ride WebSocket.
  */
 
-/** What a client learns about the repo it just connected to. The `hello` payload. */
+/** What a client learns about a repository it opened. Rides `repo.snapshot`. */
 export interface OrkInfo {
   repoRoot: string;
   dataDir: string;
@@ -868,24 +868,14 @@ export type RpcResponse =
 
 export type ServerEvent =
   /**
-   * First frame on every connection that is allowed to have one. `build` is
-   * the daemon's build ID, the same one `/health` advertises, and `manifest`
-   * is the whole document, so a webview can name the build it is talking to
-   * without a second call.
+   * The refusal, in place of an acknowledged attach: this client is not the
+   * build the daemon is, so it may not attach. The socket closes immediately
+   * after.
    *
-   * A client whose own build differs never receives this frame: it gets
-   * `mismatch` and the socket closes.
-   */
-  | {
-      type: 'hello';
-      info: OrkInfo;
-      snapshot: GraphSnapshot;
-      build: string;
-      manifest: BuildManifest;
-    }
-  /**
-   * The refusal, in place of `hello`: this client is not the build the daemon
-   * is, so it may not attach. The socket closes immediately after.
+   * There is no `hello` frame beside it any more. The daemon that greeted a
+   * socket with its one graph is gone: this service serves many repositories
+   * and says nothing about one until a client names a session and a handle
+   * (specification `01M21RJYQP`, decision 4).
    *
    * It is a frame rather than a rejected upgrade because a browser WebSocket
    * cannot read the status code of a refused handshake — the page would see an
@@ -899,7 +889,6 @@ export type ServerEvent =
       message: string;
       details: BuildMismatchDetails;
     }
-  | { type: 'graph'; snapshot: GraphSnapshot }
   /**
    * Point the window at a node: frame it and select it. Raised by `ork zoom`,
    * so an agent holding a ref can put it in front of whoever is watching.
@@ -1123,8 +1112,3 @@ export type ClientEvent =
   | { type: 'unsubscribe'; id: string }
   | { type: 'pty-input'; ptyId: string; data: string }
   | { type: 'pty-resize'; ptyId: string; cols: number; rows: number };
-
-/** Default socket location, derived from the repo's git common dir. */
-export function socketPathFor(gitCommonDir: string): string {
-  return `${gitCommonDir}/ork/ork.sock`;
-}

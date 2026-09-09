@@ -6,8 +6,7 @@
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
   "bin": {
-    "ork-daemon": "./dist/main.js",
-    "ork-init": "./dist/init.js"
+    "ork-daemon": "./dist/main.js"
   },
   "exports": {
     ".": {
