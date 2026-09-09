@@ -14,7 +14,7 @@
  * Run from anywhere: bun run smoke:resources
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1598,6 +1598,174 @@ try {
         `exit ${definitive.status}, error ${JSON.stringify(refusal)}`,
       );
       stop(home);
+    }
+
+    // 14i-bis. The supervised runner, on the packaged artifacts: a blocked
+    //      git child holds the repository lock past the daemon and past the
+    //      host, a fresh starter is refused rather than taking over, and the
+    //      lock is free the moment the child exits (specification
+    //      `01M21RJYQP`, decision 2; release gate 1).
+    {
+      const home = join(scratch, 'svc-git-fence');
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const repo = join(realpathSync(scratch), 'fence-repo');
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const common = join(repo, '.git');
+      const lockFile = join(common, 'ork', 'repo.lock');
+      mkdirSync(join(common, 'ork'), { recursive: true });
+      writeFileSync(lockFile, '');
+      const homeLock = join(home, 'service.lock');
+      writeFileSync(homeLock, '');
+
+      // A `git` that blocks until a file appears: a commit caught mid-write,
+      // held still long enough to kill everything above it.
+      const bin = join(scratch, 'fence-bin');
+      mkdirSync(bin, { recursive: true });
+      const gate = join(scratch, 'fence-gate');
+      const gitPidFile = join(scratch, 'fence-git-pid');
+      writeFileSync(
+        join(bin, 'git'),
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "status" ]; then',
+          '  echo "$$" > "' + gitPidFile + '"',
+          '  while [ ! -e "' + gate + '" ]; do sleep 0.05; done',
+          '  exit 0',
+          'fi',
+          'exec /usr/bin/git "$@"',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      // The two locks, taken in a separate process so it can be SIGKILLed:
+      // fd 3 is the home lock and fd 4 the repository lock, which is exactly
+      // the shape the daemon hands the runner (packages/core/src/descriptors.ts).
+      const holderSrc = join(scratch, 'fence-holder.mjs');
+      writeFileSync(
+        holderSrc,
+        [
+          "import { openSync } from 'node:fs';",
+          "import { spawn } from 'node:child_process';",
+          "import { dlopen, FFIType, suffix } from 'bun:ffi';",
+          "const libc = dlopen(`libSystem.${suffix}`, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });",
+          'const [host, homeLock, repoLock, cwd] = process.argv.slice(2);',
+          "const home = openSync(homeLock, 'a', 0o600);",
+          "const repo = openSync(repoLock, 'a', 0o600);",
+          'if (libc.symbols.flock(home, 2 | 4) !== 0 || libc.symbols.flock(repo, 2 | 4) !== 0) process.exit(1);',
+          "spawn(host, ['run-git', '--cwd', cwd, '--home-lock-fd', '3', '--repo-lock-fd', '4', '--', 'status'], {",
+          "  stdio: ['ignore', 'ignore', 'ignore', home, repo],",
+          '});',
+          "process.stdout.write(JSON.stringify({ ok: true, pid: process.pid }) + '\\n');",
+          'await new Promise(() => {});',
+          '',
+        ].join('\n'),
+      );
+
+      const holder = spawn(BUN, [holderSrc, HOST, homeLock, lockFile, repo], {
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ORK_HOME: home },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const started = await firstLine(holder, 20_000);
+
+      /** Is the repository lock held by anyone? Take it and give it back. */
+      const heldByAnyone = () => {
+        const probe = spawnSync(
+          BUN,
+          [
+            '-e',
+            [
+              "const { openSync, closeSync } = require('node:fs');",
+              "const { dlopen, FFIType, suffix } = require('bun:ffi');",
+              "const libc = dlopen(`libSystem.${suffix}`, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });",
+              `const fd = openSync(${JSON.stringify(lockFile)}, 'a', 0o600);`,
+              'const held = libc.symbols.flock(fd, 2 | 4) !== 0;',
+              'closeSync(fd);',
+              'process.exit(held ? 3 : 0);',
+            ].join('\n'),
+          ],
+          { encoding: 'utf8' },
+        );
+        return probe.status === 3;
+      };
+
+      const settle = async (want, ms = 20_000) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          if (heldByAnyone() === want) return true;
+          await new Promise((done) => setTimeout(done, 50));
+        }
+        return heldByAnyone() === want;
+      };
+
+      let blocked = false;
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && !blocked) {
+        blocked = existsSync(gitPidFile);
+        if (!blocked) await new Promise((done) => setTimeout(done, 50));
+      }
+      check(
+        'the packaged host runs a git child with both lock descriptors inherited',
+        started?.ok === true && blocked,
+        `holder ${JSON.stringify(started)}, blocked ${blocked}`,
+      );
+
+      const gitPid = blocked ? Number(readFileSync(gitPidFile, 'utf8').trim()) : 0;
+      holder.kill('SIGKILL');
+      const heldAfterDaemon = await settle(true, 5_000);
+      // The runner is the git child's parent; ending it must change nothing.
+      let hostPid = 0;
+      try {
+        hostPid = Number(
+          execFileSync('/bin/ps', ['-o', 'ppid=', '-p', String(gitPid)], { encoding: 'utf8' }).trim(),
+        );
+      } catch {
+        /* reported by the check below */
+      }
+      if (hostPid > 0) {
+        try {
+          process.kill(hostPid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }
+      const heldAfterHost = await settle(true, 5_000);
+      check(
+        'a blocked git child keeps the repository lock after the daemon and the host are killed',
+        heldAfterDaemon && heldAfterHost && alive(gitPid),
+        `daemon ${heldAfterDaemon}, host ${heldAfterHost} (pid ${hostPid}), git alive ${alive(gitPid)}`,
+      );
+
+      // A fresh starter at this home is told the repository is owned
+      // elsewhere. There is no timeout that turns that into a takeover.
+      const fresh = spawnSync(
+        BUN,
+        [join(resources, 'cli/ork.mjs'), '--repo', repo, 'ls', '--json'],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            ORK_HOME: join(scratch, 'svc-git-fence-other'),
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          },
+        },
+      );
+      check(
+        'and a fresh starter is refused the repository rather than taking it over',
+        fresh.status !== 0 && /ORK_REPO_OWNED_ELSEWHERE|owned|lock/i.test(fresh.stderr + fresh.stdout),
+        `exit ${fresh.status}, ${JSON.stringify((fresh.stderr || fresh.stdout).slice(0, 300))}`,
+      );
+
+      writeFileSync(gate, 'go');
+      const freed = await settle(false, 20_000);
+      check(
+        'and the repository lock is free the moment the git child exits',
+        freed,
+        `still held after the child was released (git pid ${gitPid})`,
+      );
     }
 
     // 14j. A service that cannot finish starting records why, and lets go.
