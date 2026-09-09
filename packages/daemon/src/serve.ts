@@ -1,3 +1,4 @@
+import { artifactBuild } from '@ork/core';
 import { OrkDaemon } from './server.js';
 import { failureCode, repoRootFrom } from './entry.js';
 
@@ -12,10 +13,13 @@ import { failureCode, repoRootFrom } from './entry.js';
  *   ork-daemon --repo /path/to/repo [--no-ui] [--supervised]
  *
  * Prints exactly one JSON line on stdout either way: the hello once listening
- * ({ork:'daemon',pid,socket,ui}), which the chassis parses to hand the webview
- * its loopback endpoint, or the failure line ({ork:'daemon',error:{code,
- * message}}) before exiting 1, which tells it *why* — an ORK_NOT_INITIALIZED
- * is an init away from working, an ORK_NO_REPO is not.
+ * ({ork:'daemon',pid,socket,ui,build}), which the chassis parses to hand the
+ * webview its loopback endpoint, or the failure line ({ork:'daemon',build,
+ * error:{code,message}}) before exiting 1, which tells it *why* — an
+ * ORK_NOT_INITIALIZED is an init away from working, an ORK_NO_REPO is not.
+ *
+ * `build` is this artifact's own build ID, from its manifest. Additive to the
+ * line the chassis already parses, and the same value /health advertises.
  */
 const args = process.argv.slice(2);
 const repoRoot = repoRootFrom(args);
@@ -43,6 +47,7 @@ try {
       pid: process.pid,
       socket: daemon.socketPath,
       ui: daemon.uiEndpoint,
+      build: daemon.build.id,
     }) + '\n',
   );
   let leaving = false;
@@ -69,7 +74,11 @@ try {
   // Stdout gets the structured line the chassis parses; stderr keeps the
   // human-readable one it forwards to its own log.
   process.stdout.write(
-    JSON.stringify({ ork: 'daemon', error: { code: failureCode(err), message } }) + '\n',
+    JSON.stringify({
+      ork: 'daemon',
+      build: artifactBuild().id,
+      error: { code: failureCode(err), message },
+    }) + '\n',
   );
   process.stderr.write(`ork-daemon: ${message}\n`);
   process.exit(1);

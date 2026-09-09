@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { OrkStore } from '@ork/core';
+import { OrkStore, artifactBuild } from '@ork/core';
 import { daemonAlive } from '../src/claim.js';
 
 /**
@@ -18,6 +18,13 @@ import { daemonAlive } from '../src/claim.js';
  */
 
 const execFileP = promisify(execFile);
+
+/**
+ * The build every entry names on its one stdout line. These entries and this
+ * suite are artifacts of the same checkout build, so the value is exact rather
+ * than a matcher — an entry that named another build would be a bundler bug.
+ */
+const BUILD = artifactBuild().id;
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), '../dist');
 const DAEMON_JS = join(DIST, 'main.js');
@@ -116,6 +123,7 @@ describe('daemon startup contract', () => {
     expect(code).toBe(1);
     expect(line(out)).toEqual({
       ork: 'daemon',
+      build: BUILD,
       error: { code: 'ORK_NO_REPO', message: expect.stringContaining(nonRepo) },
     });
     // The prose line survives for the chassis to forward.
@@ -127,6 +135,7 @@ describe('daemon startup contract', () => {
     expect(code).toBe(1);
     expect(line(out)).toEqual({
       ork: 'daemon',
+      build: BUILD,
       error: { code: 'ORK_NOT_INITIALIZED', message: expect.stringContaining('ork init') },
     });
   }, 15000);
@@ -141,8 +150,15 @@ describe('daemon startup contract', () => {
     await until('hello on stdout', () => out.includes('\n'));
     // Exact, not matchObject: the failure line must not have leaked into the
     // hello, and the hello must not have grown keys the chassis never agreed
-    // to. `ui` is explicitly null under --no-ui, and that is part of the shape.
-    expect(line(out)).toEqual({ ork: 'daemon', pid: child.pid, socket: socketPath, ui: null });
+    // to. `ui` is explicitly null under --no-ui, and that is part of the shape;
+    // `build` is this artifact's build ID, which every entry now names.
+    expect(line(out)).toEqual({
+      ork: 'daemon',
+      pid: child.pid,
+      socket: socketPath,
+      ui: null,
+      build: BUILD,
+    });
 
     child.kill('SIGTERM');
     expect(await exited(child)).toBe(0);
@@ -159,6 +175,7 @@ describe('daemon startup contract', () => {
     expect(code).toBe(1);
     expect(line(out)).toEqual({
       ork: 'daemon',
+      build: BUILD,
       error: {
         code: 'ORK_DAEMON',
         message: `another ork daemon is already serving ${socketPath}`,
@@ -175,13 +192,13 @@ describe('one-shot initializer', () => {
   it('creates the graph in a fresh repo and is a no-op the second time', async () => {
     const first = await run(INIT_JS, ['--repo', freshRepo]);
     expect(first.code).toBe(0);
-    expect(line(first.out)).toEqual({ ork: 'init', ok: true });
+    expect(line(first.out)).toEqual({ ork: 'init', ok: true, build: BUILD });
     // Really initialized: the daemon's own gate now passes.
     await expect(OrkStore.open(freshRepo)).resolves.toBeTruthy();
 
     const again = await run(INIT_JS, ['--repo', freshRepo]);
     expect(again.code).toBe(0);
-    expect(line(again.out)).toEqual({ ork: 'init', ok: true });
+    expect(line(again.out)).toEqual({ ork: 'init', ok: true, build: BUILD });
   }, 15000);
 
   it('reports the typed failure against a plain directory', async () => {
@@ -189,6 +206,7 @@ describe('one-shot initializer', () => {
     expect(code).toBe(1);
     expect(line(out)).toEqual({
       ork: 'init',
+      build: BUILD,
       ok: false,
       error: { code: 'ORK_NO_REPO', message: expect.stringContaining(nonRepo) },
     });
@@ -197,7 +215,7 @@ describe('one-shot initializer', () => {
   it('makes the repository too, when told it may', async () => {
     const { code, out } = await run(INIT_JS, ['--repo', plainDir, '--create-repo']);
     expect(code).toBe(0);
-    expect(line(out)).toEqual({ ork: 'init', ok: true });
+    expect(line(out)).toEqual({ ork: 'init', ok: true, build: BUILD });
     // Both acts, in the order the offer names them: a repository of its own,
     // and the graph on it.
     const { stdout } = await execFileP('git', ['rev-parse', '--show-toplevel'], { cwd: plainDir });
@@ -214,7 +232,7 @@ describe('one-shot initializer', () => {
 
     const { code, out } = await run(INIT_JS, ['--repo', inside, '--create-repo']);
     expect(code).toBe(0);
-    expect(line(out)).toEqual({ ork: 'init', ok: true });
+    expect(line(out)).toEqual({ ork: 'init', ok: true, build: BUILD });
     expect(existsSync(join(inside, '.git'))).toBe(false);
     expect((await execFileP('git', ['rev-parse', 'HEAD'], { cwd: hostRepo })).stdout).toBe(
       before.stdout,

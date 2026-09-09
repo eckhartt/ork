@@ -10,6 +10,8 @@ export * from './graph.js';
 export * from './snapshot.js';
 export * from './client.js';
 export * from './protocol.js';
+export * from './build.js';
+export * from './artifact.js';
 export * from './git.js';
 export * from './queue.js';
 export * from './store.js';

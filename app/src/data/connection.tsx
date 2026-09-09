@@ -8,7 +8,15 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import type { ClientOp, GraphSnapshot, OrkInfo, RpcResponse, ServerEvent } from '@ork/core/types';
+import type {
+  BuildManifest,
+  ClientOp,
+  GraphSnapshot,
+  OrkInfo,
+  RpcResponse,
+  ServerEvent,
+} from '@ork/core/types';
+import { appBuildId } from './buildManifest';
 
 /**
  * The daemon API is the sole data plane (design decision 15); the webview
@@ -20,7 +28,7 @@ export interface Endpoint {
   port: number;
   token: string;
   /**
-   * `ORK_BUILD` of the chassis that handed this over, where there is one. It
+   * The build ID of the chassis that handed this over, where there is one. It
    * rides on the bootstrap because it is a constant for the life of the
    * process and the page already makes exactly one call to learn where the
    * daemon is; a second RPC for it would not be warranted. Absent in browser
@@ -28,6 +36,15 @@ export interface Endpoint {
    */
   build?: string;
 }
+
+/**
+ * The header and query parameter this page names its build in — the same two
+ * spellings the CLI and the daemon use. The header on `fetch`, the query
+ * parameter where a header is impossible: a browser WebSocket handshake cannot
+ * set one, and neither can `navigator.sendBeacon` on page teardown.
+ */
+export const BUILD_HEADER = 'x-ork-build';
+export const BUILD_PARAM = 'build';
 
 async function discoverEndpoint(): Promise<Endpoint> {
   const params = new URLSearchParams(window.location.search);
@@ -90,7 +107,11 @@ export function openConnection(hooks: ConnectionHooks): () => void {
     try {
       const endpoint = await hooks.discover();
       if (disposed) return;
-      const socket = open(`ws://127.0.0.1:${endpoint.port}/ws?token=${endpoint.token}`);
+      const socket = open(
+        `ws://127.0.0.1:${endpoint.port}/ws?token=${endpoint.token}&${BUILD_PARAM}=${encodeURIComponent(
+          appBuildId,
+        )}`,
+      );
       ws = socket;
       socket.onmessage = (message) => {
         hooks.onEvent(JSON.parse(message.data as string) as ServerEvent);
@@ -120,10 +141,16 @@ export interface OrkConnection {
   status: ConnectionStatus;
   error: string | null;
   info: OrkInfo | null;
-  /** The daemon's `ORK_BUILD`, from the `hello` frame. Null until it arrives. */
-  build: string | null;
-  /** The chassis's own `ORK_BUILD`, from the bootstrap. Null in browser dev. */
+  /** The daemon's manifest, from the `hello` frame. Null until it arrives. */
+  build: BuildManifest | null;
+  /** The chassis's own build ID, from the bootstrap. Null in browser dev. */
   chassisBuild: string | null;
+  /**
+   * The daemon refused this page as a different build. Sticky for the life of
+   * the page: retrying cannot fix it, and the reader needs the instructions to
+   * stay on screen while they act on them.
+   */
+  buildMismatch: string | null;
   snapshot: GraphSnapshot | null;
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
   /**
@@ -155,8 +182,9 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<OrkInfo | null>(null);
-  const [build, setBuild] = useState<string | null>(null);
+  const [build, setBuild] = useState<BuildManifest | null>(null);
   const [chassisBuild, setChassisBuild] = useState<string | null>(null);
+  const [buildMismatch, setBuildMismatch] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
   const endpointRef = useRef<Endpoint | null>(null);
   const listenersRef = useRef(new Set<(event: ServerEvent) => void>());
@@ -175,10 +203,25 @@ export function OrkProvider({ children }: { children: ReactNode }) {
             setInfo(event.info);
             // The daemon names itself on every connection, so a relaunch that
             // brought up a different build is reflected without a reload.
-            setBuild(event.build);
+            setBuild(event.manifest);
+            setBuildMismatch(null);
             setSnapshot(event.snapshot);
             setStatus('online');
             setError(null);
+          } else if (event.type === 'mismatch') {
+            // The refusal in place of a hello. The socket is already closing,
+            // and the retry underneath will keep getting the same answer — so
+            // the message stays up rather than flickering with each attempt.
+            setBuild(event.details.daemon.build === null ? null : {
+              id: event.details.daemon.build,
+              revision: 'unknown',
+              digest: '',
+              builtAt: '',
+              label: event.details.daemon.build,
+            });
+            setBuildMismatch(event.message);
+            setError(event.message);
+            setStatus('offline');
           } else if (event.type === 'graph') {
             setSnapshot(event.snapshot);
           }
@@ -197,7 +240,11 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const rpcOnUnload = useCallback((op: ClientOp, args: unknown[] = []): boolean => {
     const endpoint = endpointRef.current;
     if (!endpoint) return false;
-    const url = `http://127.0.0.1:${endpoint.port}/rpc?token=${encodeURIComponent(endpoint.token)}`;
+    const url =
+      `http://127.0.0.1:${endpoint.port}/rpc?token=${encodeURIComponent(endpoint.token)}` +
+      // sendBeacon cannot set a header, so this page names its build the other
+      // way the daemon accepts it.
+      `&${BUILD_PARAM}=${encodeURIComponent(appBuildId)}`;
     const payload = JSON.stringify({ op, args });
     try {
       // sendBeacon is the transport browsers promise to drain after the
@@ -224,6 +271,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       info,
       build,
       chassisBuild,
+      buildMismatch,
       snapshot,
       rpc: async <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => {
         const endpoint = endpointRef.current;
@@ -233,6 +281,9 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           headers: {
             'content-type': 'application/json',
             authorization: `Bearer ${endpoint.token}`,
+            // Every ordinary request names the build that sent it; the daemon
+            // refuses one that names another, or none.
+            [BUILD_HEADER]: appBuildId,
           },
           body: JSON.stringify({ op, args }),
         });
@@ -246,7 +297,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         return () => listenersRef.current.delete(listener);
       },
     }),
-    [status, error, info, build, chassisBuild, snapshot, rpcOnUnload],
+    [status, error, info, build, chassisBuild, buildMismatch, snapshot, rpcOnUnload],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

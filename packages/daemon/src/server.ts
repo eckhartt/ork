@@ -12,7 +12,12 @@ import {
   ALL_OPS,
   CLIENT_OPS,
   DAEMON_OPS,
-  ORK_BUILD,
+  ORK_BUILD_MISMATCH,
+  artifactBuild,
+  buildMismatchDetails,
+  buildMismatchMessage,
+  buildsMatch,
+  type BuildParty,
   type ClientOp,
   type DaemonOp,
   type HealthInfo,
@@ -114,6 +119,24 @@ function parseTarget(target: string | undefined): URL | null {
   }
 }
 
+/**
+ * The header and query parameter an ordinary request names its build in.
+ *
+ * Two spellings for one fact because two transports need it: HTTP requests
+ * carry the header, and the ones that cannot — a browser WebSocket handshake,
+ * and `navigator.sendBeacon` on page teardown — carry the query parameter.
+ * The daemon reads either.
+ */
+export const BUILD_HEADER = 'x-ork-build';
+export const BUILD_PARAM = 'build';
+
+/** What the client said it is, from whichever place it could say it. */
+function clientBuildOf(req: http.IncomingMessage, url: URL): string | null {
+  const header = req.headers[BUILD_HEADER];
+  const fromHeader = Array.isArray(header) ? header[0] : header;
+  return fromHeader ?? url.searchParams.get(BUILD_PARAM);
+}
+
 export class OrkDaemon {
   private watcher: FSWatcher | null = null;
   private broadcastTimer: NodeJS.Timeout | null = null;
@@ -131,6 +154,12 @@ export class OrkDaemon {
   private uiSockets = new Set<WebSocket>();
   /** The inode we published at socketPath; what makes our unlink on the way out ours. */
   private socketIno = 0;
+  /**
+   * This daemon's own build, read off the artifact it is running from — never
+   * from the environment (`@ork/core/artifact.ts`). Every ordinary request
+   * must name exactly this ID.
+   */
+  readonly build = artifactBuild();
   uiEndpoint: UiEndpoint | null = null;
   /**
    * The atc fleet, continuously known. Always on: with atc absent the
@@ -236,6 +265,40 @@ export class OrkDaemon {
     return url.searchParams.get('token') === token;
   }
 
+  /** How this daemon names itself in a refusal. */
+  private identity(): BuildParty {
+    return { build: this.build.id, script: process.argv[1] ?? null, pid: process.pid };
+  }
+
+  /**
+   * The build handshake, applied to every ordinary request on both transports.
+   *
+   * Returns the refusal, or null when the caller is this exact build. Three
+   * ways to fail and one message shape for all of them: the client named a
+   * different build, the client named none at all (an older CLI, a foreign
+   * caller, an artifact that could not find its manifest), or the client named
+   * a literal `dev`/`unknown`, which `buildsMatch` rejects because an
+   * unidentified artifact is not a build.
+   *
+   * Health and the CORS preflight never come through here. They are the
+   * read-only controls that stay available across a mismatch — a refusal a
+   * client cannot diagnose is worse than the drift it is refusing.
+   */
+  private refuseBuild(
+    req: http.IncomingMessage,
+    url: URL,
+  ): { code: string; message: string; details: ReturnType<typeof buildMismatchDetails> } | null {
+    const named = clientBuildOf(req, url);
+    if (buildsMatch(named, this.build.id)) return null;
+    const client: BuildParty = { build: named, script: null };
+    const details = buildMismatchDetails(this.identity(), client);
+    return {
+      code: ORK_BUILD_MISMATCH,
+      message: buildMismatchMessage(this.identity(), client),
+      details,
+    };
+  }
+
   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse, ui: boolean): void {
     if (ui) {
       // The webview page (tauri://, vite dev, preview) is cross-origin to
@@ -243,7 +306,7 @@ export class OrkDaemon {
       // so preflights answer permissively and never require auth (browsers
       // strip Authorization from OPTIONS).
       res.setHeader('access-control-allow-origin', req.headers.origin ?? '*');
-      res.setHeader('access-control-allow-headers', 'authorization, content-type');
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, x-ork-build');
       res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
       res.setHeader('access-control-max-age', '86400');
       if (req.method === 'OPTIONS') {
@@ -285,12 +348,23 @@ export class OrkDaemon {
         ok: true,
         pid: process.pid,
         branch: this.store.branch,
-        build: ORK_BUILD,
+        build: this.build.id,
+        manifest: this.build,
         script: process.argv[1] ?? '',
         ops: [...ALL_OPS],
       };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(health));
+      return;
+    }
+    // Past health, every route is an ordinary operation and every ordinary
+    // operation is this build's alone. The body is not even read: a request
+    // from another build has nothing to say that this daemon may act on.
+    const refusal = this.refuseBuild(req, url);
+    if (refusal !== null) {
+      req.resume();
+      res.writeHead(409, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: refusal } satisfies RpcResponse));
       return;
     }
     if (url.pathname === '/rpc' && req.method === 'POST') {
@@ -685,7 +759,25 @@ export class OrkDaemon {
         socket.destroy();
         return;
       }
+      // The attach is an ordinary operation, so it carries the same build
+      // handshake /rpc does — on the query parameter, because a browser
+      // WebSocket handshake cannot set a header.
+      const refusal = this.refuseBuild(req, url);
       wss.handleUpgrade(req, socket, head, (ws) => {
+        if (refusal !== null) {
+          // Upgraded, told, and closed. A refused *handshake* would reach a
+          // browser as an ordinary drop with no status code to read, and the
+          // page would retry forever with nothing to show its reader.
+          const event: ServerEvent = {
+            type: 'mismatch',
+            code: ORK_BUILD_MISMATCH,
+            message: refusal.message,
+            details: refusal.details,
+          };
+          ws.send(JSON.stringify(event));
+          ws.close();
+          return;
+        }
         this.sockets.add(ws);
         if (ui) this.uiSockets.add(ws);
         const drop = () => {
@@ -705,7 +797,8 @@ export class OrkDaemon {
         type: 'hello',
         info: await this.client.info(),
         snapshot: await this.client.snapshot(),
-        build: ORK_BUILD,
+        build: this.build.id,
+        manifest: this.build,
       };
       ws.send(JSON.stringify(event));
       // A window connecting mid-flight starts current: the presence snapshot

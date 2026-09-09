@@ -1,4 +1,4 @@
-import { git, gitOk, OrkStore } from '@ork/core';
+import { artifactBuild, git, gitOk, OrkStore } from '@ork/core';
 import { failureCode, repoRootFrom } from './entry.js';
 
 /**
@@ -13,8 +13,12 @@ import { failureCode, repoRootFrom } from './entry.js';
  * Same argument convention as the daemon entry. Prints exactly one JSON line
  * on stdout and exits to match:
  *
- *   {"ork":"init","ok":true}                                      → 0
- *   {"ork":"init","ok":false,"error":{"code":...,"message":...}}  → 1
+ *   {"ork":"init","ok":true,"build":...}                                      → 0
+ *   {"ork":"init","ok":false,"build":...,"error":{"code":...,"message":...}}  → 1
+ *
+ * `build` is this artifact's build ID, from its own manifest — the same one
+ * the daemon and CLI beside it carry. It rides the line rather than needing a
+ * call of its own, and it is additive: the chassis parses `ok` and `error`.
  *
  * Idempotent because OrkStore.init is: an already-initialized repo is an ok.
  *
@@ -36,12 +40,19 @@ try {
     await git(repoRoot, 'init');
   }
   await OrkStore.init(repoRoot);
-  process.stdout.write(JSON.stringify({ ork: 'init', ok: true }) + '\n');
+  process.stdout.write(
+    JSON.stringify({ ork: 'init', ok: true, build: artifactBuild().id }) + '\n',
+  );
   process.exit(0);
 } catch (err) {
   const message = (err as Error).message;
   process.stdout.write(
-    JSON.stringify({ ork: 'init', ok: false, error: { code: failureCode(err), message } }) + '\n',
+    JSON.stringify({
+      ork: 'init',
+      ok: false,
+      build: artifactBuild().id,
+      error: { code: failureCode(err), message },
+    }) + '\n',
   );
   process.stderr.write(`ork-init: ${message}\n`);
   process.exit(1);

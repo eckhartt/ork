@@ -13,7 +13,7 @@
  *
  * Run from anywhere: bun run smoke:resources
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -57,6 +57,29 @@ const check = (name, ok, detail) => {
 /** Run a bundle on system Bun, capturing what the chassis would parse. */
 const run = (script, ...args) =>
   spawnSync(BUN, [join(resources, script), ...args], { encoding: 'utf8' });
+
+/** The one JSON line a daemon prints once it is listening — or null. */
+function firstLine(child, ms = 15_000) {
+  return new Promise((resolve) => {
+    let out = '';
+    const done = (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => done(null), ms);
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+      const at = out.indexOf('\n');
+      if (at === -1) return;
+      try {
+        done(JSON.parse(out.slice(0, at)));
+      } catch {
+        done(null);
+      }
+    });
+    child.on('exit', () => done(null));
+  });
+}
 
 // tmpdir(), not the repo: short paths (unix-socket sun_path budget) and no
 // chance of an ork entry ever seeing a real repository.
@@ -135,19 +158,33 @@ try {
       `exit ${res.status}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
     );
   }
-  // 6. The build stamp. `bundle-resources` injects ORK_BUILD through esbuild
-  //    define, and the whole handshake rests on it: a bundle that shipped the
-  //    `dev` fallback names no build, so a stale daemon could not be told from
-  //    a current one. Checked on the daemon bundle by inspection (it will not
-  //    print a stamp without binding a socket) and on the CLI by running it.
+  // 6. One build ID across every artifact. `bundle-resources` mints one
+  //    manifest and injects it into all three bundles through esbuild define,
+  //    and the whole handshake rests on that: artifacts of one build work
+  //    together and artifacts of two do not, so a bundle that shipped no
+  //    manifest could not open a session at all. Checked on the daemon and
+  //    init bundles by inspection (neither prints its build without binding a
+  //    socket) and on the CLI by running it.
   {
-    const stamped = /['"][^'"\s]+@\d{4}-\d{2}-\d{2}T[\d:]+Z['"]/;
-    const daemonSrc = readFileSync(join(resources, 'daemon/main.mjs'), 'utf8');
+    const manifest = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8'));
     check(
-      'daemon/main.mjs carries an injected ORK_BUILD',
-      stamped.test(daemonSrc),
-      'no <sha>@<ISO time> literal in the bundle — esbuild define did not land',
+      'the bundle carries a manifest with a fresh id, a revision and a digest',
+      typeof manifest.id === 'string' &&
+        manifest.id !== '' &&
+        manifest.id !== 'dev' &&
+        manifest.id !== 'unknown' &&
+        /^[0-9a-f]{64}$/.test(manifest.digest ?? '') &&
+        typeof manifest.revision === 'string' &&
+        manifest.revision !== '',
+      `manifest ${JSON.stringify(manifest).slice(0, 300)}`,
     );
+    for (const artifact of ['daemon/main.mjs', 'daemon/init.mjs', 'cli/ork.mjs']) {
+      check(
+        `${artifact} carries the injected manifest`,
+        readFileSync(join(resources, artifact), 'utf8').includes(manifest.id),
+        `no ${manifest.id} literal in the bundle — esbuild define did not land`,
+      );
+    }
     // cwd is the scratch non-repo: `ork version` must work with no daemon and
     // no store, which is the situation it exists for.
     const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
@@ -161,42 +198,112 @@ try {
       /* reported by the check below */
     }
     check(
-      'ork.mjs reports its own build and no daemon outside a repo',
-      res.status === 0 && typeof report.cli?.build === 'string' && report.cli.build !== 'dev',
+      'ork.mjs reports the bundle\'s build and no daemon outside a repo',
+      res.status === 0 && report.cli?.build === manifest.id,
       `exit ${res.status}, stdout ${JSON.stringify((res.stdout ?? '').slice(0, 300))}`,
     );
-    check(
-      'the CLI and daemon bundles carry the same build',
-      typeof report.cli?.build === 'string' && daemonSrc.includes(report.cli.build),
-      `cli build ${JSON.stringify(report.cli?.build)} not found in the daemon bundle`,
-    );
-  }
-  // 7. The stamp as a file. The chassis reads it to know which build it is
-  //    running, and copies it into ~/.ork/versions/<build>/ with the artifacts,
-  //    where `ork version` reads it back. A bundle without it installs into a
-  //    version directory nothing can name.
-  {
-    let stamp = null;
-    try {
-      stamp = readFileSync(join(resources, 'BUILD'), 'utf8').trim();
-    } catch {
-      /* reported by the check below */
-    }
-    const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
+    // The environment cannot forge an identity. This is the artifact-level
+    // half of the rule the package suites hold at the module level: the old
+    // stamp was `process.env.ORK_BUILD || 'dev'`, so anyone could.
+    const forged = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'version', '--json'], {
       encoding: 'utf8',
       cwd: scratch,
+      env: { ...process.env, ORK_BUILD: 'forged-by-the-environment' },
     });
-    let report = {};
+    let forgedReport = {};
     try {
-      report = JSON.parse(res.stdout);
+      forgedReport = JSON.parse(forged.stdout);
     } catch {
       /* reported by the check below */
     }
     check(
-      'the bundle carries a BUILD file naming the same build as its artifacts',
-      typeof stamp === 'string' && stamp !== '' && stamp === report.cli?.build,
-      `BUILD ${JSON.stringify(stamp)}, cli build ${JSON.stringify(report.cli?.build)}`,
+      'an ORK_BUILD in the environment cannot substitute for the manifest',
+      forgedReport.cli?.build === manifest.id,
+      `reported ${JSON.stringify(forgedReport.cli?.build)}, manifest ${manifest.id}`,
     );
+  }
+  // 7. The mismatch verdict, between two real artifacts of two real builds.
+  //    The daemon is the bundle, carrying its injected manifest; the client is
+  //    the checkout's own dist CLI, whose manifest is the file at the repo
+  //    root — so rewriting that file for the length of this scenario makes it
+  //    genuinely a different build, with nothing stubbed on either side.
+  {
+    const repo = join(scratch, 'mismatch-repo');
+    execFileSync('git', ['init', '--quiet', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    spawnSync(BUN, [join(resources, 'daemon/init.mjs'), '--repo', repo], { encoding: 'utf8' });
+
+    const daemon = spawn(BUN, [join(resources, 'daemon/main.mjs'), '--repo', repo, '--no-ui'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+    });
+    const hello = await firstLine(daemon);
+    const rootManifest = join(root, 'ork-build.json');
+    const saved = readFileSync(rootManifest, 'utf8');
+    try {
+      check(
+        'the packaged daemon comes up on the scratch repo',
+        hello?.ork === 'daemon' && typeof hello.socket === 'string',
+        `stdout ${JSON.stringify(hello)}`,
+      );
+      const devCli = join(root, 'packages/cli/dist/main.js');
+      const asOtherBuild = { ...JSON.parse(saved), id: '11111111-2222-4333-8444-555555555555' };
+      writeFileSync(rootManifest, JSON.stringify(asOtherBuild, null, 2));
+      const res = spawnSync(BUN, [devCli, 'ls', '--json'], {
+        encoding: 'utf8',
+        cwd: repo,
+        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+      });
+      let error = {};
+      try {
+        error = JSON.parse(res.stdout).error ?? {};
+      } catch {
+        /* reported by the check below */
+      }
+      check(
+        'a client of another build is refused with ORK_BUILD_MISMATCH in --json',
+        res.status === 1 &&
+          error.code === 'ORK_BUILD_MISMATCH' &&
+          error.daemon?.build &&
+          error.cli?.build === asOtherBuild.id &&
+          Array.isArray(error.recovery) &&
+          error.recovery.length === 3,
+        `exit ${res.status}, stdout ${JSON.stringify((res.stdout ?? '').slice(0, 400))}`,
+      );
+      const human = spawnSync(BUN, [devCli, 'ls'], {
+        encoding: 'utf8',
+        cwd: repo,
+        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+      });
+      check(
+        'and in prose, naming both builds, the installation and stop/drain/start',
+        human.status === 1 &&
+          human.stderr.includes(asOtherBuild.id) &&
+          human.stderr.includes('daemon/main.mjs') &&
+          human.stderr.includes('ork daemon stop') &&
+          human.stderr.includes('draining') &&
+          human.stderr.includes('ork daemon start'),
+        `exit ${human.status}, stderr ${JSON.stringify((human.stderr ?? '').slice(0, 400))}`,
+      );
+      // Restored first: the matching client must work over the same socket,
+      // or the refusal above proved nothing but that something was broken.
+      writeFileSync(rootManifest, saved);
+      const ok = spawnSync(BUN, [devCli, 'ls', '--json'], {
+        encoding: 'utf8',
+        cwd: repo,
+        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+      });
+      check(
+        'a client of the daemon\'s own build is served over the same socket',
+        ok.status === 0,
+        `exit ${ok.status}, stdout ${JSON.stringify((ok.stdout ?? '').slice(0, 300))}`,
+      );
+    } finally {
+      writeFileSync(rootManifest, saved);
+      daemon.kill('SIGTERM');
+    }
   }
 
   // 8. The shim, run the way a user's PATH runs it: through a populated ork
@@ -212,9 +319,9 @@ try {
       check('home.rs still declares the shim as a raw string', false, 'SHIM const not found');
     } else {
       const home = join(scratch, 'home');
-      const stamp = readFileSync(join(resources, 'BUILD'), 'utf8').trim();
-      // The same name the chassis derives: colons are not carried into a
-      // directory name (app/src-tauri/src/home.rs, safe_build).
+      const stamp = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8')).id;
+      // The same name the chassis derives: the version directory is named by
+      // the build ID (app/src-tauri/src/home.rs, safe_build).
       const version = join(home, 'versions', stamp.replace(/[^A-Za-z0-9.@_-]/g, '-'));
       mkdirSync(join(home, 'bin'), { recursive: true });
       cpSync(resources, version, { recursive: true });

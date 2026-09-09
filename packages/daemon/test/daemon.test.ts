@@ -10,7 +10,7 @@ import {
   ALL_OPS,
   CLIENT_OPS,
   DAEMON_OPS,
-  ORK_BUILD,
+  artifactBuild,
   OrkStore,
   serializeNodeFile,
   newUlid,
@@ -22,6 +22,21 @@ import { MAX_RPC_BODY_BYTES, OrkDaemon } from '../src/server.js';
 
 const execFileP = promisify(execFile);
 
+/**
+ * Every ordinary request names the build that sent it, and the daemon refuses
+ * one that names another or none (specification `01M21RJYQP`, decision 4). The
+ * suite runs as an artifact of the checkout's build, so this is the same
+ * manifest the daemon under test resolved — which is exactly the point: a
+ * client and a daemon from one build.
+ */
+const BUILD = artifactBuild().id;
+const buildHeaders = { 'x-ork-build': BUILD };
+
+/** A websocket URL that names this build, the way a real client's does. */
+const wsSocket = (socketPath: string) => `ws+unix:${socketPath}:/ws?build=${BUILD}`;
+const wsLoopback = (port: number, token: string) =>
+  `ws://127.0.0.1:${port}/ws?token=${token}&build=${BUILD}`;
+
 let repo: string;
 let daemon: OrkDaemon;
 
@@ -30,7 +45,7 @@ async function postSocket(body: string): Promise<{ status: number; body: any }> 
   const http = await import('node:http');
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { socketPath: daemon.socketPath, path: '/rpc', method: 'POST' },
+      { socketPath: daemon.socketPath, path: '/rpc', method: 'POST', headers: buildHeaders },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (c: Buffer) => chunks.push(c));
@@ -234,12 +249,13 @@ describe('OrkDaemon', () => {
   });
 
   it('sends hello then broadcasts after a socket mutation', async () => {
-    const ws = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
+    const ws = new WebSocket(wsSocket(daemon.socketPath));
     const hello = (await nextEvent(ws, 'hello')) as Extract<ServerEvent, { type: 'hello' }>;
     expect(hello.info.branch).toBe('orchestrator');
     // The same stamp /health carries, so a webview can reach the stale-daemon
     // verdict from its first frame rather than a second call.
-    expect(hello.build).toBe(ORK_BUILD);
+    expect(hello.build).toBe(BUILD);
+    expect(hello.manifest.id).toBe(BUILD);
     const graphEvent = nextEvent(ws, 'graph');
     await rpc('create', [{ type: 'doc', title: 'Broadcast me' }]);
     const event = (await graphEvent) as Extract<ServerEvent, { type: 'graph' }>;
@@ -248,7 +264,7 @@ describe('OrkDaemon', () => {
   });
 
   it('watches the worktree: hand edits broadcast without an RPC', async () => {
-    const ws = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
+    const ws = new WebSocket(wsSocket(daemon.socketPath));
     await nextEvent(ws, 'hello');
     const graphEvent = nextEvent(ws, 'graph', 8000);
     const id = newUlid();
@@ -270,7 +286,7 @@ describe('OrkDaemon', () => {
     expect(bad.status).toBe(401);
     const good = await fetch(`http://127.0.0.1:${port}/rpc`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}` },
+      headers: { authorization: `Bearer ${token}`, ...buildHeaders },
       body: JSON.stringify({ op: 'snapshot', args: [] }),
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
@@ -286,7 +302,7 @@ describe('zoom', () => {
   /** A webview, as far as the daemon can tell: a socket on the UI listener. */
   function openWebview(): Promise<WebSocket> {
     const { port, token } = daemon.uiEndpoint!;
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    const ws = new WebSocket(wsLoopback(port, token));
     return nextEvent(ws, 'hello').then(() => ws);
   }
 
@@ -300,7 +316,7 @@ describe('zoom', () => {
     // A subscriber on the UNIX socket is not a window. This is the case the
     // error code exists for: a broadcast to it would be a zoom into a void
     // that the CLI then reported as a success.
-    const worker = new WebSocket(`ws+unix:${daemon.socketPath}:/ws`);
+    const worker = new WebSocket(wsSocket(daemon.socketPath));
     await nextEvent(worker, 'hello');
     const refused = await rpc('zoom', ['01ZOOMNOBODYISWATCHING00']);
     expect(refused.ok).toBe(false);
@@ -409,7 +425,8 @@ describe('/health', () => {
       headers: { authorization: `Bearer ${token}` },
     });
     const health = (await res.json()) as HealthInfo;
-    expect(health.build).toBe(ORK_BUILD);
+    expect(health.build).toBe(BUILD);
+    expect(health.manifest.id).toBe(BUILD);
     // Under vitest argv[1] is the runner, not main.js — the contract is that
     // the daemon reports the script it is running, whatever that is.
     expect(health.script).toBe(process.argv[1]);
@@ -439,7 +456,11 @@ describe('/rpc body cap', () => {
     const { port, token } = daemon.uiEndpoint!;
     const overTcp = await fetch(`http://127.0.0.1:${port}/rpc`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...buildHeaders,
+      },
       body: huge,
     });
     expect(overTcp.status).toBe(413);

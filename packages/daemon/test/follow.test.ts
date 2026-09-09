@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { OrkStore } from '@ork/core';
+import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
 
@@ -148,7 +148,7 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
     await daemon.tethers.tether('uuid-3', NODE_C);
 
     const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
     ws.on('message', (data: Buffer) => {
       const event = JSON.parse(data.toString()) as ServerEvent;
       if (event.type === 'follow') follows.push(event.id);

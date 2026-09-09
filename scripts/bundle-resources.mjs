@@ -15,10 +15,11 @@
  * Run from anywhere: bun run bundle:resources
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { newManifest, writeManifest } from './build-manifest.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -29,29 +30,29 @@ rmSync(join(root, 'packages/daemon/tsconfig.tsbuildinfo'), { force: true });
 execFileSync('bun', ['run', 'build'], { cwd: root, stdio: 'inherit' });
 
 /**
- * The build stamp both artifacts carry: `<short sha>@<ISO time>`.
+ * The manifest every artifact of this build carries: one fresh UUID, the
+ * source revision, and a digest of the source content
+ * (`scripts/build-manifest.mjs`).
  *
- * Injected here rather than read at run time because the point is *identity of
- * the artifact*, not of the environment it happens to run in — a daemon
- * spawned by /Applications/ork.app and a CLI symlinked into a dev bundle have
- * the same environment and are the whole problem. Package versions are all
- * 0.1.0 and never move, so the sha is the only thing that distinguishes two
- * builds; the timestamp distinguishes two builds of the same sha.
+ * Minted here, once, and injected — rather than read at run time — because the
+ * point is *identity of the artifact*, not of the environment it happens to
+ * run in: a daemon spawned by /Applications/ork.app and a CLI symlinked into a
+ * dev bundle have the same environment, and that was the whole problem with
+ * the `ORK_BUILD` environment variable this replaced. Package versions are all
+ * 0.1.0 and never move, and a revision is a property of the source, so only a
+ * value minted at build time can tell two builds apart.
+ *
+ * It lands in three places, all of them this same document: substituted into
+ * the bundles below, written beside them in `resources/` for the chassis, and
+ * written at the repo root, which is where a checkout's `dist` entries and the
+ * vite dev server read it. One build, one ID, four artifacts.
  */
-const sha = (() => {
-  try {
-    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
-      cwd: root,
-      encoding: 'utf8',
-    }).trim();
-  } catch {
-    // Bundling outside a checkout is legitimate (a source tarball); say so
-    // rather than claiming a sha.
-    return 'nogit';
-  }
-})();
-const ORK_BUILD = `${sha}@${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}`;
-console.log(`ORK_BUILD=${ORK_BUILD}`);
+mkdirSync(join(root, 'app/src-tauri/resources'), { recursive: true });
+const manifest = writeManifest(newManifest(root), [
+  root,
+  join(root, 'app/src-tauri/resources'),
+]);
+console.log(`build ${manifest.id} (${manifest.label})`);
 
 const bundles = [
   ['packages/daemon/dist/main.js', 'app/src-tauri/resources/daemon/main.mjs'],
@@ -76,9 +77,13 @@ for (const [entry, outfile] of bundles) {
     // ws's optional native peers: uninstalled, and ws try/catch-guards the
     // require, so leaving them external keeps the bundle pure JS.
     external: ['bufferutil', 'utf-8-validate'],
-    // @ork/core reads process.env.ORK_BUILD; substituting it here is what
-    // makes the daemon and CLI from one run name themselves as one build.
-    define: { 'process.env.ORK_BUILD': JSON.stringify(ORK_BUILD) },
+    // `@ork/core/artifact.ts` reads `__ORK_BUILD_MANIFEST__`, a bare
+    // identifier no environment can set — which is the point: substituting the
+    // document here is what makes the daemon and CLI from one run name
+    // themselves as one build, and nothing on the running machine can forge
+    // it. (A `process.env.X` define would look identical in a bundle and be
+    // an actual environment read in everything that is not one.)
+    define: { __ORK_BUILD_MANIFEST__: JSON.stringify(JSON.stringify(manifest)) },
     banner: {
       // ws is CJS; in ESM output its require() calls need a real require.
       js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
@@ -88,13 +93,14 @@ for (const [entry, outfile] of bundles) {
   });
 }
 
-// The stamp as a file, beside the artifacts it belongs to. The chassis reads
-// it to know which build it is running (the `ork <build>` menu label) and
-// copies it into `~/.ork/versions/<build>/` with them, where `ork version`
-// reads it back as the build the shim on PATH would run. The stamp is inside
-// the two bundles as well, but only as a string literal esbuild substituted —
-// nothing can read that without running them.
-writeFileSync(join(root, 'app/src-tauri/resources/BUILD'), `${ORK_BUILD}\n`);
+// The manifest is already written (above, before the bundles, so a failed
+// bundle cannot leave artifacts and manifest disagreeing). The chassis reads
+// `resources/ork-build.json` to know which build it is running — the
+// `ork <build>` menu label — and copies it into `~/.ork/versions/<build id>/`
+// with the artifacts, where `ork version` reads it back as the build the shim
+// on PATH would run. The same document is inside the three bundles too, but
+// only as a string literal esbuild substituted: nothing can read that without
+// running them.
 
 // The CLI's vendored diagram-design skill is files beside its dist, not code
 // esbuild can flatten: the bundled ork.mjs resolves `../vendor/diagram-design/`

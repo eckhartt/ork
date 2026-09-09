@@ -18,17 +18,17 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-
-/** The stamp file the app writes beside each version's artifacts. */
-const BUILD_FILE = 'BUILD';
+import { BUILD_MANIFEST_FILE, parseBuildManifest, type BuildManifest } from '@ork/core';
 
 export interface HomeReport {
   /** The home directory itself, whether or not anything is installed in it. */
   path: string;
   /** What `current` resolves to, or null when nothing is installed yet. */
   current: string | null;
-  /** The `ORK_BUILD` of that version, or null when it carries no stamp. */
+  /** The build ID of that version, or null when it carries no manifest. */
   build: string | null;
+  /** That version's whole manifest, for the revision and the label. */
+  manifest: BuildManifest | null;
 }
 
 export interface ToolReport {
@@ -52,15 +52,15 @@ export function readHome(path: string): HomeReport {
   } catch {
     current = null;
   }
-  let build: string | null = null;
+  let manifest: BuildManifest | null = null;
   if (current !== null) {
     try {
-      build = readFileSync(join(current, BUILD_FILE), 'utf8').trim() || null;
+      manifest = parseBuildManifest(readFileSync(join(current, BUILD_MANIFEST_FILE), 'utf8'));
     } catch {
-      build = null;
+      manifest = null;
     }
   }
-  return { path, current, build };
+  return { path, current, build: manifest?.id ?? null, manifest };
 }
 
 /**

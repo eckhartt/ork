@@ -30,7 +30,7 @@ import {
 } from '@ork/core';
 import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.js';
 import { daemonSocketPath, openClient } from './open.js';
-import { SocketClient, StaleDaemonError, cliIdentity } from './socket-client.js';
+import { BuildMismatchError, SocketClient, cliIdentity } from './socket-client.js';
 import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
 import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
 import {
@@ -84,9 +84,10 @@ async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Prom
     client = await openClient(process.cwd());
     await run({ client, json });
   } catch (err) {
-    // The stale-daemon verdict carries both builds and both script paths, and
-    // a --json caller needs all of them: fail() can only carry code+message.
-    if (err instanceof StaleDaemonError) {
+    // The build-mismatch verdict carries both builds, both script paths and
+    // the recovery steps, and a --json caller needs all of them: fail() can
+    // only carry code+message.
+    if (err instanceof BuildMismatchError) {
       if (json) printJson({ error: err.toJSON() });
       else process.stderr.write(`ork: ${err.message}\n`);
       process.exit(1);
@@ -310,10 +311,14 @@ program
  * DirectClient would open the store, and a version check that needs the store
  * cannot run in the situations it exists for.
  *
- * The verdict is computed from the advertised op list, not from a protocol
- * number. A daemon missing ops this CLI knows is stale — the failure mode this
- * whole feature is named after. A daemon that knows *more* ops is not an
- * error: every op the CLI can name still works, so it is reported as a note.
+ * The verdict is build equality and nothing else: every artifact of one build
+ * carries the same manifest, so two artifacts either belong to one build or
+ * they may not work together at all. The advertised op lists are still printed
+ * when they disagree, as a diagnostic — a daemon that cannot say what it
+ * speaks predates the handshake — but no verdict is computed from them.
+ *
+ * It connects with `probe`, which is what lets it describe a mismatch instead
+ * of refusing one: every other command refuses at connect.
  *
  * It also reports the machine around the two of them: the ork home the shim on
  * PATH resolves through (decision `01M1WGV04P`) and the Bun and git ork does
@@ -323,7 +328,7 @@ program
  */
 program
   .command('version')
-  .description('build stamps for this CLI and the daemon serving this repo')
+  .description('build IDs for this CLI and the daemon serving this repo')
   .option('--json', 'machine-readable output')
   .action(async (opts: { json?: boolean }) => {
     const json = !!opts.json;
@@ -335,7 +340,9 @@ program
     // and the bundle it lands in is what they have to replace.
     const invoked = process.argv[1] ?? '';
     const socketPath = await daemonSocketPath(process.cwd());
-    const client = socketPath ? await SocketClient.connect(socketPath) : null;
+    // `probe`: a mismatched daemon is exactly what this command exists to
+    // describe, so connecting to one must report rather than refuse.
+    const client = socketPath ? await SocketClient.connect(socketPath, { probe: true }) : null;
     const daemon = client?.daemon ?? null;
     await client?.close();
     const known = daemon?.ops;
@@ -346,13 +353,17 @@ program
     // A pre-handshake daemon cannot say what it speaks, and that silence is
     // itself the finding: it is older than the feature that would have told us.
     const preHandshake = daemon !== null && known === undefined;
-    const stale = preHandshake || missingOps.length > 0;
+    // The verdict, and it is the only one: artifacts of one build work
+    // together and artifacts of two do not. The op lists below are reported as
+    // diagnostics, never as the test.
+    const mismatch = daemon !== null && !client!.matchesBuild();
     const drift = homeVersusDaemon(home.build, daemon?.build ?? null);
     if (json) {
       printJson({
-        cli: { build: cli.build, invoked, script: cli.script },
+        cli: { build: cli.build, manifest: cli.manifest, invoked, script: cli.script },
         daemon: daemon && {
           build: daemon.build,
+          manifest: daemon.manifest,
           script: daemon.script,
           pid: daemon.pid,
           ops: known ?? null,
@@ -360,7 +371,7 @@ program
         home,
         bun,
         git,
-        stale,
+        mismatch,
         preHandshake,
         missingOps,
         extraOps,
@@ -369,21 +380,28 @@ program
       return;
     }
     const link = invoked && invoked !== cli.script ? `${invoked} -> ${cli.script}` : cli.script;
-    process.stdout.write(`cli     ${cli.build}  ${link}\n`);
+    process.stdout.write(`cli     ${cli.build}  ${cli.manifest.label}  ${link}\n`);
     if (!daemon) {
       process.stdout.write('daemon  none running for this repo\n');
       writeMachine(home, bun, git);
       return;
     }
     const pid = daemon.pid === null ? '' : `  (pid ${daemon.pid})`;
-    const build = daemon.build ?? 'unknown (pre-handshake build)';
-    process.stdout.write(`daemon  ${build}  ${daemon.script ?? 'unknown script'}${pid}\n`);
+    const build = daemon.build ?? 'unknown (names no build)';
+    const label = daemon.manifest === null ? '' : `${daemon.manifest.label}  `;
+    process.stdout.write(`daemon  ${build}  ${label}${daemon.script ?? 'unknown script'}${pid}\n`);
+    if (mismatch) {
+      process.stdout.write(
+        new BuildMismatchError(daemon, { build: cli.build, script: cli.script, manifest: cli.manifest })
+          .message + '\n',
+      );
+    }
     if (preHandshake) {
       process.stdout.write(
-        'stale daemon: pre-handshake build — it does not advertise the ops it speaks\n',
+        'the daemon does not advertise the ops it speaks — it predates the handshake\n',
       );
     } else if (missingOps.length > 0) {
-      process.stdout.write(`stale daemon: missing ops ${missingOps.join(', ')}\n`);
+      process.stdout.write(`note: ops this CLI knows that the daemon does not: ${missingOps.join(', ')}\n`);
     }
     if (extraOps.length > 0) {
       // Not a failure: an older CLI on a newer daemon works for every op it
@@ -408,8 +426,9 @@ function writeMachine(
   const installed =
     home.current === null
       ? `${home.path}  (nothing installed — launch the ork app)`
-      : `${home.current}${home.build === null ? '  (no BUILD stamp)' : ''}`;
-  process.stdout.write(`home    ${home.build ?? 'unknown'}  ${installed}\n`);
+      : `${home.current}${home.manifest === null ? '  (no build manifest)' : ''}`;
+  const label = home.manifest === null ? 'unknown' : `${home.manifest.id}  ${home.manifest.label}`;
+  process.stdout.write(`home    ${label}  ${installed}\n`);
   process.stdout.write(`bun     ${bun.version ?? 'not bun'}  ${bun.path ?? ''}\n`);
   process.stdout.write(
     git.version === null

@@ -10,7 +10,7 @@
     "bun": ">=1.4.2"
   },
   "scripts": {
-    "build": "tsc -b packages/core packages/cli packages/daemon",
+    "build": "bun scripts/build-manifest.mjs --ensure && tsc -b packages/core packages/cli packages/daemon",
     "bundle:resources": "bun scripts/bundle-resources.mjs",
     "smoke:resources": "bun scripts/smoke-resources.mjs",
     "test": "bun --bun vitest run packages/core packages/cli packages/daemon",

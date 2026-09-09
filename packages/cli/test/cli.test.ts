@@ -4,7 +4,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { parseConfig } from '@ork/core';
+import { artifactBuild, parseConfig } from '@ork/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -17,6 +17,13 @@ import {
 } from '../src/skill.js';
 
 const execFileP = promisify(execFile);
+
+/**
+ * The build this checkout is. The suite and the CLI it spawns are artifacts of
+ * the same one — they resolve the same `ork-build.json` at the repo root — so
+ * a fake daemon that wants to be talked to has to name it too.
+ */
+const BUILD = artifactBuild().id;
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
 
 let repo: string;
@@ -2267,7 +2274,9 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2313,7 +2322,9 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2368,7 +2379,9 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2828,19 +2841,20 @@ describe('ork ls / search --since', () => {
 describe('ork version', () => {
   it('names this CLI and reports no daemon for a repo with none', async () => {
     const report = await orkJson(['version'], {});
-    // 'dev' is the honest answer from a tsc build; bundle-resources injects
-    // the real stamp, which scripts/smoke-resources.mjs checks on the artifact.
-    expect(report.cli.build).toBe('dev');
+    // The checkout's own manifest, the same one this suite resolved: a
+    // development CLI is a build like any other, never the literal `dev` the
+    // handshake refuses.
+    expect(report.cli.build).toBe(BUILD);
+    expect(report.cli.manifest.revision).toBe(artifactBuild().revision);
     expect(report.cli.script).toContain('main.js');
     expect(report.daemon).toBeNull();
-    expect(report.stale).toBe(false);
-    expect(report.missingOps).toEqual([]);
+    expect(report.mismatch).toBe(false);
   });
 
   it('prints two columns and exits 0 without a daemon', async () => {
     const result = await ork(['version']);
     expect(result.code).toBe(0);
-    expect(result.stdout).toMatch(/^cli {5}dev {2}\S+/m);
+    expect(result.stdout).toMatch(new RegExp(`^cli {5}${BUILD} {2}\\S+`, 'm'));
     expect(result.stdout).toContain('daemon  none running for this repo');
   });
 
@@ -2849,16 +2863,26 @@ describe('ork version', () => {
     // `ork version` must be able to name the build the `ork` on PATH would
     // run, which is not necessarily the one executing.
     const home = await mkdtemp(join(tmpdir(), 'ork-version-home-'));
-    const build = 'aaa111@2026-09-07T00:00:00Z';
-    const version = join(home, 'versions', build.replace(/:/g, '-'));
+    const build = '0b3d8f1e-2c4a-4d6b-9f10-7a5c3e8d2b41';
+    const version = join(home, 'versions', build);
     await mkdir(version, { recursive: true });
-    await writeFile(join(version, 'BUILD'), `${build}\n`);
-    await symlink(join('versions', build.replace(/:/g, '-')), join(home, 'current'));
+    await writeFile(
+      join(version, 'ork-build.json'),
+      JSON.stringify({
+        id: build,
+        revision: 'aaa111',
+        digest: 'd41d8cd9',
+        builtAt: '2026-09-07T00:00:00Z',
+        label: 'aaa111@2026-09-07T00:00:00Z',
+      }),
+    );
+    await symlink(join('versions', build), join(home, 'current'));
     try {
       const result = await ork(['version', '--json'], { env: { ORK_HOME: home } });
       expect(result.code, result.stdout + result.stderr).toBe(0);
       const report = JSON.parse(result.stdout);
       expect(report.home.build).toBe(build);
+      expect(report.home.manifest.label).toBe('aaa111@2026-09-07T00:00:00Z');
       expect(report.home.current).toContain('versions');
       // The prerequisites ork surfaces rather than ships.
       expect(report.bun.path).toBeTruthy();

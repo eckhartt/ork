@@ -197,14 +197,55 @@ fn bundled_resources(app: &AppHandle) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// The build stamp of the bundle this chassis is running from — the same
-/// `ORK_BUILD` its daemon and CLI carry, written beside them by
-/// `scripts/bundle-resources.mjs`. `dev` where there is no stamp, which is a
-/// source tree.
+/// The checkout this binary was compiled in, where it still exists. `tauri
+/// dev` and `cargo test` run from one; a shipped bundle does not.
+fn dev_checkout() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    root.is_dir().then(|| root)
+}
+
+/// The build this chassis belongs to, and whether it is one that installs.
+///
+/// Both launches read a manifest, which is the whole point: an installed
+/// chassis reads the one bundled beside its artifacts, and a development one
+/// reads the checkout's, which the same `scripts/build-manifest.mjs` wrote for
+/// the vite dev server and the `dist` entries the dev daemon runs from. A
+/// development launch is therefore one build with one ID — not a `dev` literal
+/// the daemon would refuse at the handshake (specification `01M21RJYQP`,
+/// decision 4).
+///
+/// `installable` is a separate question from identity, and used to be
+/// conflated with it. Only a bundle may be copied into `~/.ork/versions/`: a
+/// checkout's `resources/` is the bundler's scratch output, and a dev session
+/// that spawned an installed daemon rather than its own `dist` would be
+/// testing somebody else's build.
+struct ChassisBuild {
+    manifest: home::BuildManifest,
+    installable: bool,
+}
+
+fn chassis_build_of(app: &AppHandle) -> ChassisBuild {
+    if let Some(manifest) = bundled_resources(app).and_then(|dir| home::read_manifest(&dir)) {
+        return ChassisBuild { manifest, installable: true };
+    }
+    if let Some(manifest) = dev_checkout().and_then(|root| home::read_manifest(&root)) {
+        return ChassisBuild { manifest, installable: false };
+    }
+    ChassisBuild {
+        manifest: home::BuildManifest {
+            id: home::UNKNOWN_BUILD.to_string(),
+            revision: home::UNKNOWN_BUILD.to_string(),
+            digest: String::new(),
+            built_at: String::new(),
+            label: "unknown (no build manifest)".to_string(),
+        },
+        installable: false,
+    }
+}
+
+/// The build ID of the artifact set this chassis belongs to.
 fn chassis_build(app: &AppHandle) -> String {
-    bundled_resources(app)
-        .and_then(|dir| home::read_build(&dir))
-        .unwrap_or_else(|| home::DEV_BUILD.to_string())
+    chassis_build_of(app).manifest.id
 }
 
 /// Install this bundle's artifacts into the ork home, point `current` at them
@@ -215,10 +256,11 @@ fn chassis_build(app: &AppHandle) -> String {
 /// reported and swallowed: a home that could not be written is a machine that
 /// still has to run, and `daemon_script` falls back to the bundled resource.
 fn populate_home(app: &AppHandle) {
-    let build = chassis_build(app);
-    if build == home::DEV_BUILD {
-        return; // an unstamped tree has no identity to install under
+    let chassis = chassis_build_of(app);
+    if !chassis.installable {
+        return; // a checkout's artifacts are not a build anyone installs
     }
+    let build = chassis.manifest.id;
     let (Some(home), Some(resources)) = (ork_home(app), bundled_resources(app)) else { return };
     if let Err(err) = home::populate(&home, &resources, &build) {
         eprintln!("ork: could not install {build} into {}: {err}", home.display());
@@ -237,13 +279,14 @@ fn populate_home(app: &AppHandle) {
 
 /// A script out of the ork home, for a chassis that installs into it.
 ///
-/// An unstamped chassis — `tauri dev`, a source tree — never populates the
+/// A development chassis — `tauri dev`, a source tree — never populates the
 /// home, so it must not read from it either: the `current` it would find is
 /// whatever bundled app launched last, and a dev session that spawned the
 /// installed daemon instead of the one in `packages/daemon/dist` would be
-/// testing somebody else's build. Only a stamped bundle goes through `current`.
+/// testing somebody else's build — and would be refused by it, since the two
+/// are different builds. Only a bundle goes through `current`.
 fn installed_script(app: &AppHandle, entry: fn(&Path) -> PathBuf) -> Option<PathBuf> {
-    if chassis_build(app) == home::DEV_BUILD {
+    if !chassis_build_of(app).installable {
         return None;
     }
     let installed = entry(&ork_home(app)?);
@@ -1088,7 +1131,7 @@ fn install_cli(app: &AppHandle) -> Outcome {
     // `current` anywhere. Say so rather than linking to a path that resolves
     // to nothing — the shim's own failure would name node, not this.
     if !home::current_link(&home).exists() {
-        let unstamped = chassis_build(app) == home::DEV_BUILD;
+        let unstamped = !chassis_build_of(app).installable;
         return Outcome::Failed {
             message: if unstamped {
                 // A source tree carries no build stamp, so there is no version
@@ -1270,7 +1313,8 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     // Disabled on purpose: it is a label, not a command. The stamp is the one
     // fact a bug report needs and the one `ork version` prints, so a glance at
     // this menu answers "which build is this?" without a terminal.
-    let build = MenuItemBuilder::with_id("ork-build", home::menu_label(&chassis_build(app)))
+    let build =
+        MenuItemBuilder::with_id("ork-build", home::menu_label(chassis_build_of(app).manifest.shown()))
         .enabled(false)
         .build(app)?;
     let quit =

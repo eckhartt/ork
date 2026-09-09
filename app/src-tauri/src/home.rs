@@ -52,13 +52,49 @@ fi
 exec "$ork_bun" "${ORK_HOME:-$HOME/.ork}/current/cli/ork.mjs" "$@"
 "#;
 
-/// The stamp file beside each version's artifacts, written by
-/// `scripts/bundle-resources.mjs` and copied in with them.
-pub const BUILD_FILE: &str = "BUILD";
+/// The build manifest beside each version's artifacts, written by
+/// `scripts/build-manifest.mjs` and copied in with them.
+pub const BUILD_FILE: &str = "ork-build.json";
 
-/// What an unstamped tree calls itself — `ORK_BUILD`'s own fallback. A dev
-/// build has no identity to install under, so it never populates a home.
-pub const DEV_BUILD: &str = "dev";
+/// What an artifact that could not find its manifest calls itself. It is
+/// refused at the daemon's handshake exactly like the literal `dev` the old
+/// environment stamp fell back to — an artifact with no build ID is not one
+/// anything may work with.
+pub const UNKNOWN_BUILD: &str = "unknown";
+
+/// One build, said once: a UUID minted at build time, the source revision it
+/// came from, a digest of the source content, and a readable label.
+///
+/// The chassis compares `id` and shows `label`, and never the other way
+/// around. It is the same document `@ork/core`'s `BuildManifest` parses and
+/// the same one the CLI, the daemon and the webview carry — deserialized
+/// permissively (`default`) so a manifest gaining a field is not a chassis
+/// that refuses to start.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildManifest {
+    pub id: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub digest: String,
+    #[serde(default)]
+    pub built_at: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl BuildManifest {
+    /// What the reader is shown: the label where there is one, the ID where
+    /// there is not.
+    pub fn shown(&self) -> &str {
+        if self.label.is_empty() {
+            &self.id
+        } else {
+            &self.label
+        }
+    }
+}
 
 /// What a version directory is made of. `vendor` is the CLI's diagram-design
 /// skill files, which it resolves as `../vendor/` relative to itself.
@@ -112,10 +148,15 @@ pub fn daemon_init(home: &Path) -> PathBuf {
     current_link(home).join("daemon/init.mjs")
 }
 
-/// A build stamp is `<sha>@<ISO time>`, and ISO time carries colons — legal on
-/// this filesystem, awkward on others and in every shell one-liner a user will
-/// paste. The directory name is only ever an identifier; the exact stamp lives
-/// in the `BUILD` file inside it, which is what `ork version` reports.
+/// The version directory is named by the build ID.
+///
+/// A build ID is a UUID, so this is very nearly the identity function — which
+/// is the point: the directory name is only ever an identifier, and the
+/// readable form of a build (its revision and time) lives in the manifest
+/// inside it, which is what `ork version` and the app menu report. The mapping
+/// stays because the name is derived from a value read off a file: anything
+/// that is not a plain identifier becomes one here rather than becoming a
+/// path.
 pub fn safe_build(build: &str) -> String {
     let mapped: String = build
         .chars()
@@ -132,7 +173,7 @@ pub fn safe_build(build: &str) -> String {
     // which skips the `.tmp-` directories a populate in flight is building in.
     let safe = mapped.trim_start_matches('.');
     if safe.is_empty() {
-        DEV_BUILD.to_string()
+        UNKNOWN_BUILD.to_string()
     } else {
         safe.to_string()
     }
@@ -191,7 +232,10 @@ pub fn populate(home: &Path, resources: &Path, build: &str) -> io::Result<PathBu
                 copy_tree(&from, &temp.join(part))?;
             }
         }
-        std::fs::write(temp.join(BUILD_FILE), format!("{build}\n"))
+        // The manifest is copied, not re-written: the document the artifacts
+        // were built with is the one that has to travel with them, and a
+        // chassis re-serializing it is a second place for it to be wrong.
+        std::fs::copy(resources.join(BUILD_FILE), temp.join(BUILD_FILE)).map(|_| ())
     })();
     if let Err(err) = copied {
         let _ = std::fs::remove_dir_all(&temp);
@@ -264,13 +308,22 @@ pub fn write_shim(home: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// The build stamp written beside a set of artifacts, or `None` where there is
-/// no stamp — a dev tree, or a bundle from before the stamp existed.
-pub fn read_build(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(BUILD_FILE)).ok()?;
-    let stamp = text.trim().to_string();
-    (!stamp.is_empty()).then_some(stamp)
+/// The build manifest written beside a set of artifacts, or `None` where there
+/// is none — an unbundled tree that has never been built, or a bundle from
+/// before the manifest existed.
+pub fn read_manifest(dir: &Path) -> Option<BuildManifest> {
+    parse_manifest(&std::fs::read_to_string(dir.join(BUILD_FILE)).ok()?)
 }
+
+/// The manifest as text, so the parse can be tested without a filesystem. A
+/// document with no `id` is not a manifest, and neither is one with an empty
+/// one: those are the two ways a build ID could be silently blank.
+pub fn parse_manifest(text: &str) -> Option<BuildManifest> {
+    let manifest: BuildManifest = serde_json::from_str(text).ok()?;
+    (!manifest.id.is_empty()).then_some(manifest)
+}
+
+
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::create_dir_all(to)?;
@@ -337,19 +390,19 @@ mod tests {
             version_dir(&home, "../../etc"),
             PathBuf::from("/Users/nick/.ork/versions/-..-etc"),
         );
-        assert_eq!(safe_build(".."), DEV_BUILD, "the parent directory is not a version name");
+        assert_eq!(safe_build(".."), UNKNOWN_BUILD, "the parent directory is not a version name");
         assert_eq!(safe_build(".hidden"), "hidden", "a version the prune cannot see is not one");
     }
 
     #[test]
     fn a_build_of_nothing_still_names_something() {
-        assert_eq!(safe_build(""), DEV_BUILD);
+        assert_eq!(safe_build(""), UNKNOWN_BUILD);
     }
 
     #[test]
     fn the_menu_names_the_build_the_chassis_is_running() {
         assert_eq!(menu_label("9ecccf1@2026-09-06T12:00:00Z"), "ork 9ecccf1@2026-09-06T12:00:00Z");
-        assert_eq!(menu_label(DEV_BUILD), "ork dev");
+        assert_eq!(menu_label(UNKNOWN_BUILD), "ork unknown");
     }
 
     // — the shim text —
@@ -466,7 +519,24 @@ mod tests {
         std::fs::write(resources.join("daemon/main.mjs"), marker).unwrap();
         std::fs::write(resources.join("cli/ork.mjs"), marker).unwrap();
         std::fs::write(resources.join("vendor/diagram-design/SKILL.md"), marker).unwrap();
+        // Artifacts without their manifest are not a build: populate copies it
+        // in with them, so the fixture has to have one.
+        std::fs::write(resources.join(BUILD_FILE), manifest_json(marker)).unwrap();
         resources
+    }
+
+    /// The build ID beside a set of artifacts — the manifest's `id`, which is
+    /// the only part of it the install layout uses.
+    fn read_build(dir: &Path) -> Option<String> {
+        read_manifest(dir).map(|manifest| manifest.id)
+    }
+
+    /// A manifest document naming `id`, the shape `scripts/build-manifest.mjs`
+    /// writes.
+    fn manifest_json(id: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","revision":"9ecccf1","digest":"abc","builtAt":"2026-09-07T00:00:00Z","label":"9ecccf1@2026-09-07T00:00:00Z"}}"#
+        )
     }
 
     #[test]
@@ -474,7 +544,9 @@ mod tests {
         let scratch = Scratch::new("fresh");
         let home = scratch.path().join("home");
         let resources = fake_resources(scratch.path(), "one");
-        let build = "aaa111@2026-09-07T00:00:00Z";
+        // The build populate is told about is the one the fixture's manifest
+        // names: the two disagreeing is a bundler bug, not a case to support.
+        let build = "one";
 
         let dir = populate(&home, &resources, build).unwrap();
         repoint_current(&home, build).unwrap();
@@ -486,7 +558,16 @@ mod tests {
             std::fs::read_to_string(dir.join("vendor/diagram-design/SKILL.md")).unwrap(),
             "one"
         );
-        assert_eq!(read_build(&dir).as_deref(), Some(build), "the stamp is written beside them");
+        assert_eq!(
+            read_build(&dir).as_deref(),
+            Some(build),
+            "the manifest is copied in beside them"
+        );
+        assert_eq!(
+            read_manifest(&dir).unwrap().label,
+            "9ecccf1@2026-09-07T00:00:00Z",
+            "and it is the artifacts' own document, label and all"
+        );
         assert_eq!(
             std::fs::read_to_string(daemon_main(&home)).unwrap(),
             "one",
@@ -503,7 +584,9 @@ mod tests {
         let scratch = Scratch::new("same");
         let home = scratch.path().join("home");
         let resources = fake_resources(scratch.path(), "one");
-        let build = "aaa111@2026-09-07T00:00:00Z";
+        // The build populate is told about is the one the fixture's manifest
+        // names: the two disagreeing is a bundler bug, not a case to support.
+        let build = "one";
         let dir = populate(&home, &resources, build).unwrap();
         // Something a second copy must not clobber: the version is complete,
         // so it is not rebuilt.
@@ -589,10 +672,48 @@ mod tests {
     }
 
     #[test]
-    fn an_unstamped_tree_reports_no_build() {
+    fn a_tree_with_no_manifest_reports_no_build() {
         let scratch = Scratch::new("nostamp");
         assert_eq!(read_build(scratch.path()), None);
         std::fs::write(scratch.path().join(BUILD_FILE), "  \n").unwrap();
-        assert_eq!(read_build(scratch.path()), None, "a blank stamp is not a build");
+        assert_eq!(read_build(scratch.path()), None, "an empty file is not a manifest");
+        std::fs::write(scratch.path().join(BUILD_FILE), r#"{"id":""}"#).unwrap();
+        assert_eq!(read_build(scratch.path()), None, "a blank id is not a build");
+        std::fs::write(scratch.path().join(BUILD_FILE), r#"{"revision":"abc"}"#).unwrap();
+        assert_eq!(read_build(scratch.path()), None, "a manifest with no id names no build");
+    }
+
+    #[test]
+    fn a_manifest_is_read_whole_and_shown_by_its_label() {
+        let manifest = parse_manifest(&manifest_json("b8e1")).unwrap();
+        assert_eq!(manifest.id, "b8e1");
+        assert_eq!(manifest.revision, "9ecccf1");
+        assert_eq!(manifest.built_at, "2026-09-07T00:00:00Z", "camelCase, as the JS writes it");
+        assert_eq!(manifest.shown(), "9ecccf1@2026-09-07T00:00:00Z");
+    }
+
+    #[test]
+    fn a_manifest_gaining_a_field_still_loads() {
+        // Forward compatibility is not a nicety here: a chassis that refused
+        // an unfamiliar manifest would refuse to start against its own newer
+        // artifacts, which is the opposite of the recovery this exists for.
+        let manifest =
+            parse_manifest(r#"{"id":"x","revision":"r","label":"l","digest":"d","builtAt":"t","future":1}"#)
+                .unwrap();
+        assert_eq!(manifest.id, "x");
+        // And a manifest missing everything but its id is still an identity.
+        let bare = parse_manifest(r#"{"id":"only"}"#).unwrap();
+        assert_eq!(bare.id, "only");
+        assert_eq!(bare.shown(), "only", "with nothing to show, the id is what is shown");
+    }
+
+    #[test]
+    fn the_version_directory_is_named_by_the_build_id() {
+        // A build ID is a UUID, so the mapping is the identity function on
+        // every real one; it exists for what a *file* might contain.
+        let home = PathBuf::from("/Users/nick/.ork");
+        let uuid = "0b3d8f1e-2c4a-4d6b-9f10-7a5c3e8d2b41";
+        assert_eq!(safe_build(uuid), uuid);
+        assert_eq!(version_dir(&home, uuid), home.join("versions").join(uuid));
     }
 }

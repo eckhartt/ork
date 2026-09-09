@@ -1,4 +1,17 @@
 import { defineConfig } from 'vitest/config';
+// @ts-expect-error - a plain .mjs script with no declarations; it depends on
+// node builtins only, deliberately, because it also runs before anything is
+// compiled (scripts/build-manifest.mjs).
+import { ensureManifest } from './scripts/build-manifest.mjs';
+
+/**
+ * The suites run as a development build: the daemon, the CLI and the store all
+ * read the build manifest at the repo root, and a handshake between two
+ * artifacts that found no manifest is a refusal, not a pass. Minting it here
+ * is the same thing `bun run build`, the bundler and the vite config do — one
+ * manifest per checkout, shared by everything that runs out of it.
+ */
+ensureManifest();
 
 // A bare `vitest run` at the root sweeps every workspace at once — and, left
 // to its defaults, every git worktree parked under .claude/worktrees too.

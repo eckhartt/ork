@@ -34,6 +34,7 @@ export * from './status.js';
 export * from './graph.js';
 export * from './snapshot.js';
 export * from './protocol.js';
+export * from './build.js';
 
 /**
  * Type-only: `config.ts` parses YAML, and clients read the config rather than

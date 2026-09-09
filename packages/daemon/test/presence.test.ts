@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { OrkStore } from '@ork/core';
+import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
 
@@ -157,7 +157,7 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     await daemon.tethers.tether('uuid-2', NODE_B);
 
     const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
     collectPresence(ws, events);
     await new Promise<void>((resolve) => ws.once('open', resolve));
   }, 20_000);
@@ -247,7 +247,7 @@ describe('presence: a daemon that has never seen atc', () => {
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
     }
     const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
+    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
     collectPresence(ws, events);
     await new Promise<void>((resolve) => ws.once('open', resolve));
   }, 20_000);

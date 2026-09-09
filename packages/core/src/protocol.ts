@@ -1,5 +1,6 @@
 import type { GraphSnapshot } from './snapshot.js';
 import type { OrkConfig } from './config.js';
+import type { BuildManifest, BuildMismatchDetails } from './build.js';
 
 /**
  * Wire protocol for the daemon's data plane — the sole data plane for every
@@ -76,39 +77,30 @@ export type DaemonOp = (typeof DAEMON_OPS)[number];
 export const ALL_OPS: readonly RpcOp[] = [...CLIENT_OPS, ...DAEMON_OPS];
 
 /**
- * The build both artifacts stamp themselves with: `<short sha>@<ISO time>`,
- * or `dev` when nothing injected one.
- *
- * Package versions are all `0.1.0` and never move, so they cannot serve as
- * identity. `scripts/bundle-resources.mjs` substitutes the real value through
- * esbuild `define`, which is what makes a daemon bundle and a CLI bundle from
- * one `bundle:resources` run recognisably the same build — and two copies of
- * the app on one machine recognisably not.
- *
- * `typeof process` is guarded because this module is in the `@ork/core/types`
- * barrel, which the webview bundles: a bare `process.env` there is a
- * ReferenceError at import time, not a missing stamp.
- */
-export const ORK_BUILD: string =
-  (typeof process !== 'undefined' ? process.env.ORK_BUILD : undefined) || 'dev';
-
-/**
- * What `GET /health` answers — the handshake the CLI performs on every
+ * What `GET /health` answers — the read-only control the CLI performs on every
  * connect, at no extra round trip (`SocketClient.connect` and the claim
  * liveness probe already make this call).
  *
- * `ops` is what makes a stale daemon nameable, and `script` is `process.argv[1]`:
- * *which* app bundle spawned the daemon is the fact a user needs in order to
- * fix the drift. Both are optional on the reading side — a daemon built before
- * this feature answers `{ ok, pid, branch }` and nothing else, and that
- * absence is itself the signal (see `ORK_STALE_DAEMON` in the CLI).
+ * Health is answered across build mismatches, deliberately: it and graceful
+ * stop are the two controls that stay available when nothing else does
+ * (specification `01M21RJYQP`, decision 4), because they are how a mismatch is
+ * diagnosed and undone. Every *ordinary* request is refused instead.
+ *
+ * `build` is the daemon's build ID and `script` is `process.argv[1]` — which
+ * installation the running daemon came from is the fact a user needs in order
+ * to fix the drift. Both are optional on the reading side: a daemon built
+ * before this handshake answers `{ ok, pid, branch }` and nothing else, and
+ * that absence is itself a refusal (a daemon that names no build is not one a
+ * client may work with).
  */
 export interface HealthInfo {
   ok: true;
   pid: number;
   branch: string;
-  /** `ORK_BUILD` of the daemon bundle. */
+  /** The daemon's build ID — `BuildManifest.id`, and what a handshake compares. */
   build: string;
+  /** The whole manifest, for readers that display the revision or the label. */
+  manifest: BuildManifest;
   /** `process.argv[1]` — the daemon script this process is running. */
   script: string;
   /** Every op this daemon dispatches: its own `ALL_OPS`. */
@@ -208,17 +200,49 @@ export interface ZoomResult {
   delivered: number;
 }
 
+/**
+ * `details` carries the machine-readable body of a refusal that has one — the
+ * build mismatch's two IDs, the running installation and the recovery steps.
+ * The message says the same thing in prose; `details` is what an agent
+ * branches on without parsing it.
+ */
 export type RpcResponse =
   | { ok: true; result: unknown }
-  | { ok: false; error: { code: string; message: string } };
+  | { ok: false; error: { code: string; message: string; details?: unknown } };
 
 export type ServerEvent =
   /**
-   * First frame on every connection. `build` is the daemon's `ORK_BUILD`, the
-   * same stamp `/health` advertises, so a webview can show the same
-   * stale-daemon verdict the CLI computes without a second call.
+   * First frame on every connection that is allowed to have one. `build` is
+   * the daemon's build ID, the same one `/health` advertises, and `manifest`
+   * is the whole document, so a webview can name the build it is talking to
+   * without a second call.
+   *
+   * A client whose own build differs never receives this frame: it gets
+   * `mismatch` and the socket closes.
    */
-  | { type: 'hello'; info: OrkInfo; snapshot: GraphSnapshot; build: string }
+  | {
+      type: 'hello';
+      info: OrkInfo;
+      snapshot: GraphSnapshot;
+      build: string;
+      manifest: BuildManifest;
+    }
+  /**
+   * The refusal, in place of `hello`: this client is not the build the daemon
+   * is, so it may not attach. The socket closes immediately after.
+   *
+   * It is a frame rather than a rejected upgrade because a browser WebSocket
+   * cannot read the status code of a refused handshake — the page would see an
+   * ordinary drop and retry forever with nothing to show the reader. The
+   * details are the same ones `/rpc` returns, so both transports refuse with
+   * one vocabulary.
+   */
+  | {
+      type: 'mismatch';
+      code: BuildMismatchDetails['code'];
+      message: string;
+      details: BuildMismatchDetails;
+    }
   | { type: 'graph'; snapshot: GraphSnapshot }
   /**
    * Point the window at a node: frame it and select it. Raised by `ork zoom`,

@@ -2,7 +2,15 @@ import http from 'node:http';
 import { realpathSync } from 'node:fs';
 import {
   CLIENT_OPS,
-  ORK_BUILD,
+  ORK_BUILD_MISMATCH,
+  artifactBuild,
+  asBuildManifest,
+  buildMismatchDetails,
+  buildMismatchMessage,
+  buildsMatch,
+  type BuildManifest,
+  type BuildMismatchDetails,
+  type BuildParty,
   type ClientOp,
   type HealthInfo,
   type OrkClient,
@@ -10,6 +18,13 @@ import {
   type RpcRequest,
   type RpcResponse,
 } from '@ork/core';
+
+/**
+ * The header an ordinary request names its build in. Spelled here rather than
+ * imported from the daemon package — the CLI does not depend on it — and held
+ * to the daemon's spelling by the integration tests that put them in one room.
+ */
+export const BUILD_HEADER = 'x-ork-build';
 
 class RpcError extends Error {
   constructor(
@@ -24,21 +39,24 @@ class RpcError extends Error {
 /** What a daemon says about itself on `/health`, as far as this CLI got. */
 export interface DaemonIdentity {
   pid: number | null;
-  /** `null` when the daemon predates the build stamp. */
+  /** `null` when the daemon predates the build handshake, or names no build. */
   build: string | null;
+  /** The daemon's whole manifest, where it sent one. */
+  manifest: BuildManifest | null;
   /** `null` when the daemon predates the handshake. */
   script: string | null;
   /**
    * The op names the daemon advertised, or `undefined` for a daemon built
-   * before `/health` carried them. The distinction is load-bearing: undefined
-   * means "cannot be checked in advance", which is what turns a later
-   * `unknown op` reply into a stale-daemon verdict rather than a bad request.
+   * before `/health` carried them. Informational since builds must match
+   * exactly — two artifacts of one build speak one op table by construction —
+   * but `ork version` still reports it, because a daemon that cannot say what
+   * it speaks is itself a finding.
    */
   ops?: string[];
 }
 
 /** How this CLI names itself in a mismatch report. */
-export function cliIdentity(): { build: string; script: string } {
+export function cliIdentity(): { build: string; script: string; manifest: BuildManifest } {
   const script = process.argv[1] ?? '';
   let resolved = script;
   try {
@@ -46,29 +64,42 @@ export function cliIdentity(): { build: string; script: string } {
   } catch {
     /* argv[1] may be gone or unreadable; the literal path still names it */
   }
-  return { build: ORK_BUILD, script: resolved };
+  const manifest = artifactBuild();
+  return { build: manifest.id, script: resolved, manifest };
 }
 
 /**
- * The daemon serving this repo is older than this CLI, and the op just asked
- * for is one it has never heard of.
+ * This CLI and the daemon serving this repo are not the same build, so no
+ * ordinary operation may pass between them.
  *
- * This exists because the honest answer — `ORK_BAD_REQUEST unknown op
- * 'tether'` — told the reader nothing about *which side* was stale, and a
- * worker session that hit it invented a "guard wrapper" to explain it. The
- * message names both builds and both script paths, because the two app copies
- * on one machine (a dev bundle and `/Applications/ork.app`) are the whole of
- * the problem and the script path is what distinguishes them.
+ * There is no compatibility window and no capability negotiation: artifacts of
+ * one build work together and artifacts of two do not (specification
+ * `01M21RJYQP`, decision 4). It replaced a verdict computed from advertised op
+ * names — which could only ever name the *symptom*, an op one side had not
+ * heard of, after the two had already been talking.
+ *
+ * The message names both builds and both script paths, because the two app
+ * copies on one machine (a dev bundle and `/Applications/ork.app`) are the
+ * whole of the problem and the script path is what distinguishes them; and it
+ * names the recovery, which is a stop, a drain, and a start from the
+ * installation the user meant.
  */
-export class StaleDaemonError extends Error {
-  readonly code = 'ORK_STALE_DAEMON';
+export class BuildMismatchError extends Error {
+  readonly code = ORK_BUILD_MISMATCH;
+  readonly details: BuildMismatchDetails;
   constructor(
-    readonly op: string,
     readonly daemon: DaemonIdentity,
     readonly cli = cliIdentity(),
   ) {
-    super(staleMessage(op, daemon, cli));
-    this.name = 'StaleDaemonError';
+    const daemonParty: BuildParty = {
+      build: daemon.build,
+      script: daemon.script,
+      pid: daemon.pid,
+    };
+    const clientParty: BuildParty = { build: cli.build, script: cli.script };
+    super(buildMismatchMessage(daemonParty, clientParty));
+    this.name = 'BuildMismatchError';
+    this.details = buildMismatchDetails(daemonParty, clientParty);
   }
 
   /** The `--json` payload: the same facts, unformatted. */
@@ -77,31 +108,11 @@ export class StaleDaemonError extends Error {
       code: this.code,
       message: this.message,
       daemon: { build: this.daemon.build, script: this.daemon.script, pid: this.daemon.pid },
-      cli: this.cli,
+      cli: { build: this.cli.build, script: this.cli.script },
+      installation: this.details.installation,
+      recovery: this.details.recovery,
     };
   }
-}
-
-/** `unknown (pre-handshake build)` is a fact, not a blank: say which it is. */
-const PRE_HANDSHAKE = 'unknown (pre-handshake build)';
-
-function staleMessage(
-  op: string,
-  daemon: DaemonIdentity,
-  cli: { build: string; script: string },
-): string {
-  const pid = daemon.pid === null ? '' : `  (pid ${daemon.pid})`;
-  return (
-    `the daemon serving this repo does not know '${op}' — it is older than this CLI\n` +
-    `  daemon  ${daemon.build ?? PRE_HANDSHAKE}  ${daemon.script ?? 'unknown script'}${pid}\n` +
-    `  cli     ${cli.build}  ${cli.script}\n` +
-    'quit the ork app that spawned the daemon and relaunch the one this CLI ships with'
-  );
-}
-
-/** Did the daemon answer with the pre-handshake "unknown op" refusal? */
-function isUnknownOpReply(res: RpcResponse): boolean {
-  return !res.ok && res.error.code === 'ORK_BAD_REQUEST' && /^unknown op '/.test(res.error.message);
 }
 
 /**
@@ -141,7 +152,11 @@ export function post(
         socketPath,
         path: '/rpc',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        // Every ordinary request names the build that sent it. The daemon
+        // refuses a request that names another, or none — the client-side
+        // check in `connect` is the early, well-worded half of the same rule,
+        // not a substitute for it.
+        headers: { 'content-type': 'application/json', [BUILD_HEADER]: artifactBuild().id },
         timeout: timeoutMs,
       },
       (res) => {
@@ -189,8 +204,20 @@ export class SocketClient implements OrkClient {
     readonly daemon: DaemonIdentity,
   ) {}
 
-  /** Returns null when no live daemon answers on the socket. */
-  static async connect(socketPath: string): Promise<SocketClient | null> {
+  /**
+   * Returns null when no live daemon answers on the socket, and **throws**
+   * `BuildMismatchError` when one answers that is not this build.
+   *
+   * The handshake happens here because `/health` is already read here: the
+   * refusal costs no extra round trip and lands before a single ordinary
+   * request has been sent. `probe` skips the refusal for the diagnostics that
+   * exist to report it — `ork version` must be able to describe a mismatch,
+   * which it cannot do if connecting to one throws.
+   */
+  static async connect(
+    socketPath: string,
+    { probe = false }: { probe?: boolean } = {},
+  ): Promise<SocketClient | null> {
     try {
       // The health body is read, not just the status code: it carries the
       // version handshake, and this call already happens on every connect.
@@ -221,39 +248,37 @@ export class SocketClient implements OrkClient {
         req.end();
       });
       if (!health) return null;
-      return new SocketClient(socketPath, {
+      const identity: DaemonIdentity = {
         pid: typeof health.pid === 'number' ? health.pid : null,
         build: typeof health.build === 'string' ? health.build : null,
+        manifest: asBuildManifest(health.manifest) ?? null,
         script: typeof health.script === 'string' ? health.script : null,
         ops: Array.isArray(health.ops) ? health.ops.map(String) : undefined,
-      });
-    } catch {
+      };
+      const client = new SocketClient(socketPath, identity);
+      if (!probe && !client.matchesBuild()) throw new BuildMismatchError(identity);
+      return client;
+    } catch (err) {
+      if (err instanceof BuildMismatchError) throw err;
       return null;
     }
   }
 
-  /** Does this daemon speak the op — as far as it was willing to say? */
-  speaks(op: RpcOp): boolean {
-    return this.daemon.ops === undefined || this.daemon.ops.includes(op);
+  /** Is the daemon on the far end this exact build? */
+  matchesBuild(): boolean {
+    return buildsMatch(this.daemon.build, cliIdentity().build);
   }
 
   /**
    * The one way an op reaches this daemon, client ops and daemon ops alike.
    *
-   * Two guards, and they cover the two kinds of stale daemon. A daemon that
-   * advertised its ops is checked *before* the send, so nothing crosses the
-   * socket that cannot land. A daemon that advertised none is pre-handshake,
-   * so its `unknown op` reply is the only evidence there will ever be — and
-   * that reply is translated rather than passed through, which is what makes
-   * today's stale daemon nameable without upgrading it first.
+   * No guard here any more: `connect` refuses a daemon that is not this build
+   * before an op can be composed, and two artifacts of one build speak one op
+   * table by construction. The only caller holding a mismatched client is a
+   * diagnostic that connected with `probe`, and it sends nothing.
    */
   async send(op: RpcOp, args: unknown[]): Promise<RpcResponse> {
-    if (!this.speaks(op)) throw new StaleDaemonError(op, this.daemon);
-    const res = await post(this.socketPath, { op, args });
-    if (this.daemon.ops === undefined && isUnknownOpReply(res)) {
-      throw new StaleDaemonError(op, this.daemon);
-    }
-    return res;
+    return post(this.socketPath, { op, args });
   }
 
   private async call<T>(op: ClientOp, args: unknown[]): Promise<T> {

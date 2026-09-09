@@ -74,6 +74,10 @@ describe('the @ork/core/types entry', () => {
     // `OrkConfig` type-only, so the YAML parser stays out of the closure.
     expect(modulesIn(closure)).toEqual([
       'browser.ts',
+      // Build identity: the webview names its own build and reads the
+      // daemon's, so the manifest shape and the mismatch vocabulary are shared
+      // with the daemon rather than re-declared in the app.
+      'build.ts',
       'graph.ts',
       'protocol.ts',
       'snapshot.ts',
