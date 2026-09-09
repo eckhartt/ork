@@ -348,7 +348,12 @@ describe('node lifecycle', () => {
     expect((err as OrkError).message).toMatch(/^decision \S+ is ruled and frozen/);
     expect((err as OrkError).message).toMatch(/supersede it with a new decision/);
     await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
-    await expect(store.setMeta(dec.fm.id, { claimed: 'someone' })).rejects.toThrow(OrkFrozenError);
+    await expect(store.setMeta(dec.fm.id, { ticket: 'build' })).rejects.toThrow(OrkFrozenError);
+    // Claims are not an exception to freezing: "validation continues to
+    // enforce eligible writable nodes, frozen types and app-authored
+    // restrictions" (specification `01M21RJYQP`, decision 5).
+    await expect(store.acquireClaim(dec.fm.id, 'someone')).rejects.toThrow(OrkFrozenError);
+    await expect(store.forceReleaseClaim(dec.fm.id)).rejects.toThrow(OrkFrozenError);
 
     // The one legal edit on a frozen node — and it goes both ways. A node that
     // could be archived and never restored would be deletable by housekeeping,
@@ -433,7 +438,8 @@ describe('node lifecycle', () => {
       await expect(store.setTitle(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
       await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
       await expect(store.setStatus(dec.fm.id, 'moot')).rejects.toThrow(OrkFrozenError);
-      await expect(store.setMeta(dec.fm.id, { claimed: 'x' })).rejects.toThrow(OrkFrozenError);
+      await expect(store.setMeta(dec.fm.id, { ticket: 'x' })).rejects.toThrow(OrkFrozenError);
+      await expect(store.acquireClaim(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
       // And it comes back out. Archiving a frozen node it could never leave
       // would be a delete, and there is no delete.
       expect((await store.restore(dec.fm.id)).fm.archived).toBeUndefined();

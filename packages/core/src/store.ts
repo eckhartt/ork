@@ -33,19 +33,26 @@ import {
   MIN_MANIFEST_FORMAT,
 } from './defaults.js';
 import {
+  claimOf,
   defaultStatus,
   isTerminalCategory,
   statusCategory,
   statusNames,
   statusesOf,
+  type ClaimState,
 } from './status.js';
 import { validateFrontmatter } from './validate.js';
 import {
+  CLAIM_KEY,
+  CLAIM_TOKEN_KEY,
   OrkAppAuthoredError,
+  OrkClaimConflictError,
+  OrkClaimTokenMismatchError,
   OrkError,
   OrkFormatError,
   OrkFrozenError,
   OrkNotInitializedError,
+  PROTECTED_META_KEYS,
   type EdgeSpec,
   type NodeFrontmatter,
   type NodeStatus,
@@ -54,6 +61,66 @@ import {
 } from './types.js';
 
 export const DATA_BRANCH = 'orchestrator';
+
+/**
+ * Refuse a generic mutation *input* that names a protected claim field.
+ *
+ * "Ordinary setMeta, create metadata, and other generic mutation inputs cannot
+ * write or clear either protected field" (specification `01M21RJYQP`, decision
+ * 5). Refused rather than stripped, and refused for a *no-op* write too: a
+ * caller who typed `claimed=` and got success back would believe it had
+ * released a claim it still holds, which is the exact failure claims exist to
+ * prevent.
+ */
+function refuseProtectedMeta(meta: Record<string, unknown>, what: string): void {
+  const named = PROTECTED_META_KEYS.filter((key) => Object.hasOwn(meta, key));
+  if (named.length === 0) return;
+  throw new OrkError(
+    `${named.join(' and ')} ${named.length === 1 ? 'is a protected claim field' : 'are protected claim fields'} ` +
+      `and ${what} cannot write ${named.length === 1 ? 'it' : 'them'}: take a claim with \`ork claim ` +
+      '<ref> --owner <label>\` and give it back with `ork release <ref> --token <token>`',
+    'ORK_VALIDATION',
+  );
+}
+
+/**
+ * The same rule again, structurally: whatever a patch did to the draft, the
+ * two protected fields came out of it exactly as they went in.
+ *
+ * `refuseProtectedMeta` reads the *input* of the two mutations that take an
+ * arbitrary metadata object today. This reads the *result* of every mutation
+ * there is, so a later one that grows a metadata surface inherits the rule
+ * instead of quietly escaping it.
+ */
+function assertClaimUnchanged(
+  id: string,
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown> | undefined,
+): void {
+  for (const key of PROTECTED_META_KEYS) {
+    if (before?.[key] === after?.[key]) continue;
+    throw new OrkError(
+      `${key} is a protected claim field on ${id} — only claim and release may write it`,
+      'ORK_VALIDATION',
+    );
+  }
+}
+
+/** A claim just acquired: the node it is on, its owner, and its token. */
+export interface ClaimHold {
+  node: OrkNode;
+  owner: string;
+  token: string;
+}
+
+/** A claim just given back, and how. */
+export interface ClaimRelease {
+  node: OrkNode;
+  /** Who held it, or null when nothing did (a forced release of free work). */
+  owner: string | null;
+  /** True when the token was not checked because `--force` said not to. */
+  forced: boolean;
+}
 
 export interface StoreOptions {
   branch?: string;
@@ -651,7 +718,12 @@ export class OrkStore {
       if (input.parent) raw.parent = input.parent;
       if (input.edges?.length) raw.edges = input.edges;
       if (input.bindings && Object.keys(input.bindings).length) raw.bindings = input.bindings;
-      if (input.meta && Object.keys(input.meta).length) raw.meta = input.meta;
+      if (input.meta && Object.keys(input.meta).length) {
+        // A node cannot be born claimed: acquisition is its own operation, and
+        // a creation that could seed `claimed` would be one that skipped it.
+        refuseProtectedMeta(input.meta, 'create metadata');
+        raw.meta = input.meta;
+      }
       const fm = validateFrontmatter(raw, this.config);
       if (fm.parent && !graph.has(fm.parent)) {
         throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
@@ -677,7 +749,7 @@ export class OrkStore {
     /** A function when the subject can only be written once the edit is known. */
     message: string | ((node: OrkNode) => string),
     apply: (node: OrkNode, graph: Graph) => void,
-    opts: { allowFrozen?: boolean; rewritesRecord?: boolean } = {},
+    opts: { allowFrozen?: boolean; rewritesRecord?: boolean; claim?: boolean } = {},
   ): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
@@ -699,6 +771,10 @@ export class OrkStore {
         fm: JSON.parse(JSON.stringify(existing.fm)) as NodeFrontmatter,
       };
       apply(draft, graph);
+      // The claim fields, checked on the way out rather than on the way in:
+      // `opts.claim` is the only thing in this store allowed to have moved
+      // either of them, and everything else is held to what it read.
+      if (opts.claim !== true) assertClaimUnchanged(id, existing.fm.meta, draft.fm.meta);
 
       const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
       if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
@@ -831,6 +907,7 @@ export class OrkStore {
   }
 
   async setMeta(id: string, patch: Record<string, unknown>): Promise<OrkNode> {
+    refuseProtectedMeta(patch, '`ork meta`');
     return this.patchNode(id, `node: meta ${id}`, (node) => {
       const meta: Record<string, unknown> = { ...(node.fm.meta ?? {}) };
       for (const [key, value] of Object.entries(patch)) {
@@ -839,6 +916,121 @@ export class OrkStore {
       }
       node.fm.meta = meta;
     });
+  }
+
+  // ── claims ──────────────────────────────────────────────────────────
+  //
+  // Four operations, and the reason they are operations rather than metadata
+  // writes: "Two agents claiming the same node get exactly one winner, and
+  // only the holder of the claim's token can release it normally."
+  //
+  // Every one of them runs through `patchNode`, so every one of them reads the
+  // graph and writes it inside *one* queued mutation. That is the whole
+  // mechanism — the check and the commit cannot be interleaved because there
+  // is nothing to interleave them with, and a second claimant queued behind
+  // the first reads a graph that already has the first claim in it.
+  //
+  // Claims survive disconnect and restart, and have no heartbeat and no
+  // expiry: they are graph state, in git, and nothing sweeps them.
+
+  /**
+   * Acquire the claim: owner label and a fresh 256-bit token, one commit.
+   *
+   * Conflicts even under an equal owner label — "owner labels are reusable and
+   * an equal label is not proof of the same claimant". After an acquisition
+   * whose response was lost, the recovery is `readClaim`, never this.
+   */
+  async acquireClaim(id: string, owner: string): Promise<ClaimHold> {
+    const label = owner.trim();
+    if (label === '') {
+      throw new OrkError('a claim needs an owner label to hold it', 'ORK_VALIDATION');
+    }
+    const token = randomBytes(32).toString('hex');
+    const node = await this.patchNode(
+      id,
+      `node: claim ${id} → ${label}`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        const current = claimOf(meta);
+        if (current.owner !== null) throw new OrkClaimConflictError(id, current.owner);
+        meta[CLAIM_KEY] = label;
+        meta[CLAIM_TOKEN_KEY] = token;
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner: label, token };
+  }
+
+  /**
+   * Claim inspection: who holds this node, and which claim it is.
+   *
+   * A read, so it does not queue behind writes and cannot fail the way an
+   * acquisition can. This is the specified recovery path after an uncertain
+   * acquisition: the token is coordination data, not a secret, so reading it
+   * back is how a claimant that lost its response learns whether it won.
+   */
+  async readClaim(id: string): Promise<ClaimState & { node: OrkNode }> {
+    const graph = await this.load();
+    const node = graph.get(id);
+    if (!node) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+    return { node, ...claimOf(node.fm.meta) };
+  }
+
+  /**
+   * Normal release: the token is compared and both fields are removed in the
+   * same queued operation, so a refusal means nothing changed.
+   */
+  async releaseClaim(id: string, token: string): Promise<ClaimRelease> {
+    let owner: string | null = null;
+    const node = await this.patchNode(
+      id,
+      () => `node: release ${id}${owner === null ? '' : ` (${owner})`}`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        const current = claimOf(meta);
+        // Absent, legacy-without-a-token, or simply not this claim: one
+        // refusal, because from the graph's side they are one fact — the
+        // token given is not the token of the claim that is there.
+        if (current.token === null || current.token !== token) {
+          throw new OrkClaimTokenMismatchError(id, current.owner);
+        }
+        owner = current.owner;
+        delete meta[CLAIM_KEY];
+        delete meta[CLAIM_TOKEN_KEY];
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner, forced: false };
+  }
+
+  /**
+   * Force-release: break the claim without its token.
+   *
+   * Separately named and separately reached, deliberately. "Force-release is
+   * explicit and does not masquerade as normal release" — it is what breaks a
+   * claim whose holder is gone, and the only exit a legacy tokenless claim
+   * has. It says what it did: the owner it broke, or nothing.
+   */
+  async forceReleaseClaim(id: string): Promise<ClaimRelease> {
+    let owner: string | null = null;
+    const node = await this.patchNode(
+      id,
+      () =>
+        owner === null
+          ? `node: force-release ${id} (was unclaimed)`
+          : `node: force-release ${id} (was ${owner})`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        owner = claimOf(meta).owner;
+        delete meta[CLAIM_KEY];
+        delete meta[CLAIM_TOKEN_KEY];
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner, forced: true };
   }
 
   async setBody(id: string, body: string): Promise<OrkNode> {

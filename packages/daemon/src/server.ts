@@ -1344,7 +1344,7 @@ export class OrkDaemon {
         // writeLayout is canvas workspace state (view mode, saved layout), not
         // graph data — broadcasting it would cost every client a redundant
         // relayout for a change that alters no node.
-        if (!['info', 'snapshot', 'resolve', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory', 'activityLog'].includes(op)) {
+        if (!['info', 'snapshot', 'resolve', 'claimInfo', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory', 'activityLog'].includes(op)) {
           this.scheduleBroadcast();
         }
         return { ok: true, result };

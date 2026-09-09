@@ -64,6 +64,55 @@ export const CORE_KEYS = [
 
 export const BINDING_KEYS = ['pr', 'branch'] as const;
 
+/**
+ * The owner label of a claim — the key the frontier has always tested.
+ *
+ * It is still ordinary-looking metadata on disk, and it is still what
+ * `isClaimed` reads. What changed with atomic claims (`01M21W853G`) is who may
+ * write it: acquisition and release, and nothing else.
+ */
+export const CLAIM_KEY = 'claimed';
+
+/**
+ * The claim token: 256 random bits, lowercase hex, written in the same commit
+ * as the owner label and removed in the same commit as it.
+ *
+ * "The token identifies this particular claim; it is coordination data under
+ * the same-user model, not a secret authorization system" (specification
+ * `01M21RJYQP`, decision 5). It is what makes a release *this claimant's*
+ * release rather than anybody's, and claim inspection hands it back — the
+ * recovery path after an acquisition whose response was lost.
+ *
+ * It is a reserved **format-3** field. The graph this build writes is still
+ * format 2, so the conversion ticket (`01M21W89QQ`) inherits the rule the
+ * specification states: legacy input already carrying `claimToken` without an
+ * understood claim shape *blocks* conversion rather than silently discarding
+ * it.
+ */
+export const CLAIM_TOKEN_KEY = 'claimToken';
+
+/**
+ * The metadata fields no generic mutation may write or clear.
+ *
+ * "Ordinary setMeta, create metadata, and other generic mutation inputs cannot
+ * write or clear either protected field." Refused, never quietly stripped: a
+ * silently dropped `claimed=` is a session that believes it released work it
+ * still holds.
+ */
+export const PROTECTED_META_KEYS = [CLAIM_KEY, CLAIM_TOKEN_KEY] as const;
+
+/**
+ * Node already claimed; carries the current owner.
+ *
+ * Declared here rather than in `protocol.ts` because the store throws it: it
+ * belongs with `ORK_FROZEN` and `ORK_VALIDATION`, beside the error class that
+ * carries it, not with the daemon's transport refusals.
+ */
+export const ORK_CLAIM_CONFLICT = 'ORK_CLAIM_CONFLICT';
+
+/** Release token absent or stale; the claim is untouched. */
+export const ORK_CLAIM_TOKEN_MISMATCH = 'ORK_CLAIM_TOKEN_MISMATCH';
+
 export interface OrkNode {
   fm: NodeFrontmatter;
   body: string;
@@ -141,5 +190,53 @@ export class OrkAppAuthoredError extends OrkError {
   constructor(id: string, type: string, refusal: string) {
     super(`${id}: '${type}' records are app-authored — ${refusal}`, 'ORK_FROZEN');
     this.name = 'OrkAppAuthoredError';
+  }
+}
+
+/**
+ * Somebody already holds this node.
+ *
+ * It carries the current owner, because that is the fact the loser needs, and
+ * it is raised **even when the label matches**: "owner labels are reusable and
+ * an equal label is not proof of the same claimant" (specification
+ * `01M21RJYQP`, decision 5). A second acquisition is never how a claimant
+ * recovers from an uncertain response — claim inspection is.
+ */
+export class OrkClaimConflictError extends OrkError {
+  constructor(
+    readonly id: string,
+    readonly owner: string,
+  ) {
+    super(
+      `${id} is already claimed by '${owner}' — a claim is never re-acquired, not even under the ` +
+        'same label; read the current claim with `ork claim <ref> --json` if you believe it is yours',
+      ORK_CLAIM_CONFLICT,
+    );
+    this.name = 'OrkClaimConflictError';
+  }
+}
+
+/**
+ * A normal release that did not name the token of the claim in place.
+ *
+ * The comparison and the removal happen in one queued operation, so this
+ * refusal means, precisely, that nothing changed: the claim it names is still
+ * exactly as it was.
+ */
+export class OrkClaimTokenMismatchError extends OrkError {
+  constructor(
+    readonly id: string,
+    /** Who holds it now, or null when nothing does. */
+    readonly owner: string | null,
+  ) {
+    super(
+      owner === null
+        ? `${id} is not claimed, so there is no claim to release — nothing changed`
+        : `${id} is claimed by '${owner}' and that claim's token was not the one given — nothing ` +
+          'changed; read the current token with `ork claim <ref> --json`, or break the claim ' +
+          'deliberately with `ork release <ref> --force`',
+      ORK_CLAIM_TOKEN_MISMATCH,
+    );
+    this.name = 'OrkClaimTokenMismatchError';
   }
 }

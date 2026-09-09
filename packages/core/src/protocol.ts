@@ -1,6 +1,38 @@
-import type { GraphSnapshot } from './snapshot.js';
+import type { GraphSnapshot, NodeSnapshot } from './snapshot.js';
 import type { OrkConfig } from './config.js';
 import type { BuildManifest, BuildMismatchDetails } from './build.js';
+
+/**
+ * What an acquisition answers with: the node it claimed, and the claim.
+ *
+ * "Acquisition returns the full node ID, owner, and token in human and JSON
+ * output" (specification `01M21RJYQP`, decision 5) — the full ID because a
+ * claim is taken by ref and a ref is a prefix, and the caller has to be able
+ * to say afterwards, unambiguously, which node it holds.
+ */
+export interface ClaimResult {
+  node: NodeSnapshot;
+  owner: string;
+  token: string;
+}
+
+/**
+ * What claim inspection answers with. `owner` and `token` are null on a node
+ * nothing holds; `token` alone is null on a legacy claim written by the
+ * metadata idiom that preceded acquisition.
+ */
+export interface ClaimInfoResult {
+  node: NodeSnapshot;
+  owner: string | null;
+  token: string | null;
+}
+
+/** What a release answers with: the node, who held it, and whether it was forced. */
+export interface ReleaseResult {
+  node: NodeSnapshot;
+  owner: string | null;
+  forced: boolean;
+}
 
 /**
  * Wire protocol for the daemon's data plane — the sole data plane for every
@@ -36,6 +68,15 @@ export const CLIENT_OPS = [
   'setBindings',
   'setMeta',
   'setBody',
+  // The four claim operations (`01M21W853G`). They are `ClientOp`s and not
+  // daemon ops because they are questions about one graph and nothing else:
+  // the store answers them, the elected service routes them by handle to the
+  // one context that owns that graph's queue, and the in-process seam answers
+  // them the same way for library and test callers.
+  'claim',
+  'claimInfo',
+  'release',
+  'forceRelease',
   'archive',
   'restore',
   'readLayout',
