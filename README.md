@@ -302,10 +302,11 @@ bun run test:app    # the app's own suite
 
 A development checkout is a build like any other. `bun run build`, `vite`,
 `tauri dev` and the test suites each make sure `ork-build.json` exists at the
-repo root (`scripts/build-manifest.mjs`), and every artifact run out of the
-checkout — the `dist` daemon and CLI, the page vite serves, the chassis —
-reads that one file. So a dev daemon and a dev CLI are one build with one ID,
-and a literal `dev` never reaches a handshake.
+repo root and still describes the tree (`scripts/build-manifest.mjs`: the
+manifest carries a digest of the source, and a changed tree gets a fresh ID),
+and every artifact run out of the checkout — the `dist` daemon and CLI, the
+page vite serves, the chassis — reads that one file. So a dev daemon and a dev
+CLI are one build with one ID, and a literal `dev` never reaches a handshake.
 
 **A change to daemon/client contract code needs a coordinated rebuild and
 restart.** The contract is the wire protocol (`@ork/core`'s protocol and node

@@ -22,7 +22,7 @@
  *
  * Run directly to emit one:
  *   bun scripts/build-manifest.mjs            # a fresh manifest, always
- *   bun scripts/build-manifest.mjs --ensure   # only if there is not one already
+ *   bun scripts/build-manifest.mjs --ensure   # reuse the current one while the source is unchanged
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -155,15 +155,26 @@ export function readManifest(dir) {
 
 /**
  * The manifest a development artifact reads: the one at the repo root, minted
- * on first ask.
+ * on first ask and minted again whenever the source it describes has changed.
  *
  * This is what keeps `dev` out of a handshake. A checkout's `dist` entries,
  * the vite dev server's bundle and the chassis running from a source tree all
  * resolve to this same file, so a development launch is one build with one ID
  * exactly as an installed one is — it simply has no bundle to carry it.
+ *
+ * Re-minting on a changed digest is what makes the ID mean something in a
+ * checkout. A manifest reused across an edit would let a daemon started before
+ * a protocol change and a CLI rebuilt after it agree on one ID while running
+ * two contracts — the exact state the build ID exists to refuse. So the
+ * existing manifest stands only while its digest still matches the tree;
+ * otherwise this is a new build and gets a new ID, and the artifact from
+ * before the edit is refused until it is rebuilt and restarted, which is the
+ * coordinated rebuild the specification asks for.
  */
 export function ensureManifest(root = repoRoot()) {
-  return readManifest(root) ?? writeManifest(newManifest(root), [root]);
+  const existing = readManifest(root);
+  if (existing !== null && existing.digest === sourceDigest(root)) return existing;
+  return writeManifest(newManifest(root), [root]);
 }
 
 if (import.meta.main) {
