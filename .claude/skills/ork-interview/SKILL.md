@@ -124,20 +124,24 @@ Claim the ticket before the first question, so a concurrent session does not
 work it too:
 
 ```sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
 ork status <ticket> deciding
 ```
 
-**The claim is the `claimed` meta key, alone.** That key is what a concurrent
-session tests before taking a ticket; the status beside it is how a human
-reading the map sees that somebody is on it. Setting the status without the key
-claims nothing.
+**The claim either wins or it does not.** A ticket somebody already holds
+answers `ORK_CLAIM_CONFLICT` naming its owner, under your own label as much as
+anybody's; the status beside a won claim is how a human reading the map sees
+that somebody is on it. Setting the status claims nothing on its own.
+
+**Keep the token the acquisition printed** — it is what releases the claim.
+`ork claim <ticket> --json` reads it back if it is lost, which is the whole
+recovery path: never claim twice to find out whether you claimed.
 
 `hitl=yes` means this ticket resolves **only** through live exchange. If the
 human is not here — or leaves mid-interview — release it and stop:
 
 ```sh
-ork meta <ticket> claimed=          # empty value deletes the key
+ork release <ticket> --token <token>
 ork status <ticket> proposed
 ```
 
@@ -259,8 +263,12 @@ ruling lives where the work is.
   takes `--json`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "the glossary
   (`01kz9v2q3r`)" — never a bare ULID.
-- `ork meta <ref> <key>=` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- `ork meta <ref> <key>=` with an empty value deletes the key — every key but
+  the two a claim is made of. `claimed` and `claimToken` are protected, and
+  `ork meta` refuses them outright rather than appearing to work.
+- `ork claim <ref> --owner <label>` takes a claim and prints its token,
+  `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
+  --token <token>` gives it back, `ork release <ref> --force` breaks it.
 - `ork body <ref> --stdin` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.

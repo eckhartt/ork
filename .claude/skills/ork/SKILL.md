@@ -175,6 +175,30 @@ later. Write a document: headings, lists, blank lines between thoughts. A
 terminal-compressed paragraph of run-on clauses is unreadable there, and the
 record is the product.
 
+## Claiming work
+
+```sh
+ork claim <ref> --owner <label>      # take it: prints the node ID, owner and token
+ork claim <ref> --json               # no --owner: read the claim that is there
+ork release <ref> --token <token>    # give it back
+ork release <ref> --force            # break somebody else's, deliberately
+```
+
+**One claim, one winner.** Two sessions racing for one node produce one claim
+and one `ORK_CLAIM_CONFLICT` naming the owner — including when both use the
+same label, because a label is reusable and an equal label is not proof of the
+same claimant. **Keep the token**: a release that does not name the current one
+answers `ORK_CLAIM_TOKEN_MISMATCH` and changes nothing.
+
+**If a claim's answer is lost, read it — never claim again.** `ork claim <ref>
+--json` says who holds it and with which token, which is exactly the question a
+repeated acquisition cannot answer. Claims survive disconnect and restart, and
+never expire; `--force` is how a claim whose holder is gone is broken, and it
+is a deliberate act, not a retry.
+
+`ork meta` cannot write `claimed` or `claimToken` — it refuses them rather
+than appearing to work.
+
 Notes:
 - `blocked` is derived from incoming `blocks` edges — never set it.
 - Settled `decision` nodes are frozen — at a `done` status and at a

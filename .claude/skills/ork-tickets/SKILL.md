@@ -35,7 +35,7 @@ ork show <spec> --body
 | what it builds from | an `implements` edge to the spec |
 | blocking | a `blocks` edge — `A blocks B` means A must close before B is takeable |
 | ready for an agent | `ork frontier <build group>` |
-| a claim | the `claimed` meta key |
+| a claim | `ork claim` and `ork release` — the `claimed` key with its token |
 
 A build ticket is a **`feature`, not a `decision`**. The planning tickets under a
 map each ask a question and freeze the answer; these do work. Nothing here
@@ -203,18 +203,20 @@ check, the self-brief from the graph, the close-out.
 Claim it before any work, so concurrent sessions skip it:
 
 ```sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> active
 ```
 
-**The `claimed` key is the claim.** The frontier tests that key alone, so the
-ticket is yours the moment it is set — the status beside it is what tells a
-human reading the listing that somebody is on it.
+**The claim wins or it conflicts.** A ticket somebody already holds answers
+`ORK_CLAIM_CONFLICT` naming its owner — a second acquisition is never how you
+find out whether the first one landed; `ork claim <ticket> --json` is. The
+status beside the claim is what tells a human reading the listing that somebody
+is on it.
 
 **One slice per session.** A session that builds three has planned the second
 and third against a spec it stopped re-reading after the first, and a tracer
 bullet nobody demoed is just a horizontal slice with better paperwork. Release
-what you do not finish — `ork meta <ticket> claimed=` with an empty value, and
+what you do not finish — `ork release <ticket> --token <token>` — and put the
 status back to `todo`.
 
 Finish by checking off every acceptance criterion in the body:
@@ -235,8 +237,12 @@ not as a recap of yours.
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes `--json`; failures exit 1.
-- `ork meta <ref> <key>=` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- `ork meta <ref> <key>=` with an empty value deletes the key — every key but
+  the two a claim is made of. `claimed` and `claimToken` are protected, and
+  `ork meta` refuses them outright rather than appearing to work.
+- `ork claim <ref> --owner <label>` takes a claim and prints its token,
+  `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
+  --token <token>` gives it back, `ork release <ref> --force` breaks it.
 - `ork body <ref> --stdin` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.

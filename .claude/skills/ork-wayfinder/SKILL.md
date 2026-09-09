@@ -43,7 +43,7 @@ wherever a ref is wanted, so the readable form is also the usable one.
 | the resolution | the same body, rewritten before the ticket is closed |
 | blocking | a `blocks` edge — `A blocks B` means A must close before B is takeable |
 | the frontier | `ork frontier <map>` |
-| a claim | the `claimed` meta key |
+| a claim | `ork claim` and `ork release` — the `claimed` key with its token |
 | the fog | prose in the map body, under "Not yet specified" |
 | out of scope | a `moot` ticket, archived, plus a line in the map body |
 
@@ -224,17 +224,19 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    `ork frontier <map>`. **Claim it before any work**, so concurrent sessions
    skip it:
    ```sh
-   ork meta <ticket> claimed=<your name>
+   ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
    ork status <ticket> deciding
    ```
-   **The `claimed` key is the claim** — the frontier tests that key and nothing
-   else, so the ticket is yours the moment it is set and stays yours until it
-   is cleared. Moving the status is the courtesy half: it tells a human reading
-   the map what is happening. Neither substitutes for the other.
+   **The claim is one operation and it either wins or it does not.** A ticket
+   somebody already holds answers `ORK_CLAIM_CONFLICT` naming its owner — even
+   under your own label, because a label is not proof of a claimant. **Keep the
+   token it printed**: it is what releases the claim, and `ork claim <ticket>
+   --json` reads it back if you lose it. Moving the status is the courtesy
+   half: it tells a human reading the map what is happening. Neither
+   substitutes for the other.
 3. **Check the flag.** `hitl=yes` means the human resolves it with you. If they
-   are not here, release the claim (`ork meta <ticket> claimed=` — the empty
-   value deletes the key), set the status back to `proposed`, and say so. Do not
-   answer it for them.
+   are not here, release the claim (`ork release <ticket> --token <token>`),
+   set the status back to `proposed`, and say so. Do not answer it for them.
 4. **Resolve it.** Zoom as needed: `ork show <ref> --body` on any related or
    resolved ticket, `ork backlinks <ref>` for what points at it. Follow whatever
    the map's **Notes** section tells you to.
@@ -292,8 +294,12 @@ going has stopped reading the map it is acting on.
 - `ork ls <ref>`, `ork show <ref> --body`, `ork search <query>`,
   `ork backlinks <ref>` read; `ork create`, `ork body`, `ork status`,
   `ork meta`, `ork edge add`, `ork archive`, `ork restore` write.
-- `ork meta <ref> <key>=` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- `ork meta <ref> <key>=` with an empty value deletes the key — every key but
+  the two a claim is made of. `claimed` and `claimToken` are protected, and
+  `ork meta` refuses them outright rather than appearing to work.
+- `ork claim <ref> --owner <label>` takes a claim and prints its token,
+  `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
+  --token <token>` gives it back, `ork release <ref> --force` breaks it.
 - **There is no delete.** `ork archive` is the only removal, `ork restore`
   reverses it, and archived nodes stay readable with `--all`.
 - Bodies render as markdown in the app's panel. Write documents — headings,

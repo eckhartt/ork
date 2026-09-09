@@ -295,6 +295,30 @@ later. Write a document: headings, lists, blank lines between thoughts. A
 terminal-compressed paragraph of run-on clauses is unreadable there, and the
 record is the product.
 
+## Claiming work
+
+\`\`\`sh
+ork claim <ref> --owner <label>      # take it: prints the node ID, owner and token
+ork claim <ref> --json               # no --owner: read the claim that is there
+ork release <ref> --token <token>    # give it back
+ork release <ref> --force            # break somebody else's, deliberately
+\`\`\`
+
+**One claim, one winner.** Two sessions racing for one node produce one claim
+and one \`ORK_CLAIM_CONFLICT\` naming the owner — including when both use the
+same label, because a label is reusable and an equal label is not proof of the
+same claimant. **Keep the token**: a release that does not name the current one
+answers \`ORK_CLAIM_TOKEN_MISMATCH\` and changes nothing.
+
+**If a claim's answer is lost, read it — never claim again.** \`ork claim <ref>
+--json\` says who holds it and with which token, which is exactly the question a
+repeated acquisition cannot answer. Claims survive disconnect and restart, and
+never expire; \`--force\` is how a claim whose holder is gone is broken, and it
+is a deliberate act, not a retry.
+
+\`ork meta\` cannot write \`claimed\` or \`claimToken\` — it refuses them rather
+than appearing to work.
+
 Notes:
 ${rules.join('\n')}
 ${
@@ -523,7 +547,7 @@ wherever a ref is wanted, so the readable form is also the usable one.
 | the resolution | the same body, rewritten before the ticket is closed |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | the frontier | \`ork frontier <map>\` |
-| a claim | the \`claimed\` meta key |
+| a claim | \`ork claim\` and \`ork release\` — the \`claimed\` key with its token |
 | the fog | prose in the map body, under "Not yet specified" |
 | out of scope | a \`${ruledOut}\` ticket, archived, plus a line in the map body |
 
@@ -691,17 +715,19 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    \`ork frontier <map>\`. **Claim it before any work**, so concurrent sessions
    skip it:
    \`\`\`sh
-   ork meta <ticket> claimed=<your name>
+   ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
    ork status <ticket> ${working}
    \`\`\`
-   **The \`claimed\` key is the claim** — the frontier tests that key and nothing
-   else, so the ticket is yours the moment it is set and stays yours until it
-   is cleared. Moving the status is the courtesy half: it tells a human reading
-   the map what is happening. Neither substitutes for the other.
+   **The claim is one operation and it either wins or it does not.** A ticket
+   somebody already holds answers \`ORK_CLAIM_CONFLICT\` naming its owner — even
+   under your own label, because a label is not proof of a claimant. **Keep the
+   token it printed**: it is what releases the claim, and \`ork claim <ticket>
+   --json\` reads it back if you lose it. Moving the status is the courtesy
+   half: it tells a human reading the map what is happening. Neither
+   substitutes for the other.
 3. **Check the flag.** \`hitl=yes\` means the human resolves it with you. If they
-   are not here, release the claim (\`ork meta <ticket> claimed=\` — the empty
-   value deletes the key), set the status back to \`${open}\`, and say so. Do not
-   answer it for them.
+   are not here, release the claim (\`ork release <ticket> --token <token>\`),
+   set the status back to \`${open}\`, and say so. Do not answer it for them.
 4. **Resolve it.** Zoom as needed: \`ork show <ref> --body\` on any related or
    resolved ticket, \`ork backlinks <ref>\` for what points at it. Follow whatever
    the map's **Notes** section tells you to.
@@ -760,8 +786,12 @@ going has stopped reading the map it is acting on.
 - \`ork ls <ref>\`, \`ork show <ref> --body\`, \`ork search <query>\`,
   \`ork backlinks <ref>\` read; \`ork create\`, \`ork body\`, \`ork status\`,
   \`ork meta\`, \`ork edge add\`, \`ork archive\`, \`ork restore\` write.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - **There is no delete.** \`ork archive\` is the only removal, \`ork restore\`
   reverses it, and archived nodes stay readable with \`--all\`.
 - Bodies render as markdown in the app's panel. Write documents — headings,
@@ -976,20 +1006,24 @@ Claim the ticket before the first question, so a concurrent session does not
 work it too:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
 ork status <ticket> ${working}
 \`\`\`
 
-**The claim is the \`claimed\` meta key, alone.** That key is what a concurrent
-session tests before taking a ticket; the status beside it is how a human
-reading the map sees that somebody is on it. Setting the status without the key
-claims nothing.
+**The claim either wins or it does not.** A ticket somebody already holds
+answers \`ORK_CLAIM_CONFLICT\` naming its owner, under your own label as much as
+anybody's; the status beside a won claim is how a human reading the map sees
+that somebody is on it. Setting the status claims nothing on its own.
+
+**Keep the token the acquisition printed** — it is what releases the claim.
+\`ork claim <ticket> --json\` reads it back if it is lost, which is the whole
+recovery path: never claim twice to find out whether you claimed.
 
 \`hitl=yes\` means this ticket resolves **only** through live exchange. If the
 human is not here — or leaves mid-interview — release it and stop:
 
 \`\`\`sh
-ork meta <ticket> claimed=          # empty value deletes the key
+ork release <ticket> --token <token>
 ork status <ticket> ${open}
 \`\`\`
 
@@ -1109,8 +1143,12 @@ ruling lives where the work is.
   takes \`--json\`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "the glossary
   (\`01kz9v2q3r\`)" — never a bare ULID.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
@@ -1410,9 +1448,13 @@ Often the map's last ticket is "assemble the spec". Claim it before you start,
 so a concurrent session does not do it too:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>   # the key is the claim
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> ${statusFor(config, t.ticket, 'active')}
 \`\`\`
+
+An already-claimed ticket answers \`ORK_CLAIM_CONFLICT\` naming its owner, so a
+concurrent session cannot take it from you and you cannot take it from one.
+Release it with \`ork release <ticket> --token <token>\` if you stop short.
 
 Its resolution — written into the body **before** \`ork status <ticket> ${resolved}\`,
 which freezes it irreversibly — is a short pointer: the spec exists, here is its
@@ -1444,8 +1486,12 @@ enough to act on cold — and pipe it to \`ork session close --node <spec> --std
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - There is no delete. \`ork archive <ref>\` is the only removal, and
   \`ork restore <ref>\` reverses it.
 `;
@@ -1583,7 +1629,7 @@ ork show <spec> --body
 | what it builds from | ${t.implements ? `an \`${t.implements}\` edge to the spec` : 'the build group it lives in'} |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | ready for an agent | \`ork frontier <build group>\` |
-| a claim | the \`claimed\` meta key |
+| a claim | \`ork claim\` and \`ork release\` — the \`claimed\` key with its token |
 
 A build ticket is a **\`${t.build}\`, not a \`${t.ticket}\`**. The planning tickets under a
 map each ask a question and freeze the answer; these do work. Nothing here
@@ -1753,18 +1799,20 @@ check, the self-brief from the graph, the close-out.
 Claim it before any work, so concurrent sessions skip it:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> ${working}
 \`\`\`
 
-**The \`claimed\` key is the claim.** The frontier tests that key alone, so the
-ticket is yours the moment it is set — the status beside it is what tells a
-human reading the listing that somebody is on it.
+**The claim wins or it conflicts.** A ticket somebody already holds answers
+\`ORK_CLAIM_CONFLICT\` naming its owner — a second acquisition is never how you
+find out whether the first one landed; \`ork claim <ticket> --json\` is. The
+status beside the claim is what tells a human reading the listing that somebody
+is on it.
 
 **One slice per session.** A session that builds three has planned the second
 and third against a spec it stopped re-reading after the first, and a tracer
 bullet nobody demoed is just a horizontal slice with better paperwork. Release
-what you do not finish — \`ork meta <ticket> claimed=\` with an empty value, and
+what you do not finish — \`ork release <ticket> --token <token>\` — and put the
 status back to \`${todo}\`.
 
 Finish by checking off every acceptance criterion in the body:
@@ -1781,8 +1829,12 @@ not as a recap of yours.
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes \`--json\`; failures exit 1.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
@@ -1915,10 +1967,10 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 \`\`\`
 
 - **Claimed** — name who holds it. **Never take a claim that is not yours**, and
-  never clear one to make room. That key is the only protection another session
-  has against you, and two sessions inside one slice is the exact failure it
-  exists to prevent. If you believe a claim is stale, say so and let a human
-  break it.
+  never break one to make room. \`ork release --force\` exists and is not yours
+  to reach for: the claim is the only protection another session has against
+  you, and two sessions inside one slice is the exact failure it exists to
+  prevent. If you believe a claim is stale, say so and let a human break it.
 - **Blocked** — name the blockers by title and short id. The blocker is work
   that has to land first; building past it is building against a design that has
   not happened yet.
@@ -1928,14 +1980,29 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 ## Claim it first
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the node ID, owner and token
 ork status <ticket> ${working}
 \`\`\`
 
-**The \`claimed\` key is the claim.** The frontier tests that key and nothing
-else, so the ticket is yours the moment it is set and stays yours until it is
-cleared. Moving the status is the courtesy half: it tells a human reading the
-listing that somebody is on it. Neither substitutes for the other.
+**Acquisition is one operation with one winner.** Two sessions racing for one
+ticket produce one claim and one \`ORK_CLAIM_CONFLICT\` naming the owner — under
+your own label too, because a label is reusable and an equal label is not proof
+that the claim is yours. Moving the status is the courtesy half: it tells a
+human reading the listing that somebody is on it. Neither substitutes for the
+other.
+
+**Keep the token.** It is what releases the claim later, and it is printed once.
+
+**If the acquisition's answer never arrives, read the claim — never claim
+again:**
+
+\`\`\`sh
+ork claim <ticket> --json     # no --owner: who holds it, and with which token
+\`\`\`
+
+It answers with the owner and token if you won and with somebody else's name if
+you lost. A second acquisition cannot tell you either thing: it conflicts
+whoever holds the claim.
 
 Claim **before** the reading, not after. Reading is the expensive part, and a
 ticket claimed at the end of it is a ticket two sessions may both have read.
@@ -2015,10 +2082,15 @@ the slice quietly — the breakdown was approved at that granularity.
 If you cannot finish, **release it** rather than sit on it:
 
 \`\`\`sh
-ork meta <ticket> claimed=          # the empty value deletes the key
+ork release <ticket> --token <token>   # the token acquisition printed
 ork status <ticket> ${todo}
-ork untether <ticket>               # if you tethered — idempotent, safe blind
+ork untether <ticket>                  # if you tethered — idempotent, safe blind
 \`\`\`
+
+A release that names the wrong token, or none, answers
+\`ORK_CLAIM_TOKEN_MISMATCH\` and changes nothing — the claim you meant to give
+back is still yours. Read the current one with \`ork claim <ticket> --json\` and
+release again.
 
 Then close out anyway. A released ticket with a close-out behind it is a head
 start for the next session; a released ticket with nothing behind it is the same
@@ -2078,8 +2150,12 @@ start the next one.
   takes \`--json\`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "Stream the
   executor's output (\`01kz9v2q3r\`)" — never a bare ULID.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - \`ork body <ref> --stdin\` **replaces** the body. Read it first.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
