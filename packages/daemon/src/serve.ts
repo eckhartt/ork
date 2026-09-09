@@ -1,4 +1,4 @@
-import { artifactBuild, canonicalHome, homeOf } from '@ork/core';
+import { artifactBuild, canonicalHome, homeOf, recordStopMarker } from '@ork/core';
 import { OrkDaemon } from './server.js';
 import { failureCode, repoRootFrom } from './entry.js';
 
@@ -67,7 +67,16 @@ const supervised = args.includes('--supervised') || process.env.ORK_SUPERVISED =
 const SHUTDOWN_GRACE = 1000;
 
 try {
-  const daemon = await OrkDaemon.start({ repoRoot, ui, home, homeLockFd });
+  const daemon = await OrkDaemon.start({
+    repoRoot,
+    ui,
+    home,
+    homeLockFd,
+    // The drain runs inside the daemon; ending the process is this entry's
+    // job, because it is this entry that owns the process. An in-process test
+    // daemon has no such hook and simply stops serving.
+    onDrained: () => process.exit(0),
+  });
   process.stdout.write(
     JSON.stringify({
       ork: 'daemon',
@@ -99,13 +108,37 @@ try {
   }
 } catch (err) {
   const message = (err as Error).message;
+  const code = failureCode(err);
+  // A service that cannot finish starting records a startup-failure marker
+  // with its reason, releases its locks, and exits (specification
+  // `01M21RJYQP`, decision 2). The marker is what stops an already-open UI
+  // restarting it forever: the chassis treats it exactly like an intentional
+  // stop, so the restart sequence is bounded and the reason is on screen.
+  //
+  // Only when elected — a per-repository daemon owns no home and must not
+  // describe itself as its service — and best effort: a home that cannot be
+  // written is itself one of the failures this records, and there is nothing
+  // further to do about it than say so on stderr.
+  if (homeLockFd !== undefined) {
+    try {
+      recordStopMarker({
+        home,
+        kind: 'startup-failure',
+        reason: `${code}: ${message}`,
+        by: 'ork-daemon',
+        patch: { state: 'stopped', pid: process.pid, home, build: artifactBuild().id },
+      });
+    } catch (marker) {
+      process.stderr.write(`ork-daemon: could not record the startup failure: ${(marker as Error).message}\n`);
+    }
+  }
   // Stdout gets the structured line the chassis parses; stderr keeps the
   // human-readable one it forwards to its own log.
   process.stdout.write(
     JSON.stringify({
       ork: 'daemon',
       build: artifactBuild().id,
-      error: { code: failureCode(err), message },
+      error: { code, message },
     }) + '\n',
   );
   process.stderr.write(`ork-daemon: ${message}\n`);

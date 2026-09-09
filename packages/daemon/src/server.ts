@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { chmod, mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, stat, unlink } from 'node:fs/promises';
 import { fstatSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -14,27 +14,45 @@ import {
   homeLockPath,
   homeSocketPath,
   processStartedAt,
-  serviceFilePath,
+  readServiceDiagnostics,
+  recordStopMarker,
+  writeServiceDiagnostics,
+  laterMarker,
   ALL_OPS,
   CLIENT_OPS,
+  CONTROL_VERSION,
   DAEMON_OPS,
+  MANIFEST_FORMAT,
+  NOTHING_PENDING,
   ORK_BUILD_MISMATCH,
+  ORK_CONTROL_EPOCH,
+  ORK_CONTROL_STORAGE,
+  ORK_CONTROL_VERSION,
+  ORK_DRAINING,
+  ORK_SERVICE_STARTING,
   artifactBuild,
   buildMismatchDetails,
   buildMismatchMessage,
   buildsMatch,
+  controlVersionOf,
   type BuildParty,
   type ClientOp,
+  type ControlError,
+  type ControlHealth,
+  type ControlStopResult,
   type DaemonOp,
   type HealthInfo,
+  type PendingCounts,
   type RpcRequest,
   type RpcResponse,
   type ServerEvent,
   type ServiceDiagnostics,
   type ServiceState,
+  type StopMarker,
 } from '@ork/core';
 import { listenClaimed, unlinkClaimed } from './claim.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
+import { kernelStartTime } from './identity.js';
 import { TetherTable, TetheredError } from './tethers.js';
 
 export interface DaemonOptions {
@@ -82,6 +100,21 @@ export interface DaemonOptions {
   followDebounceMs?: number;
   /** Test seam for the presence broadcast throttle; production keeps 250ms. */
   presenceThrottleMs?: number;
+  /**
+   * How often a drain reports progress. Production keeps the specification's
+   * five seconds; a suite proving the cadence without spending them passes a
+   * shorter one. There is no deadline seam, because there is no deadline: a
+   * drain waits for the work it accepted, however long that takes.
+   */
+  drainProgressMs?: number;
+  /**
+   * What to do when the drain is finished and the listeners are down.
+   *
+   * The daemon does not exit its own process — an in-process test daemon that
+   * did would take the suite with it — so the entry point that owns the
+   * process lifetime supplies this, and it is `process.exit(0)`.
+   */
+  onDrained?: () => void;
 }
 
 /** Resolution polling defaults — the spec's numbers. */
@@ -107,6 +140,19 @@ export const FOLLOW_DEBOUNCE_MS = 300;
  * lands.
  */
 export const PRESENCE_THROTTLE_MS = 250;
+
+/**
+ * The drain progress cadence: the first report five seconds after a stop is
+ * accepted, and one every five seconds after that until the work is done
+ * (specification `01M21RJYQP`, decision 2).
+ *
+ * There is deliberately no forced deadline beside it. A stop that killed a
+ * slow sync at some arbitrary second would be the exact failure the drain
+ * exists to prevent; the operator gets a report often enough to know it is
+ * still working, and the choice to end it anyway is force-stop, which is a
+ * different command with a different name.
+ */
+export const DRAIN_PROGRESS_MS = 5_000;
 
 /**
  * How long a settled atc 'change' burst is before tethers are reconciled
@@ -206,6 +252,29 @@ export function assertHoldsLock(fd: number, home: string): void {
 
 const inodeOf = async (path: string): Promise<number> => (await stat(path)).ino;
 
+/**
+ * Read a request body, capped the way `/rpc`'s is. Used by the control stop,
+ * whose body is one epoch and a name — anything larger is a client that has
+ * lost the plot, and it is refused before it is buffered.
+ */
+function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 64 * 1024) {
+        reject(new Error('control body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
 /** What the client said it is, from whichever place it could say it. */
 function clientBuildOf(req: http.IncomingMessage, url: URL): string | null {
   const header = req.headers[BUILD_HEADER];
@@ -240,6 +309,30 @@ export class OrkDaemon {
   readonly home: string;
   /** What `/health` and `service.json` call this service right now. */
   private state: ServiceState = 'starting';
+  /**
+   * The service epoch: minted here, fresh on every start, and what a control
+   * stop must name. A crash and a force-stop are followed by a new epoch by
+   * construction — nothing carries this value forward — which is what makes a
+   * stale epoch on a stop mean *the service you meant has already been
+   * replaced* rather than *you typed it wrong*.
+   */
+  readonly epoch = randomBytes(16).toString('hex');
+  /** ISO 8601, this process's own start time. */
+  private startedAt = processStartedAt();
+  /** The kernel's start time for this PID, read through the host at election. */
+  private startTime: string | null = null;
+  /**
+   * The durable intentional-stop sequence, as this daemon knows it: read from
+   * the diagnostics at election (a marker survives restarts — it is history,
+   * not state) and replaced only by one this service records itself.
+   */
+  private stopMarker: StopMarker | null = null;
+  /** Accepted operations that have not answered yet. */
+  private pendingOps = 0;
+  /** The drain in flight: when it was accepted, and its progress timer. */
+  private draining: { at: number; timer: NodeJS.Timeout | null } | null = null;
+  private readonly drainProgressMs: number;
+  private readonly onDrained: (() => void) | null;
   /**
    * This daemon's own build, read off the artifact it is running from — never
    * from the environment (`@ork/core/artifact.ts`). Every ordinary request
@@ -293,6 +386,8 @@ export class OrkDaemon {
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
     this.followDebounceMs = opts?.followDebounceMs ?? FOLLOW_DEBOUNCE_MS;
     this.presenceThrottleMs = opts?.presenceThrottleMs ?? PRESENCE_THROTTLE_MS;
+    this.drainProgressMs = opts?.drainProgressMs ?? DRAIN_PROGRESS_MS;
+    this.onDrained = opts?.onDrained ?? null;
   }
 
   static async start(opts: DaemonOptions): Promise<OrkDaemon> {
@@ -369,6 +464,26 @@ export class OrkDaemon {
       daemon.attachWs(daemon.uiServer, true);
     }
 
+    if (elected) {
+      // The identity a force-stop will check, recorded now, at election
+      // (specification `01M21RJYQP`, decision 2). Asked of the native host
+      // because the kernel's answer lives in a C struct the runtime cannot
+      // read; see `identity.ts` for why both sides of the comparison come from
+      // the same executable.
+      const kernel = kernelStartTime();
+      if (kernel?.startTime) {
+        daemon.startTime = kernel.startTime;
+        // The kernel's own instant, in preference to this process's uptime
+        // arithmetic, for the human-readable field as well.
+        if (kernel.epochMs !== null) daemon.startedAt = new Date(kernel.epochMs).toISOString();
+      }
+      // A stop marker is history and outlives the service that wrote it: an
+      // already-open UI compares the sequence it remembers against whatever is
+      // recorded now, so a fresh start must carry the last one forward rather
+      // than erase it and let that UI conclude nothing ever happened.
+      daemon.stopMarker = readServiceDiagnostics(home)?.stop ?? null;
+    }
+
     daemon.watch();
     daemon.atc.on('change', () => {
       daemon.scheduleTetherReconcile();
@@ -380,7 +495,7 @@ export class OrkDaemon {
     // Last, because it announces readiness: the native host and the chassis
     // both learn that this home is served by reading this file, and it must
     // not say ready before the socket is bound and answering.
-    await daemon.writeDiagnostics();
+    daemon.writeDiagnostics();
     return daemon;
   }
 
@@ -392,27 +507,46 @@ export class OrkDaemon {
    * Only the elected owner writes them: a per-repository daemon does not own
    * the home and must not describe itself as its service.
    */
-  private async writeDiagnostics(): Promise<void> {
+  private writeDiagnostics(): void {
     if (this.elected === null) return;
-    const doc: ServiceDiagnostics = {
+    // The marker is merged rather than written from memory, and by sequence
+    // rather than by recency: the native host writes this same file when it
+    // force-stops, and the later sequence is the one that must survive
+    // whichever of us writes last.
+    const onDisk = readServiceDiagnostics(this.elected.home)?.stop ?? null;
+    this.stopMarker = laterMarker(this.stopMarker, onDisk);
+    try {
+      writeServiceDiagnostics(this.elected.home, this.diagnostics());
+    } catch {
+      // A diagnostics write that fails during ordinary operation is not fatal:
+      // the lock, not this file, is the ownership proof. A write that fails
+      // while recording an intentional stop is a different matter entirely,
+      // and that path (`recordStop`) does not come through here.
+    }
+  }
+
+  /** This service, as `service.json` and the control health both describe it. */
+  private diagnostics(): ServiceDiagnostics {
+    return {
       ork: 'service',
       version: 1,
       state: this.state,
       pid: process.pid,
-      startedAt: processStartedAt(),
-      home: this.elected.home,
+      startedAt: this.startedAt,
+      startTime: this.startTime,
+      epoch: this.epoch,
+      home: this.elected?.home ?? this.home,
       build: this.build.id,
       socket: this.socketPath,
       repo: this.store.repoRoot,
+      stop: this.stopMarker,
+      pending: this.pending(),
     };
-    const target = serviceFilePath(this.elected.home);
-    const temp = `${target}.${process.pid}.tmp`;
-    try {
-      await writeFile(temp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
-      await rename(temp, target);
-    } catch {
-      await unlink(temp).catch(() => {});
-    }
+  }
+
+  /** What this service still owes: accepted operations, and queued commits. */
+  private pending(): PendingCounts {
+    return { operations: this.pendingOps, commits: this.store.pendingWrites };
   }
 
   // ── http ────────────────────────────────────────────────────────────
@@ -522,6 +656,16 @@ export class OrkDaemon {
       res.end(JSON.stringify(health));
       return;
     }
+    // The control surface, beside `/health` and exempt for the same reason:
+    // health and stop are the two controls that answer in every state with a
+    // listener and across an ordinary build mismatch, because they are how a
+    // mismatch is diagnosed and undone (specification `01M21RJYQP`, decision
+    // 4). Everything past here is an ordinary operation.
+    const control = controlVersionOf(url.pathname);
+    if (control !== null) {
+      void this.handleControl(control, req, res);
+      return;
+    }
     // Past health, every route is an ordinary operation and every ordinary
     // operation is this build's alone. The body is not even read: a request
     // from another build has nothing to say that this daemon may act on.
@@ -572,6 +716,290 @@ export class OrkDaemon {
     res.end();
   }
 
+  // ── control-v1: health, and stop ────────────────────────────────────
+  //
+  // The two controls that answer in every state that has a listener, and
+  // across an ordinary build mismatch. They are versioned apart from the op
+  // table on purpose: the op table changes with a build, and the surface a
+  // client of the *wrong* build uses to diagnose and undo that may not
+  // (specification `01M21RJYQP`, decision 4).
+
+  /** Everything the control-v1 health reply says, in every state. */
+  controlHealth(): ControlHealth {
+    return {
+      ok: true,
+      control: CONTROL_VERSION,
+      epoch: this.epoch,
+      build: this.build.id,
+      state: this.state,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      startTime: this.startTime,
+      home: this.elected?.home ?? this.home,
+      installation: process.argv[1] ?? '',
+      graphFormat: MANIFEST_FORMAT,
+      // The set of ledger step names this build knows. Empty until local state
+      // lands (`01M21W8154`) — an empty ladder is the honest answer for a
+      // build with no local-state schema at all, and the field is the contract
+      // a client compares against.
+      localStateSchema: [],
+      stop: this.stopMarker,
+      pending: this.pending(),
+      socket: this.socketPath,
+      repo: this.store.repoRoot,
+    };
+  }
+
+  private controlRefusal(code: string, message: string, details?: unknown): ControlError {
+    return { ok: false, control: CONTROL_VERSION, error: { code, message, details } };
+  }
+
+  private async handleControl(
+    control: { version: number; name: string },
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const send = (status: number, body: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (control.version !== CONTROL_VERSION) {
+      // Refused clearly, and pointed at whose controls to use instead: a
+      // client speaking a control version this service does not know is a
+      // client from a build that arrived after it, and the fix is to talk to
+      // the installation that is actually running (specification
+      // `01M21RJYQP`, decision 4).
+      req.resume();
+      send(
+        400,
+        this.controlRefusal(
+          ORK_CONTROL_VERSION,
+          `this ork service speaks control v${CONTROL_VERSION}, not v${control.version} — ` +
+            `use the controls of the installation that is running it (${
+              process.argv[1] ?? 'unknown'
+            }, build ${this.build.id}), or stop it with that installation's own ork`,
+          {
+            supported: [CONTROL_VERSION],
+            requested: control.version,
+            installation: process.argv[1] ?? null,
+            build: this.build.id,
+            home: this.elected?.home ?? this.home,
+          },
+        ),
+      );
+      return;
+    }
+    if (control.name === 'health' && req.method === 'GET') {
+      req.resume();
+      send(200, this.controlHealth());
+      return;
+    }
+    if (control.name === 'stop' && req.method === 'POST') {
+      const body = await readBody(req).catch(() => null);
+      let asked: { epoch?: unknown; by?: unknown } = {};
+      if (body !== null && body !== '') {
+        try {
+          asked = JSON.parse(body) as { epoch?: unknown; by?: unknown };
+        } catch {
+          send(400, this.controlRefusal('ORK_BAD_REQUEST', 'invalid JSON'));
+          return;
+        }
+      }
+      const result = this.requestStop({
+        epoch: typeof asked.epoch === 'string' ? asked.epoch : undefined,
+        by: typeof asked.by === 'string' ? asked.by : null,
+      });
+      send(result.ok ? 200 : 409, result);
+      return;
+    }
+    req.resume();
+    send(
+      404,
+      this.controlRefusal(
+        'ORK_BAD_REQUEST',
+        `control v${CONTROL_VERSION} has no ${req.method} ${control.name}`,
+      ),
+    );
+  }
+
+  /**
+   * A control-v1 stop: close ordinary admission and drain.
+   *
+   * The order is the whole of the contract, and every step of it is a refusal
+   * point (specification `01M21RJYQP`, decision 2):
+   *
+   * 1. The epoch names the service the caller meant. A stale one fails rather
+   *    than stopping whatever happens to be running now.
+   * 2. The intentional-stop sequence is recorded **durably, first**. If it
+   *    cannot be persisted the stop is rejected with ORK_CONTROL_STORAGE and
+   *    *admission is unchanged* — the service goes on accepting work, because
+   *    an intentional stop that no reader can see is worse than no stop at
+   *    all: an already-open UI would restart the service the operator meant
+   *    to end.
+   * 3. Only then does admission close, and the drain begin.
+   *
+   * Synchronous down to the answer, deliberately: what the caller is told is
+   * "the marker is on disk and admission is shut", and both are true by the
+   * time this returns.
+   */
+  requestStop(input: { epoch?: string; by?: string | null } = {}): ControlStopResult | ControlError {
+    if (input.epoch !== undefined && input.epoch !== this.epoch) {
+      return this.controlRefusal(
+        ORK_CONTROL_EPOCH,
+        `this ork service is epoch ${this.epoch}, and the stop named ${input.epoch} — the ` +
+          'service you meant has already been replaced; read the control health again and stop ' +
+          'the one that is running',
+        { epoch: this.epoch, named: input.epoch },
+      );
+    }
+    if (this.state === 'draining' || this.state === 'stopped') {
+      // Idempotent, not a refusal: two operators asking for one stop is one
+      // stop, and the second must not be told something went wrong.
+      return {
+        ok: true,
+        control: CONTROL_VERSION,
+        accepted: false,
+        epoch: this.epoch,
+        state: this.state,
+        stop: this.stopMarker ?? {
+          sequence: 0,
+          kind: 'graceful',
+          at: new Date().toISOString(),
+          reason: null,
+          by: null,
+        },
+        pending: this.pending(),
+      };
+    }
+    if (this.elected === null) {
+      // The per-repository daemon the chassis still spawns owns no home and no
+      // diagnostics, so it has nowhere to record an intentional stop — and a
+      // stop it cannot record is one it must not perform. It retires with
+      // `01M21W8639`.
+      return this.controlRefusal(
+        ORK_CONTROL_STORAGE,
+        'this daemon is not the elected owner of an ork home, so it has no service diagnostics ' +
+          'to record an intentional stop in — it is supervised by whatever spawned it',
+      );
+    }
+    let marker: StopMarker;
+    try {
+      marker = recordStopMarker({
+        home: this.elected.home,
+        kind: 'graceful',
+        by: input.by ?? null,
+        // Written around the marker: the live document, with the state it is
+        // about to be in. A reader that sees the marker sees `draining` beside
+        // it rather than a stale `ready`.
+        patch: { ...this.diagnostics(), state: 'draining' },
+      }).marker;
+    } catch (err) {
+      return this.controlRefusal(
+        ORK_CONTROL_STORAGE,
+        (err as Error).message,
+        { home: this.elected.home, state: this.state },
+      );
+    }
+    this.stopMarker = marker;
+    this.state = 'draining';
+    this.beginDrain();
+    return {
+      ok: true,
+      control: CONTROL_VERSION,
+      accepted: true,
+      epoch: this.epoch,
+      state: this.state,
+      stop: marker,
+      pending: this.pending(),
+    };
+  }
+
+  /**
+   * Broadcast the drain, report progress on the cadence, and finish.
+   *
+   * The first frame goes out immediately, so a connected client learns the
+   * endpoint it is on is leaving; the rest arrive every `drainProgressMs` with
+   * the counts falling. Progress is written to the diagnostics as well as
+   * broadcast, so an observer with no socket — the native host, a CLI of
+   * another build — can watch the same numbers.
+   */
+  private beginDrain(): void {
+    const at = Date.now();
+    this.draining = { at, timer: null };
+    this.writeDiagnostics();
+    this.broadcast(this.drainingEvent(0));
+    const timer = setInterval(() => {
+      if (this.draining === null) return;
+      this.writeDiagnostics();
+      this.broadcast(this.drainingEvent(Date.now() - at));
+    }, this.drainProgressMs);
+    timer.unref?.();
+    this.draining.timer = timer;
+    void this.completeDrain();
+  }
+
+  private drainingEvent(waitedMs: number): ServerEvent {
+    return {
+      type: 'draining',
+      epoch: this.epoch,
+      stop: this.stopMarker ?? {
+        sequence: 0,
+        kind: 'graceful',
+        at: new Date(this.draining?.at ?? Date.now()).toISOString(),
+        reason: null,
+        by: null,
+      },
+      pending: this.pending(),
+      waitedMs,
+    };
+  }
+
+  /**
+   * Wait for everything that was accepted, then stop.
+   *
+   * No deadline anywhere in here: the loop ends when the work ends. Both
+   * counters have to reach zero *together* — a request still in flight can
+   * queue another commit, and a queue that just emptied can be refilled by the
+   * request that was awaiting it — so the check is repeated after each wait
+   * rather than taken once.
+   */
+  private async completeDrain(): Promise<void> {
+    while (this.pendingOps > 0 || this.store.pendingWrites > 0) {
+      await this.store.idle();
+      if (this.pendingOps > 0) await new Promise((done) => setTimeout(done, 25));
+    }
+    if (this.draining?.timer) clearInterval(this.draining.timer);
+    this.draining = null;
+    await this.stop();
+    this.onDrained?.();
+  }
+
+  /**
+   * The refusal an ordinary request gets when the service is not accepting
+   * any, or null when it is.
+   *
+   * Draining is the interesting one: a client that arrives while the owner is
+   * finishing its accepted work is told so in a code it can branch on, and
+   * told what to do about it — wait for the locks to be released, then start
+   * again, which will be a new service with a new epoch.
+   */
+  private admissionRefusal(): { code: string; message: string } | null {
+    if (this.state === 'ready') return null;
+    if (this.state === 'draining' || this.state === 'stopped') {
+      return {
+        code: ORK_DRAINING,
+        message:
+          `the ork service for ${this.home} is draining: it is completing the work it already ` +
+          'accepted and is taking no more. start again once it has released its locks ' +
+          '(ork daemon start) — that will be a new service',
+      };
+    }
+    return {
+      code: ORK_SERVICE_STARTING,
+      message: `the ork service for ${this.home} is ${this.state}, not ready`,
+    };
+  }
+
   private async handleRpc(body: string): Promise<RpcResponse> {
     let request: RpcRequest;
     try {
@@ -585,26 +1013,52 @@ export class OrkDaemon {
       error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${String(op)}'` },
     };
     if (typeof op !== 'string' || !Array.isArray(request.args)) return unknown;
+    // Admission, before anything is dispatched. An accepted operation is one
+    // the drain then waits for; a refused one leaves nothing behind, which is
+    // what lets "closed admission" and "completes what it accepted" both be
+    // true at once (specification `01M21RJYQP`, decision 2).
+    const closed = this.admissionRefusal();
+    if (closed !== null) return { ok: false, error: closed };
     // Answered here, before the store is consulted: these ops drive the
     // windows this daemon is serving and there is no client method behind them.
-    if (isDaemonOp(op)) return this.handleDaemonOp(op, request.args);
+    if (isDaemonOp(op)) return this.accept(() => this.handleDaemonOp(op, request.args));
     if (!isClientOp(op)) return unknown;
 
-    try {
-      const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
-      const result = await method.apply(this.client, request.args);
-      // Mutations broadcast promptly; the watcher is the belt-and-braces path
-      // for edits that bypass the daemon (hand edits, pulls, second machines).
-      // writeLayout is canvas workspace state (view mode, saved layout), not
-      // graph data — broadcasting it would cost every client a redundant
-      // relayout for a change that alters no node.
-      if (!['info', 'snapshot', 'resolve', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory', 'activityLog'].includes(op)) {
-        this.scheduleBroadcast();
+    return this.accept(async () => {
+      try {
+        const method = this.client[op] as (...a: unknown[]) => Promise<unknown>;
+        const result = await method.apply(this.client, request.args);
+        // Mutations broadcast promptly; the watcher is the belt-and-braces path
+        // for edits that bypass the daemon (hand edits, pulls, second machines).
+        // writeLayout is canvas workspace state (view mode, saved layout), not
+        // graph data — broadcasting it would cost every client a redundant
+        // relayout for a change that alters no node.
+        if (!['info', 'snapshot', 'resolve', 'readLayout', 'writeLayout', 'readPrompt', 'nodeHistory', 'activityLog'].includes(op)) {
+          this.scheduleBroadcast();
+        }
+        return { ok: true, result };
+      } catch (err) {
+        const e = err as Error & { code?: string };
+        return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
       }
-      return { ok: true, result };
-    } catch (err) {
-      const e = err as Error & { code?: string };
-      return { ok: false, error: { code: e.code ?? 'ORK_ERROR', message: e.message } };
+    });
+  }
+
+  /**
+   * Run an accepted operation, counted.
+   *
+   * The count is what a drain waits on and what its progress reports, so it
+   * has to bracket the whole operation — including the parts that fail. A
+   * client hanging up does not decrement it either: disconnection never
+   * cancels accepted work, so the work goes on and the drain goes on waiting
+   * for it.
+   */
+  private async accept(run: () => Promise<RpcResponse>): Promise<RpcResponse> {
+    this.pendingOps += 1;
+    try {
+      return await run();
+    } finally {
+      this.pendingOps -= 1;
     }
   }
 
@@ -1035,6 +1489,8 @@ export class OrkDaemon {
 
   async stop(): Promise<void> {
     this.atc.stop();
+    if (this.draining?.timer) clearInterval(this.draining.timer);
+    this.draining = null;
     if (this.followTimer) clearTimeout(this.followTimer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
@@ -1056,7 +1512,7 @@ export class OrkDaemon {
         await unlink(this.socketPath).catch(() => {});
       }
       this.state = 'stopped';
-      await this.writeDiagnostics();
+      this.writeDiagnostics();
     }
   }
 }
