@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ServerEvent } from '@ork/core/types';
-import { BUILD_PARAM, openConnection, type Endpoint } from './connection';
+import { BUILD_PARAM, abandonedReply, openConnection, type Endpoint } from './connection';
 import { appBuildId } from './buildManifest';
 
 /**
@@ -19,6 +19,17 @@ class FakeSocket {
   onmessage: ((message: { data: unknown }) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  /** Every frame this socket was asked to send, in order. */
+  readonly sent: Record<string, unknown>[] = [];
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  /** Deliver one server frame to whoever is listening. */
+  deliver(event: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
 
   close(): void {
     this.closed = true;
@@ -306,5 +317,252 @@ describe('an already-open window and an intentional stop', () => {
     await settle();
     expect(recorder.sockets).toHaveLength(2);
     dispose();
+  });
+});
+
+/**
+ * The stream half: attach, subscribe, and the two rules that keep a client
+ * from applying something it must not (`01M21W837V`, specification
+ * `01M21RJYQP` decision 4).
+ *
+ * Both rules exist because node IDs are not unique across repositories. An
+ * event from a session this window abandoned, or a snapshot with a hole in
+ * front of it, can look exactly like the picture the reader is entitled to —
+ * so the check is the generation and the sequence, never the contents.
+ */
+describe('the event stream', () => {
+  const attachment = { session: 'sess-1', handles: ['handle-a'] };
+
+  /** Attach, acknowledge, subscribe: the ordinary opening of a connection. */
+  async function opened(hooks: Partial<Parameters<typeof openConnection>[0]> = {}) {
+    const recorder = socketRecorder();
+    const events: ServerEvent[] = [];
+    const resubscribed: { id: string; reason: string }[] = [];
+    const handle = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: (event) => events.push(event),
+      onOffline: () => {},
+      open: recorder.open,
+      attach: async () => attachment,
+      onResubscribe: (id, reason) => resubscribed.push({ id, reason }),
+      ...hooks,
+    });
+    await settle();
+    const socket = recorder.sockets[0]!;
+    return { recorder, socket, events, resubscribed, handle };
+  }
+
+  it('attaches first, and subscribes only after the acknowledgement', async () => {
+    const { socket } = await opened();
+    // The first frame is the attach, and nothing else has gone out: a socket
+    // that has not attached names no session, so a subscription on it could
+    // not be checked against one.
+    expect(socket.sent).toEqual([{ type: 'session.attach', session: 'sess-1' }]);
+
+    socket.deliver({
+      type: 'session.attached',
+      session: 'sess-1',
+      generation: 7,
+      epoch: 'e1',
+      build: appBuildId,
+      heartbeatMs: 15000,
+      expiryMs: 60000,
+    });
+    expect(socket.sent[1]).toEqual({ type: 'subscribe', id: 's1', handle: 'handle-a' });
+  });
+
+  it('applies a snapshot and the events that follow it in sequence', async () => {
+    const { socket, events } = await opened();
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    const frame = (sequence: number, type: 'repo.snapshot' | 'repo.event') => ({
+      type,
+      session: 'sess-1',
+      generation: 7,
+      handle: 'handle-a',
+      subscription: 's1',
+      registration: 'reg-1',
+      sequence,
+      info: {},
+      snapshot: { nodes: [] },
+    });
+    socket.deliver(frame(4, 'repo.snapshot'));
+    socket.deliver(frame(5, 'repo.event'));
+    socket.deliver(frame(6, 'repo.event'));
+    expect(events.map((event) => event.type)).toEqual([
+      'session.attached',
+      'repo.snapshot',
+      'repo.event',
+      'repo.event',
+    ]);
+  });
+
+  it('resubscribes on a gap, and applies none of the event that revealed it', async () => {
+    const { socket, events, resubscribed } = await opened();
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    const frame = (sequence: number, type: 'repo.snapshot' | 'repo.event') => ({
+      type,
+      session: 'sess-1',
+      generation: 7,
+      handle: 'handle-a',
+      subscription: 's1',
+      registration: 'reg-1',
+      sequence,
+      info: {},
+      snapshot: { nodes: [{ fm: { id: 'N1' } }] },
+    });
+    socket.deliver(frame(1, 'repo.snapshot'));
+    // 3 after 1: one event was missed, and a picture with a hole in it is not
+    // a picture. Nothing is applied and the subscription is taken again,
+    // which brings a fresh snapshot — there is no replay to ask for.
+    socket.deliver(frame(3, 'repo.event'));
+    expect(events.map((event) => event.type)).toEqual(['session.attached', 'repo.snapshot']);
+    expect(resubscribed).toEqual([{ id: 's1', reason: 'sequence 3 follows 1: 1 missed' }]);
+    expect(socket.sent.at(-1)).toEqual({ type: 'subscribe', id: 's1', handle: 'handle-a' });
+
+    // And the resubscription's snapshot starts the sequence again wherever it
+    // happens to be, with the events after it applied normally.
+    socket.deliver(frame(9, 'repo.snapshot'));
+    socket.deliver(frame(10, 'repo.event'));
+    expect(events.map((event) => event.type)).toEqual([
+      'session.attached',
+      'repo.snapshot',
+      'repo.snapshot',
+      'repo.event',
+    ]);
+  });
+
+  it('resubscribes on an event that arrives out of order', async () => {
+    const { socket, events, resubscribed } = await opened();
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    const frame = (sequence: number, type: 'repo.snapshot' | 'repo.event') => ({
+      type, session: 'sess-1', generation: 7, handle: 'handle-a', subscription: 's1',
+      registration: 'reg-1', sequence, info: {}, snapshot: { nodes: [] },
+    });
+    socket.deliver(frame(5, 'repo.snapshot'));
+    socket.deliver(frame(6, 'repo.event'));
+    socket.deliver(frame(6, 'repo.event'));
+    expect(resubscribed).toEqual([{ id: 's1', reason: 'sequence 6 arrived after 6' }]);
+    expect(events.filter((event) => event.type === 'repo.event')).toHaveLength(1);
+  });
+
+  it('ignores events from a stream generation it has abandoned', async () => {
+    const { socket, events } = await opened();
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    socket.deliver({
+      type: 'repo.snapshot', session: 'sess-1', generation: 7, handle: 'handle-a',
+      subscription: 's1', registration: 'reg-1', sequence: 1, info: {}, snapshot: { nodes: [] },
+    });
+    // The same subscription id, the same node ids, an older generation: it is
+    // another repository's picture as far as this window can tell, and the
+    // generation is the only thing that says so.
+    socket.deliver({
+      type: 'repo.event', session: 'sess-1', generation: 6, handle: 'handle-a',
+      subscription: 's1', registration: 'reg-1', sequence: 2, info: {},
+      snapshot: { nodes: [{ fm: { id: 'N1' } }] },
+    });
+    expect(events.filter((event) => event.type === 'repo.event')).toHaveLength(0);
+  });
+
+  it('ignores everything from the socket it abandoned on reconnect', async () => {
+    const { recorder, socket, events, handle } = await opened();
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    const before = handle.generation();
+
+    handle.reconnect();
+    await settle();
+    expect(handle.generation()).toBeGreaterThan(before);
+    expect(recorder.sockets).toHaveLength(2);
+
+    // A frame that was in flight when the window reconnected. Its node IDs
+    // may match nodes the new session is showing from another repository
+    // entirely, so it is dropped on the generation and never inspected.
+    const seen = events.length;
+    socket.deliver({
+      type: 'repo.event', session: 'sess-1', generation: 7, handle: 'handle-a',
+      subscription: 's1', registration: 'reg-1', sequence: 2, info: {},
+      snapshot: { nodes: [{ fm: { id: 'N1' } }] },
+    });
+    socket.deliver({ type: 'graph', snapshot: { nodes: [] } });
+    expect(events).toHaveLength(seen);
+    handle.dispose();
+  });
+
+  it('takes a fresh session on every attempt, and never resumes the old one', async () => {
+    const sessions: string[] = [];
+    let next = 0;
+    const recorder = socketRecorder();
+    const handle = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+      attach: async () => {
+        next += 1;
+        sessions.push(`sess-${next}`);
+        return { session: `sess-${next}`, handles: ['handle-a'] };
+      },
+      suppressed: async () => null,
+    });
+    await settle();
+    handle.reconnect();
+    await settle();
+    expect(sessions).toEqual(['sess-1', 'sess-2']);
+    expect(recorder.sockets[1]!.sent[0]).toEqual({ type: 'session.attach', session: 'sess-2' });
+    handle.dispose();
+  });
+
+  it('goes offline when the daemon invalidates the stream', async () => {
+    const offline: (string | null)[] = [];
+    const { socket, events } = await opened({ onOffline: (message) => offline.push(message) });
+    socket.deliver({ type: 'session.attached', session: 'sess-1', generation: 7, epoch: 'e1', build: appBuildId, heartbeatMs: 15000, expiryMs: 60000 });
+    socket.deliver({
+      type: 'stream.invalid',
+      code: 'ORK_STREAM_SUPERSEDED',
+      message: 'a newer stream replaced this one',
+      generation: 7,
+      subscription: null,
+    });
+    expect(events.at(-1)!.type).toBe('stream.invalid');
+    expect(offline).toContain('a newer stream replaced this one');
+    expect(socket.closed).toBe(true);
+  });
+
+  it('says hello the old way when there is no session surface to attach to', async () => {
+    // The per-repository daemon the chassis still spawns. No attach hook, no
+    // attach frame, and the hello arrives exactly as it always has.
+    const recorder = socketRecorder();
+    const events: ServerEvent[] = [];
+    openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: (event) => events.push(event),
+      onOffline: () => {},
+      open: recorder.open,
+    });
+    await settle();
+    expect(recorder.sockets[0]!.sent).toEqual([]);
+    recorder.sockets[0]!.deliver({ type: 'hello', info: {}, snapshot: {}, build: appBuildId });
+    expect(events.map((event) => event.type)).toEqual(['hello']);
+  });
+});
+
+/**
+ * The other half of ignoring an abandoned generation: an HTTP reply.
+ *
+ * The socket path drops stale frames itself; a `rpc` call cannot, because its
+ * answer goes back to whoever asked. So the caller is told, in a code it can
+ * branch on, that what came back belongs to a session this window no longer
+ * has — which is the difference between "no answer" and "an answer about
+ * something else".
+ */
+describe('a reply from an abandoned connection', () => {
+  it('passes a reply sent and answered in the same generation', () => {
+    expect(abandonedReply('snapshot', 3, 3)).toBeNull();
+  });
+
+  it('refuses one whose connection was replaced while it was in flight', () => {
+    const refused = abandonedReply('snapshot', 3, 4)!;
+    expect(refused.code).toBe('ORK_STALE_GENERATION');
+    expect(refused.message).toContain('generation 3, now 4');
+    expect(refused.message).toContain('nothing from it is applied');
   });
 });

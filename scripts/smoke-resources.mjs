@@ -1416,6 +1416,190 @@ try {
       stop(home);
     }
 
+    // 14l. Logical sessions on the packaged artifacts (`01M21W837V`): the
+    //      credentials mode the chassis will use, and the two outcomes a
+    //      script has to be able to tell apart by exit status alone.
+    {
+      const home = join(scratch, 'svc-sessions');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const sessRepo = join(realpathSync(scratch), 'sess-repo');
+      execFileSync('git', ['init', '--quiet', sessRepo]);
+      execFileSync('git', ['-C', sessRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', sessRepo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', sessRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const cli = (cwd, ...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          cwd,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          },
+        });
+      cli(sessRepo, 'init', '--json');
+
+      // The exchange the chassis spawns this CLI for: one JSON line, then
+      // exit. The elected service opens its loopback listener at start, so
+      // there is always an endpoint to hand over.
+      const creds = cli(sessRepo, 'ui-credentials');
+      const lines = (creds.stdout ?? '').trim().split('\n');
+      let endpoint = null;
+      try {
+        endpoint = JSON.parse(lines[0]);
+      } catch {
+        /* reported below */
+      }
+      check(
+        'the packaged ork ui-credentials prints one JSON line with the loopback endpoint',
+        started.line?.state === 'ready' &&
+          creds.status === 0 &&
+          lines.length === 1 &&
+          endpoint?.ork === 'ui-credentials' &&
+          endpoint?.ui?.port > 0 &&
+          /^[0-9a-f]{48}$/.test(endpoint?.ui?.token ?? '') &&
+          endpoint?.home === realpathSync(home),
+        `exit ${creds.status}, stdout ${JSON.stringify((creds.stdout ?? '').slice(0, 300))}, stderr ${JSON.stringify((creds.stderr ?? '').slice(0, 300))}`,
+      );
+
+      // The credentials are real: the bearer authenticates on the loopback
+      // listener, which binds 127.0.0.1 and nothing else.
+      let served = null;
+      try {
+        const res = await fetch(`http://127.0.0.1:${endpoint.ui.port}/health`, {
+          headers: { authorization: `Bearer ${endpoint.ui.token}` },
+        });
+        served = res.ok ? await res.json() : { status: res.status };
+      } catch (err) {
+        served = { error: String(err) };
+      }
+      check(
+        'that bearer authenticates on the loopback listener it names',
+        served?.ok === true && served?.home === realpathSync(home),
+        `health ${JSON.stringify(served).slice(0, 300)}`,
+      );
+
+      // And it is written down nowhere: not in either health output, not in
+      // the service diagnostics, not in the daemon's log (testing gate 13).
+      let unauthenticated = null;
+      try {
+        const res = await fetch(`http://127.0.0.1:${endpoint.ui.port}/health`);
+        unauthenticated = res.status;
+      } catch (err) {
+        unauthenticated = String(err);
+      }
+      const log = readFileSync(join(home, 'daemon.log'), 'utf8');
+      const diagnostics = readFileSync(join(home, 'service.json'), 'utf8');
+      const control = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'status', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+      });
+      check(
+        'and the bearer appears in no health output, no diagnostics and no log',
+        unauthenticated === 401 &&
+          !log.includes(endpoint.ui.token) &&
+          !diagnostics.includes(endpoint.ui.token) &&
+          !(control.stdout ?? '').includes(endpoint.ui.token),
+        `unauthenticated ${unauthenticated}, log ${log.includes(endpoint.ui.token)}, diagnostics ${diagnostics.includes(endpoint.ui.token)}, status ${(control.stdout ?? '').includes(endpoint.ui.token)}`,
+      );
+      stop(home);
+      for (let i = 0; i < 200 && alive(started.line?.pid ?? -1); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+
+    // 14m. A create whose reply is lost after it commits: exit 3, and no
+    //      duplicate. The daemon's declared seam drops the answer *after* the
+    //      work is done, which is exactly the state "outcome unknown"
+    //      describes and the one a CLI must never resolve by sending again.
+    {
+      const home = join(scratch, 'svc-unknown');
+      mkdirSync(home, { recursive: true });
+      const lossRepo = join(realpathSync(scratch), 'loss-repo');
+      execFileSync('git', ['init', '--quiet', lossRepo]);
+      execFileSync('git', ['-C', lossRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', lossRepo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', lossRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const dropping = spawnSync(HOST, ['start', '--repo', lossRepo, '--bun', BUN], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ORK_HOME: home,
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          ORK_DROP_REPLY_AFTER: 'create',
+        },
+      });
+      let hostLine = null;
+      try {
+        hostLine = JSON.parse((dropping.stdout ?? '').split('\n')[0]);
+      } catch {
+        /* reported below */
+      }
+      const cli = (...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          cwd: lossRepo,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          },
+        });
+      cli('init', '--json');
+      const lost = cli('create', 'feature', 'Committed but unheard', '--json');
+      let unknown = {};
+      try {
+        unknown = JSON.parse(lost.stdout).error ?? {};
+      } catch {
+        /* reported below */
+      }
+      let listed = { nodes: [] };
+      try {
+        listed = JSON.parse(cli('ls', '--json').stdout);
+      } catch {
+        /* reported below */
+      }
+      const made = (listed.nodes ?? []).filter((node) => node.title === 'Committed but unheard');
+      check(
+        'a create whose reply is lost exits 3 with ORK_UNKNOWN_OUTCOME and is not sent twice',
+        hostLine?.state === 'ready' &&
+          lost.status === 3 &&
+          unknown.code === 'ORK_UNKNOWN_OUTCOME' &&
+          made.length === 1,
+        `exit ${lost.status}, error ${JSON.stringify(unknown)}, made ${made.length}`,
+      );
+
+      // The other side of the same rule: a rejection that definitely landed
+      // before anything was admitted is a failure, not an unknown, and exits 1.
+      const definitive = spawnSync(
+        BUN,
+        [join(resources, 'cli/ork.mjs'), 'create', 'feature', 'Never admitted', '--json'],
+        {
+          encoding: 'utf8',
+          cwd: lossRepo,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+            ORK_SOCKET: join(scratch, 'nothing-here.sock'),
+          },
+        },
+      );
+      let refusal = {};
+      try {
+        refusal = JSON.parse(definitive.stdout).error ?? {};
+      } catch {
+        /* reported below */
+      }
+      check(
+        'and a refusal before admission exits 1, never 3',
+        definitive.status === 1 && refusal.code === 'ORK_SOCKET_OVERRIDE_STALE',
+        `exit ${definitive.status}, error ${JSON.stringify(refusal)}`,
+      );
+      stop(home);
+    }
+
     // 14j. A service that cannot finish starting records why, and lets go.
     //      An unbindable socket — a directory sitting on the name — is the
     //      specification's own example, and the marker is what stops an

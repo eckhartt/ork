@@ -73,7 +73,32 @@ interface Socket {
   onmessage: ((message: { data: unknown }) => void) | null;
   onclose: (() => void) | null;
   onerror: (() => void) | null;
+  onopen?: (() => void) | null;
+  send?: (data: string) => void;
   close: () => void;
+}
+
+/**
+ * What this connection attaches with, when the service it is talking to has a
+ * session surface: the logical session, and the repository handles to
+ * subscribe on the stream once it is acknowledged.
+ *
+ * Null means the per-repository daemon the chassis still spawns, which says
+ * `hello` with its one graph and knows nothing about sessions. That path goes
+ * away when the chassis joins the shared daemon (`01M21W8639`); until then
+ * both are live and the difference is exactly this hook answering or not.
+ */
+export interface Attachment {
+  session: string;
+  handles: string[];
+}
+
+/** One repository subscription this connection is following. */
+interface Tracked {
+  id: string;
+  handle: string;
+  /** The last sequence applied. A frame that is not this plus one is a gap. */
+  sequence: number;
 }
 
 export interface ConnectionHooks {
@@ -95,6 +120,24 @@ export interface ConnectionHooks {
   suppressed?: () => Promise<string | null>;
   /** The retry loop stopped, with the reason to show. */
   onSuppressed?: (reason: string) => void;
+  /**
+   * The session and handles to attach this stream with, or null for a daemon
+   * that has no session surface.
+   *
+   * Asked once per connection attempt, never reused across one: "reconnect
+   * creates a new session, reacquires each subscribed repository, and takes
+   * new snapshots; no durable event replay" (specification `01M21RJYQP`,
+   * decision 4). A reconnect therefore calls this again and gets a fresh
+   * session and fresh handles — there is nothing here that could resume the
+   * old one, by design.
+   */
+  attach?: () => Promise<Attachment | null>;
+  /**
+   * A subscription had to be taken again: a gap in the sequence, or an
+   * out-of-order event. The connection has already resubscribed; this is for
+   * the reader that wants to know its picture was rebuilt rather than patched.
+   */
+  onResubscribe?: (subscription: string, reason: string) => void;
 }
 
 /** A connection in flight: how to end it, and how to resume a suppressed one. */
@@ -102,6 +145,13 @@ export interface ConnectionHandle {
   dispose: () => void;
   /** Explicit Reconnect. The one thing that clears a suppression. */
   reconnect: () => void;
+  /**
+   * This connection's local generation, which every caller tags its own
+   * callbacks with. It advances on every attempt, so a reply that arrives
+   * after a reconnect can be recognized as belonging to a session that is
+   * gone and dropped instead of applied.
+   */
+  generation: () => number;
 }
 
 const RETRY_AFTER_CLOSE = 1500;
@@ -124,6 +174,23 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
   let ws: Socket | null = null;
   let retry: ReturnType<typeof setTimeout> | null = null;
   let halted = false;
+  /**
+   * This connection's local generation: one per attempt, monotonic, never
+   * reused.
+   *
+   * Every callback is tagged with the generation it was started in and does
+   * nothing if that is no longer the live one — "the client tags all callbacks
+   * with its local connection generation and ignores abandoned generations"
+   * (specification `01M21RJYQP`, decision 4). It matters because node IDs are
+   * not unique across repositories: an event from an abandoned session,
+   * applied, can write one repository's nodes into another's canvas.
+   */
+  let generation = 0;
+  /** The stream generation the daemon acknowledged for the live connection. */
+  let stream: number | null = null;
+  /** The subscriptions the live connection is following, by subscription id. */
+  let tracked = new Map<string, Tracked>();
+  let subscriptionSeq = 0;
 
   /**
    * Schedule the next attempt — unless the service was stopped on purpose, in
@@ -145,26 +212,113 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
 
   const connect = async () => {
     if (disposed || halted) return;
+    const mine = (generation += 1);
+    stream = null;
+    tracked = new Map();
+    /** Is this callback still the live connection's? */
+    const current = () => !disposed && mine === generation;
     try {
       const endpoint = await hooks.discover();
-      if (disposed) return;
+      // Discovery can take a turn, and a dispose or a newer attempt can land
+      // inside it. Either way this attempt is abandoned before it opens
+      // anything: a socket nobody holds a reference to is never closed, never
+      // retried and never stops dispatching.
+      if (!current()) return;
+      const attachment = (await hooks.attach?.()) ?? null;
+      if (!current()) return;
       const socket = open(
         `ws://127.0.0.1:${endpoint.port}/ws?token=${endpoint.token}&${BUILD_PARAM}=${encodeURIComponent(
           appBuildId,
         )}`,
       );
       ws = socket;
+
+      const send = (frame: unknown) => {
+        try {
+          socket.send?.(JSON.stringify(frame));
+        } catch {
+          /* a socket that died mid-frame drops through onclose to the retry */
+        }
+      };
+      const subscribe = (handle: string, id: string) => {
+        tracked.set(id, { id, handle, sequence: -1 });
+        send({ type: 'subscribe', id, handle });
+      };
+      const attach = () => {
+        if (attachment === null) return;
+        send({ type: 'session.attach', session: attachment.session });
+      };
+      // A daemon that never opens is one the retry loop handles; a fake in a
+      // test is open the moment it exists. Both are covered by sending on
+      // `onopen` where there is one and immediately where there is not.
+      if ('onopen' in socket) socket.onopen = () => current() && attach();
+      else attach();
+
       socket.onmessage = (message) => {
-        hooks.onEvent(JSON.parse(message.data as string) as ServerEvent);
+        if (!current()) return;
+        const event = JSON.parse(message.data as string) as ServerEvent;
+        if (event.type === 'session.attached') {
+          stream = event.generation;
+          // The acknowledgement is the gate: subscriptions go out after it and
+          // never before, because a stream that has not attached names no
+          // session and the daemon has nothing to check a handle against.
+          for (const handle of attachment?.handles ?? []) {
+            subscriptionSeq += 1;
+            subscribe(handle, `s${subscriptionSeq}`);
+          }
+          hooks.onEvent(event);
+          return;
+        }
+        if (event.type === 'repo.snapshot' || event.type === 'repo.event') {
+          // An event from a stream this client has abandoned is dropped
+          // whatever it says: it belongs to a generation that is no longer
+          // ours, and its node IDs may name another repository's nodes.
+          if (stream !== null && event.generation !== stream) return;
+          const follow = tracked.get(event.subscription);
+          if (follow === undefined) return;
+          if (event.type === 'repo.snapshot') {
+            follow.sequence = event.sequence;
+            hooks.onEvent(event);
+            return;
+          }
+          if (event.sequence !== follow.sequence + 1) {
+            // A gap or an out-of-order event: nothing partial is applied. The
+            // subscription is taken again, which brings a fresh snapshot with
+            // its own sequence, because there is no durable replay to ask for.
+            const reason =
+              event.sequence <= follow.sequence
+                ? `sequence ${event.sequence} arrived after ${follow.sequence}`
+                : `sequence ${event.sequence} follows ${follow.sequence}: ${
+                    event.sequence - follow.sequence - 1
+                  } missed`;
+            tracked.delete(follow.id);
+            subscribe(follow.handle, follow.id);
+            hooks.onResubscribe?.(follow.id, reason);
+            return;
+          }
+          follow.sequence = event.sequence;
+          hooks.onEvent(event);
+          return;
+        }
+        if (event.type === 'stream.invalid' && event.subscription === null) {
+          // The stream itself is gone — superseded by a newer generation of
+          // this session, or its session expired. Nothing further on it may be
+          // applied; the close below starts a fresh session.
+          hooks.onEvent(event);
+          hooks.onOffline(event.message);
+          socket.close();
+          return;
+        }
+        hooks.onEvent(event);
       };
       socket.onclose = () => {
-        if (disposed) return;
+        if (!current()) return;
         hooks.onOffline(null);
         void again(RETRY_AFTER_CLOSE);
       };
       socket.onerror = () => socket.close();
     } catch (err) {
-      if (disposed) return;
+      if (!current()) return;
       hooks.onOffline((err as Error).message);
       void again(RETRY_AFTER_DISCOVERY);
     }
@@ -181,9 +335,41 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
       if (disposed) return;
       halted = false;
       if (retry) clearTimeout(retry);
+      // The socket this replaces is closed rather than abandoned: its
+      // callbacks are already ignored by generation, and a socket nobody holds
+      // is a socket nobody ever closes.
+      ws?.close();
       void connect();
     },
+    generation: () => generation,
   };
+}
+
+/**
+ * The refusal for a reply that belongs to a connection this window abandoned,
+ * or null when it is still the live one's.
+ *
+ * Every HTTP callback is tagged with the connection generation it was sent in
+ * — "the client tags all callbacks with its local connection generation and
+ * ignores abandoned generations" (specification `01M21RJYQP`, decision 4).
+ * The check is the generation and never the contents, because node IDs are
+ * not unique across repositories: a stale reply can look exactly like the
+ * answer the reader is entitled to.
+ */
+export function abandonedReply(
+  op: string,
+  sent: number,
+  now: number,
+): (Error & { code?: string }) | null {
+  if (sent === now) return null;
+  return Object.assign(
+    new Error(
+      `'${op}' was answered by a connection this window has abandoned (generation ${sent}, ` +
+        `now ${now}). nothing from it is applied — the reconnect took a fresh session, fresh ` +
+        'handles and fresh snapshots',
+    ),
+    { code: 'ORK_STALE_GENERATION' },
+  );
 }
 
 export interface OrkConnection {
@@ -362,6 +548,12 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       rpc: async <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => {
         const endpoint = endpointRef.current;
         if (!endpoint) throw new Error('not connected');
+        // Tagged with the connection generation it was sent in. A reply that
+        // lands after a reconnect belongs to a session that is gone, and
+        // applying it would write one repository's answer into whatever the
+        // window is showing now — node IDs are not unique across
+        // repositories, so "it looks like ours" is not a check.
+        const sent = handleRef.current?.generation() ?? 0;
         const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
           method: 'POST',
           headers: {
@@ -374,6 +566,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           body: JSON.stringify({ op, args }),
         });
         const body = (await res.json()) as RpcResponse;
+        const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
+        if (abandoned !== null) throw abandoned;
         if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
         return body.result as T;
       },

@@ -21,7 +21,12 @@ import { NodeMenuBody } from './Prompts.js';
 const presence = (
   atc: 'never' | 'connected' | 'lost',
   tethers: { node: string; state: string; lastMsg: string }[],
-): ServerEvent => ({ type: 'presence', atc, tethers });
+  // The atc connection generation and the sequence within it. Nothing the
+  // collapse does depends on them; they ride on every presence event because
+  // a reader has to be able to tell a missed one from a reconnected fleet.
+  generation = 1,
+  sequence = 1,
+): ServerEvent => ({ type: 'presence', atc, tethers, generation, sequence });
 
 describe('the three-way collapse', () => {
   it('maps running to working and needs_you to needs-attention', () => {
