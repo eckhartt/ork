@@ -173,18 +173,9 @@ describe('a home holding something this build does not recognize refuses', () =>
     expect(err.message).toMatch(/written by a later ork/);
   });
 
-  it('refuses a strict prefix — the empty ledger included — rather than applying steps unbacked', async () => {
-    const home = await freshHome('older');
-    craft(localStatePath(home), (db) => {
-      withLedger(db, []);
-    });
-    const err = await refusal(home);
-    expect(err.code).toBe(ORK_LOCAL_STATE_UNAVAILABLE);
-    expect(err.message).toMatch(/at an older schema/);
-    expect(err.message).toMatch(LADDER[0]!);
-    // The path that would apply them, after a backup, is its own ticket.
-    expect(err.message).toMatch(/01M21W81T4/);
-  });
+  // A strict prefix — the empty ledger included — is *not* a refusal any
+  // more: it is the schema-only upgrade, and `localStateUpgrade.test.ts` is
+  // where it is proven. What is still refused here is everything around it.
 });
 
 describe('the ledger classifier reads a sequence as a sequence', () => {
@@ -315,8 +306,8 @@ describe('an unfinished local-state record is consulted before anything else', (
     expect(err.message).toMatch(/says complete and .* is not there/);
   });
 
-  it('refuses an unfinished schema-only upgrade record, which this build cannot resume', async () => {
-    const home = await freshHome('upgrade-record');
+  it('refuses an unfinished upgrade record with no database to upgrade', async () => {
+    const home = await freshHome('upgrade-no-file');
     writeRecord(home, {
       ...base({}),
       kind: 'upgrade',
@@ -326,8 +317,20 @@ describe('an unfinished local-state record is consulted before anything else', (
     });
     const err = await refusal(home);
     expect(err.code).toBe(ORK_LOCAL_STATE_UNAVAILABLE);
-    expect(err.message).toMatch(/schema-only upgrade, which this build cannot resume/);
-    expect(err.message).toMatch(/01M21W81T4/);
+    expect(err.message).toMatch(/is a schema-only upgrade and .* is not there/);
+  });
+
+  it('refuses an unfinished record that already failed, rather than trying it again', async () => {
+    // "a *failed* step of either still stays here" — in maintenance, across
+    // restarts, until explicit recovery. A crash writes nothing on its way
+    // out, so an error in the record is what says this one did not crash.
+    const home = await freshHome('failed-record');
+    writeRecord(home, base({ phase: 'building', error: 'disk on fire' }));
+    const err = await refusal(home);
+    expect(err.code).toBe(ORK_LOCAL_STATE_UNAVAILABLE);
+    expect(err.message).toMatch(/stays in maintenance/);
+    expect(err.message).toMatch(/disk on fire/);
+    expect(err.message).toMatch(/building/);
   });
 
   it('does not consider the file at all while a record is unfinished', async () => {

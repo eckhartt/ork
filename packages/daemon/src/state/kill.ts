@@ -16,7 +16,7 @@
  */
 
 /** The seven points, in the order fresh initialization passes them. */
-export const KILL_POINTS = [
+export const FRESH_KILL_POINTS = [
   /** The initial record is durable; nothing else has happened yet. */
   'initial-record',
   /** A ladder step has committed into the temporary file; more remain. */
@@ -33,7 +33,36 @@ export const KILL_POINTS = [
   'published',
 ] as const;
 
-export type KillPoint = (typeof KILL_POINTS)[number];
+/**
+ * The six a schema-only upgrade passes, in order.
+ *
+ * They are the same idea as the fresh points and they exist for the same
+ * reason: "Interruption during backing-up, after any step, and after the last
+ * step before verification resumes at the recorded phase without repeating
+ * applied steps" is a claim about a process that died, and a process that
+ * unwound tidily would not test it.
+ */
+export const UPGRADE_KILL_POINTS = [
+  /** The record is durable at backing-up. Nothing has been copied. */
+  'upgrade-record',
+  /** Mid-copy: a partial backup file exists and the record still says backing-up. */
+  'upgrade-backing-up',
+  /** The backup is copied, verified, hashed and recorded. No step has run. */
+  'upgrade-backed-up',
+  /** A ladder step has committed into the live file; the record says applying. */
+  'upgrade-mid-ladder',
+  /** Every step is applied and the record says applied. Verification has not run. */
+  'upgrade-applied',
+  /** The record says verified. It does not say complete yet. */
+  'upgrade-verified',
+] as const;
+
+/** Every declared point, fresh and upgrade alike. */
+export const KILL_POINTS = [...FRESH_KILL_POINTS, ...UPGRADE_KILL_POINTS] as const;
+
+export type FreshKillPoint = (typeof FRESH_KILL_POINTS)[number];
+export type UpgradeKillPoint = (typeof UPGRADE_KILL_POINTS)[number];
+export type KillPoint = FreshKillPoint | UpgradeKillPoint;
 
 export const KILL_ENV = 'ORK_LOCAL_STATE_KILL_AT';
 

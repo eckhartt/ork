@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { ORK_LOCAL_STATE_UNAVAILABLE, OrkError } from '@ork/core';
 import type { Kysely } from 'kysely';
 import type { BunSqliteDriver } from './driver.js';
-import { LADDER } from './ladder.js';
+import { ladderFromEnv } from './ladder.js';
 import { LocalStateUnavailableError, openLocalState, type OpenOptions } from './open.js';
 import type { LocalStateSchema } from './schema.js';
 
@@ -42,9 +42,15 @@ export class LocalState {
     );
   }
 
-  /** The step names this build knows: what control health reports. */
+  /**
+   * The step names this build knows: what control health reports.
+   *
+   * Through the same seam `openLocalState` resolves its ladder with, so a
+   * process running with synthetic steps reports the ladder it would actually
+   * bring a home to rather than the one it was compiled with.
+   */
   static get schema(): string[] {
-    return [...LADDER];
+    return [...ladderFromEnv().names];
   }
 
   /**
@@ -125,5 +131,9 @@ export class LocalState {
   }
 }
 
-export { LocalStateUnavailableError, SchemaUnsupportedError } from './open.js';
-export type { OpenOptions } from './open.js';
+export {
+  LocalStateHeldError,
+  LocalStateUnavailableError,
+  SchemaUnsupportedError,
+} from './open.js';
+export type { LocalStateHold, OpenOptions } from './open.js';

@@ -1036,6 +1036,132 @@ try {
       stop(home);
     }
 
+    // 14l. Local state at an older ledger, on the packaged artifacts: the
+    //      schema-only upgrade runs automatically, behind a backup under
+    //      `migrations/`, and the home reaches ready (specification
+    //      `01M21RJYQP`, decision 6). The empty ledger is the older ledger the
+    //      shipped one-step ladder can express.
+    {
+      const home = join(scratch, 'svc-upgrade');
+      mkdirSync(home, { recursive: true });
+      const dbPath = join(home, 'state.sqlite3');
+      const { Database } = await import('bun:sqlite');
+      {
+        // A database an older ork left behind: the migrator's ledger table,
+        // with no rows in it, and rows of its own that must survive.
+        const old = new Database(dbPath, { create: true });
+        old.exec(
+          'create table ork_schema_ledger (name varchar(255) not null primary key, timestamp varchar(255) not null)',
+        );
+        old.exec('create table keepsakes (k text primary key, v text)');
+        old.query('insert into keepsakes (k, v) values (?, ?)').run('claim', 'still mine');
+        old.close();
+      }
+
+      const upgraded = start(home);
+      let health = {};
+      try {
+        const status = spawnSync(
+          BUN,
+          [join(resources, 'cli/ork.mjs'), 'daemon', 'status', '--json'],
+          {
+            encoding: 'utf8',
+            env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+          },
+        );
+        health = JSON.parse(status.stdout).health ?? JSON.parse(status.stdout);
+      } catch {
+        /* reported below */
+      }
+
+      let after = { steps: [], tables: [], keepsakes: [] };
+      try {
+        const db = new Database(dbPath, { readwrite: true, create: false });
+        after = {
+          steps: db.query('select name from ork_schema_ledger order by timestamp').all().map((r) => r.name),
+          tables: db
+            .query("select name from sqlite_master where type = 'table' order by name")
+            .all()
+            .map((r) => r.name),
+          keepsakes: db.query('select k, v from keepsakes').all(),
+        };
+        db.close();
+      } catch (err) {
+        after = { steps: [], tables: [], keepsakes: [], error: String(err) };
+      }
+
+      const schema = Array.isArray(health.localStateSchema) ? health.localStateSchema : [];
+      check(
+        'a home at an older ledger upgrades itself to ready, applying the missing steps',
+        upgraded.line?.state === 'ready' &&
+          schema.length > 0 &&
+          after.steps.join() === schema.join() &&
+          after.tables.includes('registrations') &&
+          // The upgrade "converts no graph, clears no claim or tether": the
+          // rows that were there are still there, unchanged.
+          after.keepsakes.length === 1 &&
+          after.keepsakes[0]?.v === 'still mine',
+        `host ${JSON.stringify(upgraded.line)}, schema ${JSON.stringify(schema)}, ` +
+          `file ${JSON.stringify(after)}`,
+      );
+
+      // The backup: one upgrade record under `migrations/`, complete, naming a
+      // file that is there and hashes to what it recorded.
+      let record = null;
+      let backup = { exists: false, hash: null };
+      try {
+        const dirs = readdirSync(join(home, 'migrations'));
+        for (const dir of dirs) {
+          const doc = JSON.parse(readFileSync(join(home, 'migrations', dir, 'local-state.json'), 'utf8'));
+          if (doc.kind === 'upgrade') record = { ...doc, dir };
+        }
+        if (record?.backup) {
+          const path = join(home, 'migrations', record.dir, record.backup.file);
+          const { createHash } = await import('node:crypto');
+          backup = {
+            exists: true,
+            hash: createHash('sha256').update(readFileSync(path)).digest('hex'),
+          };
+        }
+      } catch {
+        /* reported below */
+      }
+      check(
+        'and it backed the database up under migrations/ before the first step, hash and all',
+        record !== null &&
+          record.kind === 'upgrade' &&
+          record.source.length === 0 &&
+          record.target.join() === schema.join() &&
+          record.completedAt !== null &&
+          record.error === null &&
+          backup.exists &&
+          backup.hash === record.backup.hash,
+        `record ${JSON.stringify(record)}, backup ${JSON.stringify(backup)}`,
+      );
+
+      // A restart opens what is now current rather than upgrading it again.
+      stop(home);
+      for (let i = 0; i < 200 && alive(upgraded.line?.pid ?? -1); i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const again = start(home);
+      let upgrades = [];
+      try {
+        upgrades = readdirSync(join(home, 'migrations')).filter((dir) => {
+          const doc = JSON.parse(readFileSync(join(home, 'migrations', dir, 'local-state.json'), 'utf8'));
+          return doc.kind === 'upgrade';
+        });
+      } catch {
+        /* reported below */
+      }
+      check(
+        'a second start finds the ledger current and upgrades nothing again',
+        again.line?.state === 'ready' && upgrades.length === 1,
+        `host ${JSON.stringify(again.line)}, upgrades ${JSON.stringify(upgrades)}`,
+      );
+      stop(home);
+    }
+
     // 14k. A home holding a database that is not ork's: refused, named, and
     //      left exactly as it was found.
     {

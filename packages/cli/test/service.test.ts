@@ -268,6 +268,7 @@ describe('what `ork daemon status` prints', () => {
     installation: '/versions/b1/daemon/main.mjs',
     graphFormat: 2,
     localStateSchema: [],
+    localStateMigration: null,
     stop: null,
     pending: { operations: 2, commits: 1 },
     socket: '/h/daemon.sock',

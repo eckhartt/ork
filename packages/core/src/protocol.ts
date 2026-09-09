@@ -356,6 +356,18 @@ export interface PendingCounts {
  * this service is and whether it may talk to it — answered in every state
  * that has a listener, and regardless of build.
  */
+/** A local-state migration that failed, as control health reports it. */
+export interface LocalStateMigrationHold {
+  /** `fresh` for an initialization, `upgrade` for a schema-only upgrade. */
+  kind: string;
+  /** The migration ID, which is also its directory under `<home>/migrations/`. */
+  migration: string;
+  /** The phase it stopped in. */
+  phase: string;
+  /** Why it stopped. */
+  error: string;
+}
+
 export interface ControlHealth {
   ok: true;
   /** The control version this reply speaks. */
@@ -384,6 +396,16 @@ export interface ControlHealth {
    * Empty until local state lands (`01M21W8154`); the field is the contract.
    */
   localStateSchema: string[];
+  /**
+   * The local-state migration holding this home in maintenance, and why.
+   *
+   * Null in the ordinary case, including while a migration is running: it is
+   * set only where one *failed* and this home stays in maintenance until
+   * explicit recovery (specification `01M21RJYQP`, decisions 2 and 6). It is
+   * how an operator learns which phase stopped and what stopped it without
+   * reading the record out of Ork home by hand.
+   */
+  localStateMigration: LocalStateMigrationHold | null;
   /** The intentional-stop sequence, or null where this home has never stopped. */
   stop: StopMarker | null;
   pending: PendingCounts;

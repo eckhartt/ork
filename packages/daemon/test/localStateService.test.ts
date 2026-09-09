@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -256,6 +256,56 @@ describe('an elected daemon opens this home\'s local state before it admits anyt
     expect(health.localStateSchema).toEqual([...LADDER]);
     const answer = await control<ControlHealth>(homeSocketPath(home), controlRoute('health'));
     expect(answer?.body.state).toBe('ready');
+  }, 60_000);
+});
+
+describe('a home held in maintenance by a failed migration stays up and says why', () => {
+  it('names the phase and the error in control health, and refuses ordinary requests', async () => {
+    const { home, lockFd } = await electedHome('held');
+    // A home at the empty ledger — the shorter ledger this build can express —
+    // whose upgrade cannot get past its first step, because the table that
+    // step builds is already there under a name the ladder did not put it in.
+    const db = new Database(localStatePath(home), { create: true });
+    db.exec(
+      `create table ${LEDGER_TABLE} (name varchar(255) not null primary key, timestamp varchar(255) not null)`,
+    );
+    db.exec('create table registrations (id text primary key)');
+    db.close();
+    // A registrations table with no ledger row is refused as foreign; with the
+    // ledger table present and empty it is a strict prefix, so the upgrade runs
+    // and its one step collides with the table already there.
+    const daemon = await elect(home, lockFd);
+
+    // "maintenance fails or is interrupted → maintenance, across restarts,
+    // until explicit recovery": the service is up, and it is not ready.
+    expect(daemon.state).toBe('maintenance');
+    expect(daemon.localState, 'no local state was opened').toBeNull();
+
+    const answer = await control<ControlHealth>(homeSocketPath(home), controlRoute('health'));
+    expect(answer?.status).toBe(200);
+    expect(answer!.body.state).toBe('maintenance');
+    const hold = answer!.body.localStateMigration;
+    expect(hold, 'health names the migration holding this home').not.toBeNull();
+    expect(hold!.kind).toBe('upgrade');
+    expect(hold!.phase).toBe('applying');
+    expect(hold!.error.length).toBeGreaterThan(0);
+    expect(hold!.migration.length).toBeGreaterThan(0);
+
+    // Ordinary requests are turned away by name while it is held.
+    const turned = await rpc(homeSocketPath(home), 'info');
+    expect(turned?.ok).toBe(false);
+    expect(turned?.error?.code).toBe('ORK_SERVICE_MAINTENANCE');
+
+    // And the backup taken before that step is on disk, intact, with the
+    // record naming it and the reason it stopped.
+    const dirs = readdirSync(join(home, 'migrations'));
+    const record = JSON.parse(
+      readFileSync(join(home, 'migrations', dirs[0]!, 'local-state.json'), 'utf8'),
+    ) as { backup: { file: string } | null; error: string | null; completedAt: string | null };
+    expect(record.backup, 'the backup was taken before the step that failed').not.toBeNull();
+    expect(existsSync(join(home, 'migrations', dirs[0]!, record.backup!.file))).toBe(true);
+    expect(record.error).not.toBeNull();
+    expect(record.completedAt).toBeNull();
   }, 60_000);
 });
 

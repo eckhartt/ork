@@ -38,7 +38,7 @@ export const LEDGER_LOCK_TABLE = 'ork_schema_ledger_lock';
 /** Tables the migrator owns. Never application tables, never written by us. */
 export const LEDGER_TABLES: readonly string[] = [LEDGER_TABLE, LEDGER_LOCK_TABLE];
 
-const STEPS: Record<string, Migration> = {
+const BASE_STEPS: Record<string, Migration> = {
   /**
    * Repository registrations: the machine-local record of a repository at a
    * verified filesystem incarnation (specification decision 3), and the
@@ -91,20 +91,88 @@ const STEPS: Record<string, Migration> = {
   },
 };
 
+/**
+ * A ladder: the ordered step names, and the steps themselves.
+ *
+ * It is a value rather than a module-level constant because a build with one
+ * step cannot express a shorter *non-empty* ledger, a hole, or a step out of
+ * order — and the schema-only upgrade has to be proven against a longer ladder
+ * before step `0002` ever ships. `ladderFromEnv` is the seam that produces
+ * one; everything downstream takes the ladder it is handed.
+ */
+export interface Ladder {
+  readonly names: readonly string[];
+  readonly steps: Record<string, Migration>;
+}
+
+function ladderOf(steps: Record<string, Migration>): Ladder {
+  return { names: Object.keys(steps).sort(), steps };
+}
+
+/** This build's real ladder: what ships, and what health reports. */
+export const BASE_LADDER: Ladder = ladderOf(BASE_STEPS);
+
 /** The step names this build knows, in ladder order. */
-export const LADDER: readonly string[] = Object.keys(STEPS).sort();
+export const LADDER: readonly string[] = BASE_LADDER.names;
 
-/** The in-memory provider. There are no migration files and no directory. */
-const PROVIDER: MigrationProvider = {
-  getMigrations(): Promise<Record<string, Migration>> {
-    return Promise.resolve(STEPS);
-  },
-};
+/**
+ * The synthetic-step seam, in the same family as `ORK_LOCAL_STATE_KILL_AT`.
+ *
+ * A comma-separated list of extra step names appended after the real ladder.
+ * Each builds one table of its own name and nothing else, so a test can put a
+ * home at a shorter ledger than the running build's and watch the upgrade
+ * apply what is missing — end to end, through a spawned daemon, which no
+ * in-process override could reach. Unset, this is a comparison against
+ * undefined and the real ladder is what runs.
+ */
+export const LADDER_STEPS_ENV = 'ORK_LOCAL_STATE_TEST_STEPS';
 
-export function migratorFor(db: Kysely<LocalStateSchema>): Migrator {
+/** One synthetic step: a table named after it, so applying it is observable. */
+function probeStep(name: string): Migration {
+  return {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        // The name is a step name, not user input: the seam is a declared test
+        // facility and the builder quotes the identifier either way.
+        .createTable(name as never)
+        .addColumn('id', 'text', (c) => c.primaryKey().notNull())
+        .execute();
+    },
+  };
+}
+
+/** The real ladder, plus any synthetic steps this process was told to add. */
+export function ladderFromEnv(env: NodeJS.ProcessEnv = process.env): Ladder {
+  const extra = (env[LADDER_STEPS_ENV] ?? '')
+    .split(',')
+    .map((name) => name.trim())
+    .filter((name) => name !== '');
+  return extra.length === 0 ? BASE_LADDER : ladderWith(extra);
+}
+
+/** The real ladder with named synthetic steps after it. For tests only. */
+export function ladderWith(extra: readonly string[]): Ladder {
+  const steps: Record<string, Migration> = { ...BASE_STEPS };
+  for (const name of extra) steps[name] = probeStep(name);
+  return ladderOf(steps);
+}
+
+/** A ladder holding only the first `count` steps of another. For tests only. */
+export function ladderUpTo(ladder: Ladder, count: number): Ladder {
+  const steps: Record<string, Migration> = {};
+  for (const name of ladder.names.slice(0, count)) steps[name] = ladder.steps[name]!;
+  return ladderOf(steps);
+}
+
+export function migratorFor(db: Kysely<LocalStateSchema>, ladder: Ladder): Migrator {
+  const provider: MigrationProvider = {
+    getMigrations(): Promise<Record<string, Migration>> {
+      return Promise.resolve(ladder.steps);
+    },
+  };
   return new Migrator({
     db,
-    provider: PROVIDER,
+    provider,
     migrationTableName: LEDGER_TABLE,
     migrationLockTableName: LEDGER_LOCK_TABLE,
     // Forward-only means ordered: a step that arrives out of sequence is a
@@ -138,9 +206,10 @@ export class LadderStepError extends Error {
  */
 export async function applyLadder(
   db: Kysely<LocalStateSchema>,
+  ladder: Ladder,
   onStep?: (step: string, index: number) => void | Promise<void>,
 ): Promise<string[]> {
-  const migrator = migratorFor(db);
+  const migrator = migratorFor(db, ladder);
   const applied: string[] = [];
 
   for (;;) {

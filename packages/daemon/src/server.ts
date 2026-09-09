@@ -45,6 +45,7 @@ import {
   type ControlStopResult,
   type DaemonOp,
   type HealthInfo,
+  type LocalStateMigrationHold,
   type PendingCounts,
   type RpcRequest,
   type RpcResponse,
@@ -58,7 +59,7 @@ import { RepositoryRegistry } from './repo/registry.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
 import { TetherTable, TetheredError } from './tethers.js';
-import { LocalState } from './state/localState.js';
+import { LocalState, LocalStateHeldError } from './state/localState.js';
 import { noteControlHealth } from './state/progress.js';
 
 export interface DaemonOptions {
@@ -400,6 +401,13 @@ export class OrkDaemon {
    * decisions 2 and 6).
    */
   localState: LocalState | null = null;
+  /**
+   * The local-state migration that failed and is holding this home in
+   * maintenance, or null. Reported by control health, and the reason this
+   * service is up at all in that state: the controls have to be able to say
+   * what stopped (specification `01M21RJYQP`, decisions 2 and 6).
+   */
+  localStateHold: LocalStateMigrationHold | null = null;
   private readonly localStateBatches: number;
   private readonly atcResolvePollMs: number;
   private readonly atcResolveDeadlineMs: number;
@@ -571,14 +579,26 @@ export class OrkDaemon {
       // Only the elected owner does this: the home lock is what makes one
       // process the sole writer of `state.sqlite3`, and a per-repository
       // daemon holds none.
-      daemon.localState = await LocalState.open({
-        home,
-        testBatches: daemon.localStateBatches,
-        onMaintenance: () => {
-          daemon.state = 'maintenance';
-          daemon.writeDiagnostics();
-        },
-      });
+      try {
+        daemon.localState = await LocalState.open({
+          home,
+          testBatches: daemon.localStateBatches,
+          onMaintenance: () => {
+            daemon.state = 'maintenance';
+            daemon.writeDiagnostics();
+          },
+        });
+      } catch (err) {
+        // A *failed* migration is not a startup failure: the home stays in
+        // maintenance, across restarts, until explicit recovery, and this
+        // service stays up so its controls can name the phase and the error.
+        // Every other refusal still propagates and exits with a
+        // startup-failure marker.
+        if (!(err instanceof LocalStateHeldError)) throw err;
+        daemon.localStateHold = { ...err.hold };
+        daemon.state = 'maintenance';
+        daemon.writeDiagnostics();
+      }
     }
 
     // Only the per-repository daemon watches here: a handle-addressed context
@@ -590,7 +610,10 @@ export class OrkDaemon {
     });
     daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
     daemon.atc.start();
-    daemon.state = 'ready';
+    // A home held in maintenance by a failed local-state migration never
+    // reaches ready; ordinary requests are turned away with
+    // ORK_SERVICE_MAINTENANCE until it is recovered.
+    if (daemon.localStateHold === null) daemon.state = 'ready';
     // Last, because it announces readiness: the native host and the chassis
     // both learn that this home is served by reading this file, and it must
     // not say ready before the socket is bound and answering.
@@ -876,6 +899,9 @@ export class OrkDaemon {
       // by. The ledger *is* the schema version (specification `01M21RJYQP`,
       // decision 6) — there is no integer beside it.
       localStateSchema: LocalState.schema,
+      // Null unless a local-state migration failed: the phase it stopped in
+      // and why, so an operator has somewhere to start.
+      localStateMigration: this.localStateHold,
       stop: this.stopMarker,
       pending: this.pending(),
       socket: this.socketPath,
