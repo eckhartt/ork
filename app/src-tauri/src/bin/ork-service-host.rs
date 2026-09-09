@@ -2,6 +2,8 @@
 //!
 //!     ork-service-host start [--repo DIR] [--bun BIN] [--daemon JS] [--wait-ms N]
 //!     ork-service-host status
+//!     ork-service-host force-stop [--grace-ms N] [--by WHO]
+//!     ork-service-host proc-start --pid N
 //!
 //! Prints exactly one JSON line on stdout and exits — the same shape of
 //! exchange the daemon's own hello uses, so a caller parses one line and is
@@ -36,9 +38,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use service_host::{
-    artifact_set, daemon_entry, daemon_log, home_dir, home_lock, home_socket, parse_args,
-    service_file, Command as Verb, Observation, Report, ServiceDoc, FILE_MODE, HOME_MODE,
-    LOCK_SLOT, ORK_NO_HOME, ORK_SERVICE_HOST, POLL, STARTUP_WAIT,
+    artifact_set, daemon_entry, daemon_log, force_target, format_start_time, home_dir, home_lock,
+    home_socket, parse_args, plausible_start, service_file, stop_patch, Command as Verb,
+    ForceTarget, Observation, Report, ServiceDoc, FILE_MODE, FORCE_GRACE, FORCE_REAP, HOME_MODE,
+    LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY, ORK_NO_HOME, ORK_SERVICE_HOST, POLL,
+    STARTUP_WAIT,
 };
 
 fn main() {
@@ -51,6 +55,12 @@ fn main() {
         }
     };
 
+    // Answered before the home is touched: it is a question about a PID, not
+    // about a home, and it must work for a process whose home is unreadable.
+    if let Verb::ProcStart { pid } = verb {
+        std::process::exit(proc_start_line(pid));
+    }
+
     let home = match canonical_home() {
         Ok(home) => home,
         Err((code, message)) => {
@@ -59,15 +69,118 @@ fn main() {
         }
     };
 
+    // Which state counts as done depends on what was asked for, so it is
+    // decided from the verb rather than guessed from the report.
+    let wanted = match verb {
+        Verb::ForceStop { .. } => "stopped",
+        _ => "ready",
+    };
     let report = match verb {
         Verb::Status => Report::observed(&home, false, &observe(&home)),
         Verb::Start { repo, bun, daemon, wait } => {
             start(&home, repo, bun, daemon, wait.unwrap_or(STARTUP_WAIT))
         }
+        Verb::ForceStop { grace, by } => {
+            force_stop(&home, grace.unwrap_or(FORCE_GRACE), by.as_deref())
+        }
+        // Handled above, before the home exists.
+        Verb::ProcStart { .. } => unreachable!(),
     };
-    let ready = report.state == "ready" && report.error.is_none();
+    // A force-stop succeeds by reaching `stopped`; every other verb by reaching
+    // `ready`. Both are "the home is in the state this command exists to put it
+    // in", and in both cases the error code in the line, not the status, is the
+    // precise signal.
+    let done = report.error.is_none() && report.state == wanted;
     emit(&report);
-    std::process::exit(if ready { 0 } else { 1 });
+    std::process::exit(if done { 0 } else { 1 });
+}
+
+/// `proc-start --pid N`: the kernel's start time for one process, on one line.
+///
+/// A shape of its own rather than a `Report`, because it answers a question
+/// about a process rather than about a home — a report full of `null` homes
+/// would be a worse contract than a small line that says what it is.
+fn proc_start_line(pid: i32) -> i32 {
+    match process_start(pid) {
+        Some((sec, usec)) => {
+            let line = serde_json::json!({
+                "ork": "proc-start",
+                "pid": pid,
+                "startTime": format_start_time(sec, usec),
+                // The same instant as milliseconds since the epoch, so the
+                // caller can record a human-readable start time that came from
+                // the kernel rather than from its own uptime arithmetic.
+                "epochMs": sec * 1000 + i64::from(usec) / 1000,
+            });
+            println!("{line}");
+            0
+        }
+        None => {
+            let line = serde_json::json!({
+                "ork": "proc-start",
+                "pid": pid,
+                "startTime": serde_json::Value::Null,
+                "error": {
+                    "code": ORK_SERVICE_HOST,
+                    "message": format!("the kernel describes no process {pid}"),
+                },
+            });
+            println!("{line}");
+            1
+        }
+    }
+}
+
+/// The kernel's own start time for a PID: seconds and microseconds.
+///
+/// `KERN_PROC_PID` answers with a `struct kinfo_proc`, whose first member is
+/// `struct extern_proc`, whose first member is in turn a union holding
+/// `p_starttime` — so the timeval this wants is the first sixteen bytes of the
+/// reply, `time_t` seconds then `suseconds_t` microseconds. Read as bytes
+/// rather than through a struct definition so nothing here depends on a
+/// particular libc binding, and sanity-checked by `plausible_start` so a
+/// layout that ever moved is reported as *unavailable* rather than recorded as
+/// an identity.
+#[cfg(target_os = "macos")]
+fn process_start(pid: i32) -> Option<(i64, i32)> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // Generously larger than `kinfo_proc` (648 bytes on this platform); sysctl
+    // reports what it actually wrote.
+    let mut buf = vec![0u8; 4096];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // A PID nobody is using answers successfully with nothing in it.
+    if rc != 0 || len < 16 {
+        return None;
+    }
+    let sec = i64::from_ne_bytes(buf[0..8].try_into().ok()?);
+    let usec = i32::from_ne_bytes(buf[8..12].try_into().ok()?);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    plausible_start(sec, now).then_some((sec, usec))
+}
+
+/// Every other platform: no identity, and therefore no force-stop that can
+/// prove its target. macOS is the verified target (specification
+/// `01M21RJYQP`); Linux gets this through `/proc/<pid>/stat` when a Linux build
+/// is first cut.
+#[cfg(not(target_os = "macos"))]
+fn process_start(_pid: i32) -> Option<(i64, i32)> {
+    None
 }
 
 fn emit(report: &Report) {
@@ -202,7 +315,7 @@ fn start(
         // A leftover `service.json` from a killed owner would otherwise be read
         // by our own wait below and mistaken for this launch coming up. We hold
         // the lock, so no live owner can be describing itself here.
-        let _ = std::fs::remove_file(service_file(home));
+        clear_for_election(home);
         if let Err(report) = spawn_daemon(home, &lock, repo, bun, daemon) {
             return report;
         }
@@ -357,5 +470,209 @@ fn spawn_daemon(
                 format!("spawning the daemon on {bun}: {err}"),
             ))
         }
+    }
+}
+
+/// Clear the previous owner's description of itself, and keep its stop marker.
+///
+/// The document has to go — our own wait below reads it, and a leftover
+/// `ready` from a killed owner would be mistaken for this launch coming up —
+/// but the intentional-stop sequence in it must **not**. It is history, not
+/// state: an already-open UI decides whether to restart by comparing the
+/// sequence it remembers with the one recorded now, and a marker that vanished
+/// on the next election would let that UI conclude nothing ever happened.
+///
+/// So the file is rewritten with everything about the old process cleared and
+/// the marker carried across. Only if that cannot be written is the file
+/// removed, which is the old behaviour and still better than leaving a stale
+/// `ready` in place.
+fn clear_for_election(home: &Path) {
+    let existing = std::fs::read_to_string(service_file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let marker = existing.as_ref().and_then(|doc| doc.get("stop")).cloned();
+    let Some(marker) = marker.filter(|marker| !marker.is_null()) else {
+        let _ = std::fs::remove_file(service_file(home));
+        return;
+    };
+    let cleared = serde_json::json!({
+        "ork": "service",
+        "version": 1,
+        // An empty state reads as `starting` in the verdict, exactly as an
+        // absent document does: an owner holds the lock and has not announced
+        // itself yet.
+        "state": "",
+        "pid": 0,
+        "startedAt": "",
+        "startTime": serde_json::Value::Null,
+        "epoch": "",
+        "home": home.display().to_string(),
+        "build": "",
+        "socket": "",
+        "repo": serde_json::Value::Null,
+        "pending": { "operations": 0, "commits": 0 },
+        "stop": marker,
+    });
+    if write_diagnostics(home, &cleared).is_err() {
+        let _ = std::fs::remove_file(service_file(home));
+    }
+}
+
+/// Write `service.json` durably, or say why not.
+///
+/// Whole document, temp file, fsync, rename, fsync the directory — the same
+/// ordering the daemon uses (`packages/core/src/service.ts`), because the two
+/// write the same file and a marker is only a marker if it survives losing
+/// power. The rename is what makes a reader see one document or the other and
+/// never half of one.
+fn write_diagnostics(home: &Path, doc: &serde_json::Value) -> std::io::Result<()> {
+    let target = service_file(home);
+    let temp = home.join(format!("service.json.{}.tmp", std::process::id()));
+    let text = format!("{}\n", serde_json::to_string_pretty(doc)?);
+    {
+        let mut file =
+            OpenOptions::new().create(true).write(true).truncate(true).mode(FILE_MODE).open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    if let Err(err) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    // Best effort: a filesystem that will not fsync a directory has still
+    // committed the file itself.
+    if let Ok(dir) = File::open(home) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Record the intentional-stop sequence, and prove it landed.
+///
+/// Read, patch, write, then **read back and check the sequence**: a write that
+/// appeared to succeed and did not is exactly what this ordering exists to
+/// catch. Nothing is signalled until this has returned the marker it wrote —
+/// the specification's rule is that no intentional stop is ever reported
+/// without its durable marker, and force-stop is an intentional stop.
+fn record_stop(home: &Path, kind: &str, by: Option<&str>) -> Result<i64, String> {
+    let existing = std::fs::read_to_string(service_file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let doc = stop_patch(existing.as_ref(), home, kind, &service_host::iso8601(service_host::now_ms()), by);
+    let wrote = doc
+        .get("stop")
+        .and_then(|stop| stop.get("sequence"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    write_diagnostics(home, &doc).map_err(|err| format!("{err}"))?;
+    let back = std::fs::read_to_string(service_file(home))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|doc| doc.get("stop").and_then(|s| s.get("sequence")).and_then(serde_json::Value::as_i64));
+    if back != Some(wrote) {
+        return Err("the document read back does not carry the marker that was just written".into());
+    }
+    Ok(wrote)
+}
+
+/// `force-stop`: end the owner without asking it.
+///
+/// The order is the specification's, and each step is a refusal point:
+///
+/// 1. Nobody holding the lock means nothing to stop — and nothing to record
+///    either, because bumping the sequence would suppress an open UI's restart
+///    over a stop that never happened.
+/// 2. Record the intentional-stop sequence, exactly as graceful stop does. If
+///    it cannot be written, refuse: the operator repairs the storage or ends
+///    the process by hand, and admission is left exactly as it was.
+/// 3. Verify the target by PID **and** kernel start time, both recorded at
+///    election. Any mismatch refuses without signalling anything.
+/// 4. Signal the process group — SIGTERM, then SIGKILL if it is still there
+///    after the grace. The group, not the process: the daemon was given a
+///    session of its own at election, so its group is exactly it and the
+///    children it spawned.
+///
+/// It speaks no RPC anywhere in that, which is what makes it work against a
+/// service of another build, a wedged service, or one whose socket is gone.
+fn force_stop(home: &Path, grace: Duration, by: Option<&str>) -> Report {
+    let seen = observe(home);
+    if seen.lock_free {
+        // Already stopped. Idempotent by design: an operator running this twice
+        // should not be told they broke something.
+        return Report::observed(home, false, &seen);
+    }
+
+    let sequence = match record_stop(home, "force", by) {
+        Ok(sequence) => sequence,
+        Err(message) => {
+            return Report::refused(
+                home,
+                &seen,
+                ORK_CONTROL_STORAGE,
+                format!(
+                    "the intentional-stop sequence could not be recorded in {}: {message} — \
+                     nothing was signalled and the service is untouched; repair the storage, or \
+                     end the process explicitly",
+                    service_file(home).display()
+                ),
+            )
+        }
+    };
+
+    let kernel = seen
+        .doc
+        .as_ref()
+        .and_then(|doc| process_start(doc.pid))
+        .map(|(sec, usec)| format_start_time(sec, usec));
+    let pid = match force_target(seen.lock_free, seen.doc.as_ref(), kernel.as_deref()) {
+        ForceTarget::Signal(pid) => pid,
+        ForceTarget::Nothing => return Report::observed(home, false, &seen),
+        ForceTarget::Refuse(message) => {
+            let mut report = Report::refused(home, &seen, ORK_FORCE_IDENTITY, message);
+            report.stop_sequence = Some(sequence);
+            return report;
+        }
+    };
+
+    // Negative PID: the process group, which is the daemon and every child it
+    // still has. `setsid` at election made that group exactly this service.
+    unsafe { libc::kill(-pid, libc::SIGTERM) };
+    let mut signal = "SIGTERM";
+    if !wait_for_exit(home, pid, grace) {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        signal = "SIGKILL";
+        wait_for_exit(home, pid, FORCE_REAP);
+    }
+
+    let after = observe(home);
+    let mut report = Report::observed(home, false, &after);
+    report.signal = Some(signal.into());
+    report.stop_sequence = Some(sequence);
+    if !after.lock_free {
+        report.error = Some(service_host::ReportError {
+            code: ORK_FORCE_IDENTITY.into(),
+            message: format!(
+                "PID {pid} was sent {signal} and the home lock is still held — the process, or a \
+                 child holding a duplicate of its descriptor, has not exited"
+            ),
+        });
+    }
+    report
+}
+
+/// Wait for the signalled owner to be gone: the lock free, or the PID no longer
+/// a live process. The lock is the real answer — it is what a next election
+/// contends for — and the PID is what answers first when a child still holds a
+/// duplicate descriptor.
+fn wait_for_exit(home: &Path, pid: i32, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if !pid_alive(pid) && lock_is_free(home) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
     }
 }
