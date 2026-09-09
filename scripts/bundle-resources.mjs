@@ -77,13 +77,14 @@ for (const [entry, outfile] of bundles) {
     // ws's optional native peers: uninstalled, and ws try/catch-guards the
     // require, so leaving them external keeps the bundle pure JS.
     //
-    // `bun:sqlite` is external for a different reason: it is not a package at
-    // all, it is the runtime itself. esbuild has no Bun platform (see
-    // `platform` above), so it would try to resolve the specifier on disk and
-    // fail the build. Left external, it stays a bare import the runtime
-    // answers — which is the whole point of the binding the ruling chose
-    // (`01M21P31YA`, "`bun:sqlite` is the binding").
-    external: ['bufferutil', 'utf-8-validate', 'bun:sqlite'],
+    // `bun:sqlite` and `bun:ffi` are external for a different reason: they are
+    // not packages at all, they are the runtime itself. esbuild has no Bun
+    // platform (see `platform` above), so it would try to resolve the
+    // specifiers on disk and fail the build. Left external, they stay bare
+    // imports the runtime answers — which is the whole point of the binding
+    // the ruling chose (`01M21P31YA`, "`bun:sqlite` is the binding") and of
+    // taking the repository `flock` through the platform C library ("Locks").
+    external: ['bufferutil', 'utf-8-validate', 'bun:sqlite', 'bun:ffi'],
     // `@ork/core/artifact.ts` reads `__ORK_BUILD_MANIFEST__`, a bare
     // identifier no environment can set — which is the point: substituting the
     // document here is what makes the daemon and CLI from one run name

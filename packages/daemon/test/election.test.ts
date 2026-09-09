@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { closeSync, existsSync, mkdtempSync, openSync, rmSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -11,6 +12,7 @@ import {
   daemonLogPath,
   homeLockPath,
   homeSocketPath,
+  localStatePath,
   parseServiceDiagnostics,
   serviceFilePath,
 } from '@ork/core';
@@ -380,14 +382,22 @@ describe.skipIf(HOST === null)('the native service host elects one owner', () =>
 
   it('records the daemon\'s own output where a failed start can be read', async () => {
     const home = await freshHome('log');
-    // A repository that is not one: the daemon refuses, writes its failure and
-    // exits, and the host reports what it observed instead of hanging.
-    const notARepo = join(box, 'not-a-repo');
-    await mkdir(notARepo, { recursive: true });
+    // A local state that is somebody else's: the daemon refuses to initialize
+    // over it, writes its failure and exits, and the host reports what it
+    // observed instead of hanging.
+    //
+    // It used to be a `--repo` that was not a repository. That stopped being a
+    // failure when repositories started opening through the shared daemon
+    // (`01M21W82GR`): the elected service opens none at start and `--repo` is
+    // only a hint it records, so a bad one is ignored rather than fatal. This
+    // is the same plumbing under a failure that is still real.
+    const foreign = new Database(localStatePath(home), { create: true });
+    foreign.exec('create table someone_elses (a text)');
+    foreign.close();
     const { line, code } = await runHost(home, [
       'start',
       '--repo',
-      notARepo,
+      repo,
       '--bun',
       process.execPath,
       '--daemon',
@@ -404,7 +414,7 @@ describe.skipIf(HOST === null)('the native service host elects one owner', () =>
     // in the home's log, which is readable with no daemon and no database.
     expect(line?.log).toBe(daemonLogPath(home));
     const log = await readFile(daemonLogPath(home), 'utf8');
-    expect(log).toContain('ORK_NO_REPO');
+    expect(log).toContain('ORK_LOCAL_STATE_UNAVAILABLE');
   }, 60000);
 });
 

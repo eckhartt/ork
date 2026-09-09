@@ -455,8 +455,8 @@ describe.skipIf(!READY)('graceful stop', () => {
       // could not be recorded must not half-close the service.
       const health = await control<ControlHealth>({ socketPath: socket, path: controlRoute('health') });
       expect(health?.body.state).toBe('ready');
-      const info = await rpcAsThisBuild(socket, 'info');
-      expect(info?.body.ok).toBe(true);
+      const info = await rpcAsThisBuild(socket, 'info', [], undefined, await admit(socket));
+      expect(info?.body.ok, JSON.stringify(info?.body.error)).toBe(true);
       expect(running(line!.pid!)).toBe(true);
     } finally {
       await stopService(home);
@@ -472,7 +472,7 @@ describe.skipIf(!READY)('graceful stop', () => {
       // A genuinely slow accepted operation to drain: a sync whose ssh takes
       // seconds. It is not awaited — the point is that it is still running.
       await addSlowRemote();
-      const slow = rpcAsThisBuild(socket, 'sync', [], 180_000);
+      const slow = rpcAsThisBuild(socket, 'sync', [], 180_000, await admit(socket));
       await until('the sync to be accepted', async () => {
         const health = await control<ControlHealth>({ socketPath: socket, path: controlRoute('health') });
         return (health?.body.pending.operations ?? 0) > 0;
@@ -507,7 +507,7 @@ describe.skipIf(!READY)('graceful stop', () => {
       const { line } = await start(home, [], slowSync());
       const socket = homeSocketPath(home);
       await addSlowRemote();
-      const slow = rpcAsThisBuild(socket, 'sync', [], 180_000);
+      const slow = rpcAsThisBuild(socket, 'sync', [], 180_000, await admit(socket));
       await until('the sync to be accepted', async () => {
         const health = await control<ControlHealth>({ socketPath: socket, path: controlRoute('health') });
         return (health?.body.pending.operations ?? 0) > 0;
@@ -687,14 +687,44 @@ async function addSlowRemote(): Promise<void> {
   await execFileP('git', ['remote', 'add', 'origin', 'ssh://git@localhost/nowhere'], { cwd: repo });
 }
 
-/** An ordinary request naming this suite's own build, so only admission can refuse it. */
-async function rpcAsThisBuild(socketPath: string, op: string, args: unknown[] = [], timeoutMs?: number) {
+/**
+ * An ordinary request naming this suite's own build, so only admission can
+ * refuse it.
+ *
+ * The envelope is optional because admission is checked *before* the session
+ * is: a request that arrives while the service is draining is turned away with
+ * ORK_DRAINING whether or not it holds one, and that ordering is part of what
+ * these tests prove. A request that has to actually run carries a session and
+ * a handle from `admit`.
+ */
+async function rpcAsThisBuild(
+  socketPath: string,
+  op: string,
+  args: unknown[] = [],
+  timeoutMs?: number,
+  envelope: { session?: string; handle?: string } = {},
+) {
   const { artifactBuild } = await import('@ork/core');
   return control<{ ok: boolean; result?: unknown; error?: { code: string; message: string } }>({
     socketPath,
     path: `/rpc?build=${encodeURIComponent(artifactBuild().id)}`,
     method: 'POST',
-    body: { op, args },
+    body: { op, args, ...envelope },
     timeoutMs,
   });
+}
+
+/**
+ * A logical session and a handle on this suite's repository — what every
+ * ordinary graph request on the elected service needs (specification
+ * `01M21RJYQP`, decision 4).
+ */
+async function admit(socketPath: string): Promise<{ session: string; handle: string }> {
+  const opened = await rpcAsThisBuild(socketPath, 'session.open');
+  const session = (opened?.body.result as { session: string }).session;
+  const held = await rpcAsThisBuild(socketPath, 'repo.open', [{ checkout: repo }], undefined, {
+    session,
+  });
+  expect(held?.body.ok, JSON.stringify(held?.body.error)).toBe(true);
+  return { session, handle: (held.body.result as { handle: string }).handle };
 }

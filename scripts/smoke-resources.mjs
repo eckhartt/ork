@@ -14,7 +14,7 @@
  * Run from anywhere: bun run smoke:resources
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -235,10 +235,30 @@ try {
     execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
     spawnSync(BUN, [join(resources, 'daemon/init.mjs'), '--repo', repo], { encoding: 'utf8' });
 
-    const daemon = spawn(BUN, [join(resources, 'daemon/main.mjs'), '--repo', repo, '--no-ui'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
-    });
+    // Elected, not per-repository: the CLI opens a session and a repository on
+    // the service it talks to (`01M21W82GR`), and only the elected owner of an
+    // Ork home has that surface. The lock descriptor is held here and passed in
+    // slot 3, exactly as the native host passes the one it won.
+    const mismatchHome = join(scratch, 'mismatch-home');
+    mkdirSync(mismatchHome, { recursive: true, mode: 0o700 });
+    const mismatchLock = openSync(join(mismatchHome, 'service.lock'), 'a', 0o600);
+    const daemon = spawn(
+      BUN,
+      [
+        join(resources, 'daemon/main.mjs'),
+        '--repo',
+        repo,
+        '--no-ui',
+        '--home',
+        mismatchHome,
+        '--home-lock-fd',
+        '3',
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe', mismatchLock],
+        env: { ...process.env, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+      },
+    );
     const hello = await firstLine(daemon);
     const rootManifest = join(root, 'ork-build.json');
     const saved = readFileSync(rootManifest, 'utf8');
@@ -254,7 +274,12 @@ try {
       const res = spawnSync(BUN, [devCli, 'ls', '--json'], {
         encoding: 'utf8',
         cwd: repo,
-        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+        env: {
+          ...process.env,
+          ORK_HOME: mismatchHome,
+          ORK_SOCKET: hello?.socket ?? '',
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        },
       });
       let error = {};
       try {
@@ -275,7 +300,12 @@ try {
       const human = spawnSync(BUN, [devCli, 'ls'], {
         encoding: 'utf8',
         cwd: repo,
-        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+        env: {
+          ...process.env,
+          ORK_HOME: mismatchHome,
+          ORK_SOCKET: hello?.socket ?? '',
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        },
       });
       check(
         'and in prose, naming both builds, the installation and stop/drain/start',
@@ -293,7 +323,12 @@ try {
       const ok = spawnSync(BUN, [devCli, 'ls', '--json'], {
         encoding: 'utf8',
         cwd: repo,
-        env: { ...process.env, ORK_SOCKET: hello?.socket ?? '' },
+        env: {
+          ...process.env,
+          ORK_HOME: mismatchHome,
+          ORK_SOCKET: hello?.socket ?? '',
+          ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+        },
       });
       check(
         'a client of the daemon\'s own build is served over the same socket',
@@ -303,6 +338,7 @@ try {
     } finally {
       writeFileSync(rootManifest, saved);
       daemon.kill('SIGTERM');
+      closeSync(mismatchLock);
     }
   }
 
@@ -1016,7 +1052,102 @@ try {
       );
     }
 
-    // 14i. A service that cannot finish starting records why, and lets go.
+    // 14i. Repositories opened through the shared service, from the packaged
+    //      artifacts (`01M21W82GR`). Two things only a real service can show:
+    //      an ordinary command in a *second* checkout of one repository going
+    //      through the one home daemon, and two independent clones — with the
+    //      same node IDs in them — staying entirely separate.
+    {
+      const home = join(scratch, 'svc-repos');
+      mkdirSync(home, { recursive: true });
+      const started = start(home);
+      const cli = (cwd, ...args) =>
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+          encoding: 'utf8',
+          cwd,
+          env: {
+            ...process.env,
+            ORK_HOME: home,
+            ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+          },
+        });
+      const json = (res) => {
+        try {
+          return JSON.parse(res.stdout);
+        } catch {
+          return null;
+        }
+      };
+
+      // A repository with a graph, reached through the service from the
+      // checkout it was made in.
+      const home1 = join(realpathSync(scratch), 'repo-one');
+      execFileSync('git', ['init', '--quiet', home1]);
+      execFileSync('git', ['-C', home1, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', home1, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', home1, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const inited = cli(home1, 'init', '--json');
+      const made = json(cli(home1, 'create', 'feature', 'Through the service', '--json'));
+      check(
+        'the packaged CLI inits and writes a graph through the home service',
+        started.line?.state === 'ready' && inited.status === 0 && typeof made?.id === 'string',
+        `start ${JSON.stringify(started.line)}, init ${inited.status}, create ${JSON.stringify((cli(home1, 'ls').stdout ?? '').slice(0, 200))}`,
+      );
+
+      // A second checkout of that same repository — a linked worktree — is
+      // one registration and one context, so `ork ls` there is the same graph.
+      const worktree = join(realpathSync(scratch), 'repo-one-wt');
+      execFileSync('git', ['-C', home1, 'worktree', 'add', '--quiet', worktree, '-b', 'side']);
+      const fromWorktree = json(cli(worktree, 'ls', '--json'));
+      check(
+        'ork ls in a second checkout reads the same graph through the home daemon',
+        (fromWorktree?.nodes ?? []).some((node) => node.id === made?.id),
+        `worktree ls ${JSON.stringify((cli(worktree, 'ls').stdout ?? '').slice(0, 200))}`,
+      );
+
+      // Two independent clones with identical node IDs in them. They are two
+      // repositories, so they are two registrations — no remote URL, branch
+      // name or equal node ID transfers state between them.
+      const clone = join(realpathSync(scratch), 'repo-one-clone');
+      execFileSync('git', ['clone', '--quiet', home1, clone]);
+      execFileSync('git', ['-C', clone, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', clone, 'config', 'user.name', 't']);
+      const sharedInClone = json(cli(clone, 'ls', '--json'));
+      const onlyInClone = json(cli(clone, 'create', 'feature', 'Only in the clone', '--json'));
+      const backInOrigin = json(cli(home1, 'ls', '--json'));
+      check(
+        'two clones share node IDs and share nothing else',
+        (sharedInClone?.nodes ?? []).some((node) => node.id === made?.id) &&
+          typeof onlyInClone?.id === 'string' &&
+          !(backInOrigin?.nodes ?? []).some((node) => node.id === onlyInClone?.id),
+        `clone ls ${JSON.stringify(sharedInClone?.nodes?.map((n) => n.id))}, origin ls ${JSON.stringify(backInOrigin?.nodes?.map((n) => n.id))}`,
+      );
+
+      // And local state has exactly two live registrations for them: the
+      // repository and its clone, with the worktree folded into the first.
+      const listed = spawnSync(
+        BUN,
+        ['-e', `const {Database}=require('bun:sqlite');const db=new Database(${JSON.stringify(join(home, 'state.sqlite3'))},{readonly:true});console.log(JSON.stringify(db.query("select common_dir, availability from registrations").all()));`],
+        { encoding: 'utf8' },
+      );
+      let rows = [];
+      try {
+        rows = JSON.parse(listed.stdout);
+      } catch {
+        /* reported below */
+      }
+      const live = rows.filter((row) => row.availability === 'available').map((row) => row.common_dir);
+      check(
+        'the two repositories are two registrations, and the worktree is not a third',
+        live.includes(join(home1, '.git')) &&
+          live.includes(join(clone, '.git')) &&
+          !live.includes(join(worktree, '.git')),
+        `registrations ${JSON.stringify(rows)}`,
+      );
+      stop(home);
+    }
+
+    // 14j. A service that cannot finish starting records why, and lets go.
     //      An unbindable socket — a directory sitting on the name — is the
     //      specification's own example, and the marker is what stops an
     //      already-open window restarting it forever.

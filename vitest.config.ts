@@ -19,6 +19,10 @@ ensureManifest();
 // fixtures, so the sweep fails on collisions that no checkout has.
 export default defineConfig({
   test: {
+    // Before any suite loads: an isolated Ork home, so a test that forgets to
+    // name one cannot elect a service in the developer's real home. See
+    // `scripts/test-home.mjs` for the incident it exists to prevent.
+    setupFiles: ['./scripts/test-home.mjs'],
     exclude: ['**/node_modules/**', '**/dist/**', '.claude/**'],
     // The CLI suite's `ork frontier` setup hook spawns the CLI 32 times in a
     // row; on Node 20 that overruns vitest's 10 s default and fails on main.

@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { closeSync, openSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { OrkStore } from '@ork/core';
+import { OrkStore, homeLockPath } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
 import { TetherTable } from '../src/tethers.js';
 
@@ -24,12 +25,27 @@ const CLI = join(import.meta.dirname, '..', '..', 'cli', 'dist', 'main.js');
 
 let dir: string;
 let serial = 0;
+/**
+ * The isolated Ork home every daemon in this file is elected on, and the
+ * descriptor standing in for its lock.
+ *
+ * The daemons here used to be per-repository ones the CLI found through the
+ * git common dir. The CLI goes through the elected home service now
+ * (`01M21W82GR`), so they are elected — which also means this file names its
+ * own home rather than letting an `ork` elect one in the user's.
+ */
+let home: string;
+let homeLockFd: number;
 
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'ork-tether-'));
+  home = join(dir, 'home');
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  homeLockFd = openSync(homeLockPath(home), 'a', 0o600);
 });
 
 afterAll(async () => {
+  closeSync(homeLockFd);
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -60,7 +76,7 @@ function ork(
       [CLI, ...args],
       {
         cwd: opts.cwd,
-        env: { ...process.env, ATC_SESSION_ID: '', ORK_SOCKET: '', ...opts.env },
+        env: { ...process.env, ATC_SESSION_ID: '', ORK_SOCKET: '', ORK_HOME: home, ...opts.env },
       },
       (err, stdout, stderr) => {
         resolvePromise({
@@ -157,6 +173,9 @@ async function startDaemon(repo: string, atcPath: string): Promise<OrkDaemon> {
   try {
     const daemon = await OrkDaemon.start({
       repoRoot: repo,
+      home,
+      homeLockFd,
+      ui: false,
       atcResolvePollMs: 25,
       atcResolveDeadlineMs: 500,
     });
@@ -229,10 +248,11 @@ describe('ork tether over a live daemon and a fake atc', () => {
     expect(plain.stdout).toContain('Alpha slice');
     expect(plain.stdout).toContain('running');
 
-    // Persisted, versioned, beside the socket — machine-local, never a node file.
-    const file = JSON.parse(
-      await readFile(join(repo, '.git', 'ork', 'tethers.json'), 'utf8'),
-    );
+    // Persisted, versioned, beside the socket — machine-local, never a node
+    // file. Beside the *home's* socket now that the daemon is the elected one,
+    // which is also where the shared-daemon design puts it: one table per home
+    // and one atc listener, not one per repository (`01M21RJYQP`, decision 8).
+    const file = JSON.parse(await readFile(join(home, 'tethers.json'), 'utf8'));
     expect(file.v).toBe(1);
     expect(file.tethers).toContainEqual(
       expect.objectContaining({ agentSessionID: 'uuid-1', node: nodes['Alpha slice'] }),
@@ -370,6 +390,10 @@ describe('tether lifecycle: exits, disconnects, daemon restarts', () => {
 
   beforeAll(async () => {
     repo = await makeRepo();
+    // The tether table belongs to the home, not to a repository, so the rows
+    // the describe above left would still bind `uuid-1`. Clear it while
+    // nothing holds it open — this describe is about the lifecycle from empty.
+    await rm(join(home, 'tethers.json'), { force: true });
   }, 20_000);
 
   it('clears the tether when the session exits, keeps-but-unverifies while atc is down, and survives a daemon restart', async () => {
@@ -435,16 +459,34 @@ describe('tether lifecycle: exits, disconnects, daemon restarts', () => {
   }, 30_000);
 });
 
-describe('tether error codes without a daemon or without atc', () => {
+describe('tether error codes without a service or without atc', () => {
   let repo: string;
   let node: string;
 
   beforeAll(async () => {
     repo = await makeRepo();
-    node = (await orkJson(['create', 'feature', 'Unreachable'], { cwd: repo })).id;
+    const daemon = await startDaemon(repo, join(dir, `atc-setup-${serial++}.sock`));
+    try {
+      node = (await orkJson(['create', 'feature', 'Unreachable'], { cwd: repo })).id;
+    } finally {
+      await daemon.stop();
+    }
+    // The tether table belongs to the home, not to a repository, so the rows
+    // the describes above left behind would still be here. This one is about
+    // an *empty* table; clear it while nothing is holding it open.
+    await rm(join(home, 'tethers.json'), { force: true });
   }, 20_000);
 
-  it('every tether command fails ORK_NO_DAEMON when no daemon owns the repo', async () => {
+  /**
+   * There is no ORK_NO_DAEMON any more, and that is the change rather than a
+   * gap: the CLI has no non-socket client left to fall back to
+   * (`01M21W82GR`), so "no daemon owns this repo" is not a state a command can
+   * observe — it either reaches a service or fails saying why it could not.
+   * A dead `ORK_SOCKET` is the cheapest way to be sure of the second, and it
+   * is refused by name rather than treated as permission to do something else.
+   */
+  it('every tether command fails, by name, when the service it is pointed at is not there', async () => {
+    const dead = join(dir, `dead-${serial++}.sock`);
     for (const args of [
       ['tether', node],
       ['untether', node],
@@ -452,10 +494,12 @@ describe('tether error codes without a daemon or without atc', () => {
     ]) {
       const result = await ork([...args, '--json'], {
         cwd: repo,
-        env: { ATC_SESSION_ID: 'a1' },
+        env: { ATC_SESSION_ID: 'a1', ORK_SOCKET: dead },
       });
       expect(result.code, args.join(' ')).toBe(1);
-      expect(JSON.parse(result.stdout).error.code, args.join(' ')).toBe('ORK_NO_DAEMON');
+      expect(JSON.parse(result.stdout).error.code, args.join(' ')).toBe(
+        'ORK_SOCKET_OVERRIDE_STALE',
+      );
     }
   });
 

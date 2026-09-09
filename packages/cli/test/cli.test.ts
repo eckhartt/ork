@@ -1,10 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { artifactBuild, homeOf, parseConfig } from '@ork/core';
+import { artifactBuild, homeLockPath, homeOf, parseConfig } from '@ork/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -25,8 +26,29 @@ const execFileP = promisify(execFile);
  */
 const BUILD = artifactBuild().id;
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
+const DAEMON = join(import.meta.dirname, '..', '..', 'daemon', 'dist', 'main.js');
 
 let repo: string;
+/**
+ * The isolated Ork home this whole suite runs against, and the elected
+ * service that owns it.
+ *
+ * Both are new since the CLI started going through the shared daemon
+ * (`01M21W82GR`): there is no direct-store path left, so every `ork` here is a
+ * client of a real service — and a suite that did not name its own home would
+ * elect one in the *user's* home and register its temporary repositories
+ * there. `ORK_HOME` is set on this process as well as on every child, because
+ * the fake daemons below answer with the home this process selected and the
+ * CLI checks an `ORK_SOCKET` override against the home it selected; the two
+ * have to be the same home for that comparison to mean anything.
+ *
+ * The daemon is spawned directly with the home lock in slot 3 rather than
+ * elected through the native host, so `bun run test` never needs cargo.
+ */
+let box: string;
+let home: string;
+let homeLockFd: number | null = null;
+let service: ChildProcess | null = null;
 
 interface RunResult {
   stdout: string;
@@ -42,7 +64,13 @@ async function ork(
     const child = execFile(
       process.execPath,
       [CLI, ...args],
-      { cwd: opts.cwd ?? repo, env: { ...process.env, ...opts.env } },
+      {
+        cwd: opts.cwd ?? repo,
+        // `ORK_HOME` first so a case that wants its own can still override it,
+        // and never absent: an `ork` with no home named is an `ork` that would
+        // elect a service in the user's real one.
+        env: { ...process.env, ORK_HOME: home, ...opts.env },
+      },
       (err, stdout, stderr) => {
         resolvePromise({
           stdout,
@@ -76,7 +104,42 @@ async function orkJson(args: string[], opts: { input?: string } = {}): Promise<a
   return JSON.parse(result.stdout);
 }
 
+/** Start the elected service for `home`, and wait for its hello line. */
+async function startService(): Promise<void> {
+  homeLockFd = openSync(homeLockPath(home), 'a', 0o600);
+  const child = spawn(
+    process.execPath,
+    [DAEMON, '--home', home, '--home-lock-fd', '3', '--no-ui'],
+    {
+      stdio: ['ignore', 'pipe', 'pipe', homeLockFd],
+      env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(box, 'no-atc.sock') },
+    },
+  );
+  service = child;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('the test service never announced itself')), 60_000);
+    let out = '';
+    child.stdout!.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      const line = out.split('\n')[0];
+      if (line === undefined || !out.includes('\n')) return;
+      clearTimeout(timer);
+      const doc = JSON.parse(line) as { socket?: string; error?: { message: string } };
+      if (doc.error) reject(new Error(doc.error.message));
+      else resolve();
+    });
+    child.stderr!.on('data', () => {});
+    child.on('error', reject);
+  });
+}
+
 beforeAll(async () => {
+  box = await realpath(await mkdtemp(join(tmpdir(), 'ork-cli-box-')));
+  home = join(box, 'home');
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  process.env.ORK_HOME = home;
+  process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');
+  await startService();
   repo = await mkdtemp(join(tmpdir(), 'ork-cli-'));
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
   await execFileP(
@@ -84,10 +147,15 @@ beforeAll(async () => {
     ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
     { cwd: repo },
   );
-});
+}, 120_000);
 
 afterAll(async () => {
+  service?.kill('SIGTERM');
+  await new Promise((done) => setTimeout(done, 250));
+  service?.kill('SIGKILL');
+  if (homeLockFd !== null) closeSync(homeLockFd);
   await rm(repo, { recursive: true, force: true });
+  await rm(box, { recursive: true, force: true });
 });
 
 describe('ork CLI', () => {
@@ -2245,6 +2313,54 @@ describe('ork write-skill', () => {
  * graph. There is no daemon in this suite, so the two cases here are the
  * refusals; a real broadcast is the daemon suite's to prove.
  */
+/**
+ * Every request the CLI sends now carries an envelope: a correlation ID, the
+ * logical session, and — for anything but a global op — the repository handle
+ * (specification `01M21RJYQP`, decision 4). The stubs below answer the two
+ * handshake ops so the exchange is the real one, and the assertions look at
+ * the envelope as well as the op.
+ */
+interface StubRequest {
+  op: string;
+  args: unknown[];
+  id?: string;
+  session?: string;
+  handle?: string;
+}
+
+const STUB_SESSION = 'stub-session';
+const STUB_HANDLE = 'stub-handle';
+
+/** The handshake half of a stub daemon; null for anything else to answer. */
+function stubReply(request: StubRequest, id: string, title: string): unknown | null {
+  if (request.op === 'session.open') {
+    return { ok: true, result: { session: STUB_SESSION, epoch: 'stub-epoch', build: BUILD } };
+  }
+  if (request.op === 'repo.open') {
+    return {
+      ok: true,
+      result: {
+        handle: STUB_HANDLE,
+        session: STUB_SESSION,
+        epoch: 'stub-epoch',
+        registration: {
+          id: 'stub-registration',
+          commonDir: '/stub/.git',
+          incarnation: { device: '1', inode: '2', birth: '3' },
+          checkout: '/stub',
+          displayName: 'stub',
+          availability: 'available',
+        },
+        info: { repoRoot: '/stub', dataDir: '/stub/.git/ork/worktree', branch: 'orchestrator', config: {} },
+        availability: 'available',
+      },
+    };
+  }
+  if (request.op === 'session.close') return { ok: true, result: { closed: true, handles: 1 } };
+  if (request.op === 'resolve') return { ok: true, result: { fm: { id, title } } };
+  return null;
+}
+
 describe('ork zoom', () => {
   it('reports an unknown ref as ORK_NOT_FOUND, exactly as show does', async () => {
     // Resolution happens BEFORE the transport is inspected, so a typo reads as
@@ -2284,17 +2400,12 @@ describe('ork zoom', () => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
-        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
-          op: string;
-          args: unknown[];
-        };
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
         posted.push(request);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify(
-            request.op === 'resolve'
-              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed zoom' } } }
-              : { ok: true, result: { delivered: 2 } },
+            stubReply(request, node.id, 'Stubbed zoom') ?? { ok: true, result: { delivered: 2 } },
           ),
         );
       });
@@ -2307,7 +2418,17 @@ describe('ork zoom', () => {
       // The flag rides the op as a second argument, and a plain zoom says so
       // rather than omitting it: the daemon should not have to tell "the CLI
       // did not ask" apart from "the CLI asked for the tab on screen".
-      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, false] });
+      const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
+      expect(zoom?.args).toEqual([node.id, false]);
+      // The envelope: a correlation ID and the session on every request, and
+      // no handle on a global op — the daemon rejects one there rather than
+      // reading it as a current selection.
+      expect(zoom?.session).toBe(STUB_SESSION);
+      expect(zoom?.id).toMatch(/^[0-9a-f]{16}$/);
+      expect(zoom?.handle).toBeUndefined();
+      // The graph read that resolved the ref did carry one.
+      const resolved = (posted as StubRequest[]).find((request) => request.op === 'resolve');
+      expect(resolved?.handle).toBe(STUB_HANDLE);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -2334,17 +2455,15 @@ describe('ork zoom', () => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
-        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
-          op: string;
-          args: unknown[];
-        };
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
         posted.push(request);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify(
-            request.op === 'resolve'
-              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed new-tab zoom' } } }
-              : { ok: true, result: { delivered: 1 } },
+            stubReply(request, node.id, 'Stubbed new-tab zoom') ?? {
+              ok: true,
+              result: { delivered: 1 },
+            },
           ),
         );
       });
@@ -2356,7 +2475,9 @@ describe('ork zoom', () => {
       });
       expect(result.code, result.stdout + result.stderr).toBe(0);
       expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: true, delivered: 1 });
-      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, true] });
+      const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
+      expect(zoom?.args).toEqual([node.id, true]);
+      expect(zoom?.handle).toBeUndefined();
 
       // And the human-readable line says where it went, because "zoomed X" on
       // a canvas that did not move is the confusion the flag exists to end.
@@ -2744,15 +2865,27 @@ describe('ork ls / search --since', () => {
   let group: any;
 
   const cli = (args: string[]) => ork(args, { cwd: recent });
+  /**
+   * Back-date the commit a command just made.
+   *
+   * The writer is the daemon now, not this process, so `GIT_AUTHOR_DATE` in
+   * the CLI's environment reaches nothing — which is the point of the shared
+   * service and not a gap in it. Amending the data branch's HEAD is the same
+   * fact stated where the commit actually happened, and the recency map reads
+   * author dates out of `git log` either way.
+   */
+  let dataDir: string;
+  async function backdate(at: string): Promise<void> {
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--amend', '--no-edit', '--date', at],
+      { cwd: dataDir, env: { ...process.env, GIT_AUTHOR_DATE: at } },
+    );
+  }
   const cliJson = async (args: string[], opts: { input?: string; at?: string } = {}) => {
-    const result = await ork([...args, '--json'], {
-      input: opts.input,
-      cwd: recent,
-      // The store's `git commit` inherits this process's environment, so this
-      // is how a test writes a node that was genuinely touched long ago.
-      ...(opts.at ? { env: { GIT_AUTHOR_DATE: opts.at } } : {}),
-    });
+    const result = await ork([...args, '--json'], { input: opts.input, cwd: recent });
     expect(result.code, result.stdout + result.stderr).toBe(0);
+    if (opts.at !== undefined) await backdate(opts.at);
     return JSON.parse(result.stdout);
   };
 
@@ -2764,7 +2897,7 @@ describe('ork ls / search --since', () => {
       ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
       { cwd: recent },
     );
-    await cliJson(['init']);
+    dataDir = (await cliJson(['init'])).dataDir;
     group = await cliJson(['create', 'group', 'Quiet corner']);
     old = await cliJson(['create', 'feature', 'Settled long ago', '--parent', group.id], {
       at: '2020-01-02T00:00:00+00:00',
@@ -2845,8 +2978,28 @@ describe('ork ls / search --since', () => {
  * store, because that is exactly the situation it exists to diagnose.
  */
 describe('ork version', () => {
+  /**
+   * A home with nothing serving it.
+   *
+   * This suite's own home has a live service — every other command needs one
+   * — and `ork version`'s whole point is that it works when there is none, so
+   * these two cases name an empty home of their own. It never starts one:
+   * `ork version` resolves the socket path and reads it, and starting a
+   * service to report that none is running would be the opposite of what the
+   * command is for.
+   */
+  let quiet: string;
+  beforeAll(async () => {
+    quiet = await mkdtemp(join(tmpdir(), 'ork-version-quiet-'));
+  });
+  afterAll(async () => {
+    await rm(quiet, { recursive: true, force: true });
+  });
+
   it('names this CLI and reports no daemon for a repo with none', async () => {
-    const report = await orkJson(['version'], {});
+    const result = await ork(['version', '--json'], { env: { ORK_HOME: quiet } });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout);
     // The checkout's own manifest, the same one this suite resolved: a
     // development CLI is a build like any other, never the literal `dev` the
     // handshake refuses.
@@ -2858,7 +3011,7 @@ describe('ork version', () => {
   });
 
   it('prints two columns and exits 0 without a daemon', async () => {
-    const result = await ork(['version']);
+    const result = await ork(['version'], { env: { ORK_HOME: quiet } });
     expect(result.code).toBe(0);
     expect(result.stdout).toMatch(new RegExp(`^cli {5}${BUILD} {2}\\S+`, 'm'));
     expect(result.stdout).toContain('daemon  none running for this repo');
@@ -2951,4 +3104,87 @@ describe('checked-in skills track the generator', () => {
       ).toBe(expected);
     }
   });
+});
+
+/**
+ * Which checkout a command is about, and the fact that every one of them goes
+ * through the shared home service (`01M21W82GR`).
+ *
+ * The whole suite above is already the second half of that: there is no
+ * direct-store path left, so every `ork` in this file is a client of the
+ * daemon started in `beforeAll`. What is left to prove here is the selector —
+ * explicit `--repo`, then `ORK_REPO`, then the working directory — and that a
+ * second checkout of one repository reaches one graph through one service.
+ */
+describe('which checkout a command is about', () => {
+  let other: string;
+  let mine: any;
+  let theirs: any;
+
+  beforeAll(async () => {
+    other = await mkdtemp(join(tmpdir(), 'ork-other-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: other });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: other },
+    );
+    await ork(['init'], { cwd: other });
+    mine = JSON.parse((await ork(['create', 'feature', 'Here', '--json'])).stdout);
+    theirs = JSON.parse(
+      (await ork(['create', 'feature', 'Over there', '--json'], { cwd: other })).stdout,
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(other, { recursive: true, force: true });
+  });
+
+  const ids = (result: RunResult): string[] =>
+    JSON.parse(result.stdout).nodes.map((node: any) => node.id);
+
+  it('takes --repo, then ORK_REPO, then the working directory, in that order', async () => {
+    // The working directory, which is this suite's own repo.
+    expect(ids(await ork(['ls', '--json']))).toContain(mine.id);
+    // ORK_REPO wins over it.
+    expect(ids(await ork(['ls', '--json'], { env: { ORK_REPO: other } }))).toEqual([theirs.id]);
+    // And an explicit --repo wins over ORK_REPO.
+    expect(
+      ids(await ork(['--repo', repo, 'ls', '--json'], { env: { ORK_REPO: other } })),
+    ).toContain(mine.id);
+    expect(
+      ids(await ork(['--repo', other, 'ls', '--json'], { env: { ORK_REPO: repo } })),
+    ).toEqual([theirs.id]);
+  }, 60_000);
+
+  it('reads one graph from a second checkout of the same repository', async () => {
+    // A linked worktree is a second place to stand in one repository, and the
+    // service opens it as one registration and one context — so a node created
+    // from the main checkout is there from the worktree, through the same
+    // daemon and with no second store anywhere.
+    const worktree = await mkdtemp(join(tmpdir(), 'ork-wt-'));
+    await rm(worktree, { recursive: true, force: true });
+    await execFileP('git', ['worktree', 'add', '-q', worktree, '-b', `side-${Date.now()}`], {
+      cwd: repo,
+    });
+    try {
+      const listed = await ork(['ls', '--json'], { cwd: worktree });
+      expect(listed.code, listed.stdout + listed.stderr).toBe(0);
+      expect(ids(listed)).toContain(mine.id);
+      // And a write from the worktree is visible from the main checkout.
+      const made = JSON.parse(
+        (await ork(['create', 'feature', 'From the worktree', '--json'], { cwd: worktree })).stdout,
+      );
+      expect(ids(await ork(['ls', '--json']))).toContain(made.id);
+    } finally {
+      await execFileP('git', ['worktree', 'remove', '--force', worktree], { cwd: repo }).catch(
+        () => {},
+      );
+    }
+  }, 60_000);
+
+  it('keeps two repositories apart in one service', async () => {
+    expect(ids(await ork(['ls', '--json'], { cwd: other }))).not.toContain(mine.id);
+    expect(ids(await ork(['ls', '--json']))).not.toContain(theirs.id);
+  }, 60_000);
 });
