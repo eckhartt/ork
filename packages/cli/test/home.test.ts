@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { homeVersusDaemon, orkHome, probeGit, probeNode, readHome } from '../src/home.js';
+import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from '../src/home.js';
 
 const BUILD = 'aaa111@2026-09-07T00:00:00Z';
 
@@ -76,10 +76,21 @@ describe('what is installed in it', () => {
 });
 
 describe('the prerequisites', () => {
-  it('names the node it is running on, which is the one the shim found', () => {
-    const node = probeNode();
-    expect(node.path).toBe(process.execPath);
-    expect(node.version).toBe(process.version);
+  it('names the Bun it is running on, which is the one the shim found', () => {
+    const bun = probeBun();
+    expect(bun.path).toBe(process.execPath);
+    expect(bun.version).toBe(process.versions.bun);
+  });
+
+  it('reports Bun\'s own version, never the Node release Bun emulates', () => {
+    const bun = probeBun();
+    // The suite runs on Bun (`bun --bun vitest`), so this is not conditional:
+    // process.versions.node is present and high enough to pass any Node-style
+    // check, and reporting it here would tell the user their runtime is fine
+    // when the CLI would not run on it.
+    expect(process.versions.node).toBeTruthy();
+    expect(bun.version).not.toBe(process.versions.node);
+    expect(bun.version).toMatch(/^\d+\.\d+\.\d+/);
   });
 
   it('names the git on this PATH and its number', () => {

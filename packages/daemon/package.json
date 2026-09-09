@@ -15,6 +15,9 @@
       "default": "./dist/server.js"
     }
   },
+  "engines": {
+    "bun": ">=1.4.2"
+  },
   "scripts": {
     "build": "tsc -b",
     "test": "tsc -b && bun --bun vitest run"
@@ -25,7 +28,7 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/bun": "^1.4.0",
     "@types/ws": "^8.5.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"

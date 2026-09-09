@@ -1,7 +1,8 @@
 import { OrkError } from '@ork/core';
 
 /**
- * Conventions shared by this package's executable entries (main.ts, init.ts).
+ * Conventions shared by this package's executable bodies (serve.ts,
+ * initialize.ts, behind the runtime gates in main.ts and init.ts).
  * The chassis parses both of their outputs the same way, so "same as the
  * daemon" is kept structural here rather than copied between them.
  */

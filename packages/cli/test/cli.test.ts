@@ -2861,8 +2861,10 @@ describe('ork version', () => {
       expect(report.home.build).toBe(build);
       expect(report.home.current).toContain('versions');
       // The prerequisites ork surfaces rather than ships.
-      expect(report.node.path).toBeTruthy();
-      expect(report.node.version).toMatch(/^v\d+\./);
+      expect(report.bun.path).toBeTruthy();
+      expect(report.bun.version).toMatch(/^\d+\.\d+\./);
+      // Bun's own version, never the Node release Bun reports emulating.
+      expect(report.bun.version).not.toBe(process.versions.node);
       expect(report.git.version).toMatch(/^\d+\./);
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -2874,7 +2876,7 @@ describe('ork version', () => {
     const result = await ork(['version'], { env: { ORK_HOME: home } });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('nothing installed — launch the ork app');
-    expect(result.stdout).toMatch(/^node {4}v\d+\./m);
+    expect(result.stdout).toMatch(/^bun {5}\d+\.\d+\./m);
     expect(result.stdout).toMatch(/^git {5}\d+\./m);
   });
 });
