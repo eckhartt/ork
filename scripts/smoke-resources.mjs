@@ -1426,15 +1426,32 @@ try {
       const home = join(scratch, 'svc-crash');
       mkdirSync(home, { recursive: true });
       const build = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8')).id;
+      /**
+       * One RPC that always settles, even when the server is SIGKILLed under it.
+       *
+       * The scenario's whole point is requests in flight when the process
+       * holding the socket dies, and a request whose answer is *never* coming
+       * is the ordinary case here rather than a fault. A connection torn down
+       * mid-response does not reliably raise `error` on this runtime, so the
+       * settle is guarded and there is a deadline behind it: an unanswered
+       * write is reported as unanswered, never awaited forever.
+       */
       const rpc = (body) =>
         new Promise((resolve) => {
           const payload = JSON.stringify(body);
+          let settled = false;
+          let timer = null;
+          const settle = (answer) => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            resolve(answer);
+          };
           const req = http.request(
             {
               socketPath: join(home, 'daemon.sock'),
               path: '/rpc',
               method: 'POST',
-              timeout: 20_000,
               agent: false,
               headers: {
                 'content-type': 'application/json',
@@ -1447,17 +1464,26 @@ try {
               res.on('data', (c) => chunks.push(c));
               res.on('end', () => {
                 try {
-                  resolve(JSON.parse(Buffer.concat(chunks).toString()));
+                  settle(JSON.parse(Buffer.concat(chunks).toString()));
                 } catch (err) {
-                  resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } });
+                  settle({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } });
                 }
               });
             },
           );
           req.on('error', (err) =>
-            resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } }),
+            settle({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } }),
           );
-          req.on('timeout', () => req.destroy(new Error('rpc timeout')));
+          // The socket going away without a response is the crash, not an
+          // error. Deferred by a turn so a response that did arrive settles
+          // first: `close` follows a completed response as well as a torn one.
+          req.on('close', () =>
+            setTimeout(() => settle({ ok: false, error: { code: 'ORK_SMOKE_CLOSED' } }), 0),
+          );
+          timer = setTimeout(() => {
+            req.destroy();
+            settle({ ok: false, error: { code: 'ORK_SMOKE_TIMEOUT' } });
+          }, 20_000);
           req.end(payload);
         });
       const result = (answer) => (answer?.ok === true ? answer.result : null);
