@@ -14,6 +14,7 @@
  * Run from anywhere: bun run smoke:resources
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1221,6 +1222,189 @@ try {
           readFileSync(foreign).equals(before),
         `host ${JSON.stringify(refused.line)}, marker ${JSON.stringify(doc?.stop)}`,
       );
+    }
+
+    // 14m. The arrangement, through a real packaged daemon restart
+    //      (`01M21W86W9`). Two repositories, an open list with a selection,
+    //      the window preferences, one repository's tabs and the other's graph
+    //      presentation — written through the service's own RPC, then the
+    //      service is stopped and started again and asked what it remembers.
+    //
+    //      Only a restart can tell durable state from a map somebody left in
+    //      memory, which is why this is here and not in a unit test. The last
+    //      check is the other half of the promise: none of it produced a
+    //      commit on the data branch.
+    {
+      const home = join(scratch, 'svc-arrangement');
+      mkdirSync(home, { recursive: true });
+      const build = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8')).id;
+      /** One RPC over the packaged service's private socket, as its own build. */
+      const rpc = (body) =>
+        new Promise((resolve) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              socketPath: join(home, 'daemon.sock'),
+              path: '/rpc',
+              method: 'POST',
+              timeout: 20_000,
+              // A fresh connection every time. The socket file is replaced by
+              // the restart below, and a pooled connection to the service that
+              // is gone would answer for the one that is here.
+              agent: false,
+              headers: {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(payload),
+                'x-ork-build': build,
+              },
+            },
+            (res) => {
+              const chunks = [];
+              res.on('data', (c) => chunks.push(c));
+              res.on('end', () => {
+                try {
+                  resolve(JSON.parse(Buffer.concat(chunks).toString()));
+                } catch (err) {
+                  resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } });
+                }
+              });
+            },
+          );
+          req.on('error', (err) => resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } }));
+          req.on('timeout', () => req.destroy(new Error('rpc timeout')));
+          req.end(payload);
+        });
+      const result = (answer) => (answer?.ok === true ? answer.result : null);
+
+      const repoA = join(realpathSync(scratch), 'arr-a');
+      const repoB = join(realpathSync(scratch), 'arr-b');
+      for (const repo of [repoA, repoB]) {
+        execFileSync('git', ['init', '--quiet', repo]);
+        execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+        execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+        execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+        spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'init', '--json'], {
+          encoding: 'utf8',
+          cwd: repo,
+          env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+        });
+      }
+      const commitsOn = (repo) =>
+        execFileSync('git', ['-C', repo, 'rev-list', '--all', '--count'], { encoding: 'utf8' }).trim();
+      const beforeA = commitsOn(repoA);
+      const beforeB = commitsOn(repoB);
+
+      const tabs = {
+        v: 2,
+        tabs: [
+          {
+            id: 'left',
+            focus: 'ROOT',
+            sel: null,
+            mode: null,
+            viewport: { x: 24, y: -8, zoom: 1.25 },
+            filter: { statuses: [], types: [], needsMe: false, frontier: false, touchedWithin: null, text: '', neighbourhood: null },
+          },
+          {
+            id: 'right',
+            focus: 'ROOT',
+            sel: 'ROOT',
+            mode: 'subtree',
+            viewport: null,
+            filter: { statuses: ['todo'], types: [], needsMe: true, frontier: false, touchedWithin: 7, text: 'arr', neighbourhood: { anchor: 'ROOT', hops: 2 } },
+          },
+        ],
+        activeId: 'right',
+        mru: ['left'],
+      };
+
+      const started = start(home);
+      const session = result(await rpc({ op: 'session.open', args: [] }))?.session;
+      const openedA = result(await rpc({ op: 'repo.open', args: [{ checkout: repoA }], session }));
+      const openedB = result(await rpc({ op: 'repo.open', args: [{ checkout: repoB }], session }));
+      const regA = openedA?.registration?.id;
+      const regB = openedB?.registration?.id;
+
+      // A handle on a global operation is rejected rather than read as a
+      // current selection (specification `01M21RJYQP`, decision 4).
+      const rejected = await rpc({ op: 'state.read', args: [], session, handle: openedA?.handle });
+      check(
+        'the packaged service rejects a repository handle on a global arrangement op',
+        rejected?.ok === false && rejected.error?.code === 'ORK_HANDLE_INVALID',
+        `answer ${JSON.stringify(rejected)}`,
+      );
+
+      const patched = await rpc({
+        op: 'state.patch',
+        args: [
+          {
+            open: [
+              { kind: 'registration', id: regA },
+              { kind: 'registration', id: regB },
+            ],
+            selected: { kind: 'registration', id: regB },
+            preferences: { terminalWidth: 815, panelWidth: 505, railMode: 'collapsed', activityOpen: true },
+          },
+        ],
+        session,
+      });
+      const wroteTabs = await rpc({ op: 'view.write', args: [{ tabs }], session, handle: openedA?.handle });
+      const wrotePresentation = await rpc({
+        op: 'view.write',
+        args: [{ presentation: { viewMode: 'tree', direction: 'DOWN', reveal: ['doc'], showArchived: true } }],
+        session,
+        handle: openedB?.handle,
+      });
+      check(
+        'a packaged service stores an open list, a selection, preferences, tabs and presentation',
+        started.line?.state === 'ready' &&
+          patched?.ok === true &&
+          wroteTabs?.ok === true &&
+          wrotePresentation?.ok === true,
+        `host ${JSON.stringify(started.line)}, patch ${JSON.stringify(patched)}, tabs ${JSON.stringify(wroteTabs?.error)}`,
+      );
+
+      // The restart. Nothing this service held in memory survives it.
+      spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+        encoding: 'utf8',
+        env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+      });
+      const restarted = start(home);
+      const session2 = result(await rpc({ op: 'session.open', args: [] }))?.session;
+      const state = result(await rpc({ op: 'state.read', args: [], session: session2 }));
+      const reopenedA = result(await rpc({ op: 'repo.open', args: [{ checkout: repoA }], session: session2 }));
+      const reopenedB = result(await rpc({ op: 'repo.open', args: [{ checkout: repoB }], session: session2 }));
+      const viewA = result(await rpc({ op: 'view.read', args: [], session: session2, handle: reopenedA?.handle }));
+      const viewB = result(await rpc({ op: 'view.read', args: [], session: session2, handle: reopenedB?.handle }));
+
+      check(
+        'the open list, the selection and the preferences come back after the restart',
+        restarted.line?.state === 'ready' &&
+          restarted.line?.epoch !== started.line?.epoch &&
+          JSON.stringify(state?.open?.map((e) => e.id)) === JSON.stringify([regA, regB]) &&
+          JSON.stringify(state?.open?.map((e) => e.checkout)) === JSON.stringify([repoA, repoB]) &&
+          state?.selected?.id === regB &&
+          JSON.stringify(state?.preferences) ===
+            JSON.stringify({ terminalWidth: 815, panelWidth: 505, railMode: 'collapsed', activityOpen: true }),
+        `epochs ${started.line?.epoch} → ${restarted.line?.epoch}, state ${JSON.stringify(state)}`,
+      );
+
+      check(
+        'the tabs and the graph presentation come back with them, and stay apart',
+        JSON.stringify(viewA?.tabs) === JSON.stringify(tabs) &&
+          viewA?.refusal === null &&
+          JSON.stringify(viewB?.presentation) ===
+            JSON.stringify({ viewMode: 'tree', direction: 'DOWN', reveal: ['doc'], showArchived: true }) &&
+          viewB?.tabs === null,
+        `A ${JSON.stringify(viewA)}, B ${JSON.stringify(viewB)}`,
+      );
+
+      check(
+        'and none of it wrote a commit on either data branch',
+        commitsOn(repoA) === beforeA && commitsOn(repoB) === beforeB,
+        `A ${beforeA} → ${commitsOn(repoA)}, B ${beforeB} → ${commitsOn(repoB)}`,
+      );
+      stop(home);
     }
 
     // 14i. Repositories opened through the shared service, from the packaged
