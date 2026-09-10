@@ -82,10 +82,11 @@ export interface IndexSpec {
  * Steps `0002_application_state` and `0003_repository_views` add the
  * arrangement (`01M21W86W9`): the singleton application-state row, the legacy
  * recents an open-list entry may point at, and one view row per registration.
- * They arrive *beside* step `0001`, never as edits to it — a step is frozen
- * the day it ships.
+ * Step `0004_tethers` adds the tether table (`01M21W88E2`). They arrive
+ * *beside* step `0001`, never as edits to it — a step is frozen the day it
+ * ships.
  *
- * Tethers and the migration journal are still later tickets' steps.
+ * The migration journal is still a later ticket's step.
  */
 export const SCHEMA = {
   registrations: {
@@ -217,6 +218,52 @@ export const SCHEMA = {
       updated_at: { type: 'text' },
     },
     indexes: {},
+    foreignKeys: {
+      registration_id: { table: 'registrations', column: 'id' },
+    },
+  },
+
+  /**
+   * Tethers: "Agent-session UUID primary key; registration foreign key; full
+   * node ID; created time. Unique registration/node pair. Verification/presence
+   * is runtime state, not proof carried across restart."
+   *
+   * Every clause of that is a rule this ticket enforces, and each one is a
+   * different half of first-wins:
+   *
+   * - The **primary key** is the session side. One row per agent session, so a
+   *   session holding a node cannot silently acquire a second — the write that
+   *   would is an update, and it is refused without `--retether`.
+   * - The **unique registration/node pair** is the node side. A node holds at
+   *   most one tether *within its repository*, and a retether onto a node
+   *   another session holds hits this index inside the transaction, so both
+   *   bindings survive the refusal.
+   * - The **registration foreign key** is what repository-qualifies it. Two
+   *   independent clones hold nodes with identical IDs; a tether keyed on the
+   *   node alone would let one repository's worker light up the other's canvas
+   *   and, worse, let a follow open the wrong graph.
+   *
+   * There is no `verified` column, deliberately. Verification is what a
+   * settled atc snapshot says about a session *right now*; a column would
+   * carry a claim about liveness across a restart that nothing had checked.
+   * Every tether read back from this table starts unverified.
+   */
+  tethers: {
+    columns: {
+      /** The durable Claude Code session UUID. atc's own ids are never stored. */
+      agent_session_id: { type: 'text', primaryKey: true },
+      registration_id: { type: 'text' },
+      /** The full node ID, never a prefix: a prefix is not an identity. */
+      node: { type: 'text' },
+      created_at: { type: 'text' },
+    },
+    indexes: {
+      tethers_registration_node: {
+        columns: ['registration_id', 'node'],
+        unique: true,
+        partial: false,
+      },
+    },
     foreignKeys: {
       registration_id: { table: 'registrations', column: 'id' },
     },

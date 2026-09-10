@@ -14,6 +14,16 @@ import { LocalStateUnavailableError, openLocalState, type OpenOptions } from './
 import { LocalStateRefusalError } from './errors.js';
 import { patchApplicationState, readApplicationState } from './appState.js';
 import { listLegacyRecents, readRepositoryView, writeRepositoryView } from './views.js';
+import {
+  applyTether,
+  listTethers,
+  removeTether,
+  removeTethersFor,
+  type AppliedTether,
+  type ApplyTetherInput,
+  type StoredTether,
+  type StoredTetherWithRepo,
+} from './tethers.js';
 import type { LocalStateSchema } from './schema.js';
 
 /**
@@ -160,6 +170,34 @@ export class LocalState {
     );
   }
 
+  // ── tethers (`01M21W88E2`) ────────────────────────────────────────────
+
+  /**
+   * Every tether this home holds, with the repository each is qualified by.
+   *
+   * Rows only: whether the session behind one is alive is a question for the
+   * atc listener and never a column, so what comes back here is always
+   * unverified until something settled says otherwise.
+   */
+  tethers(): Promise<StoredTetherWithRepo[]> {
+    return this.guard('reading the tethers', (db) => listTethers(db));
+  }
+
+  /** Bind an agent session to a repository's node, under both first-wins rules. */
+  applyTether(input: ApplyTetherInput): Promise<AppliedTether> {
+    return this.guard('applying a tether', (db) => applyTether(db, input));
+  }
+
+  /** Clear one repository's node tether, whoever holds it. */
+  removeTether(registration: string, node: string): Promise<StoredTether[]> {
+    return this.guard('removing a tether', (db) => removeTether(db, registration, node));
+  }
+
+  /** Drop the tethers of the named agent sessions, in one transaction. */
+  removeTethersFor(agentSessionIDs: readonly string[]): Promise<number> {
+    return this.guard('reconciling the tethers', (db) => removeTethersFor(db, agentSessionIDs));
+  }
+
   /** Every unresolved legacy recent, in the order the legacy list recorded them. */
   legacyRecents(): Promise<LocalStateSchema['legacy_recents'][]> {
     return this.guard('reading the legacy recents', (db) => listLegacyRecents(db));
@@ -194,3 +232,5 @@ export {
   StateRequestError,
   ViewShapeError,
 } from './errors.js';
+export { TetherHeldError, TetheredError } from './tethers.js';
+export type { AppliedTether, StoredTether, StoredTetherWithRepo } from './tethers.js';

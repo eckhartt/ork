@@ -18,8 +18,10 @@ import type { LocalState } from '../state/localState.js';
 import {
   markUnavailable,
   registerRepository,
+  registrationById,
   toRegistration,
 } from '../state/registrations.js';
+import { AVAILABLE } from '../state/schema.js';
 import { RepositoryContext, type RepoSubscriber } from './context.js';
 import {
   EventStream,
@@ -918,6 +920,60 @@ export class RepositoryRegistry {
     }
   }
 
+  /**
+   * Pin a repository by **registration**, building its context if it is not
+   * live, and answer with the release — or null where it cannot be made live.
+   *
+   * The one pin that belongs to nobody's session and nobody's handle. "An
+   * active operation, graph/count subscription, **or verified live tether**
+   * pins its context" (specification `01M21RJYQP`, decision 3), and a tether
+   * is machine-local state that outlives every session on it: the CLI that
+   * tethered exited its process seconds later, and the pin is what makes "an
+   * ATC reconnect can load tethered repositories" mean anything — a settled
+   * snapshot verifying a tether can bring up a repository nothing has opened
+   * this daemon run.
+   *
+   * A registration whose directory is gone, was replaced, or is owned by
+   * another home answers **null** rather than throwing. That is the identity
+   * failure decision 8 turns into "unusable for follow": the caller keeps the
+   * binding and stops presenting it as followable, and nothing here deletes a
+   * row or invalidates a handle on the strength of a tether.
+   *
+   * Every check an ordinary acquisition owes is owed here too, and it is the
+   * same `build`: the maintenance fence, the incarnation, the lock, the runner
+   * and the store. A tether is not a way to open a repository less carefully.
+   */
+  async pinRegistration(registration: string): Promise<(() => void) | null> {
+    const state = this.localState();
+    if (state === null) return null;
+    const row = await state
+      .guard('reading a registration for a tether', (db) => registrationById(db, registration))
+      .catch(() => null);
+    if (row === null || row.availability !== AVAILABLE) return null;
+    const record = toRegistration(row);
+    // Synchronously, before any await: a live context is pinned the same way
+    // an operation pins one, so a pin racing an eviction wins the same way.
+    const live = this.contexts.get(record.commonDir);
+    if (live !== undefined && !live.dead) return live.pin();
+    try {
+      return await this.onAcquisitionLane(record.commonDir, async () => {
+        const already = this.contexts.get(record.commonDir);
+        if (already !== undefined && !already.dead) return already.pin();
+        const now = fingerprintOf(record.commonDir);
+        if (now === null || !sameIncarnation(now, record.incarnation)) return null;
+        const context = await this.build(record, record.incarnation, record.checkout);
+        this.repoint(record.commonDir, context);
+        return context.pin();
+      });
+    } catch {
+      // Owned elsewhere, fenced, a store that will not load: a tether does not
+      // get to report any of those, and it must not turn one into a refusal
+      // some other caller sees. Unusable, and it will be tried again on the
+      // next settled snapshot.
+      return null;
+    }
+  }
+
   // ── pins and eviction ───────────────────────────────────────────────
 
   /**
@@ -1108,6 +1164,21 @@ export class RepositoryRegistry {
   /** Every open context — what a drain sums its pending commits across. */
   get contextsOpen(): RepositoryContext[] {
     return [...this.contexts.values()];
+  }
+
+  /**
+   * The live context of one **registration**, or null.
+   *
+   * A *look*, never an acquisition: nothing is built, nothing is locked and
+   * nothing is pinned. It is for the callers that would like to name a node
+   * the way a human reads it and can do without — a tether refusal's message,
+   * and no more than that.
+   */
+  contextOf(registration: string): RepositoryContext | null {
+    for (const context of this.contexts.values()) {
+      if (context.registration.id === registration && !context.dead) return context;
+    }
+    return null;
   }
 
   /** Commits owed across every open repository. */

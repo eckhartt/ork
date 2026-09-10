@@ -164,6 +164,54 @@ const BASE_STEPS: Record<string, Migration> = {
         .execute();
     },
   },
+
+  /**
+   * The tether table: which agent session is working which repository's node
+   * (`01M21W88E2`).
+   *
+   * One step, because it is one rule with two halves that have to arrive
+   * together. The primary key is the session side of first-wins and the unique
+   * `(registration_id, node)` index is the node side; a table with one and not
+   * the other would enforce half a contract, and the transaction that applies
+   * a tether leans on both indexes to make "a retether onto a node another
+   * session holds fails and preserves both bindings" true at the storage
+   * layer rather than in a read-then-write race.
+   *
+   * The foreign key is what qualifies a tether by repository. `on delete
+   * cascade` is written for the same reason `repository_views` writes it:
+   * nothing deletes a registration today ("historical unavailable
+   * registrations remain distinct"), and the cascade states what would have to
+   * be true if one ever did.
+   *
+   * Retiring `tethers.json` is not this step's business. A per-repository
+   * tether file is legacy state the cutover backs up and drops
+   * (`01M21W8A89`); this ladder never reads one, and a schema-only upgrade
+   * "clears no claim or tether" — a home upgraded into this step arrives with
+   * an empty table, which is what an unverified tether table means anyway.
+   */
+  '0004_tethers': {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        .createTable('tethers')
+        .addColumn('agent_session_id', 'text', (c) => c.primaryKey().notNull())
+        .addColumn('registration_id', 'text', (c) =>
+          c.notNull().references('registrations.id').onDelete('cascade'),
+        )
+        .addColumn('node', 'text', (c) => c.notNull())
+        .addColumn('created_at', 'text', (c) => c.notNull())
+        .execute();
+
+      // The node side of first-wins, enforced by the database: one tether per
+      // node per repository, and the same node ID in another registration is a
+      // different pair.
+      await db.schema
+        .createIndex('tethers_registration_node')
+        .on('tethers')
+        .columns(['registration_id', 'node'])
+        .unique()
+        .execute();
+    },
+  },
 };
 
 /**

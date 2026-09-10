@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { AtcWireState, PresenceTether, ServerEvent } from '@ork/core/types';
+import { currentRepo } from '../launch/repoScope.js';
 
 /**
  * `presence` arriving from the daemon — the live fleet, on the graph.
@@ -82,10 +83,19 @@ export interface PresenceEntry {
  *
  * Entry identity is preserved across applies when nothing in the entry
  * changed, which is what makes `entryFor` a legal `getSnapshot`.
+ *
+ * **The table is keyed by registration first.** One daemon serves every open
+ * repository and one atc listener serves every tether, so this picture is the
+ * whole machine's: two independent clones hold nodes with identical IDs, and a
+ * store keyed on the node alone would draw one repository's worker on the
+ * other's canvas. The selected registration is the one that is read from —
+ * `currentRepo()`, which the connection writes synchronously whenever the
+ * selection moves — and rows belonging to other repositories are kept, because
+ * a repository switch must show its own dots without waiting for a new event.
  */
 export class PresenceStore {
   private atcState: AtcWireState = 'never';
-  private table = new Map<string, PresenceEntry>();
+  private table = new Map<string, Map<string, PresenceEntry>>();
   private listeners = new Set<() => void>();
 
   /** The daemon's atc health — `never` until a presence event says otherwise. */
@@ -94,13 +104,16 @@ export class PresenceStore {
   }
 
   /**
-   * The presence of one node, or null — null for an untethered node, and for
-   * EVERY node while atc is not connected: the table is unverified then, and
-   * stale liveness shown as live is worse than none.
+   * The presence of one node **of the selected repository**, or null — null
+   * for an untethered node, for a node of another repository, and for EVERY
+   * node while atc is not connected: the table is unverified then, and stale
+   * liveness shown as live is worse than none.
    */
   entryFor(node: string): PresenceEntry | null {
     if (this.atcState !== 'connected') return null;
-    return this.table.get(node) ?? null;
+    const repo = currentRepo();
+    if (repo === null) return null;
+    return this.table.get(repo)?.get(node) ?? null;
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -111,10 +124,15 @@ export class PresenceStore {
   /** Ingest one wire event. Everything but `presence` is not ours. */
   apply(event: ServerEvent): void {
     if (event.type !== 'presence') return;
-    const next = new Map<string, PresenceEntry>();
+    const next = new Map<string, Map<string, PresenceEntry>>();
     for (const tether of event.tethers as PresenceTether[]) {
-      const previous = this.table.get(tether.node);
-      next.set(
+      const previous = this.table.get(tether.registration)?.get(tether.node);
+      let repo = next.get(tether.registration);
+      if (repo === undefined) {
+        repo = new Map<string, PresenceEntry>();
+        next.set(tether.registration, repo);
+      }
+      repo.set(
         tether.node,
         previous && previous.state === tether.state && previous.lastMsg === tether.lastMsg
           ? previous

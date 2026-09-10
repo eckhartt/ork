@@ -887,9 +887,11 @@ program
  * `--session` from an orchestrator; the daemon resolves it to the durable
  * agent session UUID, polling atc while a known session's hook has not
  * reported in. The error codes are a contract the ork-implement skill
- * branches on: ORK_NO_ATC, ORK_NO_ATC_SESSION,
- * ORK_ATC_TIMEOUT, ORK_TETHERED — the last is the only one that means
- * "already bound; --retether if you mean it".
+ * branches on: ORK_NO_ATC, ORK_NO_ATC_SESSION, ORK_ATC_TIMEOUT, ORK_TETHERED
+ * — "this session already holds another node; --retether if you mean it" —
+ * and ORK_TETHER_HELD, which `--retether` does not fix: the target node is
+ * another session's until that session lets it go, and the refusal leaves
+ * both bindings exactly as they were.
  *
  * The daemon's resolution polling runs up to 15s; the CLI's 30s default op
  * timeout sits comfortably above that deadline, so the daemon's verdict —
@@ -970,13 +972,22 @@ program
       // Titles are joined here, not in the daemon: the CLI already owns how a
       // node is named to a human, and a tether to a vanished node still lists
       // under its bare id rather than erroring the whole table.
+      // The listing spans every repository this home knows, and a title can
+      // only be resolved out of the graph the node is actually in: this
+      // client holds one repository's handle, so it names its own rows and
+      // leaves the rest under their bare id and their repository's name. A
+      // node ID resolved against the wrong clone would be worse than no title
+      // — it would be a confident one for a different node.
+      const mine = client.repo?.registration.id ?? null;
       const rows = await Promise.all(
         result.tethers.map(async (entry) => {
           let title: string | null = null;
-          try {
-            title = (await client.resolve(entry.node)).fm.title;
-          } catch {
-            /* archived or gone: the id alone names it */
+          if (entry.registration === mine) {
+            try {
+              title = (await client.resolve(entry.node)).fm.title;
+            } catch {
+              /* archived or gone: the id alone names it */
+            }
           }
           return { ...entry, title };
         }),
@@ -993,10 +1004,15 @@ program
         return;
       }
       for (const row of rows) {
-        const state = row.verified ? (row.state ?? 'unknown') : 'unverified';
+        const state = row.unusable !== null ? 'unusable' : row.verified ? (row.state ?? 'unknown') : 'unverified';
         const name = row.title ?? row.node;
         const tail = row.verified && row.lastMsg ? `  ${row.lastMsg}` : '';
-        process.stdout.write(`${shortId(row.node)}  ${state.padEnd(10)}  ${name}${tail}\n`);
+        // The repository is named on every row, not only the foreign ones: a
+        // reader scanning a fleet across two clones needs to see which is
+        // which without counting which lines lack a column.
+        process.stdout.write(
+          `${shortId(row.node)}  ${state.padEnd(10)}  ${row.repo}  ${name}${tail}\n`,
+        );
       }
     }),
   );

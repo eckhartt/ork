@@ -35,6 +35,7 @@ import {
   GLOBAL_OPS,
   ORK_LOCAL_STATE_UNAVAILABLE,
   VIEW_OPS,
+  TETHER_OPS,
   artifactBuild,
   buildMismatchDetails,
   buildMismatchMessage,
@@ -61,13 +62,19 @@ import {
   type ApplicationStatePatch,
   type RepositoryViewPatch,
   type ViewOp,
+  type TetherOp,
+  type TetherResult,
+  type TetherListEntry,
+  type TethersResult,
+  type UntetherResult,
 } from '@ork/core';
 import { RepositoryRegistry, type Session } from './repo/registry.js';
 import { supervisionFor, type Supervision } from './repo/runner.js';
 import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
 import { kernelStartTime } from './identity.js';
-import { TetherTable, TetheredError } from './tethers.js';
+import { Tethers } from './tethers.js';
+import { TetherHeldError, TetheredError } from './state/tethers.js';
 import { LocalState, LocalStateHeldError } from './state/localState.js';
 import { noteControlHealth } from './state/progress.js';
 
@@ -125,6 +132,12 @@ export interface DaemonOptions {
    */
   atcResolvePollMs?: number;
   atcResolveDeadlineMs?: number;
+  /**
+   * How long after a tether removal that storage refused the daemon tries it
+   * again. Production keeps `TETHER_RECONCILE_RETRY_MS`; a suite proving
+   * "reconciles after storage recovery" shortens it rather than waiting it out.
+   */
+  tetherRetryMs?: number;
   /**
    * Extra synthetic whole-home batches during local-state initialization: a
    * declared test seam, like the two above. Whole-home work in this build is
@@ -281,6 +294,9 @@ const isGlobalOp = (op: string): boolean => (GLOBAL_OPS as readonly string[]).in
  * keyed by registration, and the handle is the only way a session may name one.
  */
 const isViewOp = (op: string): boolean => (VIEW_OPS as readonly string[]).includes(op);
+
+/** The handle-requiring tether family: `tether` and `untether`. */
+const isTetherOp = (op: string): boolean => (TETHER_OPS as readonly string[]).includes(op);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -496,11 +512,14 @@ export class OrkDaemon {
    */
   readonly atc: AtcListener;
   /**
-   * The tether table — which atc session works on which node. Persisted in
-   * `tethers.json` beside the socket (machine-local, never the data branch)
-   * and reconciled against the atc session map after each settled snapshot.
+   * The tether table — which atc session works on which repository's node.
+   *
+   * Rows in this home's local state (machine-local, never the data branch),
+   * verified against the atc session map after each settled snapshot, and
+   * pinning the repository of every tether that snapshot verifies
+   * (specification `01M21RJYQP`, decisions 3, 6 and 8).
    */
-  readonly tethers: TetherTable;
+  readonly tethers: Tethers;
   private tetherReconcileTimer: NodeJS.Timeout | null = null;
   /**
    * This home's local state, or null while it is not open yet. The home lock
@@ -574,7 +593,16 @@ export class OrkDaemon {
     // The path is resolved once, at construction: ORK_ATC_EVENTS_SOCKET
     // trumps atc's own rule, and the fallback chain lives in atc.ts.
     this.atc = new AtcListener({ socketPath: atcEventsSocketPath() });
-    this.tethers = new TetherTable(join(dirname(socketPath), 'tethers.json'));
+    this.tethers = new Tethers({
+      state: () => this.localState,
+      // The registry is built a few lines below, so this is a getter for the
+      // same reason `supervision` is: the pin is taken when a snapshot settles,
+      // not when the daemon is constructed.
+      pin: (registration) => this.registry.pinRegistration(registration),
+      onChange: () => this.schedulePresenceBroadcast(),
+      log: (line) => process.stderr.write(line + '\n'),
+      ...(opts?.tetherRetryMs !== undefined ? { retryMs: opts.tetherRetryMs } : {}),
+    });
     this.localStateBatches = opts?.localStateBatches ?? 0;
     this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
@@ -639,10 +667,6 @@ export class OrkDaemon {
       opts.ui ? http.createServer((req, res) => daemon.handleHttp(req, res, true)) : null,
       { ...opts, homeLockFd: opts.homeLockFd },
     );
-
-    // Before the socket serves: a `tethers` op must never answer from an
-    // empty table a restart is about to refill.
-    await daemon.tethers.load();
 
     // Holding the home lock is what makes this safe, and is the whole reason
     // the lock rather than the socket file is the ownership proof: no live
@@ -726,8 +750,20 @@ export class OrkDaemon {
       }
     }
 
+    // The durable tethers, read in before the listener starts: a `tethers` op
+    // must never answer from an empty table a restart is about to refill, and
+    // the first settled snapshot must have the whole table to judge. Every row
+    // arrives unverified and pins nothing — "tethers survive a daemon restart
+    // as unverified until a settled snapshot" — so this is a read and no more.
+    // It is after local state opens because that is where the rows now live;
+    // a home held in maintenance loads none, and its tether ops refuse with
+    // the maintenance the whole service is in.
+    await daemon.tethers.load().catch((err: Error) => {
+      process.stderr.write(`tethers: could not read this home's tethers — ${err.message}\n`);
+    });
+
     daemon.atc.on('change', () => {
-      daemon.scheduleTetherReconcile();
+      daemon.onAtcChange();
       daemon.schedulePresenceBroadcast();
     });
     daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
@@ -1490,6 +1526,23 @@ export class OrkDaemon {
           await this.accept(() => this.handleViewOp(op as ViewOp, record.registration, request.args)),
         );
       }
+      if (isTetherOp(op)) {
+        // The second daemon family that *requires* a handle, and for the same
+        // reason the view ops do: a tether is repository-qualified, and the
+        // registration comes off the handle rather than out of an argument.
+        //
+        // `requireHandleRecord` rather than `acquireHandle`: this writes local
+        // state and reads the atc session map, and touches no store — a worker
+        // tethering must not be the thing that reopens an evicted repository.
+        // The pin a *verified* tether takes is the reconcile's, and it is
+        // taken by registration, not by handle.
+        const record = this.registry.requireHandleRecord(session, request.handle);
+        return answer(
+          await this.accept(() =>
+            this.handleTetherOp(op as TetherOp, record.registration, request.args),
+          ),
+        );
+      }
       if (!isClientOp(op)) {
         return answer({
           ok: false,
@@ -1635,8 +1688,11 @@ export class OrkDaemon {
         return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
       case 'view.read':
       case 'view.write':
-        // Answered by `handleViewOp`, which has the registration the handle
-        // named. Unreachable here, and typed so the compiler agrees.
+      case 'tether':
+      case 'untether':
+        // Answered by `handleViewOp` and `handleTetherOp`, which have the
+        // registration the handle named. Unreachable here, and typed so the
+        // compiler agrees.
         return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
       case 'state.read': {
         const state = this.requireLocalState();
@@ -1665,44 +1721,28 @@ export class OrkDaemon {
         // whole of it (specification `01M21RJYQP`, decision 6).
         return { ok: true, result: await state.patchApplicationState(input as ApplicationStatePatch) };
       }
-      case 'tether': {
-        const [node, atcId, retether] = args;
-        if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
-          return {
-            ok: false,
-            error: { code: 'ORK_BAD_REQUEST', message: 'tether takes a node id and an atc session id' },
-          };
-        }
-        return this.tetherOp(node, atcId, retether === true);
-      }
-      case 'untether': {
-        const [node] = args;
-        if (typeof node !== 'string' || node.length === 0) {
-          return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'untether takes a node id' } };
-        }
-        const cleared = await this.tethers.untether(node);
-        // The table changed without atc traffic; the windows still hear it.
-        if (cleared > 0) this.schedulePresenceBroadcast();
-        return { ok: true, result: { node, cleared } };
-      }
       case 'tethers': {
-        // The table is transmitted whatever the connection state; `verified`
-        // is the reader's cue that nothing could check it right now. state and
-        // lastMsg are withheld while unverified — stale liveness shown as live
-        // is worse than none.
-        const verified = this.atc.connection === 'connected';
+        // The whole home's table, every registration of it, whatever the
+        // connection state. `verified` is the reader's cue that a settled
+        // snapshot has seen the session; state and lastMsg are withheld
+        // without one — stale liveness shown as live is worse than none.
+        const connected = this.atc.connection === 'connected';
         const entries = this.tethers.list().map((tether) => {
           const session = this.atc.agentSessions.get(tether.agentSessionID);
+          const live = connected && tether.verified && session !== undefined;
           return {
             node: tether.node,
+            registration: tether.registration,
+            repo: tether.repo,
             agentSessionID: tether.agentSessionID,
             createdAt: tether.createdAt,
-            state: verified && session ? session.state : null,
-            lastMsg: verified && session ? session.lastMsg : null,
-            verified: verified && session !== undefined,
-          };
+            state: live ? session.state : null,
+            lastMsg: live ? session.lastMsg : null,
+            verified: live,
+            unusable: tether.unusable,
+          } satisfies TetherListEntry;
         });
-        return { ok: true, result: { atc: this.atc.connection, tethers: entries } };
+        return { ok: true, result: { atc: this.atc.connection, tethers: entries } satisfies TethersResult };
       }
       case 'zoom': {
         const [id, newTab] = args;
@@ -1800,8 +1840,54 @@ export class OrkDaemon {
   }
 
   /**
+   * The two tether ops that name a repository, addressed by the handle the
+   * session already holds.
+   *
+   * The registration comes off the handle and never out of an argument, for
+   * the same reason a view op's does: two independent clones hold nodes with
+   * identical IDs, and a tether op that trusted an argument would be a way to
+   * bind a worker to the wrong repository's node — and then to follow a real
+   * attachment into the wrong graph.
+   */
+  private async handleTetherOp(
+    op: TetherOp,
+    registration: string,
+    args: unknown[],
+  ): Promise<RpcResponse> {
+    if (op === 'untether') {
+      const [node] = args;
+      if (typeof node !== 'string' || node.length === 0) {
+        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'untether takes a node id' } };
+      }
+      // Never a claim: "untether remains an explicit removal of the named
+      // repository/node's tether; it does not modify a claim" (decision 8).
+      // Nothing on this path can reach node frontmatter — the tether table is
+      // local state and the store is not opened here at all.
+      const cleared = await this.tethers.untether(registration, node);
+      return { ok: true, result: { node, registration, cleared } satisfies UntetherResult };
+    }
+    const [node, atcId, retether] = args;
+    if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
+      return {
+        ok: false,
+        error: { code: 'ORK_BAD_REQUEST', message: 'tether takes a node id and an atc session id' },
+      };
+    }
+    return this.tetherOp(registration, node, atcId, retether === true);
+  }
+
+  /**
    * `ork tether`: resolve the caller's atc session id to its durable
-   * `agentSessionID`, then apply the tether under the table's rules.
+   * `agentSessionID`, then apply the tether under both first-wins rules.
+   *
+   * The resolution is the half that cannot be done anywhere else. atc mints a
+   * fresh session id on every one of its own restarts and injects it into a
+   * session's environment, where subagents inherit it; the durable identity is
+   * the `agentSessionID` its SessionStart hook reports. "Resolve inherited ATC
+   * session counters against ATC's current session map to the stable
+   * agent-session UUID before tethering. Persist only UUID plus
+   * registration/node" (decision 8) — so the counter is resolved here, against
+   * the one listener, and only the UUID is ever written.
    *
    * The error codes are the contract — the ork-implement skill branches on
    * them, so each distinct situation gets a distinct code:
@@ -1811,10 +1897,17 @@ export class OrkDaemon {
    *   never become resolvable by waiting
    * - a known session whose SessionStart hook has not reported its
    *   `agentSessionID` yet → poll, then ORK_ATC_TIMEOUT at the deadline
-   * - already tethered elsewhere without --retether → ORK_TETHERED, naming
-   *   the held node so the refusal can be resolved deliberately
+   * - already tethered elsewhere without --retether → ORK_TETHERED, naming the
+   *   repository and node held so the refusal can be resolved deliberately
+   * - the target node already held by another session → ORK_TETHER_HELD, and
+   *   both bindings stand
    */
-  private async tetherOp(node: string, atcId: string, retether: boolean): Promise<RpcResponse> {
+  private async tetherOp(
+    registration: string,
+    node: string,
+    atcId: string,
+    retether: boolean,
+  ): Promise<RpcResponse> {
     if (this.atc.connection !== 'connected') {
       return {
         ok: false,
@@ -1862,44 +1955,38 @@ export class OrkDaemon {
       if (!session) return staleId;
     }
     try {
-      const applied = await this.tethers.tether(session.agentSessionID, node, retether);
-      // A tether is a presence fact the moment it exists — no atc event
-      // accompanies it, so the broadcast is scheduled here.
-      this.schedulePresenceBroadcast();
+      // `live` is true because getting here *is* the verification: the session
+      // was resolved against a connected listener's current map, which is
+      // exactly what "new tether acquisition requires a verified current
+      // session" asks for. So the tether pins its repository immediately
+      // rather than waiting for a snapshot to restate what was just checked.
+      const { applied, entry } = await this.tethers.tether(
+        { agentSessionID: session.agentSessionID, registration, node, retether },
+        true,
+      );
       return {
         ok: true,
         result: {
           node,
-          agentSessionID: session.agentSessionID,
+          registration,
+          agentSessionID: entry.agentSessionID,
           moved: applied.moved,
           noop: applied.noop,
-        },
+          verified: entry.verified,
+        } satisfies TetherResult,
       };
     } catch (err) {
-      if (err instanceof TetheredError) {
-        // Name the held node the way a human reads it — title beside id —
-        // best-effort: the id alone still names it if the resolve fails.
-        let held = err.heldNode;
-        try {
-          // Whichever open repository can answer. Tethers are still
-          // machine-local and repository-unqualified — qualifying them is the
-          // switcher's (`01M21W86J6`) — so any of them resolving the id is a
-          // better message, and none of them resolving it is not an error.
-          const client = this.registry.contextsOpen[0]?.client ?? null;
-          if (client !== null) {
-            const heldNode = await client.resolve(err.heldNode);
-            held = `${err.heldNode.slice(0, 10).toLowerCase()} — ${heldNode.fm.title}`;
-          }
-        } catch {
-          /* the bare id it is */
-        }
-        return {
-          ok: false,
-          error: {
-            code: 'ORK_TETHERED',
-            message: `this session is already tethered to ${held}; pass --retether to move it`,
-          },
-        };
+      if (err instanceof TetheredError || err instanceof TetherHeldError) {
+        // Name the held node the way a human reads it — title beside id, and
+        // which repository it is in when that is not this one. Best-effort:
+        // the bare id still names it if nothing can resolve it.
+        const held = await this.describeTether(err.held);
+        const message =
+          err instanceof TetheredError
+            ? `this session is already tethered to ${held}; pass --retether to move it`
+            : `another atc session already holds a tether on ${held} — ` +
+              'it is theirs until they release it, and --retether does not take it';
+        return { ok: false, error: { code: err.code, message } };
       }
       const e = err as Error & { code?: string; details?: unknown };
       return { ok: false, error: refusalOf(e) };
@@ -1907,25 +1994,70 @@ export class OrkDaemon {
   }
 
   /**
-   * Reconcile tethers a short quiet moment after atc traffic: sessions absent
-   * from or exited in the settled map lose their tether. Scheduled, not
-   * sliding — a fleet chatty enough to never go quiet must not starve the
-   * reconcile — and skipped entirely while disconnected, where the table is
-   * kept-but-unverified by rule.
+   * Name a held tether the way a refusal should read: short id, title, and the
+   * repository when it is not the one the caller is standing in.
+   *
+   * Best-effort by design. Resolving a title needs the *right* repository's
+   * graph — a tether in another registration cannot be resolved from this one,
+   * and a node that has since been archived may not resolve at all — and none
+   * of that is worth turning a refusal into a different refusal.
    */
-  private scheduleTetherReconcile(): void {
+  private async describeTether(held: { registration: string; node: string }): Promise<string> {
+    const short = held.node.slice(0, 10).toLowerCase();
+    const context = this.registry.contextOf(held.registration);
+    let name = short;
+    if (context !== null) {
+      try {
+        const resolved = await context.client.resolve(held.node);
+        name = `${short} — ${resolved.fm.title}`;
+      } catch {
+        /* the bare id it is */
+      }
+    }
+    const repo = this.tethers
+      .list()
+      .find((row) => row.registration === held.registration && row.node === held.node)?.repo;
+    return repo === undefined ? name : `${name} (${repo})`;
+  }
+
+  /**
+   * atc's session map moved: settle, or stand the tethers down.
+   *
+   * The two arms are the two halves of decision 8's reconcile rule, and which
+   * one runs is decided by the *connection*, never by the contents of the map:
+   *
+   * - **Disconnected.** Every entry is marked unverified and retained, and its
+   *   pin released, immediately. There is no waiting for quiet: the map is
+   *   already empty, and a timer that fired against it would read a lost
+   *   connection as an empty fleet.
+   * - **Connected.** Wait for the settle. atc replays its fleet on connect as
+   *   upserts with no completeness marker, so only "a connected listener that
+   *   has received no session upsert for 250 ms" is a snapshot at all, and
+   *   only a snapshot may remove anything.
+   *
+   * The timer is scheduled, not sliding: a fleet chatty enough never to go
+   * quiet must not starve the reconcile out of existence.
+   */
+  private onAtcChange(): void {
+    if (this.atc.connection !== 'connected') {
+      this.tethers.disconnected();
+      return;
+    }
     if (this.tetherReconcileTimer) return;
     this.tetherReconcileTimer = setTimeout(() => {
       this.tetherReconcileTimer = null;
-      if (this.atc.connection !== 'connected') return;
-      // Reconciliation can drop tethers, which is a presence change of its
-      // own — an exited worker's dot leaves on this broadcast. Swallow a
-      // persist failure: an unhandled rejection here would take the whole
-      // daemon down, and the table rewrites itself whole on the next change.
-      void this.tethers
-        .reconcile(this.atc.agentSessions)
-        .then(() => this.schedulePresenceBroadcast())
-        .catch(() => {});
+      // The connection may have gone in the quiet window; the map went with
+      // it, and reconciling against that would delete every live tether.
+      if (this.atc.connection !== 'connected') {
+        this.tethers.disconnected();
+        return;
+      }
+      // Verification can drop tethers and take repository pins, both of which
+      // are presence changes — an exited worker's dot leaves on the broadcast
+      // the table itself schedules. Nothing is awaited here and nothing can
+      // reject: `settled` owns its own failures, because an unhandled
+      // rejection on this path would take the daemon down.
+      void this.tethers.settled(this.atc.agentSessions);
     }, TETHER_RECONCILE_DELAY_MS);
     this.tetherReconcileTimer.unref?.();
   }
@@ -1950,6 +2082,11 @@ export class OrkDaemon {
       if (session?.state === 'exited') continue;
       tethers.push({
         node: tether.node,
+        // The registration, because a node ID is not an identity: two clones
+        // hold matching IDs and a window drawing every row it is sent would
+        // light up the wrong canvas. The window matches this against the
+        // repository it has selected.
+        registration: tether.registration,
         state: session?.state ?? 'unknown',
         lastMsg: session?.lastMsg ?? '',
       });
@@ -2248,6 +2385,10 @@ export class OrkDaemon {
 
   async stop(): Promise<void> {
     this.atc.stop();
+    // Every tether pin, back. A pin outliving its holder would keep this
+    // service's last repository contexts from ever tearing down, and their
+    // repository locks with them.
+    this.tethers.stop();
     if (this.sessionSweep) clearInterval(this.sessionSweep);
     this.sessionSweep = null;
     if (this.draining?.timer) clearInterval(this.draining.timer);

@@ -152,8 +152,12 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  */
 export const GLOBAL_OPS = [
   'zoom',
-  'tether',
-  'untether',
+  // The whole home's tether table, in one answer. It stays global while
+  // `tether` and `untether` became repository-qualified, and that is the shape
+  // of the thing: there is one atc listener for the home and one table under
+  // it, so "which sessions are working what" is a question about the machine,
+  // not about the repository the asker happens to stand in. Each row names its
+  // registration, so a reader can still tell one clone's node from another's.
   'tethers',
   'ui.credentials',
   // The arrangement: what is open, which repository is selected, and the
@@ -181,6 +185,24 @@ export const GLOBAL_OPS = [
  * repository's tabs by naming its ID.
  */
 export const VIEW_OPS = ['view.read', 'view.write'] as const;
+
+/**
+ * The tether surface that names a repository: acquiring one, and clearing one.
+ *
+ * Handle-requiring daemon ops, for exactly the reason the view ops are. A
+ * tether is "a machine-local association of an ATC agent-session UUID with a
+ * **repository-qualified** node" (specification `01M21RJYQP`, decision 1), and
+ * the registration comes off the handle rather than out of an argument — two
+ * independent clones hold nodes with identical IDs, and a tether op that
+ * trusted an argument would be a way to bind one repository's worker to the
+ * other repository's node.
+ *
+ * They are not `ClientOp`s: no store answers them, the table is local state,
+ * and the resolution of an atc session id to its durable UUID needs the
+ * daemon's one listener. They are not `GLOBAL_OPS` either, because a global op
+ * *rejects* a handle and these two require one.
+ */
+export const TETHER_OPS = ['tether', 'untether'] as const;
 
 /**
  * The session surface: how a client becomes a client at all.
@@ -215,12 +237,19 @@ export const REPO_OPS = ['repo.open', 'repo.close'] as const;
  * Ops the daemon answers **itself**: the global ones above, plus the session
  * and repository surfaces that make an ordinary graph op addressable at all.
  */
-export const DAEMON_OPS = [...GLOBAL_OPS, ...SESSION_OPS, ...REPO_OPS, ...VIEW_OPS] as const;
+export const DAEMON_OPS = [
+  ...GLOBAL_OPS,
+  ...SESSION_OPS,
+  ...REPO_OPS,
+  ...VIEW_OPS,
+  ...TETHER_OPS,
+] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 export type GlobalOp = (typeof GLOBAL_OPS)[number];
 export type SessionOp = (typeof SESSION_OPS)[number];
 export type RepoOp = (typeof REPO_OPS)[number];
 export type ViewOp = (typeof VIEW_OPS)[number];
+export type TetherOp = (typeof TETHER_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -385,6 +414,30 @@ export const ORK_STATE_REFERENCE = 'ORK_STATE_REFERENCE';
  * diagnosed rather than guessed at.
  */
 export const ORK_VIEW_UNSUPPORTED = 'ORK_VIEW_UNSUPPORTED';
+
+/**
+ * This agent session already holds a tether to a different node.
+ *
+ * The session side of first-wins, and the guard that matters most in practice:
+ * `$ATC_SESSION_ID` is inherited by subagents, so a stray subagent tethering
+ * its own work would silently re-point its parent's tether. The refusal names
+ * the repository and node currently held, and `--retether` is the explicit
+ * escape (specification `01M21RJYQP`, decision 8).
+ */
+export const ORK_TETHERED = 'ORK_TETHERED';
+
+/**
+ * The target node already carries another session's tether.
+ *
+ * The node side of first-wins. It is a *different* refusal from
+ * `ORK_TETHERED` because it has a different remedy: `--retether` does not help
+ * — the node's holder must let it go (or be reconciled away when it exits)
+ * before anyone else can take it. "A --retether to a node owned by another
+ * session fails and preserves both existing bindings", which is why this is
+ * raised inside the same transaction that would have written, and why nothing
+ * is written when it is.
+ */
+export const ORK_TETHER_HELD = 'ORK_TETHER_HELD';
 
 /**
  * A control version this build does not speak.
@@ -722,20 +775,33 @@ export interface ControlError {
 export type AtcWireState = 'never' | 'connected' | 'lost';
 
 /**
- * What `tether` answers with. `noop` is the re-tether of the node already
+ * What `tether` answers with. `noop` is the re-tether of the binding already
  * held — a success, so worker restarts are safe; `moved` is an explicit
  * `--retether` that re-pointed an existing tether.
+ *
+ * `registration` is the repository the binding is qualified by, taken off the
+ * handle the request carried and never out of an argument.
  */
 export interface TetherResult {
   node: string;
+  registration: string;
   agentSessionID: string;
   moved: boolean;
   noop: boolean;
+  /**
+   * Whether a settled atc snapshot has confirmed the session behind this
+   * tether. A tether acquired against a connected listener starts verified —
+   * the acquisition resolved the session against atc's current map, which is
+   * exactly what verification means — and every tether read back after a
+   * restart starts unverified until the next settled snapshot.
+   */
+  verified: boolean;
 }
 
-/** What `untether` answers with: how many tethers the node held (0 or 1). */
+/** What `untether` answers with: how many tethers that repository's node held (0 or 1). */
 export interface UntetherResult {
   node: string;
+  registration: string;
   cleared: number;
 }
 
@@ -743,17 +809,27 @@ export interface UntetherResult {
  * One row of `ork tethers`. `state`/`lastMsg` are joined live from the atc
  * session map; both are null — and `verified` false — while the daemon's atc
  * connection is down, because a table nobody can check is kept, not trusted.
+ *
+ * The rows span every registration this home knows, so each names its own:
+ * `registration` is the identity, `repo` its display name, and `node` is only
+ * unique beside the two of them. `unusable` is why this tether cannot be
+ * followed — the repository was replaced, or its directory is gone — and null
+ * when nothing is wrong; a tether with one is retained, never deleted, because
+ * retargeting it is the reader's call.
  */
 export interface TetherListEntry {
   node: string;
+  registration: string;
+  repo: string;
   agentSessionID: string;
   createdAt: string;
   state: string | null;
   lastMsg: string | null;
   verified: boolean;
+  unusable: string | null;
 }
 
-/** What `tethers` answers with: the whole table, plus the connection it was read under. */
+/** What `tethers` answers with: the whole home's table, plus the connection it was read under. */
 export interface TethersResult {
   atc: AtcWireState;
   tethers: TetherListEntry[];
@@ -770,6 +846,16 @@ export interface TethersResult {
  */
 export interface PresenceTether {
   node: string;
+  /**
+   * The registration the tether is qualified by.
+   *
+   * A node ID alone does not name a node: two independent clones hold matching
+   * IDs, and a window drawing a dot on every node whose ID appears in this
+   * table would light up the wrong canvas ("so that matching node IDs do not
+   * alias drafts or tethers", decision 3). The window matches this against the
+   * repository it has selected and ignores the rest.
+   */
+  registration: string;
   state: string;
   lastMsg: string;
 }

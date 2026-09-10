@@ -10,6 +10,7 @@ import {
   collapseState,
 } from './presence.js';
 import { NodeMenuBody } from './Prompts.js';
+import { setCurrentRepo } from '../launch/repoScope.js';
 
 /**
  * The presence picture in the window: the three-way collapse, the store's
@@ -18,15 +19,31 @@ import { NodeMenuBody } from './Prompts.js';
  * ruling `01m1eb007s`.
  */
 
+/**
+ * The registration this window has selected, for the whole file.
+ *
+ * Presence is repository-qualified (`01M21W88E2`): the daemon sends the whole
+ * machine's table and the store answers only for the selected repository, so
+ * every fixture below has to say which repository it is standing in.
+ */
+const REPO = 'reg-selected';
+setCurrentRepo(REPO);
+
 const presence = (
   atc: 'never' | 'connected' | 'lost',
-  tethers: { node: string; state: string; lastMsg: string }[],
+  tethers: { node: string; state: string; lastMsg: string; registration?: string }[],
   // The atc connection generation and the sequence within it. Nothing the
   // collapse does depends on them; they ride on every presence event because
   // a reader has to be able to tell a missed one from a reconnected fleet.
   generation = 1,
   sequence = 1,
-): ServerEvent => ({ type: 'presence', atc, tethers, generation, sequence });
+): ServerEvent => ({
+  type: 'presence',
+  atc,
+  tethers: tethers.map((t) => ({ registration: REPO, ...t })),
+  generation,
+  sequence,
+});
 
 describe('the three-way collapse', () => {
   it('maps running to working and needs_you to needs-attention', () => {
@@ -103,6 +120,44 @@ describe('the store', () => {
     store.apply(presence('connected', [{ node: 'N1', state: 'running', lastMsg: '' }]));
     store.apply(presence('connected', []));
     expect(store.entryFor('N1')).toBeNull();
+  });
+
+  it('answers only for the selected repository — two clones share node IDs', () => {
+    // The daemon sends the whole machine's table: one listener, every open
+    // repository. A worker on the *other* clone's node with the same ID must
+    // not light this canvas up (`01M21RJYQP`, decision 3: "so that matching
+    // node IDs do not alias drafts or tethers").
+    const store = new PresenceStore();
+    store.apply(
+      presence('connected', [
+        { node: 'SHARED', state: 'running', lastMsg: 'mine', registration: REPO },
+        { node: 'SHARED', state: 'needs_you', lastMsg: 'theirs', registration: 'reg-other' },
+        { node: 'THEIRS', state: 'running', lastMsg: 'theirs only', registration: 'reg-other' },
+      ]),
+    );
+    expect(store.entryFor('SHARED')).toEqual({ state: 'running', lastMsg: 'mine' });
+    expect(store.entryFor('THEIRS')).toBeNull();
+
+    // …and switching to that repository shows its rows, from the picture the
+    // store already holds — a switch must not wait for a fresh event.
+    setCurrentRepo('reg-other');
+    try {
+      expect(store.entryFor('SHARED')).toEqual({ state: 'needs_you', lastMsg: 'theirs' });
+      expect(store.entryFor('THEIRS')).toEqual({ state: 'running', lastMsg: 'theirs only' });
+    } finally {
+      setCurrentRepo(REPO);
+    }
+  });
+
+  it('shows nothing at all with no repository selected — the welcome screen', () => {
+    const store = new PresenceStore();
+    store.apply(presence('connected', [{ node: 'N1', state: 'running', lastMsg: 'x' }]));
+    setCurrentRepo(null);
+    try {
+      expect(store.entryFor('N1')).toBeNull();
+    } finally {
+      setCurrentRepo(REPO);
+    }
   });
 });
 

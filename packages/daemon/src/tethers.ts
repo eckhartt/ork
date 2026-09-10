@@ -1,180 +1,428 @@
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import type { LocalState } from './state/localState.js';
+import type { AppliedTether, StoredTether } from './state/tethers.js';
 
 /**
- * The tether table: which live atc session is working on which node.
+ * The tether table as the daemon holds it: durable rows, runtime verification,
+ * and the pins a verified tether takes on its repository.
  *
- * A tether is machine-local session state, so it lives with the daemon — an
- * in-memory map plus `tethers.json` beside the daemon socket, under the git
- * common dir. Nothing here ever touches node files: node frontmatter is
- * repo-truth, and this table is exactly the state that must never land on the
- * data branch.
+ * The rows live in local state (`state/tethers.ts`), keyed by agent-session
+ * UUID and qualified by registration. What lives *here* is everything the
+ * database deliberately does not store:
  *
- * Keys are `agentSessionID` — the Claude Code session UUID, the durable id.
- * atc session ids are minted fresh on every atc daemon start, so they are
- * resolution input (see server.ts), never storage.
+ * - **Verification.** "Verification/presence is runtime state, not proof
+ *   carried across restart" (specification `01M21RJYQP`, decision 6). A tether
+ *   read back from the database is unverified. Only a **settled snapshot** —
+ *   a connected atc listener that has been quiet for 250 ms — may say
+ *   otherwise, because atc replays its fleet as upserts with no completeness
+ *   marker and a half-replayed one is not a fleet.
+ * - **The pin.** "A tether verified by a settled ATC snapshot pins its context,
+ *   so an ATC reconnect can load tethered repositories; unverified tethers do
+ *   not pin" (decision 3). The pin is what keeps a tethered repository's store,
+ *   watcher and lock alive with nobody looking at it, and dropping it is what
+ *   lets eviction proceed the moment a tether goes.
+ * - **The reconcile that could not commit.** A live exit removes its tether in
+ *   one transaction; if that transaction fails the tether is marked unverified,
+ *   the failure is reported, and reconciliation is retried after storage
+ *   recovery — never left presenting an exited session as valid presence.
  *
- * Two rules, from the spec:
- * - **Session side, first-wins**: a session already tethered to a different
- *   node is refused (`ORK_TETHERED`) unless it says `--retether`. The guard
- *   exists because `$ATC_SESSION_ID` is inherited by Claude subagents, and a
- *   stray subagent tether must fail mechanically. Re-tethering the node
- *   already held is a no-op success, so restarts are safe.
- * - **Node side, last-wins**: a node holds at most one tether; a new session
- *   tethering it silently displaces the old holder, who is then free to
- *   tether elsewhere without `--retether`.
+ * Three rules about *what may remove a row*, and they are the whole of the
+ * reconcile's caution:
+ *
+ * 1. A **partial** snapshot removes nothing. Nothing here runs until the
+ *    caller says the listener settled.
+ * 2. A **disconnect** removes nothing. Entries are marked unverified and
+ *    retained, and their pins are released — an unverified tether does not pin.
+ * 3. A **settled** snapshot removes the sessions atc no longer has, or reports
+ *    as exited, and nothing else.
  */
 
-/** Shape version of `tethers.json`; bump when keys change meaning. */
-export const TETHERS_FILE_V = 1;
+/** How long after a failed reconcile the daemon tries the removal again. */
+export const TETHER_RECONCILE_RETRY_MS = 1_000;
 
-export interface Tether {
-  agentSessionID: string;
-  node: string;
-  /** ISO 8601; when this tether was created (moving it re-stamps it). */
-  createdAt: string;
-}
-
-/** The first-wins refusal, as a coded error the RPC layer can name. */
-export class TetheredError extends Error {
-  readonly code = 'ORK_TETHERED';
-  constructor(
-    message: string,
-    readonly heldNode: string,
-  ) {
-    super(message);
-    this.name = 'TetheredError';
-  }
-}
-
-export class TetherTable {
-  private byAgent = new Map<string, Tether>();
+/** One tether, with everything runtime knows about it. */
+export interface TetherEntry extends StoredTether {
+  /** The registration's display name — for a listing a human reads. */
+  repo: string;
+  /** A settled snapshot has seen this session alive. */
+  verified: boolean;
   /**
-   * Writes are chained so two concurrent mutations cannot interleave their
-   * write-then-rename pairs — the rename is what makes each write atomic, and
-   * atomicity is per write, not across an overlap.
+   * Why this tether cannot be followed, or null.
+   *
+   * "Repository identity failures make tethers unusable for follow without
+   * retargeting them" (decision 8). The row is retained either way: which node
+   * a worker should be pointed at instead is the reader's call, and a daemon
+   * that deleted the binding would have made it for them.
    */
-  private writing: Promise<void> = Promise.resolve();
+  unusable: string | null;
+}
 
-  constructor(readonly path: string) {}
+/** What the atc listener knows about a session, as this module needs it. */
+export interface SessionState {
+  state: string;
+  agentSessionID?: string;
+}
+
+export interface TethersOptions {
+  /** This home's local state, or null while it is not open. */
+  state: () => LocalState | null;
+  /**
+   * Pin a repository context by registration, building it if it is not live.
+   *
+   * Answers with the release, or null when this registration cannot be made
+   * live — its directory is gone, it was replaced, or another home owns it.
+   * That is the identity failure that makes a tether unusable for follow.
+   */
+  pin: (registration: string) => Promise<(() => void) | null>;
+  /** One line per notable transition; defaults to stderr. */
+  log?: (line: string) => void;
+  /** The table changed in a way presence readers are owed. */
+  onChange?: () => void;
+  /** How long after a failed reconcile to retry it. */
+  retryMs?: number;
+  /** The retry clock, injected, so a suite fires it rather than waiting it out. */
+  schedule?: (run: () => void, ms: number) => () => void;
+}
+
+export class Tethers {
+  /** Every tether, by agent-session UUID — the primary key, here as there. */
+  private rows = new Map<string, TetherEntry>();
+  /** The pin each verified, usable tether holds on its repository. */
+  private pins = new Map<string, () => void>();
+  /**
+   * Sessions whose removal could not be committed.
+   *
+   * They are unverified and pinless from the moment the failure is seen, so
+   * nothing presents them as live presence, and the retry keeps trying to make
+   * the rows agree with that.
+   */
+  private failed = new Set<string>();
+  /** One reconcile at a time: pinning is async, and two would race their pins. */
+  private working: Promise<void> = Promise.resolve();
+  private retry: (() => void) | null = null;
+  private stopped = false;
+
+  private readonly state: () => LocalState | null;
+  private readonly pinFor: (registration: string) => Promise<(() => void) | null>;
+  private readonly log: (line: string) => void;
+  private readonly onChange: () => void;
+  private readonly retryMs: number;
+  private readonly schedule: (run: () => void, ms: number) => () => void;
+
+  constructor(opts: TethersOptions) {
+    this.state = opts.state;
+    this.pinFor = opts.pin;
+    this.log = opts.log ?? ((line) => process.stderr.write(line + '\n'));
+    this.onChange = opts.onChange ?? (() => {});
+    this.retryMs = opts.retryMs ?? TETHER_RECONCILE_RETRY_MS;
+    this.schedule =
+      opts.schedule ??
+      ((run, ms) => {
+        const timer = setTimeout(run, ms);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      });
+  }
 
   /**
-   * Load the persisted table. Tolerant on purpose: a missing file is the
-   * fresh-daemon case, and a corrupt one must not stop the daemon — the table
-   * starts empty and the next tether rewrites it whole. Entries are taken
-   * individually, so one malformed row does not discard the rest.
+   * Read the durable table in, all of it unverified.
+   *
+   * "Tethers survive a daemon restart as unverified until a settled snapshot":
+   * this is that sentence. Nothing is pinned here either — a pin follows
+   * verification, and nothing has verified anything yet.
    */
   async load(): Promise<void> {
-    let text: string;
-    try {
-      text = await readFile(this.path, 'utf8');
-    } catch {
-      return; // no file yet — nothing was ever tethered here
-    }
-    try {
-      const doc = JSON.parse(text) as { tethers?: unknown };
-      if (!Array.isArray(doc.tethers)) return;
-      for (const raw of doc.tethers) {
-        if (typeof raw !== 'object' || raw === null) continue;
-        const entry = raw as Record<string, unknown>;
-        if (typeof entry.agentSessionID !== 'string' || entry.agentSessionID === '') continue;
-        if (typeof entry.node !== 'string' || entry.node === '') continue;
-        this.byAgent.set(entry.agentSessionID, {
-          agentSessionID: entry.agentSessionID,
-          node: entry.node,
-          createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : new Date().toISOString(),
-        });
-      }
-    } catch {
-      // corrupt file: start empty; the next persist replaces it
-    }
+    const state = this.state();
+    if (state === null) return;
+    const stored = await state.tethers();
+    this.rows = new Map(
+      stored.map((row) => [
+        row.agentSessionID,
+        {
+          agentSessionID: row.agentSessionID,
+          registration: row.registration,
+          node: row.node,
+          createdAt: row.createdAt,
+          repo: row.repo,
+          verified: false,
+          unusable: row.available ? null : 'this repository was replaced or is no longer available',
+        } satisfies TetherEntry,
+      ]),
+    );
   }
 
-  get(agentSessionID: string): Tether | undefined {
-    return this.byAgent.get(agentSessionID);
+  list(): TetherEntry[] {
+    return [...this.rows.values()];
   }
 
-  list(): Tether[] {
-    return [...this.byAgent.values()];
+  /** One session's tether, or undefined. */
+  get(agentSessionID: string): TetherEntry | undefined {
+    return this.rows.get(agentSessionID);
+  }
+
+  /** Every tether on one repository. */
+  forRegistration(registration: string): TetherEntry[] {
+    return this.list().filter((row) => row.registration === registration);
   }
 
   /**
-   * Apply a tether for `agentSessionID` to `node`, under the two rules above.
-   * Throws `TetheredError` on the first-wins refusal; the caller owns turning
-   * the held node id into a message a human can act on.
+   * Bind a session to a repository's node.
+   *
+   * `live` is whether the caller resolved this session against a *connected*
+   * listener's session map, which every acquisition does — "new tether
+   * acquisition requires a verified current session and a valid target node".
+   * A tether taken that way starts verified and pins immediately; there is
+   * nothing a settled snapshot could add that the resolution did not already
+   * establish.
    */
   async tether(
-    agentSessionID: string,
-    node: string,
-    retether = false,
-  ): Promise<{ tether: Tether; moved: boolean; noop: boolean }> {
-    const existing = this.byAgent.get(agentSessionID);
-    if (existing && existing.node === node) {
-      return { tether: existing, moved: false, noop: true };
+    input: { agentSessionID: string; registration: string; node: string; retether: boolean },
+    live: boolean,
+  ): Promise<{ applied: AppliedTether; entry: TetherEntry }> {
+    const state = this.requireState();
+    const applied = await state.applyTether(input);
+    const previous = this.rows.get(input.agentSessionID);
+    if (previous !== undefined && !applied.noop) {
+      // The binding moved: whatever the old one pinned is no longer tethered.
+      this.unpin(input.agentSessionID);
     }
-    if (existing && !retether) {
-      throw new TetheredError(
-        `this session is already tethered to ${existing.node}; pass --retether to move it`,
-        existing.node,
-      );
+    const entry: TetherEntry = {
+      ...applied.tether,
+      repo: previous?.repo ?? input.registration,
+      verified: applied.noop ? (previous?.verified ?? false) : false,
+      unusable: applied.noop ? (previous?.unusable ?? null) : null,
+    };
+    this.rows.set(entry.agentSessionID, entry);
+    if (live) {
+      entry.verified = true;
+      await this.verify(entry);
     }
-    // Node side, last-wins: whoever held this node is displaced.
-    for (const [agent, held] of this.byAgent) {
-      if (held.node === node && agent !== agentSessionID) this.byAgent.delete(agent);
-    }
-    const tether: Tether = { agentSessionID, node, createdAt: new Date().toISOString() };
-    this.byAgent.set(agentSessionID, tether);
-    await this.persist();
-    return { tether, moved: existing !== undefined, noop: false };
+    this.onChange();
+    return { applied, entry: this.rows.get(entry.agentSessionID) ?? entry };
   }
 
   /**
-   * Clear `node`'s tether, whoever holds it. Idempotent — the worker's
-   * close-out step must be safe to run against a node nothing holds.
+   * Clear one repository's node tether, whoever holds it.
+   *
+   * Never touches a claim, and needs no atc connection: housekeeping must work
+   * when the fleet is unreachable, because a close-out step that only worked
+   * beside a live atc would be one a finished worker could not run.
    */
-  async untether(node: string): Promise<number> {
-    let cleared = 0;
-    for (const [agent, held] of this.byAgent) {
-      if (held.node === node) {
-        this.byAgent.delete(agent);
-        cleared += 1;
-      }
+  async untether(registration: string, node: string): Promise<number> {
+    const state = this.requireState();
+    const removed = await state.removeTether(registration, node);
+    for (const row of removed) {
+      this.unpin(row.agentSessionID);
+      this.rows.delete(row.agentSessionID);
+      this.failed.delete(row.agentSessionID);
     }
-    if (cleared > 0) await this.persist();
-    return cleared;
+    if (removed.length > 0) this.onChange();
+    return removed.length;
   }
 
   /**
-   * Drop tethers whose session is absent from or exited in the given map.
-   * Called against a settled atc snapshot only — reconciling against a
-   * half-replayed one would drop live tethers, so the caller owes the quiesce.
+   * Reconcile against a **settled** snapshot: the caller owes the quiesce.
+   *
+   * Absent or exited sessions lose their tethers, in one transaction. Every
+   * other tether is verified and pins its repository, which is how an atc
+   * reconnect brings tethered repositories back up — a pin builds the context
+   * if it is not live, so a repository nobody has opened this daemon run is
+   * loaded by the tether alone.
    */
-  async reconcile(agentSessions: ReadonlyMap<string, { state: string }>): Promise<boolean> {
+  settled(sessions: ReadonlyMap<string, SessionState>): Promise<void> {
+    return this.enqueue(() => this.reconcile(sessions));
+  }
+
+  /**
+   * atc went away: keep every row, verify none of them, hold no pin.
+   *
+   * "A transient disconnect marks entries unverified and retains them; do not
+   * reconcile against a partial snapshot." Releasing the pins is the other
+   * half of the same rule — an unverified tether does not pin, so a repository
+   * held open only by a tether nobody can check becomes evictable again.
+   */
+  disconnected(): void {
     let changed = false;
-    for (const [agent] of this.byAgent) {
-      const session = agentSessions.get(agent);
-      if (!session || session.state === 'exited') {
-        this.byAgent.delete(agent);
+    for (const entry of this.rows.values()) {
+      if (entry.verified) changed = true;
+      entry.verified = false;
+      this.unpin(entry.agentSessionID);
+    }
+    if (changed) this.onChange();
+  }
+
+  /** Give every pin back. Called when the service stops. */
+  stop(): void {
+    this.stopped = true;
+    if (this.retry !== null) {
+      this.retry();
+      this.retry = null;
+    }
+    for (const id of [...this.pins.keys()]) this.unpin(id);
+  }
+
+  /** True while a removal is owed to storage that refused it. */
+  get reconcilePending(): boolean {
+    return this.failed.size > 0;
+  }
+
+  // ── the reconcile ───────────────────────────────────────────────────
+
+  private async reconcile(sessions: ReadonlyMap<string, SessionState>): Promise<void> {
+    if (this.stopped) return;
+    const gone: string[] = [];
+    const alive: TetherEntry[] = [];
+    for (const entry of this.rows.values()) {
+      const session = sessions.get(entry.agentSessionID);
+      if (session === undefined || session.state === 'exited') gone.push(entry.agentSessionID);
+      else alive.push(entry);
+    }
+    // A session that exited is not presented as live presence for one moment
+    // longer, whether or not the row can be deleted right now.
+    let changed = false;
+    for (const id of gone) {
+      const entry = this.rows.get(id);
+      if (entry !== undefined && entry.verified) changed = true;
+      if (entry !== undefined) entry.verified = false;
+      this.unpin(id);
+    }
+    if (gone.length > 0) changed = (await this.remove(gone)) || changed;
+    for (const entry of alive) {
+      if (!entry.verified) {
+        entry.verified = true;
         changed = true;
       }
+      changed = (await this.verify(entry)) || changed;
     }
-    if (changed) await this.persist();
-    return changed;
+    if (changed) this.onChange();
   }
 
-  /** Atomic write-then-rename of the whole document, serialized. */
-  private persist(): Promise<void> {
-    const doc = { v: TETHERS_FILE_V, tethers: this.list() };
-    const text = JSON.stringify(doc, null, 2) + '\n';
-    const write = this.writing.then(async () => {
-      const tmp = this.path + '.tmp';
-      await writeFile(tmp, text, 'utf8');
-      await rename(tmp, this.path);
+  /**
+   * Remove the named sessions' tethers, in one transaction.
+   *
+   * On failure the rows stay — there is nothing else they could do — but they
+   * are already unverified and pinless, the failure is reported once, and a
+   * retry is scheduled. "If that persistence fails, mark it unverified, report
+   * the failure, and retry reconciliation after storage recovery; never keep
+   * presenting exited presence as valid."
+   */
+  private async remove(agentSessionIDs: string[]): Promise<boolean> {
+    const state = this.state();
+    if (state === null) {
+      this.hold(agentSessionIDs, 'this home has no local state open');
+      return false;
+    }
+    try {
+      await state.removeTethersFor(agentSessionIDs);
+    } catch (err) {
+      this.hold(agentSessionIDs, (err as Error).message);
+      return false;
+    }
+    for (const id of agentSessionIDs) {
+      this.rows.delete(id);
+      this.failed.delete(id);
+    }
+    if (this.failed.size === 0 && this.retry !== null) {
+      this.retry();
+      this.retry = null;
+    }
+    return true;
+  }
+
+  /** Record a removal storage refused, report it once, and schedule the retry. */
+  private hold(agentSessionIDs: string[], why: string): void {
+    const fresh = agentSessionIDs.filter((id) => !this.failed.has(id));
+    for (const id of agentSessionIDs) this.failed.add(id);
+    if (fresh.length > 0) {
+      this.log(
+        `tethers: could not remove ${fresh.length} exited session tether(s) — ${why}; ` +
+          'they are marked unverified and the removal will be retried',
+      );
+    }
+    this.scheduleRetry();
+  }
+
+  /**
+   * Try the owed removals again, on a timer.
+   *
+   * The retry is what "after storage recovery" means from in here: nothing
+   * announces that SQLite is well again, so the reconcile asks. It reschedules
+   * itself while anything is still owed, and stops the moment nothing is.
+   */
+  private scheduleRetry(): void {
+    if (this.stopped || this.retry !== null) return;
+    this.retry = this.schedule(() => {
+      this.retry = null;
+      if (this.failed.size === 0) return;
+      void this.enqueue(async () => {
+        const owed = [...this.failed].filter((id) => this.rows.has(id));
+        if (owed.length === 0) {
+          this.failed.clear();
+          return;
+        }
+        if (await this.remove(owed)) this.onChange();
+        else this.scheduleRetry();
+      });
+    }, this.retryMs);
+  }
+
+  /**
+   * Take the pin a verified tether owes its repository, if it can.
+   *
+   * A registration that cannot be made live leaves the tether in place and
+   * unusable, with the reason a reader can act on. Answers whether anything
+   * a presence reader can see changed.
+   */
+  private async verify(entry: TetherEntry): Promise<boolean> {
+    if (this.stopped) return false;
+    if (!entry.verified) return false;
+    if (this.pins.has(entry.agentSessionID)) return false;
+    let release: (() => void) | null = null;
+    let reason: string | null = null;
+    try {
+      release = await this.pinFor(entry.registration);
+      if (release === null) reason = 'this repository is not available on this machine';
+    } catch (err) {
+      reason = (err as Error).message;
+    }
+    // The row may have been removed or re-pointed while the pin was being
+    // taken; a pin on a repository nothing is tethered to any more is one
+    // nobody would ever give back.
+    const current = this.rows.get(entry.agentSessionID);
+    if (current === undefined || current.registration !== entry.registration || this.stopped) {
+      release?.();
+      return false;
+    }
+    const before = current.unusable;
+    if (release === null) {
+      current.unusable = reason;
+      return before !== current.unusable;
+    }
+    this.pins.set(entry.agentSessionID, release);
+    current.unusable = null;
+    return before !== null;
+  }
+
+  private unpin(agentSessionID: string): void {
+    const release = this.pins.get(agentSessionID);
+    if (release === undefined) return;
+    this.pins.delete(agentSessionID);
+    release();
+  }
+
+  /** Serialize the async work, so two reconciles cannot race their pins. */
+  private enqueue(run: () => Promise<void>): Promise<void> {
+    const next = this.working.then(run, run);
+    this.working = next.catch((err: Error) => {
+      this.log(`tethers: reconcile failed — ${err.message}`);
     });
-    // A failed write fails ITS caller and nobody after it: the stored chain
-    // swallows the rejection, so one transient FS error cannot poison every
-    // persist for the rest of the daemon's life — the next write starts clean
-    // and rewrites the whole document anyway.
-    this.writing = write.catch(() => {});
-    return write;
+    return this.working;
+  }
+
+  private requireState(): LocalState {
+    const state = this.state();
+    if (state === null) {
+      throw new Error('this home has no local state open, so it cannot record a tether');
+    }
+    return state;
   }
 }
