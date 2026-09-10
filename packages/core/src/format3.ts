@@ -223,6 +223,37 @@ export async function planFormat3(
     );
   }
 
+  // Already there: nothing to convert, and nothing that may be touched.
+  //
+  // This is a guard and not an optimization. The transformation below —
+  // splicing every `claimed`/`claimToken` pair out of node frontmatter — is
+  // *part of the format upgrade*: "clearing all legacy claimed metadata" is
+  // what makes a format-2 branch's ownership records stop being mistaken for
+  // format-3 ones. It is not an ongoing policy. Planning it against a branch
+  // that is already at format 3 would clear live claims taken since the
+  // conversion, which is exactly what decision 9 forbids a resume from doing:
+  // "do not repeat claim clearing on subsequently created work".
+  //
+  // A resume that is genuinely mid-conversion never reaches here with a
+  // format-3 branch. Before the graph commit the branch is still at its old
+  // stamp; after it, the resume rebuilds its plan from the immutable
+  // inventory and never re-plans from disk at all.
+  if (fromFormat === MANIFEST_FORMAT) {
+    return {
+      dataDir,
+      branch,
+      format: { from: fromFormat, to: MANIFEST_FORMAT },
+      head,
+      nodes: [],
+      retainedUnmigrated: [],
+      writes: [],
+      removals: [],
+      expectedTree: await treeOf(dataDir, head, seam),
+      marker: migrationMarker(opts.migrationId),
+      noop: true,
+    };
+  }
+
   const writes: Format3Write[] = [];
   const removals: string[] = [];
   const nodes: NodeConversion[] = [];

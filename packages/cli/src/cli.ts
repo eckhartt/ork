@@ -1795,12 +1795,118 @@ async function runSharedDaemonMigration(json: boolean): Promise<void> {
   }
 }
 
+/**
+ * `ork migrate --shared-daemon --initial`: this home's one-time cutover.
+ *
+ * The whole-home batch, and the one command that runs while the service is in
+ * whole-home maintenance — which is what makes it both the cutover and its own
+ * resume. A cutover that died between checkpoints left this home in
+ * maintenance, and running this again picks up at the phase it reached.
+ *
+ * No repository is opened here. Its subject is the home: the service opens
+ * what it converts itself, under an internal session, so this is a session and
+ * one op.
+ */
+async function runInitialCutoverCommand(opts: {
+  json: boolean;
+  declared: readonly string[];
+  recents: string | null;
+  tabExport: string | null;
+}): Promise<void> {
+  let client: SocketClient | null = null;
+  try {
+    client = await connectHomeService(orkCheckout());
+    await client.openSession();
+    const response = await client.send('cutover.start', [
+      {
+        declared: [...opts.declared],
+        ...(opts.recents === null ? {} : { recents: opts.recents }),
+        ...(opts.tabExport === null ? {} : { tabExport: opts.tabExport }),
+      },
+    ]);
+    if (!response.ok) {
+      fail(response.error.message, opts.json, response.error.code);
+      return;
+    }
+    const result = response.result as {
+      migration: string;
+      home: string;
+      state: string;
+      repositories: {
+        declared: string;
+        commonDir: string | null;
+        available: boolean;
+        reason: string | null;
+        displayName: string;
+      }[];
+      converted: { commonDir: string; commit: string | null; claimsCleared: number }[];
+      seed: { source: string | null; why: string };
+      notes: string[];
+      published: { registrations: number; views: number; legacyRecents: number; open: number } | null;
+      agentInstructions: string[];
+      resumed: boolean;
+    };
+    if (opts.json) {
+      printJson(result);
+      return;
+    }
+    const out = process.stdout;
+    out.write(
+      `${result.resumed ? 'resumed' : 'cutover'}: ${result.home} is ${result.state} ` +
+        `(migration ${result.migration})\n`,
+    );
+    for (const repository of result.repositories) {
+      const converted = result.converted.find((entry) => entry.commonDir === repository.commonDir);
+      if (!repository.available) {
+        out.write(`  unresolved  ${repository.declared} — ${repository.reason ?? 'unavailable'}\n`);
+        continue;
+      }
+      const commit = converted?.commit ?? null;
+      out.write(
+        `  imported    ${repository.displayName}  ` +
+          (commit === null
+            ? 'already format 3'
+            : `${commit.slice(0, 9)}, ${converted?.claimsCleared ?? 0} legacy claims cleared`) +
+          '\n',
+      );
+    }
+    out.write(`  seeded from ${result.seed.source ?? 'the defaults'} — ${result.seed.why}\n`);
+    if (result.published !== null) {
+      out.write(
+        `  published   ${result.published.registrations} registrations, ` +
+          `${result.published.views} views, ${result.published.legacyRecents} legacy recents, ` +
+          `${result.published.open} open\n`,
+      );
+    }
+    for (const note of result.notes) out.write(`  note: ${note}\n`);
+    out.write('\nactive agents must, before resuming:\n');
+    for (const line of result.agentInstructions) out.write(`  - ${line}\n`);
+  } catch (err) {
+    fail((err as Error).message, opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 program
   .command('migrate')
   .description('rewrite this data branch to the current format, in one commit')
   .option(
     '--shared-daemon',
     'convert this repository to graph format 3 inside the running ork service',
+  )
+  .option(
+    '--initial',
+    "run this home's one-time cutover instead of one repository: inventory, quiescence, staged " +
+      'import and publication for every declared repository (with --shared-daemon)',
+  )
+  .option(
+    '--recents <path>',
+    "the legacy application's recent-repos.json (with --initial; default: where the old app kept it)",
+  )
+  .option(
+    '--tab-export <path>',
+    'a tab snapshot exported from the old UI while it was still open (with --initial)',
   )
   .option(
     '--adopt-seed-types',
@@ -1812,6 +1918,9 @@ program
   .action(
     async (opts: {
       sharedDaemon?: boolean;
+      initial?: boolean;
+      recents?: string;
+      tabExport?: string;
       adoptSeedTypes?: boolean;
       overrides?: string;
       dryRun?: boolean;
@@ -1825,6 +1934,28 @@ program
           fail(
             '--shared-daemon is the format-3 conversion and takes no other flags: ' +
               '--adopt-seed-types, --overrides and --dry-run belong to the taxonomy migration',
+            !!opts.json,
+            'ORK_USAGE',
+          );
+        }
+        // The whole-home batch. It is a flag on the same command rather than a
+        // command of its own because it is the same operation at a different
+        // scope: this one converts every declared repository *and* imports the
+        // legacy application's state once, and afterwards a repository this
+        // home has not seen is a later import through the line below.
+        if (opts.initial) {
+          const declared = program.opts<{ repo?: string }>().repo;
+          return runInitialCutoverCommand({
+            json: !!opts.json,
+            declared: declared ? [declared] : [],
+            recents: opts.recents ?? null,
+            tabExport: opts.tabExport ?? null,
+          });
+        }
+        if (opts.recents || opts.tabExport) {
+          fail(
+            '--recents and --tab-export are the whole-home cutover\'s inputs and mean nothing ' +
+              'for one repository. add --initial, or drop them',
             !!opts.json,
             'ORK_USAGE',
           );

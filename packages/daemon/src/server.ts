@@ -2118,17 +2118,34 @@ export class OrkDaemon {
     const declared = Array.isArray(asked.declared)
       ? asked.declared.filter((entry): entry is string => typeof entry === 'string')
       : [];
-    const result: CutoverResult = await runInitialCutover({
-      home: this.home,
-      registry: this.registry,
-      localState: this.localState,
-      ladder: LocalState.schema,
-      declared,
-      recentsPath: typeof asked.recents === 'string' ? asked.recents : null,
-      tabExportPath: typeof asked.tabExport === 'string' ? asked.tabExport : null,
-      enterMaintenance: () => this.enterWholeHomeMaintenance(),
-    });
-    return { ok: true, result };
+    try {
+      const result: CutoverResult = await runInitialCutover({
+        home: this.home,
+        registry: this.registry,
+        localState: this.localState,
+        ladder: LocalState.schema,
+        declared,
+        recentsPath: typeof asked.recents === 'string' ? asked.recents : null,
+        tabExportPath: typeof asked.tabExport === 'string' ? asked.tabExport : null,
+        enterMaintenance: () => this.enterWholeHomeMaintenance(),
+      });
+      return { ok: true, result };
+    } finally {
+      // What is holding this home, read off the record rather than remembered
+      // from the run: the record on disk is the authority, and it is the same
+      // thing a restart would read. A cutover that finished cleared it; one
+      // that stopped left it, and every ordinary refusal from here on names
+      // the migration, the phase and the command that resumes it.
+      const interrupted = interruptedCutover(this.home);
+      this.cutoverHold =
+        interrupted === null
+          ? null
+          : {
+              migration: interrupted.record.migration,
+              phase: interrupted.record.state,
+              error: interrupted.record.error,
+            };
+    }
   }
 
   private async handleMigrationOp(op: MigrationOp, context: RepositoryContext): Promise<RpcResponse> {

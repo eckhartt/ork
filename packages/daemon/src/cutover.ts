@@ -104,6 +104,46 @@ import {
 /** A code an agent can branch on: an old writer or a bad source blocked it. */
 export const ORK_CUTOVER_BLOCKED = 'ORK_CUTOVER_BLOCKED';
 
+/**
+ * The upgrade-required responders this process is holding, by address.
+ *
+ * Process-scoped rather than call-scoped, and that is the whole point: a
+ * cutover that stops leaves its responders bound — an inherited client
+ * reaching an old address during a stalled cutover must still be told to
+ * upgrade — and the *resume* runs in the same process. A resume that bound
+ * its own would unlink a live socket out from under a server still holding
+ * it, and a resume that took its own responder for a legacy daemon would
+ * block on itself forever.
+ *
+ * So one address, one responder, for the life of the process. It is created
+ * at `prepared`, reused by every resume, and closed at `ready` — which is
+ * also the moment the branches are format-gated and it has nothing left to
+ * say.
+ */
+const liveResponders = new Map<string, UpgradeResponder>();
+
+/** Bind a responder at this address, or answer with the one already there. */
+async function responderAt(path: string, home: string): Promise<UpgradeResponder> {
+  const existing = liveResponders.get(path);
+  if (existing !== undefined) return existing;
+  const responder = await bindUpgradeResponder({ path, home });
+  liveResponders.set(path, responder);
+  return responder;
+}
+
+/** Take one down and forget it. Idempotent. */
+async function closeResponder(path: string): Promise<void> {
+  const responder = liveResponders.get(path);
+  if (responder === undefined) return;
+  liveResponders.delete(path);
+  await responder.close();
+}
+
+/** Every address this process is currently answering for. Test seam and diagnostics. */
+export function boundLegacyEndpoints(): string[] {
+  return [...liveResponders.keys()];
+}
+
 /** One thing the inventory found, and whether it is out of the way. */
 export interface InventoryItem {
   kind:
@@ -234,6 +274,11 @@ export async function inventoryLegacyWorld(input: {
   repositories: readonly DeclaredRepository[];
   env?: NodeJS.ProcessEnv;
 }): Promise<InventoryItem[]> {
+  // The addresses this process is already answering for. They are live by
+  // construction — that is what a responder is — and taking one's own
+  // upgrade-required responder for a legacy daemon would make every resume
+  // block on itself.
+  const ours = new Set(liveResponders.keys());
   const env = input.env ?? process.env;
   const items: InventoryItem[] = [];
 
@@ -285,10 +330,12 @@ export async function inventoryLegacyWorld(input: {
 
     // The managed daemon endpoint: the socket a per-repository daemon bound.
     const endpoint = legacyEndpointPath(repository.commonDir);
-    const live = await endpointLive(endpoint);
+    const live = !ours.has(endpoint) && (await endpointLive(endpoint));
     items.push({
       kind: 'daemon-endpoint',
-      identity: endpoint,
+      identity: ours.has(endpoint)
+        ? `${endpoint} (this cutover's upgrade-required responder)`
+        : endpoint,
       quiesced: !live,
       remediation: live
         ? `something is listening on ${endpoint}. that is a per-repository ork daemon of the old ` +
@@ -557,6 +604,19 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
     const opened = registry.openSession();
     session = opened;
     for (const repository of repositories) {
+      // A path that is not there is not opened at all. Two reasons, and the
+      // second is the load-bearing one: an unavailable recent needs no Git —
+      // it becomes an unresolved record and never a registration — and
+      // resolving a checkout runs `git` through the supervised runner, whose
+      // spawn against a directory that does not exist fails as *host loss*
+      // and takes the whole service down with it. A recents list naming a
+      // volume that is not mounted is an ordinary thing, and it must not be a
+      // way to stop the daemon.
+      if (!existsSync(repository.declared)) {
+        repository.available = false;
+        repository.reason = `nothing is at ${repository.declared} any more`;
+        continue;
+      }
       try {
         const result = await registry.open(opened, {
           checkout: repository.declared,
@@ -623,9 +683,7 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
       retiredEntryPoints,
       legacyEndpoints,
     });
-    for (const path of legacyEndpoints) {
-      responders.push(await bindUpgradeResponder({ path, home }));
-    }
+    for (const path of legacyEndpoints) responders.push(await responderAt(path, home));
     killPoint('cutover-prepared', env);
 
     // ── 2. Staged ─────────────────────────────────────────────────────
@@ -793,7 +851,7 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
     // client refuses on its own and needs no responder to tell it to.
     await validateReady({ home, state, ladder: input.ladder, repositories });
     restoreEntryPoints(record.retiredEntryPoints);
-    for (const responder of responders) await responder.close();
+    for (const responder of responders) await closeResponder(responder.path);
     responders.length = 0;
     record = checkpointCutover(migrationDir, record, {
       state: 'ready',
