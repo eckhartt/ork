@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bodyVersion } from '../src/body.js';
+import { bodyConflictDetails } from '../src/protocol.js';
 import { DirectClient } from '../src/client.js';
 import { git } from '../src/git.js';
 import { OrkStore } from '../src/store.js';
@@ -213,5 +214,55 @@ describe('the rules a precondition does not buy past', () => {
       store.setBody(record.fm.id, 'rewrote the audit record', bodyVersion('what happened')),
     ).rejects.toThrow(OrkAppAuthoredError);
     expect((await new DirectClient(store).resolve(record.fm.id)).body).toBe('what happened');
+  });
+});
+
+
+describe('reading a conflict’s details off the wire', () => {
+  /**
+   * `details` rides the envelope as `unknown`, so the one caller that acts on
+   * it rather than printing it checks the shape (`01M21W87H9`). A draft
+   * reconciles against `body` and `bodyVersion`; reconciling against a cast
+   * that happened to be wrong would put whatever a malformed envelope carried
+   * in front of the reader as their node's text.
+   */
+  const conflict = (details: unknown) => Object.assign(new Error('moved on'), { details });
+
+  it('reads the body and version a real refusal carries', () => {
+    const err = conflict({
+      id: '01aaa',
+      body: 'what it stores now',
+      bodyVersion: bodyVersion('what it stores now'),
+      expected: bodyVersion(''),
+    });
+    expect(bodyConflictDetails(err)).toEqual({
+      id: '01aaa',
+      body: 'what it stores now',
+      bodyVersion: bodyVersion('what it stores now'),
+      expected: bodyVersion(''),
+    });
+  });
+
+  it('answers null for anything that is not a body conflict’s payload', () => {
+    expect(bodyConflictDetails(undefined)).toBeNull();
+    expect(bodyConflictDetails(new Error('no details at all'))).toBeNull();
+    expect(bodyConflictDetails(conflict(null))).toBeNull();
+    expect(bodyConflictDetails(conflict('a string'))).toBeNull();
+    expect(bodyConflictDetails(conflict({ owner: 'somebody' }))).toBeNull();
+    // The two fields a draft reconciles against are required; a payload
+    // missing either of them is not something to reconcile with.
+    expect(bodyConflictDetails(conflict({ body: 'text' }))).toBeNull();
+    expect(bodyConflictDetails(conflict({ bodyVersion: 'body-v1:ff' }))).toBeNull();
+  });
+
+  it('takes an empty body, which is a real body', () => {
+    // A node emptied elsewhere conflicts like any other, and '' is the text it
+    // now holds — falsy, and not absent.
+    expect(bodyConflictDetails(conflict({ body: '', bodyVersion: bodyVersion('') }))).toEqual({
+      id: '',
+      body: '',
+      bodyVersion: bodyVersion(''),
+      expected: '',
+    });
   });
 });

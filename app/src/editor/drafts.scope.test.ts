@@ -3,6 +3,7 @@ import { bodyVersion } from '@ork/core/types';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import {
   discardDraft,
+  discardRecovery,
   draftKey,
   draftStatus,
   draftText,
@@ -11,6 +12,7 @@ import {
   forgetDrafts,
   noteEdit,
   observeBody,
+  recoveryOf,
   setDraftSaver,
   strandedDrafts,
   unsavedIn,
@@ -128,6 +130,70 @@ describe('a draft saves through the repository it was typed in', () => {
   });
 });
 
+describe('a stale answer stays in the repository it was sent from', () => {
+  it('never marks another repository’s draft of the same node saved', async () => {
+    // The same node id in two clones, and only one of them is saving. An
+    // answer is an answer for the entry it was sent from — every draft is its
+    // own object under its own registration — so nothing about b's text can be
+    // decided by a call that went out on a's handle (`01M21W87H9`).
+    let release!: () => void;
+    const saver = vi
+      .fn()
+      .mockImplementation(
+        () => new Promise((resolve) => (release = () => resolve(stored('typed in a')))),
+      );
+    setDraftSaver(saver);
+    typeIn(A, SAME, 'typed in a');
+    await vi.advanceTimersByTimeAsync(900);
+    expect(saver).toHaveBeenCalledExactlyOnceWith(A, SAME, 'typed in a', bodyVersion(''));
+    // The reader switches and types in the other clone while a's save is out.
+    typeIn(B, SAME, 'typed in b');
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(draftStatus(SAME, A).state).toBe('saved');
+    expect(draftText(SAME, A)).toBeNull();
+    // b never went out, and nothing about it moved.
+    expect(draftStatus(SAME, B).state).toBe('dirty');
+    expect(draftText(SAME, B)).toBe('typed in b');
+  });
+
+  it('keeps two recovery copies of one node id apart', async () => {
+    setDraftSaver(
+      vi.fn().mockImplementation((at: string, id: string) =>
+        Promise.reject(
+          Object.assign(new Error('moved on'), {
+            code: 'ORK_BODY_CONFLICT',
+            details: {
+              id,
+              body: `what ${at} stores`,
+              bodyVersion: bodyVersion(`what ${at} stores`),
+              expected: bodyVersion(''),
+            },
+          }),
+        ),
+      ),
+    );
+    typeIn(A, SAME, 'mine in a');
+    typeIn(B, SAME, 'mine in b');
+    await vi.advanceTimersByTimeAsync(900);
+    expect(recoveryOf(SAME, A)).toMatchObject({
+      text: 'mine in a',
+      displacedBy: 'what reg-a stores',
+    });
+    expect(recoveryOf(SAME, B)).toMatchObject({
+      text: 'mine in b',
+      displacedBy: 'what reg-b stores',
+    });
+    // And discarding one is not a decision about the other.
+    discardRecovery(SAME, A);
+    expect(recoveryOf(SAME, A)).toBeNull();
+    expect(recoveryOf(SAME, B)?.text).toBe('mine in b');
+    expect(unsavedIn(A)).toBeNull();
+    expect(unsavedIn(B)).not.toBeNull();
+    discardRecovery(SAME, B);
+  });
+});
+
 describe('what a close asks the draft store', () => {
   it('says nothing is unsaved in a repository with no drafts', () => {
     expect(unsavedIn(A)).toBeNull();
@@ -139,7 +205,9 @@ describe('what a close asks the draft store', () => {
     );
     typeIn(A, SAME, 'cannot be saved');
     await vi.advanceTimersByTimeAsync(900);
-    expect(unsavedIn(A)).toBe('the daemon refused');
+    // The specific reason, in the reader's terms rather than the daemon's
+    // (`01M21W87H9`): what a close reports is what a person has to act on.
+    expect(unsavedIn(A)).toMatch(/frozen/);
     // And it is that repository's problem alone: closing b is unaffected.
     expect(unsavedIn(B)).toBeNull();
   });

@@ -4,10 +4,12 @@ import {
   BUILD_PARAM,
   RETRY_LADDER,
   abandonedReply,
+  handleFor,
   openConnection,
   retryDelay,
   type Endpoint,
 } from './connection';
+import { NO_REPOS, openRepo, resolveRepo, selectRepo, type ReposState } from '../repos/repos.js';
 import { appBuildId } from './buildManifest';
 
 /**
@@ -815,5 +817,59 @@ describe('a reply from an abandoned connection', () => {
     expect(refused.code).toBe('ORK_STALE_GENERATION');
     expect(refused.message).toContain('generation 3, now 4');
     expect(refused.message).toContain('nothing from it is applied');
+  });
+});
+
+
+/**
+ * Which handle a request goes out on.
+ *
+ * "Navigation switches immediately; pending drafts continue saving through
+ * their original registration and handle acquisition" (specification
+ * `01M21RJYQP`, decision 7). A save that followed the *selection* would commit
+ * one repository's text onto another repository's node of the same id — `ROOT`
+ * is the same string in every graph — so a caller that names a registration
+ * gets that registration's handle whatever is on screen.
+ */
+describe('the handle a request is addressed with', () => {
+  const twoOpen = (): ReposState => {
+    const first = openRepo(NO_REPOS, '/work/alpha');
+    const a = resolveRepo(first.state, first.key, {
+      registration: 'reg-a',
+      path: '/work/alpha',
+      name: 'alpha',
+      state: 'ready',
+      reason: null,
+    });
+    const second = openRepo(a, '/work/beta');
+    return resolveRepo(second.state, second.key, {
+      registration: 'reg-b',
+      path: '/work/beta',
+      name: 'beta',
+      state: 'ready',
+      reason: null,
+    });
+  };
+  const handles = new Map([
+    ['reg-a', 'handle-a'],
+    ['reg-b', 'handle-b'],
+  ]);
+
+  it('uses the named registration’s handle, not the selected one’s', () => {
+    const repos = selectRepo(twoOpen(), 'reg-b');
+    expect(handleFor(handles, repos, 'reg-a')).toBe('handle-a');
+  });
+
+  it('falls back to the selection only when no registration is named', () => {
+    const repos = selectRepo(twoOpen(), 'reg-b');
+    expect(handleFor(handles, repos)).toBe('handle-b');
+    expect(handleFor(handles, repos, null)).toBe('handle-b');
+  });
+
+  it('answers with no handle for a registration this window has closed', () => {
+    // Better a refusal the reader can read than a request that silently goes
+    // out addressed to whatever is selected.
+    const repos = selectRepo(twoOpen(), 'reg-b');
+    expect(handleFor(new Map([['reg-b', 'handle-b']]), repos, 'reg-a')).toBeNull();
   });
 });
