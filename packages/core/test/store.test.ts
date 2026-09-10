@@ -114,7 +114,10 @@ describe('the data format gate', () => {
   it('stamps the current format on a fresh branch', async () => {
     const manifest = JSON.parse(await readFile(join(store.dataDir, 'manifest.json'), 'utf8'));
     expect(manifest.format).toBe(MANIFEST_FORMAT);
-    expect(MANIFEST_FORMAT).toBe(2);
+    // The cutover's format. A fresh store is format 3 and no lower: "normal
+    // new stores accept only format 3 and fresh init creates it through the
+    // daemon" (specification `01M21RJYQP`, decision 9).
+    expect(MANIFEST_FORMAT).toBe(3);
     expect(store.format).toBe(MANIFEST_FORMAT);
   });
 
@@ -124,34 +127,35 @@ describe('the data format gate', () => {
     expect(() => assertFormatSupported(2, 1, 1)).toThrow(
       'data branch format is 2, this build expects 1 — migrate first',
     );
-    // And the reverse, which is the build the cutover ships: once ork's own
-    // branch is migrated the floor rises to 2 and format-1 data is refused the
-    // same way.
-    expect(() => assertFormatSupported(1, 2, 2)).toThrow(
-      'data branch format is 1, this build expects 2 — migrate first',
+    // And the reverse, which is the build the cutover ships: the floor rises
+    // to 3 and format-2 data is refused the same way.
+    expect(() => assertFormatSupported(2, 3, 3)).toThrow(
+      'data branch format is 2, this build expects 3 — migrate first',
     );
     // Nonsense in the stamp is not a version, it is a broken branch.
-    for (const bad of [undefined, null, '2', 2.5, 0]) {
+    for (const bad of [undefined, null, '3', 2.5, 0]) {
       expect(() => assertFormatSupported(bad), JSON.stringify(bad)).toThrow(OrkFormatError);
     }
   });
 
   it('refuses an unmigrated branch, and no ordinary write touches the stamp', async () => {
-    // The transitional era ended at the cutover: ork's own branch is migrated,
-    // the floor is up, and format-1 data gets the migrate-first refusal.
-    expect(MIN_MANIFEST_FORMAT).toBe(2);
-    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
+    // The transitional era ended at the cutover: the floor is 3, and format-2
+    // data gets the migrate-first refusal from this library gate. (The
+    // *service* answers it differently — migrate-required, with a handle — and
+    // `format.test.ts` is where that difference lives.)
+    expect(MIN_MANIFEST_FORMAT).toBe(3);
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
     await git(store.dataDir, 'add', '-A');
-    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 1');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 2');
     await expect(OrkStore.open(repo)).rejects.toThrow(
-      'data branch format is 1, this build expects 2 — migrate first',
+      'data branch format is 2, this build expects 3 — migrate first',
     );
 
     // The stamp is still the migration's alone. On a current-format branch an
     // ordinary edit leaves manifest.json byte-identical.
-    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 3 }) + '\n');
     await git(store.dataDir, 'add', '-A');
-    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 2');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 3');
     const reopened = await OrkStore.open(repo);
     const before = await readFile(join(reopened.dataDir, 'manifest.json'), 'utf8');
     await reopened.createNode({ type: 'doc', title: 'written after the cutover' });

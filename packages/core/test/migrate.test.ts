@@ -5,7 +5,7 @@ import { describe, expect, it, afterEach } from 'vitest';
 import * as YAML from 'yaml';
 
 import { parseConfig } from '../src/config.js';
-import { DEFAULT_CONFIG_YML, MANIFEST_FORMAT } from '../src/defaults.js';
+import { DEFAULT_CONFIG_YML, TAXONOMY_FORMAT } from '../src/defaults.js';
 import { parseNodeFile } from '../src/fm.js';
 import { git } from '../src/git.js';
 import { newUlid, slugify } from '../src/ids.js';
@@ -558,7 +558,7 @@ describe('the override table', () => {
     const fixture = await buildLegacyBranch();
     await migrateBranch(fixture.dataDir, fixture.branch, { overrides: overridesFor(fixture) });
     const record = YAML.parse(await readFile(join(fixture.dataDir, MIGRATION_RECORD_FILE), 'utf8'));
-    expect(record.format).toEqual({ from: 1, to: MANIFEST_FORMAT });
+    expect(record.format).toEqual({ from: 1, to: TAXONOMY_FORMAT });
     expect(record.overrides).toEqual(overridesFor(fixture));
     // Every archived node, with the path its status came back by — the part of
     // the result that is inference rather than fact.
@@ -581,11 +581,13 @@ describe('the override table', () => {
 
 describe('the format gate', () => {
   /**
-   * The cutover build's bounds are (2, 2). Asserting with them here is how this
-   * build tests the refusal the next one ships: an unmigrated branch fails with
-   * the migrate-first error until the tool runs, and passes afterwards.
+   * This conversion's target is 2 and stays 2, whatever the current format
+   * becomes: "the existing format-1 to format-2 conversion remains an ordered
+   * earlier conversion, never a reinterpretation of format 1 as 3"
+   * (specification `01M21RJYQP`, decision 9). The bounds asserted here are
+   * therefore the *taxonomy* build's, not this build's.
    */
-  it('refuses an unmigrated branch under the cutover’s bounds, and accepts it after', async () => {
+  it('refuses an unmigrated branch under the taxonomy bounds, and accepts it after', async () => {
     const fixture = await buildLegacyBranch();
     const stampOf = async (): Promise<unknown> =>
       JSON.parse(await readFile(join(fixture.dataDir, 'manifest.json'), 'utf8')).format;
@@ -599,7 +601,7 @@ describe('the format gate', () => {
     await migrateBranch(fixture.dataDir, fixture.branch, { overrides: overridesFor(fixture) });
 
     const stamp = await stampOf();
-    expect(stamp).toBe(MANIFEST_FORMAT);
+    expect(stamp).toBe(TAXONOMY_FORMAT);
     expect(() => assertFormatSupported(stamp, 2, 2)).not.toThrow();
   });
 
@@ -621,7 +623,7 @@ describe('the format gate', () => {
     await commit(fixture.dataDir, 'chore: a manifest with more in it');
     await migrateBranch(fixture.dataDir, fixture.branch, { overrides: overridesFor(fixture) });
     const manifest = JSON.parse(await readFile(join(fixture.dataDir, 'manifest.json'), 'utf8'));
-    expect(manifest).toEqual({ format: MANIFEST_FORMAT, repo: 'somebody else’s note' });
+    expect(manifest).toEqual({ format: TAXONOMY_FORMAT, repo: 'somebody else’s note' });
   });
 });
 
