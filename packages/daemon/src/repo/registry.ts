@@ -36,7 +36,6 @@ import {
 import { acquireRepoLock } from './lock.js';
 import {
   supervisedRunner,
-  unsupervisedRunner,
   type SupervisedRunner,
   type Supervision,
 } from './runner.js';
@@ -142,20 +141,13 @@ export interface RegistryOptions {
   /** What the daemon tells clients to heartbeat at. */
   heartbeatMs?: number;
   /**
-   * How this daemon supervises Git, or null where it does not.
-   *
-   * The elected owner of a home has a home lock and a native host of its own
-   * build, and every Git child it starts goes through the host with both
-   * inherited (specification `01M21RJYQP`, decision 2). The per-repository
-   * daemon the chassis still spawns has neither — it holds no home lock at
-   * all — and runs Git directly, which is what it has always done and what
-   * retires with `01M21W8639`.
+   * How to supervise a Git child: the native host and the home lock's slot.
    *
    * A getter rather than a value, for the same reason the clock is injected:
-   * the registry is a field initializer on the daemon, and the daemon does not
-   * know its own election until its constructor body has run.
+   * the registry is built inside the daemon's constructor, and the daemon does
+   * not know its own election until that body has run.
    */
-  supervision?: () => Supervision | null;
+  supervision: () => Supervision;
   /**
    * How long after its last pin a context is evicted. The specification's 30
    * seconds in production; a suite proving the race shortens it or, better,
@@ -226,7 +218,7 @@ export class RepositoryRegistry {
   private readonly now: () => number;
   readonly expiryMs: number;
   readonly heartbeatMs: number;
-  private readonly supervision: () => Supervision | null;
+  private readonly supervision: () => Supervision;
   private readonly evictionMs: number;
   private readonly schedule: (run: () => void, ms: number) => () => void;
   private readonly fence: (commonDir: string) => { code: string; message: string } | null;
@@ -234,20 +226,20 @@ export class RepositoryRegistry {
   /**
    * The home-lock-only runner: the Git children that happen before any
    * repository context exists — resolving which checkout a caller means — so
-   * that even those hold the home lock. Built on first use, because a
-   * per-repository daemon has no supervision to build it from.
+   * that even those hold the home lock. Built on first use, because the
+   * daemon cannot resolve its own host until it is elected.
    */
   private homeRunner: SupervisedRunner | null = null;
 
   constructor(
     private readonly epoch: string,
     private readonly localState: () => LocalState | null,
-    options: RegistryOptions = {},
+    options: RegistryOptions,
   ) {
     this.now = options.now ?? (() => Date.now());
     this.expiryMs = options.expiryMs ?? SESSION_EXPIRY_MS;
     this.heartbeatMs = options.heartbeatMs ?? SESSION_HEARTBEAT_MS;
-    this.supervision = options.supervision ?? (() => null);
+    this.supervision = options.supervision;
     this.evictionMs = options.evictionMs ?? REPO_EVICTION_MS;
     this.schedule =
       options.schedule ??
@@ -260,15 +252,12 @@ export class RepositoryRegistry {
   }
 
   /**
-   * The seam a Git call outside any repository context runs through.
-   *
-   * With supervision it is the home-lock runner; without it, undefined, and
-   * the caller's own default (the direct seam) stands.
+   * The seam a Git call outside any repository context runs through: the
+   * home-lock runner, so that even the two `rev-parse`s that decide which
+   * checkout a caller means hold the home lock.
    */
-  private homeSeam(): SupervisedRunner | null {
-    const supervision = this.supervision();
-    if (supervision === null) return null;
-    if (this.homeRunner === null) this.homeRunner = supervisedRunner(supervision, null);
+  private homeSeam(): SupervisedRunner {
+    if (this.homeRunner === null) this.homeRunner = supervisedRunner(this.supervision(), null);
     return this.homeRunner;
   }
 
@@ -856,9 +845,7 @@ export class RepositoryRegistry {
     // the lock's descriptor it hands down: every git child of this context
     // inherits *this* open file description, which is what keeps the
     // repository locked past the death of this process.
-    const supervision = this.supervision();
-    const runner =
-      supervision === null ? unsupervisedRunner() : supervisedRunner(supervision, lock.fd);
+    const runner = supervisedRunner(this.supervision(), lock.fd);
     let context: RepositoryContext;
     try {
       context = await RepositoryContext.build({

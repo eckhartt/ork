@@ -249,20 +249,16 @@ describe('repo.open registers one repository and hands back a handle', () => {
     expect(plain.id).toBeUndefined();
   }, 60_000);
 
-  it('refuses a handle-addressed operation on a service that owns no local state', async () => {
-    // The per-repository daemon the chassis still spawns: no home lock, so no
-    // local state, so nothing to register a repository in.
+  it('will not exist at all without the home lock a registration needs', async () => {
+    // There is no daemon that owns no local state any more, and the refusal is
+    // where that is enforced: a registration lives in `state.sqlite3`, the home
+    // lock is what makes one process its only writer, and a process holding no
+    // lock therefore has nowhere to register a repository. It used to be a
+    // supported shape — one store, one socket beside the repository — and it
+    // went with the chassis that spawned it (`01M21W8639`).
     const repo = await makeRepo('no-home');
-    const daemon = await OrkDaemon.start({ repoRoot: repo, ui: false });
-    daemons.push(daemon);
-    expect(daemon.localState).toBeNull();
-    // It still serves its own repository the way it does today, with no
-    // session and no handle — that path retires with `01M21W8639`.
-    const answered = await rpc(daemon.socketPath, { op: 'info', args: [] });
-    expect((ok(answered) as { repoRoot: string }).repoRoot).toBe(repo);
-    // And it answers a session op by saying where the surface actually is.
-    expect(refusal(await rpc(daemon.socketPath, { op: 'repo.open', args: [] })).code).toBe(
-      'ORK_BAD_REQUEST',
+    await expect(OrkDaemon.start({ repoRoot: repo, ui: false })).rejects.toThrow(
+      /--home-lock-fd/,
     );
   }, 60_000);
 });
@@ -568,7 +564,6 @@ describe('--repo is a hint to the elected service, not the repository it serves'
       homeLockFd: lockFd,
     });
     daemons.push(daemon);
-    expect(daemon.store).toBeNull();
     expect(daemon.controlHealth().state).toBe('ready');
     expect(daemon.controlHealth().repo).toBe(notARepo);
 

@@ -92,9 +92,9 @@ export interface RepoSubscriber {
 /**
  * How long a burst of changes coalesces before the event goes out.
  *
- * The same 120ms the per-repository daemon's broadcast has always used: a
- * commit is several file writes and a git call, and one event per change
- * would be several events per commit.
+ * The same 120ms the daemon's broadcast has always used: a commit is several
+ * file writes and a git call, and one event per change would be several events
+ * per commit.
  */
 export const EVENT_DEBOUNCE_MS = 120;
 export class RepositoryContext {

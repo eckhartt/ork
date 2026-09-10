@@ -99,9 +99,10 @@ export interface DaemonOptions {
    * (specification `01M21RJYQP`, decision 2; runtime ruling `01M21P31YA`,
    * "Locks").
    *
-   * Absent means the per-repository daemon the chassis still spawns directly,
-   * which claims a repository-relative socket instead. That path retires with
-   * The chassis joins the shared daemon (`01M21W8639`).
+   * It is required. A daemon that holds no home lock is the second writer this
+   * whole design exists to prevent, and `start` refuses without one. The
+   * optional type is what a JSON argument list can express, not a shape this
+   * service has two of.
    */
   homeLockFd?: number;
   /**
@@ -487,10 +488,9 @@ export class OrkDaemon {
   readonly tethers: TetherTable;
   private tetherReconcileTimer: NodeJS.Timeout | null = null;
   /**
-   * This home's local state, or null where there is none to own: the
-   * per-repository daemon holds no home lock, and a home lock is what makes a
-   * process the one writer of `state.sqlite3` (specification `01M21RJYQP`,
-   * decisions 2 and 6).
+   * This home's local state, or null while it is not open yet. The home lock
+   * is what makes this process the one writer of `state.sqlite3`
+   * (specification `01M21RJYQP`, decisions 2 and 6).
    */
   localState: LocalState | null = null;
   /**
@@ -541,17 +541,12 @@ export class OrkDaemon {
    * The elected owner holds the home lock and knows the native host of its own
    * build, so every Git child it starts runs through the host with the home
    * and repository lock descriptors inherited (specification `01M21RJYQP`,
-   * decision 2). The per-repository daemon the chassis still spawns holds no
-   * home lock and has nothing to hand down; it keeps running Git directly, and
-   * retires with `01M21W8639`.
+   * decision 2). There is no other kind of daemon and therefore no unfenced
+   * child left anywhere in this package.
    */
   private supervisor: Supervision | null = null;
   /** Why supervision was lost, once it has been. Reported, then drained. */
   private hostLoss: string | null = null;
-  /**
-   * The repository the *per-repository* daemon serves, and null in the elected
-   * one, which serves repositories through `repo.open` instead.
-   */
   private constructor(
     readonly socketPath: string,
     private unixServer: http.Server,
@@ -1199,7 +1194,7 @@ export class OrkDaemon {
    * there; a set that ships none is a broken installation, and
    * `supervisionFor` refuses rather than letting Git run unfenced.
    */
-  private supervision(): Supervision | null {
+  private supervision(): Supervision {
     if (this.supervisor === null) {
       this.supervisor = supervisionFor({
         homeLockFd: this.elected.lockFd,

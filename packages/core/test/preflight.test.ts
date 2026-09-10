@@ -118,7 +118,7 @@ describe('the entry points import nothing but the preflight', () => {
     expect(source).not.toMatch(/\brequire\s*\(/);
   });
 
-  for (const entry of ['daemon/src/main.ts', 'daemon/src/init.ts', 'cli/src/main.ts']) {
+  for (const entry of ['daemon/src/main.ts', 'cli/src/main.ts']) {
     it(`${entry} imports only the preflight, and reaches its body dynamically`, () => {
       const source = readFileSync(join(packages, entry), 'utf8');
       expect(staticImports(source)).toEqual(['@ork/core/preflight']);

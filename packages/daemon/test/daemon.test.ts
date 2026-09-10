@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,9 +16,11 @@ import {
   newUlid,
   type GraphSnapshot,
   type HealthInfo,
+  type RepoOpenResult,
   type ServerEvent,
 } from '@ork/core';
 import { MAX_RPC_BODY_BYTES, OrkDaemon } from '../src/server.js';
+import { attachedUi, electDaemon, openSession, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -37,8 +39,13 @@ const wsSocket = (socketPath: string) => `ws+unix:${socketPath}:/ws?build=${BUIL
 const wsLoopback = (port: number, token: string) =>
   `ws://127.0.0.1:${port}/ws?token=${token}&build=${BUILD}`;
 
+let box: string;
 let repo: string;
 let daemon: OrkDaemon;
+/** The logical session and repository handle every request below carries. */
+let session: string;
+let handle: string;
+let dataDir: string;
 
 /** POST a body to /rpc over the unix socket, status code and all. */
 async function postSocket(body: string): Promise<{ status: number; body: any }> {
@@ -59,8 +66,17 @@ async function postSocket(body: string): Promise<{ status: number; body: any }> 
   });
 }
 
+/**
+ * One request, carrying what every request now carries: the session, and — for
+ * anything but a global op — the repository handle it is addressed to.
+ */
 async function rpc(op: string, args: unknown[] = []): Promise<any> {
-  return (await postSocket(JSON.stringify({ op, args }))).body;
+  const global = ['zoom', 'tether', 'untether', 'tethers', 'ui.credentials'].includes(op);
+  return (
+    await postSocket(
+      JSON.stringify({ op, args, session, ...(global ? {} : { handle }) }),
+    )
+  ).body;
 }
 
 /**
@@ -122,12 +138,14 @@ function nextEvent(ws: WebSocket, type: string, timeoutMs = 5000): Promise<Serve
 }
 
 beforeAll(async () => {
-  repo = await mkdtemp(join(tmpdir(), 'ork-daemon-'));
+  box = await realpath(await mkdtemp(join(tmpdir(), 'ork-daemon-')));
+  repo = join(box, 'repo');
+  await mkdir(repo);
   // Point this suite's daemon at an atc socket nothing serves: on a developer
   // machine running atc, the default path connects to the REAL fleet from
   // inside the test, and live event traffic under full-sweep load has tipped
-  // timing-sensitive assertions here. Same hermeticity rule as lifecycle.test.
-  process.env.ORK_ATC_EVENTS_SOCKET = join(repo, 'no-atc.sock');
+  // timing-sensitive assertions here.
+  process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
   await execFileP(
     'git',
@@ -135,12 +153,24 @@ beforeAll(async () => {
     { cwd: repo },
   );
   await OrkStore.init(repo);
-  daemon = await OrkDaemon.start({ repoRoot: repo, ui: true });
-});
+  daemon = await electDaemon(join(box, 'home'), { ui: true });
+  // The two round trips a client makes before any command: a session on the
+  // service, and a handle on the repository this suite means.
+  session = await openSession(daemon);
+  const opened = (
+    await postSocket(
+      JSON.stringify({ op: 'repo.open', args: [{ checkout: repo }], session }),
+    )
+  ).body as { ok: boolean; result: RepoOpenResult; error?: { message: string } };
+  if (!opened.ok) throw new Error(opened.error!.message);
+  handle = opened.result.handle;
+  dataDir = opened.result.info.dataDir;
+}, 60_000);
 
 afterAll(async () => {
   await daemon.stop();
-  await rm(repo, { recursive: true, force: true });
+  releaseHomes();
+  await rm(box, { recursive: true, force: true });
 });
 
 describe('OrkDaemon', () => {
@@ -208,8 +238,12 @@ describe('OrkDaemon', () => {
     expect(forged.error.code).toBe('ORK_FROZEN');
   });
 
-  it('refuses a second daemon on the same socket', async () => {
-    await expect(OrkDaemon.start({ repoRoot: repo })).rejects.toThrow(/already serving/);
+  it('refuses to start without the home lock it would have to hold', async () => {
+    // The one shape of daemon there is. A process that has won nothing cannot
+    // serve a graph, and the refusal names how one is started.
+    await expect(OrkDaemon.start({ home: join(box, 'home'), ui: false })).rejects.toThrow(
+      /--home-lock-fd/,
+    );
   });
 
   /**
@@ -248,46 +282,63 @@ describe('OrkDaemon', () => {
     await new Promise((resolve) => setTimeout(resolve, 250));
   });
 
-  it('sends hello then broadcasts after a socket mutation', async () => {
+  it('acknowledges an attach, snapshots the subscription, then events it', async () => {
+    // The whole opening of a client connection: attach, subscribe, snapshot,
+    // and an event in sequence after it. There is no `hello` — this service
+    // serves many repositories and says nothing about one until a client names
+    // a session and a handle.
     const ws = new WebSocket(wsSocket(daemon.socketPath));
-    const hello = (await nextEvent(ws, 'hello')) as Extract<ServerEvent, { type: 'hello' }>;
-    expect(hello.info.branch).toBe('orchestrator');
-    // The same stamp /health carries, so a webview can reach the stale-daemon
-    // verdict from its first frame rather than a second call.
-    expect(hello.build).toBe(BUILD);
-    expect(hello.manifest.id).toBe(BUILD);
-    const graphEvent = nextEvent(ws, 'graph');
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+    const attached = nextEvent(ws, 'session.attached');
+    ws.send(JSON.stringify({ type: 'session.attach', session }));
+    const ack = (await attached) as Extract<ServerEvent, { type: 'session.attached' }>;
+    expect(ack.build).toBe(BUILD);
+
+    const snapshot = nextEvent(ws, 'repo.snapshot');
+    ws.send(JSON.stringify({ type: 'subscribe', id: 's1', handle }));
+    const first = (await snapshot) as Extract<ServerEvent, { type: 'repo.snapshot' }>;
+    expect(first.info.branch).toBe('orchestrator');
+
+    const changed = nextEvent(ws, 'repo.event');
     await rpc('create', [{ type: 'doc', title: 'Broadcast me' }]);
-    const event = (await graphEvent) as Extract<ServerEvent, { type: 'graph' }>;
+    const event = (await changed) as Extract<ServerEvent, { type: 'repo.event' }>;
+    expect(event.sequence).toBeGreaterThan(first.sequence);
     expect(event.snapshot.nodes.some((n) => n.fm.title === 'Broadcast me')).toBe(true);
     ws.close();
   });
 
-  it('watches the worktree: hand edits broadcast without an RPC', async () => {
+  it('watches the worktree: hand edits reach a subscription without an RPC', async () => {
     const ws = new WebSocket(wsSocket(daemon.socketPath));
-    await nextEvent(ws, 'hello');
-    const graphEvent = nextEvent(ws, 'graph', 8000);
+    await new Promise<void>((resolve) => ws.once('open', resolve));
+    const attached = nextEvent(ws, 'session.attached');
+    ws.send(JSON.stringify({ type: 'session.attach', session }));
+    await attached;
+    const snapshot = nextEvent(ws, 'repo.snapshot');
+    ws.send(JSON.stringify({ type: 'subscribe', id: 's2', handle }));
+    await snapshot;
+
+    const changed = nextEvent(ws, 'repo.event', 20_000);
     const id = newUlid();
     await writeFile(
-      join(daemon.store.dataDir, 'nodes', `${id}-hand-edit.md`),
+      join(dataDir, 'nodes', `${id}-hand-edit.md`),
       serializeNodeFile({ id, type: 'doc', title: 'Hand edit', status: 'planned' }, 'External write.'),
     );
-    const event = (await graphEvent) as Extract<ServerEvent, { type: 'graph' }>;
+    const event = (await changed) as Extract<ServerEvent, { type: 'repo.event' }>;
     expect(event.snapshot.nodes.some((n) => n.fm.id === id)).toBe(true);
     ws.close();
-  });
+  }, 30_000);
 
   it('guards the loopback UI listener with the bearer token', async () => {
     const { port, token } = daemon.uiEndpoint!;
     const bad = await fetch(`http://127.0.0.1:${port}/rpc`, {
       method: 'POST',
-      body: JSON.stringify({ op: 'snapshot', args: [] }),
+      body: JSON.stringify({ op: 'snapshot', args: [], session, handle }),
     });
     expect(bad.status).toBe(401);
     const good = await fetch(`http://127.0.0.1:${port}/rpc`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, ...buildHeaders },
-      body: JSON.stringify({ op: 'snapshot', args: [] }),
+      body: JSON.stringify({ op: 'snapshot', args: [], session, handle }),
     });
     const body = (await good.json()) as { ok: boolean; result: GraphSnapshot };
     expect(body.ok).toBe(true);
@@ -299,11 +350,13 @@ describe('OrkDaemon', () => {
  * point is what happens when nobody is listening.
  */
 describe('zoom', () => {
-  /** A webview, as far as the daemon can tell: a socket on the UI listener. */
-  function openWebview(): Promise<WebSocket> {
-    const { port, token } = daemon.uiEndpoint!;
-    const ws = new WebSocket(wsLoopback(port, token));
-    return nextEvent(ws, 'hello').then(() => ws);
+  /**
+   * A webview, as far as the daemon can tell: a stream attached on the UI
+   * listener. Attached, not merely connected — a socket that has named no
+   * session is not a window, and navigation goes to streams.
+   */
+  async function openWebview(): Promise<WebSocket> {
+    return (await attachedUi(daemon)).ws;
   }
 
   const closed = (ws: WebSocket): Promise<void> =>
@@ -317,7 +370,10 @@ describe('zoom', () => {
     // error code exists for: a broadcast to it would be a zoom into a void
     // that the CLI then reported as a success.
     const worker = new WebSocket(wsSocket(daemon.socketPath));
-    await nextEvent(worker, 'hello');
+    await new Promise<void>((resolve) => worker.once('open', resolve));
+    const attached = nextEvent(worker, 'session.attached');
+    worker.send(JSON.stringify({ type: 'session.attach', session: await openSession(daemon) }));
+    await attached;
     const refused = await rpc('zoom', ['01ZOOMNOBODYISWATCHING00']);
     expect(refused.ok).toBe(false);
     expect(refused.error.code).toBe('ORK_NO_UI');
@@ -392,8 +448,8 @@ describe('zoom', () => {
 });
 
 describe('/health', () => {
-  it('stays open on the unix socket, so the claim probe needs no token', async () => {
-    const { daemonAlive } = await import('../src/claim.js');
+  it('stays open on the unix socket, so a liveness probe needs no token', async () => {
+    const { daemonAlive } = await import('./fixtures/alive.js');
     expect(await daemonAlive(daemon.socketPath)).toBe(true);
   });
 
@@ -410,7 +466,9 @@ describe('/health', () => {
       headers: { authorization: `Bearer ${token}` },
     });
     expect(authorized.status).toBe(200);
-    expect(((await authorized.json()) as any).branch).toBe('orchestrator');
+    // The service serves no single branch: its repositories arrive through
+    // `repo.open`, each with its own. Empty is "ask a handle".
+    expect(((await authorized.json()) as any).branch).toBe('');
   });
 
   /**

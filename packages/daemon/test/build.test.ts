@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { closeSync, openSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { OrkStore, artifactBuild, type HealthInfo, type ServerEvent } from '@ork/core';
+import { artifactBuild, homeLockPath, type HealthInfo, type ServerEvent } from '@ork/core';
 import { BUILD_HEADER, BUILD_PARAM, OrkDaemon } from '../src/server.js';
 
 /**
@@ -27,31 +28,35 @@ const execFileP = promisify(execFile);
 const MINE = artifactBuild().id;
 const THEIRS = '11111111-2222-4333-8444-555555555555';
 
-let repo: string;
+let box: string;
 let daemon: OrkDaemon;
+let lockFd: number;
 
 beforeAll(async () => {
-  repo = await mkdtemp(join(tmpdir(), 'ork-build-'));
-  process.env.ORK_ATC_EVENTS_SOCKET = join(repo, 'no-atc.sock');
-  await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
-  await execFileP(
-    'git',
-    ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
-    { cwd: repo },
-  );
-  await OrkStore.init(repo);
-  daemon = await OrkDaemon.start({ repoRoot: repo, ui: true });
+  box = await realpath(await mkdtemp(join(tmpdir(), 'ork-build-')));
+  process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');
+  const home = join(box, 'home');
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  lockFd = openSync(homeLockPath(home), 'a', 0o600);
+  daemon = await OrkDaemon.start({ ui: true, home, homeLockFd: lockFd });
 });
 
 afterAll(async () => {
   await daemon.stop();
-  await rm(repo, { recursive: true, force: true });
+  closeSync(lockFd);
+  await rm(box, { recursive: true, force: true });
 });
 
-/** POST an op over the unix socket, naming `build` — or naming none at all. */
+/**
+ * POST an op over the unix socket, naming `build` — or naming none at all.
+ *
+ * `session.open` is the op, because the handshake happens *before* a session
+ * is required: a client of the wrong build must be told which build it is,
+ * rather than that it has no session.
+ */
 function post(
   build: string | null,
-  op = 'snapshot',
+  op = 'session.open',
 ): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -74,12 +79,19 @@ function post(
   });
 }
 
-/** The first frame on a websocket attach naming `build`. */
-function firstFrame(build: string | null): Promise<ServerEvent> {
+/**
+ * The first frame on a websocket attach naming `build`.
+ *
+ * With `send`, the frame to write once the socket is open — because a socket
+ * that passes the handshake says nothing until it is asked something. Without
+ * one, the only frame that can arrive is the refusal.
+ */
+function firstFrame(build: string | null, send?: unknown): Promise<ServerEvent> {
   const query = build === null ? '' : `?${BUILD_PARAM}=${encodeURIComponent(build)}`;
   const ws = new WebSocket(`ws+unix:${daemon.socketPath}:/ws${query}`);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('no frame')), 5000);
+    if (send !== undefined) ws.on('open', () => ws.send(JSON.stringify(send)));
     ws.on('message', (data) => {
       clearTimeout(timer);
       ws.close();
@@ -157,12 +169,19 @@ describe('a websocket attach from another build', () => {
     expect(mismatch.message).toContain('ork daemon stop');
   });
 
-  it('sends hello, with the whole manifest, to its own build', async () => {
-    const frame = await firstFrame(MINE);
-    expect(frame.type).toBe('hello');
-    const hello = frame as Extract<ServerEvent, { type: 'hello' }>;
-    expect(hello.build).toBe(MINE);
-    expect(hello.manifest).toEqual(artifactBuild());
+  it('lets its own build attach, and names itself on the acknowledgement', async () => {
+    // There is no `hello` to compare against: the socket is silent until a
+    // client names a session, so what an accepted attach looks like is the
+    // acknowledgement of that session — carrying the build, which is what the
+    // page draws beside its own.
+    const { body } = await post(MINE);
+    expect(body.ok).toBe(true);
+    const session = (body.result as { session: string }).session;
+    const frame = await firstFrame(MINE, { type: 'session.attach', session });
+    expect(frame.type).toBe('session.attached');
+    const attached = frame as Extract<ServerEvent, { type: 'session.attached' }>;
+    expect(attached.build).toBe(MINE);
+    expect(attached.session).toBe(session);
   });
 
   it('refuses an attach that names no build', async () => {

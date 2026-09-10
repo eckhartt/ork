@@ -16,7 +16,7 @@ import {
   parseServiceDiagnostics,
   serviceFilePath,
 } from '@ork/core';
-import { daemonAlive } from '../src/claim.js';
+import { daemonAlive } from './fixtures/alive.js';
 import { assertHoldsLock } from '../src/server.js';
 
 /**

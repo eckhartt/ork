@@ -11,7 +11,6 @@ import { failureCode, repoRootFrom } from './entry.js';
  * pkg-compiled), which is the only thing that launches it:
  *
  *   ork-daemon --home <dir> --home-lock-fd <n> [--repo <hint>] [--no-ui]
- *              [--supervised]
  *
  * `--home-lock-fd` is how the host hands over the election it won: the
  * descriptor in that slot holds a `flock` on `<home>/service.lock`, and
@@ -55,17 +54,6 @@ const homeLockFd = lockSlot === undefined ? undefined : Number(lockSlot);
 // daemon resolves the same home the shim and the chassis do.
 const homeArg = valueOf('--home');
 const home = homeArg === undefined ? homeOf() : canonicalHome(homeArg);
-
-/**
- * Bind our lifetime to whoever spawned us: they hold our stdin open, so EOF on
- * it means they are gone. That is the one notice that survives every way a
- * parent can die, SIGKILL of the whole process tree included — which is exactly
- * how `tauri dev` goes down, leaving the daemon orphaned on the socket.
- *
- * Opt-in, and it has to be: run by hand or from a service manager, stdin is
- * routinely /dev/null or a closed pipe, and exiting on that would be absurd.
- */
-const supervised = args.includes('--supervised') || process.env.ORK_SUPERVISED === '1';
 
 /** How long a shutdown gets to be graceful before it stops being optional. */
 const SHUTDOWN_GRACE = 1000;
@@ -127,13 +115,6 @@ try {
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-
-  if (supervised) {
-    process.stdin.resume();
-    process.stdin.on('end', shutdown);
-    process.stdin.on('close', shutdown);
-    process.stdin.on('error', shutdown);
-  }
 } catch (err) {
   const message = (err as Error).message;
   const code = failureCode(err);

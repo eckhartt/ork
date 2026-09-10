@@ -9,6 +9,7 @@ import { WebSocket } from 'ws';
 import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
+import { attachedUi, electDaemon, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -146,7 +147,7 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     const before = process.env.ORK_ATC_EVENTS_SOCKET;
     process.env.ORK_ATC_EVENTS_SOCKET = atc.path;
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true, presenceThrottleMs: THROTTLE });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true, presenceThrottleMs: THROTTLE });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
@@ -156,20 +157,22 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     await daemon.tethers.tether('uuid-1', NODE_A);
     await daemon.tethers.tether('uuid-2', NODE_B);
 
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
-    collectPresence(ws, events);
-    await new Promise<void>((resolve) => ws.once('open', resolve));
+    // Attached, not merely connected: the service addresses streams, and a
+    // socket that has named no session has nowhere for a broadcast to go.
+    ({ ws } = await attachedUi(daemon, (event) => {
+      if (event.type === 'presence') events.push(event);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await atc.close();
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('a window connecting mid-flight starts current: the snapshot rides behind hello', async () => {
+  it('a window attaching mid-flight starts current: the snapshot rides behind the attach', async () => {
     await until('the presence snapshot', () => events.length >= 1);
     const snapshot = events[0]!;
     expect(snapshot.atc).toBe('connected');
@@ -241,20 +244,20 @@ describe('presence: a daemon that has never seen atc', () => {
     // that does not run atc looks like.
     process.env.ORK_ATC_EVENTS_SOCKET = join(dir, 'no-atc-here.sock');
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
     }
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
-    collectPresence(ws, events);
-    await new Promise<void>((resolve) => ws.once('open', resolve));
+    ({ ws } = await attachedUi(daemon, (event) => {
+      if (event.type === 'presence') events.push(event);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await rm(dir, { recursive: true, force: true });
   });
 

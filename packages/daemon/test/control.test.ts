@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import {
   CONTROL_VERSION,
   OrkStore,
   controlRoute,
+  homeLockPath,
   parseServiceDiagnostics,
   serviceFilePath,
   homeSocketPath,
@@ -313,7 +314,16 @@ describe.skipIf(!READY)('control-v1 health', () => {
     // what is under test is that the controls do not consult the state at all,
     // and that is exactly what this asks.
     const { OrkDaemon } = await import('../src/server.js');
-    const daemon = await OrkDaemon.start({ repoRoot: repo, ui: false, socketPath: join(box, 'starting.sock') });
+    const home = join(box, `starting-${Date.now()}`);
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    const lockFd = openSync(homeLockPath(home), 'a', 0o600);
+    const daemon = await OrkDaemon.start({
+      repoRoot: repo,
+      ui: false,
+      home,
+      homeLockFd: lockFd,
+      socketPath: join(box, 'starting.sock'),
+    });
     try {
       (daemon as unknown as { state: string }).state = 'starting';
       const health = await control<ControlHealth>({
@@ -326,17 +336,19 @@ describe.skipIf(!READY)('control-v1 health', () => {
       // half of "controls answer in every state": they are not ordinary.
       const refused = await rpcAsThisBuild(daemon.socketPath, 'info');
       expect(refused?.body.error?.code).toBe('ORK_SERVICE_STARTING');
-      // The stop answers too — with the refusal a daemon that owns no home
-      // must give, since it has nowhere durable to record the sequence.
-      const stop = await control<{ ok: boolean; error: { code: string } }>({
+      // The stop answers too — accepted, because the controls do not consult
+      // the state either: `starting` has a listener, and a stop asked for in it
+      // is a stop.
+      const stop = await control<{ ok: boolean; accepted: boolean }>({
         socketPath: daemon.socketPath,
         path: controlRoute('stop'),
         method: 'POST',
         body: { epoch: health?.body.epoch },
       });
-      expect(stop?.body.ok).toBe(false);
-      expect(stop?.body.error.code).toBe('ORK_CONTROL_STORAGE');
+      expect(stop?.body.ok).toBe(true);
+      expect(stop?.body.accepted).toBe(true);
     } finally {
+      closeSync(lockFd);
       await daemon.stop();
     }
   }, 60000);

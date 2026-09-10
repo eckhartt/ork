@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { MIN_BUN, ORK_NO_BUN } from '@ork/core/preflight';
 
 /**
- * The daemon's two entry points, run on a runtime they must refuse.
+ * The daemon's entry point, run on a runtime it must refuse.
  *
  * These are real child processes on the built entries, because that is the
  * only place the property lives: the check has to happen before the module
@@ -18,7 +18,6 @@ import { MIN_BUN, ORK_NO_BUN } from '@ork/core/preflight';
 const here = dirname(fileURLToPath(import.meta.url));
 const HARNESS = join(here, '../../core/test/fixtures/wrong-runtime.ts');
 const DAEMON_JS = join(here, '../dist/main.js');
-const INIT_JS = join(here, '../dist/init.js');
 
 /** Run `entry` with the runtime pretending to be `pretend` ('none' = not Bun). */
 function onRuntime(entry: string, pretend: string, ...args: string[]) {
@@ -31,10 +30,7 @@ function onRuntime(entry: string, pretend: string, ...args: string[]) {
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
 }
 
-describe.each([
-  ['the daemon', DAEMON_JS, 'daemon'],
-  ['the initializer', INIT_JS, 'init'],
-])('%s entry', (_name, entry, kind) => {
+describe.each([['the daemon', DAEMON_JS, 'daemon']])('%s entry', (_name, entry, kind) => {
   it('refuses a runtime that is not Bun, before any store is imported', () => {
     const res = onRuntime(entry, 'none', '--repo', here, '--no-ui');
     expect(res.status).toBe(1);

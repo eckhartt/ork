@@ -9,6 +9,7 @@ import { WebSocket } from 'ws';
 import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
+import { attachedUi, electDaemon, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -136,7 +137,7 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
     const before = process.env.ORK_ATC_EVENTS_SOCKET;
     process.env.ORK_ATC_EVENTS_SOCKET = atc.path;
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true, followDebounceMs: DEBOUNCE });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true, followDebounceMs: DEBOUNCE });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
@@ -147,20 +148,17 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
     await daemon.tethers.tether('uuid-2', NODE_B);
     await daemon.tethers.tether('uuid-3', NODE_C);
 
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}&build=${artifactBuild().id}`);
-    ws.on('message', (data: Buffer) => {
-      const event = JSON.parse(data.toString()) as ServerEvent;
+    // Attached, not merely connected: a follow goes to the newest attached UI
+    // stream, and a socket that has named no session is not one.
+    ({ ws } = await attachedUi(daemon, (event) => {
       if (event.type === 'follow') follows.push(event.id);
-    });
-    await new Promise<void>((resolve) => ws.once('open', resolve));
-    // The hello proves the subscription is live before anything attaches.
-    await until('hello', () => ws.readyState === WebSocket.OPEN);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await atc.close();
     await rm(dir, { recursive: true, force: true });
   });

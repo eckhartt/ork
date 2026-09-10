@@ -65,9 +65,8 @@ export async function resolveCheckout(
    * is no repository lock to pass yet: this call is what finds the repository
    * whose lock is taken next.
    *
-   * The default is the direct seam, for the per-repository daemon the chassis
-   * still spawns (which holds no home lock at all and retires with
-   * `01M21W8639`) and for tests.
+   * The default is the direct seam, which is library and test code's — no
+   * production caller takes it.
    */
   seam: GitSeam = directGit,
 ): Promise<ResolvedCheckout> {
