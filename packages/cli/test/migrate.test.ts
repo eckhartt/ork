@@ -207,7 +207,7 @@ describe('ork migrate', () => {
     // this build serves format 3, so the branch is migrate-required until the
     // second conversion runs, and the refusal names it (`01M21W89QQ`).
     const midway = await ork(fixture.repo, ['ls', '--all']);
-    expect(midway.code).toBe(1);
+    expect(midway.code, midway.stdout + midway.stderr).toBe(1);
     expect(midway.stderr).toMatch(/ORK_MIGRATE_REQUIRED|format 2/);
     expect(midway.stderr).toMatch(/ork migrate --shared-daemon/);
 

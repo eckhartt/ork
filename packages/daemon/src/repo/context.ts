@@ -346,7 +346,15 @@ export class RepositoryContext {
       if (this.repoState !== 'migrate-required') this.enterMigrateRequired();
       return;
     }
-    if (this.repoState === 'migrate-required') this.markReady();
+    // Leaving `migrate-required` is this method's own transition and not
+    // `markReady`'s, because the two answer different questions. A stamp that
+    // is current again is what lifts this state; a graph that loaded is not,
+    // and `markReady` guards against exactly that below.
+    if (this.repoState === 'migrate-required') {
+      this.repoState = 'ready';
+      this.failure = null;
+      this.announce();
+    }
   }
 
   private enterMigrateRequired(): void {
@@ -543,8 +551,23 @@ export class RepositoryContext {
     this.announce();
   }
 
-  /** Leave `failed` — `failed` is not sticky across a successful reload. */
+  /**
+   * Leave `failed` — `failed` is not sticky across a successful reload.
+   *
+   * And **only** `failed`. A reload says the graph parsed; it says nothing
+   * about the format stamp and nothing about admission. A format-2 branch
+   * loads perfectly well and is still one this build declines to serve, and a
+   * repository whose admission a conversion closed is still closed — so a
+   * watcher event arriving after a commit must not be the thing that hands
+   * either of them back to ordinary work.
+   *
+   * This was a real race and not a hypothetical one: the taxonomy conversion's
+   * own commit fires the watcher, and the debounced reload landed *after* the
+   * Open that had just classified the branch as `migrate-required`, leaving a
+   * format-2 repository answering `ls`. It reproduced about one run in six.
+   */
   private markReady(): void {
+    if (this.repoState === 'migrate-required' || this.repoState === 'maintenance') return;
     if (this.repoState === 'ready') return;
     this.repoState = 'ready';
     this.failure = null;

@@ -211,6 +211,58 @@ describe('a repository below format 3 opens migrate-required', () => {
     expect(status.command).toBe('ork migrate --shared-daemon');
   }, 120_000);
 
+  it('stays migrate-required across a watcher reload — a graph that loads is not a format that is current', async () => {
+    const daemon = await elect('reload-keeps-gate');
+    const socket = homeSocketPath(daemon.home);
+    const repo = await makeRepo('rolled-back');
+    const store = await OrkStore.open(repo);
+    await store.createNode({ type: 'feature', title: 'a ticket' });
+    const id = await session(socket);
+
+    // Opened at format 3, so the context comes up `ready` — and with a
+    // watcher, which is the half that matters: a migrate-required context is
+    // built without one, but a context that *was* ready keeps the watcher it
+    // already had.
+    const first = ok(
+      await rpc(socket, { op: 'repo.open', args: [{ checkout: repo }], session: id }),
+    ) as RepoOpenResult;
+    expect(first.state).toBe('ready');
+
+    // The branch is rolled back to format 2 — a pull from a machine that has
+    // not been cut over, or the taxonomy conversion partway through the two
+    // steps — and the next Open classifies it.
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+    await gitIn(store.dataDir, 'add', '-A');
+    await gitIn(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'chore: rolled back');
+    const second = ok(
+      await rpc(socket, { op: 'repo.open', args: [{ checkout: repo }], session: id }),
+    ) as RepoOpenResult;
+    expect(second.state).toBe('migrate-required');
+
+    // Now a change the daemon did not make, which the watcher this context
+    // still holds will see. Its reload *loads* the graph perfectly well — a
+    // format-2 branch parses — and the bug this pins was that loading it
+    // marked the repository ready and let ordinary work through on a store
+    // this build declines to serve. It reproduced about one run in six
+    // through the taxonomy conversion's own commit.
+    await writeFile(join(store.dataDir, 'nodes', '.touched'), 'an external edit\n');
+    await gitIn(store.dataDir, 'add', '-A');
+    await gitIn(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'chore: outside');
+
+    // Poll across the watcher's debounce rather than sleeping past it: every
+    // observation in the window has to be a refusal, not just the last one.
+    const deadline = Date.now() + 3000;
+    let seen = 0;
+    while (Date.now() < deadline) {
+      const error = refusal(
+        await rpc(socket, { op: 'snapshot', args: [{}], session: id, handle: second.handle }),
+      );
+      expect(error.code, `observation ${seen}`).toBe(ORK_MIGRATE_REQUIRED);
+      seen += 1;
+    }
+    expect(seen, 'the window must actually have been sampled').toBeGreaterThan(3);
+  }, 120_000);
+
   it('refuses a format newer than this build outright — there is no handle for it', async () => {
     const daemon = await elect('too-new');
     const socket = homeSocketPath(daemon.home);
