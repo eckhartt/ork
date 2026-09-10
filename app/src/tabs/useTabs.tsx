@@ -21,12 +21,11 @@ import { useNavigate } from '@tanstack/react-router';
 import type { CameraChannel } from '../canvas/camera.js';
 import { currentRepo } from '../launch/repoScope.js';
 import { canvasNavigation } from '../pages/canvasSearch.js';
-import { fromSnapshot, toSnapshot } from './persist.js';
-import { restoredView, saveTabs } from '../state/arrangement.js';
-import { tabStoreFor } from './registry.js';
+import { toSnapshot } from './persist.js';
+import { saveTabs } from '../state/arrangement.js';
+import { repositoryTabStore } from './registry.js';
 import {
   activeTab,
-  createTabStore,
   locationOf,
   reconcile,
   type CanvasLocation,
@@ -66,9 +65,7 @@ export function TabsProvider({ at, children }: { at: CanvasLocation; children: R
   // is the reader's own arrangement rather than a fresh tab that is about to
   // be replaced. A repository with nothing stored, or whose stored snapshot
   // was refused, gets one tab at `at`.
-  const store = tabStoreFor(repo ?? '', at, () =>
-    createTabStore(fromSnapshot(repo === null ? null : (restoredView(repo)?.tabs ?? null), at)),
-  );
+  const store = repositoryTabStore(repo ?? '', at);
 
   /**
    * Write the list back on every change a restart would be able to see.

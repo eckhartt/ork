@@ -68,6 +68,16 @@ export const PRESENCE_DOT_CLASS =
 
 // ── the store ────────────────────────────────────────────────────────────
 
+/**
+ * What one fleet event was, against the one before it.
+ *
+ * `gap` and `reconnected` both mean the same thing to the presence table —
+ * stop showing it until a whole picture arrives — and different things to a
+ * pending follow: only a new generation says the listener disconnected, and a
+ * disconnect is one of the three things that cancels one.
+ */
+export type FleetStep = { kind: 'applied' } | { kind: 'gap' } | { kind: 'reconnected' } | { kind: 'ignored' };
+
 export interface PresenceEntry {
   /** atc's raw state string — menu-chip text, and the collapse's input. */
   state: string;
@@ -97,10 +107,31 @@ export class PresenceStore {
   private atcState: AtcWireState = 'never';
   private table = new Map<string, Map<string, PresenceEntry>>();
   private listeners = new Set<() => void>();
+  /** The listener connection generation this store's numbers belong to. */
+  private generation: number | null = null;
+  /** The last sequence seen in that generation, or null before the first. */
+  private sequence: number | null = null;
+  /**
+   * Waiting for a settled picture, because the last one is not trustworthy.
+   *
+   * "A gap or generation change makes the UI refresh presence from the next
+   * settled snapshot; it never synthesizes an attachment" (specification
+   * `01M21RJYQP`, decision 4). The refresh is not a request — the daemon
+   * broadcasts the whole table on every change and a settled reconcile follows
+   * an atc reconnect within its own quarter second — so what this window owes
+   * is to stop *presenting* a picture it cannot vouch for until that arrives.
+   * Nothing is invented in the meantime, which is the other half of the rule.
+   */
+  private stale = false;
 
   /** The daemon's atc health — `never` until a presence event says otherwise. */
   get atc(): AtcWireState {
     return this.atcState;
+  }
+
+  /** Is this store waiting for a settled picture? A test's question. */
+  get awaitingRefresh(): boolean {
+    return this.stale;
   }
 
   /**
@@ -111,6 +142,10 @@ export class PresenceStore {
    */
   entryFor(node: string): PresenceEntry | null {
     if (this.atcState !== 'connected') return null;
+    // A picture with a hole in it is not shown. Same reasoning as the
+    // disconnected case next door: stale liveness presented as live is worse
+    // than no dot at all.
+    if (this.stale) return null;
     const repo = currentRepo();
     if (repo === null) return null;
     return this.table.get(repo)?.get(node) ?? null;
@@ -121,9 +156,30 @@ export class PresenceStore {
     return () => this.listeners.delete(listener);
   };
 
-  /** Ingest one wire event. Everything but `presence` is not ours. */
-  apply(event: ServerEvent): void {
-    if (event.type !== 'presence') return;
+  /**
+   * Ingest one fleet event — `presence` or `attach` — and say what it meant.
+   *
+   * Both families are counted, because they share one generation and one
+   * sequence: they are two kinds of fact about one listener, and a reader who
+   * counted only presence would never see a lost attachment. `attach` carries
+   * no table, so it advances the numbers and changes nothing else.
+   *
+   * The first event of a generation is a baseline, never a gap. A stream that
+   * attaches mid-connection is sent the current picture at whatever number the
+   * last broadcast reached — every client of one generation agrees about what
+   * sequence a given picture had — so a window that opened at sequence 47 has
+   * missed nothing.
+   */
+  apply(event: ServerEvent): FleetStep {
+    if (event.type !== 'presence' && event.type !== 'attach') return { kind: 'ignored' };
+    const step = this.count(event.generation, event.sequence);
+    if (step.kind !== 'applied') {
+      // Kept unseen rather than kept: the reader sees no dots until a whole
+      // picture arrives, and this is the moment `entryFor` starts saying so.
+      this.stale = true;
+      for (const listener of this.listeners) listener();
+    }
+    if (event.type === 'attach') return step;
     const next = new Map<string, Map<string, PresenceEntry>>();
     for (const tether of event.tethers as PresenceTether[]) {
       const previous = this.table.get(tether.registration)?.get(tether.node);
@@ -141,11 +197,49 @@ export class PresenceStore {
     }
     this.atcState = event.atc;
     this.table = next;
+    // A whole picture arrived, which is the refresh the gap asked for.
+    this.stale = false;
     for (const listener of this.listeners) listener();
+    return step;
+  }
+
+  /**
+   * Where this event sits against the last one: continuous, a gap, or the
+   * first of a new connection.
+   */
+  private count(generation: number, sequence: number): FleetStep {
+    const previousGeneration = this.generation;
+    const previousSequence = this.sequence;
+    this.generation = generation;
+    this.sequence = sequence;
+    if (previousGeneration !== generation) {
+      // atc went away and came back, so every number before this belongs to a
+      // fleet that no longer exists. Not a gap — a different question — and
+      // the two are told apart deliberately: only this one means the listener
+      // disconnected, which is one of the three things that cancels a pending
+      // follow.
+      return previousGeneration === null ? { kind: 'applied' } : { kind: 'reconnected' };
+    }
+    if (previousSequence !== null && sequence !== previousSequence + 1) {
+      return { kind: 'gap' };
+    }
+    return { kind: 'applied' };
   }
 }
 
 // ── the hooks ────────────────────────────────────────────────────────────
+
+/**
+ * The window's one presence picture.
+ *
+ * Module scope, like the tab registry next door, and for the same reason: one
+ * service serves every open repository and one atc listener serves every
+ * tether, so the picture is the whole window's rather than the selected
+ * canvas's. It is fed by the navigation driver, which sits above the router
+ * and outlives every repository switch; a store created inside the canvas page
+ * would be rebuilt by the very switch a follow performs.
+ */
+export const presenceStore = new PresenceStore();
 
 /**
  * How the canvas's cards reach the page's one store without threading a prop
@@ -154,7 +248,7 @@ export class PresenceStore {
  * is an empty store, so a card rendered outside the provider (a test, a
  * storybook) simply draws no dot.
  */
-export const PresenceContext = createContext<PresenceStore>(new PresenceStore());
+export const PresenceContext = createContext<PresenceStore>(presenceStore);
 
 /** The follow control's health — the page reads this beside the rail. */
 export function usePresenceHealth(store: PresenceStore): AtcWireState {
@@ -176,25 +270,4 @@ export function useNodePresence(id: string | null): PresenceEntry | null {
   const store = useContext(PresenceContext);
   const read = () => (id === null ? null : store.entryFor(id));
   return useSyncExternalStore(store.subscribe, read, read);
-}
-
-export interface PresenceEventsInput {
-  subscribe: (listener: (event: ServerEvent) => void) => () => void;
-  store: PresenceStore;
-}
-
-/**
- * Subscribe once and stay subscribed — the same shape as `useZoomEvents` and
- * `useFollowEvents`, on the same channel. The store's identity is stable for
- * the page's life, so there is nothing to re-subscribe over.
- */
-export function usePresenceEvents({ subscribe, store }: PresenceEventsInput): void {
-  const latest = useRef({ subscribe, store });
-  useEffect(() => {
-    latest.current = { subscribe, store };
-  });
-  useEffect(
-    () => latest.current.subscribe((event) => latest.current.store.apply(event)),
-    [],
-  );
 }

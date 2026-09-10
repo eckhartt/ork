@@ -21,6 +21,8 @@
  * window's own memory.
  */
 
+import { restoredView } from '../state/arrangement.js';
+import { fromSnapshot } from './persist.js';
 import { createTabStore, initialTabs, type CanvasLocation, type TabStore } from './tabs.js';
 
 const stores = new Map<string, TabStore>();
@@ -61,4 +63,25 @@ export function dropTabStore(registration: string): void {
 /** Forget every store. Tests only, for the same reason. */
 export function clearTabStores(): void {
   stores.clear();
+}
+
+/**
+ * This registration's tab store, seeded from what local state held for it.
+ *
+ * The one way a tab store is made, and it has to be: a store made without this
+ * seed is a repository that has forgotten its tabs, and whichever caller made
+ * it first wins. Before the follow ticket only the provider made stores, and
+ * the seed lived there; the navigation driver now makes one for a repository
+ * the reader has never selected — following atc into it — and a plain
+ * `tabStoreFor` there would have quietly replaced the reader's restored
+ * arrangement with one fresh tab.
+ *
+ * `at` is where the first tab opens for a repository with nothing stored. The
+ * provider reads it off the URL; a driver navigating into a repository nobody
+ * has looked at yet has no URL to read and passes the root.
+ */
+export function repositoryTabStore(registration: string, at: CanvasLocation): TabStore {
+  return tabStoreFor(registration, at, () =>
+    createTabStore(fromSnapshot(restoredView(registration)?.tabs ?? null, at)),
+  );
 }

@@ -4,6 +4,7 @@ import { RouterProvider } from '@tanstack/react-router';
 import { OrkProvider } from './data/connection.js';
 import { DockBadge } from './data/dockBadge.js';
 import { LaunchGate } from './launch/LaunchGate.js';
+import { NavigationDriver } from './nav/driver.js';
 import { RepoSwitcher } from './repos/RepoSwitcher.js';
 import { QuitFlush } from './state/QuitBanner.js';
 import { router } from './routes.js';
@@ -25,6 +26,12 @@ import './styles.css';
 // across every open repository (specification `01M21RJYQP`, decision 7) and not
 // the selected one's.
 //
+// The navigation driver is inside the connection and above the gate too, and
+// for a stronger reason than either: a follow and an `ork zoom` now change the
+// SELECTED REPOSITORY, and the thing that performs one cannot live in the page
+// that the switch unmounts (specification `01M21RJYQP`, decision 8). It draws
+// nothing.
+//
 // The quit responder is inside the connection and above the gate: the chassis
 // asks whatever page is up — the welcome screen included — and what it saves
 // spans every repository this window holds, not the selected one. It needs the
@@ -35,6 +42,7 @@ createRoot(document.getElementById('root')!).render(
     <OrkProvider>
       <QuitFlush />
       <DockBadge />
+      <NavigationDriver />
       <div className="flex h-full flex-col">
         <RepoSwitcher />
         <div className="min-h-0 flex-1">

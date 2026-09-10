@@ -15,6 +15,7 @@ import type {
   ClientOp,
   OpenEntry,
   GraphSnapshot,
+  NavigationOutcome,
   OrkInfo,
   RepoOpenResult,
   RpcResponse,
@@ -217,6 +218,21 @@ export interface ConnectionHandle {
   subscribe: (handle: string) => string;
   /** Give one subscription back. Idempotent, and safe after a drop. */
   unsubscribe: (subscription: string) => void;
+  /**
+   * Answer a navigation command, naming the ID it arrived under.
+   *
+   * The other half of the navigation exchange (specification `01M21RJYQP`,
+   * decision 4): the daemon waits five seconds for this and then tells its
+   * caller `ORK_UNKNOWN_DELIVERY` instead. Sent only on an acknowledged
+   * stream — an answer on a socket that has not attached names a session the
+   * daemon cannot check — and dropped in silence otherwise, which is exactly
+   * the case the daemon's own deadline is for.
+   */
+  answerNavigation: (result: {
+    navigation: string;
+    outcome: NavigationOutcome;
+    reason: string | null;
+  }) => void;
   /**
    * This connection's local generation, which every caller tags its own
    * callbacks with. It advances on every attempt, so a reply that arrives
@@ -474,6 +490,10 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
       if (!tracked.delete(subscription)) return;
       if (attached) sendFrame?.({ type: 'unsubscribe', id: subscription });
     },
+    answerNavigation: (result) => {
+      if (!attached) return;
+      sendFrame?.({ type: 'navigation.result', ...result });
+    },
     generation: () => generation,
   };
 }
@@ -639,6 +659,18 @@ export interface OrkConnection {
   rpcOnUnload: (op: ClientOp, args?: unknown[], registration?: string | null) => boolean;
   /** Structured session/pty events fan out to subscribers (steps 5–6). */
   subscribe: (listener: (event: ServerEvent) => void) => () => void;
+  /**
+   * Answer a navigation command, naming the ID it arrived under.
+   *
+   * The window's half of the exchange decision 4 defines. Dropped in silence
+   * when there is no acknowledged stream to send it on, which is exactly the
+   * case the daemon's own five-second deadline answers.
+   */
+  answerNavigation: (result: {
+    navigation: string;
+    outcome: NavigationOutcome;
+    reason: string | null;
+  }) => void;
 }
 
 const Ctx = createContext<OrkConnection | null>(null);
@@ -1444,6 +1476,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         listenersRef.current.add(listener);
         return () => listenersRef.current.delete(listener);
       },
+      answerNavigation: (result) => handleRef.current?.answerNavigation(result),
     }),
     [
       status,

@@ -25,14 +25,9 @@ import { DEFAULT_HOPS, projectTree, type FilterState } from '../canvas/filter.js
 import { facetCounts, railCollapsedNext, railIsStrip } from '../canvas/rail.js';
 import { toggleRailMode } from '../canvas/railPrefs.js';
 import { useActiveTab, useTabCamera, useTabStore, useUrlMirror } from '../tabs/useTabs.js';
-import { followStep, type CanvasLocation } from '../tabs/tabs.js';
-import { readFollowEnabled, useFollowEvents, writeFollowEnabled } from '../canvas/follow.js';
-import {
-  PresenceContext,
-  PresenceStore,
-  usePresenceEvents,
-  usePresenceHealth,
-} from '../canvas/presence.js';
+import { type CanvasLocation } from '../tabs/tabs.js';
+import { followStore, useFollowEnabled } from '../nav/follow.js';
+import { PresenceContext, presenceStore, usePresenceHealth } from '../canvas/presence.js';
 import {
   DEFAULT_PANEL_WIDTH,
   MIN_CANVAS_WIDTH,
@@ -66,7 +61,7 @@ import { currentRepo } from '../launch/repoScope.js';
 import { ancestorsOf, buildTree, isContainer } from '../canvas/tree.js';
 import { useCanvasPrefs } from '../canvas/useCanvasView.js';
 import { useNodeMenu } from '../canvas/useNodeMenu.js';
-import { useZoomEvents, type ZoomTab } from '../canvas/zoom.js';
+import { type ZoomTab } from '../canvas/zoom.js';
 import {
   deviationsFrom,
   hiddenTypesFor,
@@ -308,19 +303,16 @@ export function CanvasPage({
   );
   /**
    * Whether this window follows atc — the one control that stops atc moving
-   * the view. Default ON; per repo, in its own sessionStorage key OUTSIDE the
-   * versioned tab store, because the toggle is about the window, not about
-   * any tab, and a tab-store version bump must not eat it. Only a deliberate
-   * OFF is ever persisted (see `canvas/follow.ts`), so a stale value cannot
-   * make a window mysteriously start following.
+   * the view.
+   *
+   * Application-wide now, and in memory: it used to be per repository in
+   * `sessionStorage`, which made "follow atc" mean something different
+   * depending on which canvas was in front — in a window that follows atc
+   * *between* repositories. The store is `nav/follow.ts`; this page draws its
+   * control and reads it.
    */
-  const [followEnabled, setFollowEnabled] = useState(() =>
-    readFollowEnabled(globalThis.sessionStorage, currentRepo()),
-  );
-  const setFollow = useCallback((on: boolean) => {
-    setFollowEnabled(on);
-    writeFollowEnabled(globalThis.sessionStorage, currentRepo(), on);
-  }, []);
+  const followEnabled = useFollowEnabled();
+  const setFollow = useCallback((on: boolean) => followStore.set(on), []);
   /**
    * Which region has the whole workspace, if any — the split row and the
    * activity drawer's strip of it together.
@@ -648,70 +640,21 @@ export function CanvasPage({
   });
 
   /**
-   * `ork zoom <ref>`, arriving over the same socket every broadcast does.
+   * The fleet's live picture — one store for the window, read here.
    *
-   * Wired here rather than in the canvas because it needs both halves of what
-   * this page owns: the camera channel and the move. It raises the node menu's
-   * `menu-zoom` and selects — one framing path in the app, and the camera lock
-   * suppresses an agent's zoom exactly as it suppresses a reader's. See
-   * `canvas/zoom.ts` for the whole of the reasoning.
+   * Held OUTSIDE React state on purpose: it can tick every quarter second
+   * while workers chatter, and routing it through page state would re-render
+   * everything below on each tick. It fans out through `PresenceContext` and
+   * `useSyncExternalStore` instead, so a lastMsg change re-renders exactly the
+   * cards it touches; the one page-level read is the atc health the follow
+   * control doubles as the indicator for.
    *
-   * **A plain zoom lands on the ACTIVE TAB, and only there** — decision
-   * `01m11eymwk`, and by construction rather than by a lookup. `camera.raise`
-   * is the active tab's channel and `go` writes the active tab, so that arm
-   * has no way to name an inactive one. `focusId` is that tab's own focus,
-   * which is what keeps a zoom from re-rooting somebody's canvas from the
-   * command line.
-   *
-   * **`--new-tab` is the one exception the ruling grants** (`01m12qxf1r` §6):
-   * it opens a tab of its own so a node the reader's filter hides still gets
-   * framed somewhere. It arrives as `openTab` and nowhere else — the plain arm
-   * has no route to a spawn, which is what keeps the default polite by
-   * construction rather than by remembering to.
+   * The store is `nav/`'s to feed and this page's to read. Navigation left
+   * this page with the follow ticket (`01M21W893A`): a follow now changes the
+   * *selected repository*, and the listener that performs one cannot live in
+   * the canvas that the switch unmounts. What is left here is the reading.
    */
-  useZoomEvents({
-    subscribe,
-    knows: (id) => byId.has(id),
-    raise: camera.raise,
-    select: (id) => go(focusId, id),
-    openTab: openNeighbourhoodTab,
-  });
-
-  /**
-   * atc follow, on the same channel — the user attached to a tethered session
-   * and this window should show that node's tab.
-   *
-   * The event reaches exactly one transition: `followStep` over the live tab
-   * state decides raise-or-spawn (`tabs.ts`), `setActive` performs a raise —
-   * no camera event anywhere on that arm, so an existing tab's view is never
-   * touched — and a miss spawns through `openNeighbourhoodTab`, the SAME
-   * handler `--new-tab` uses, with the anchor frame raised after it by the
-   * listener (`canvas/follow.ts`, where the ordering is argued). The toggle
-   * is read at delivery, so flipping it needs no resubscription; the camera
-   * lock is deliberately absent here — follow never consults it.
-   */
-  useFollowEvents({
-    subscribe,
-    enabled: () => followEnabled,
-    knows: (id) => byId.has(id),
-    step: (anchor) => followStep(store.getState(), anchor),
-    activate: store.setActive,
-    openTab: openNeighbourhoodTab,
-    raise: camera.raise,
-  });
-
-  /**
-   * Presence, on the same channel — the fleet's live picture, held OUTSIDE
-   * React state on purpose: it can tick every quarter second while workers
-   * chatter, and routing it through page state would re-render everything
-   * below on each tick. The store fans out through `PresenceContext` and
-   * `useSyncExternalStore` instead, so a lastMsg change re-renders exactly
-   * the cards it touches; the one page-level read is the atc health the
-   * follow control doubles as the indicator for.
-   */
-  const [presence] = useState(() => new PresenceStore());
-  usePresenceEvents({ subscribe, store: presence });
-  const atcHealth = usePresenceHealth(presence);
+  const atcHealth = usePresenceHealth(presenceStore);
 
   /** What is on screen, not what exists: the buttons sit beside the filter. */
   const collapseAll = useCallback(() => {
@@ -770,7 +713,7 @@ export function CanvasPage({
   return (
     /* Presence reaches the canvas's cards and the node menu's chip through
        context rather than through xyflow node data — see the store above. */
-    <PresenceContext.Provider value={presence}>
+    <PresenceContext.Provider value={presenceStore}>
     <div className="flex h-full">
       {/* The rail replaces the old filter bar and view bar both: count anchor,
           search, view group, filters group, applied cluster. Left of the
