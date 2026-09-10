@@ -2,7 +2,15 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { openListOf, settledForStorage } from '../data/connection.js';
-import { NO_REPOS, closedRepo, openRepo, resolveRepo, selectRepo, type ReposState } from './repos.js';
+import {
+  NO_REPOS,
+  closedRepo,
+  openRepo,
+  refuseRepo,
+  resolveRepo,
+  selectRepo,
+  type ReposState,
+} from './repos.js';
 
 /**
  * What this window stores about its open repositories, and when (`01M21W86W9`).
@@ -75,6 +83,33 @@ describe('the list is only stored once it has settled', () => {
   it('is settled when every entry has been answered, refusals included', () => {
     expect(settledForStorage(opened(NO_REPOS, '/work/a', 'reg-a'))).toBe(true);
     expect(settledForStorage(NO_REPOS)).toBe(true);
+  });
+});
+
+describe('an explicit target that cannot be served errors where it is', () => {
+  it('stays its own entry rather than pointing into another repository', () => {
+    // "Explicit node routes apply only with an explicit verified repository
+    // target; an invalid target displays an error without redirecting that
+    // node into another repository" (decision 7). The refused Open keeps its
+    // own entry, with its own state and reason, and the repository that was
+    // already open is untouched — no selection moves onto it, and nothing of
+    // the failed target's is attached to it.
+    const open = opened(NO_REPOS, '/work/a', 'reg-a');
+    const asked = openRepo(open, '/work/gone');
+    const refused = refuseRepo(asked.state, asked.key, 'ORK_REPO_UNAVAILABLE', 'it moved');
+
+    const failed = refused.open.find((repo) => repo.key === asked.key)!;
+    expect(failed.state).toBe('unavailable');
+    expect(failed.reason).toBe('it moved');
+    expect(failed.registration).toBeNull();
+    expect(refused.open.find((repo) => repo.key === 'reg-a')).toEqual(
+      open.open.find((repo) => repo.key === 'reg-a'),
+    );
+    // And nothing about it is stored: an entry with no registration is not a
+    // repository this machine has open.
+    expect(openListOf(refused).open).toEqual([{ kind: 'registration', id: 'reg-a' }]);
+    // The stored selection is not moved onto the repository that did open.
+    expect(openListOf(refused).selected).toBeNull();
   });
 });
 
