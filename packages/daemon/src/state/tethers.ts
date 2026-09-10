@@ -244,6 +244,7 @@ export async function removeTether(
  */
 export async function removeTethersFor(db: Db, agentSessionIDs: readonly string[]): Promise<number> {
   if (agentSessionIDs.length === 0) return 0;
+  faultIfAsked();
   return db.transaction().execute(async (tx) => {
     const result = await tx
       .deleteFrom('tethers')
@@ -251,4 +252,25 @@ export async function removeTethersFor(db: Db, agentSessionIDs: readonly string[
       .executeTakeFirst();
     return Number(result.numDeletedRows ?? 0n);
   });
+}
+
+/**
+ * The local-state fault seam, in the same declared family as
+ * `ORK_LOCAL_STATE_KILL_AT` and `ORK_REPO_IDENTITY_UNSUPPORTED`.
+ *
+ * "A live exit removes the tether transactionally. If that persistence fails,
+ * mark it unverified, report the failure, and retry reconciliation after
+ * storage recovery" is a rule about a disk that said no, and no fixture can
+ * make a healthy SQLite refuse one statement on cue. Set to `1`, the reconcile
+ * commit throws exactly the way a failing transaction throws; unset — which is
+ * every production process ever — this is a comparison against undefined.
+ *
+ * It is aimed at the *reconcile* commit and nothing else, so a suite proving
+ * the retry can still read the table it is asserting against.
+ */
+export const TETHER_FAULT_ENV = 'ORK_TETHER_STORE_FAIL';
+
+function faultIfAsked(): void {
+  if (process.env[TETHER_FAULT_ENV] !== '1') return;
+  throw new Error('simulated local-state failure (ORK_TETHER_STORE_FAIL)');
 }
