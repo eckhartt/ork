@@ -15,6 +15,14 @@ import { LocalStateRefusalError } from './errors.js';
 import { patchApplicationState, readApplicationState } from './appState.js';
 import { listLegacyRecents, readRepositoryView, writeRepositoryView } from './views.js';
 import {
+  journalEntry,
+  journalFor,
+  markJournalCheckpoint,
+  recordJournalEntry,
+  type JournalCheckpoint,
+  type JournalEntry,
+} from './journal.js';
+import {
   applyTether,
   listTethers,
   removeTether,
@@ -198,6 +206,45 @@ export class LocalState {
     return this.guard('reconciling the tethers', (db) => removeTethersFor(db, agentSessionIDs));
   }
 
+  // ── the migration journal (`01M21W89QQ`) ──────────────────────────────
+
+  /**
+   * Publish one repository's conversion: its result head and its recovery set,
+   * in the same transaction as everything else the publication commits.
+   *
+   * Writing it is *not* what admits the repository. "A completed SQLite
+   * transaction alone does not clear a fence" — the fence is a file, removing
+   * it is its own durable step, and this row is the record rather than the
+   * permission.
+   */
+  recordMigration(entry: JournalEntry): Promise<void> {
+    return this.guard('recording a migration journal entry', (db) => recordJournalEntry(db, entry));
+  }
+
+  /** Move a journal row's checkpoint on, once the step it names is durable. */
+  markMigrationCheckpoint(
+    migration: string,
+    registration: string,
+    checkpoint: JournalCheckpoint,
+    error: string | null = null,
+  ): Promise<void> {
+    return this.guard('marking a migration checkpoint', (db) =>
+      markJournalCheckpoint(db, migration, registration, checkpoint, error),
+    );
+  }
+
+  /** Every conversion this home has recorded for one repository, newest first. */
+  migrationsFor(registration: string): Promise<JournalEntry[]> {
+    return this.guard('reading the migration journal', (db) => journalFor(db, registration));
+  }
+
+  /** One journal row, by migration and repository. */
+  migrationEntry(migration: string, registration: string): Promise<JournalEntry | null> {
+    return this.guard('reading a migration journal entry', (db) =>
+      journalEntry(db, migration, registration),
+    );
+  }
+
   /** Every unresolved legacy recent, in the order the legacy list recorded them. */
   legacyRecents(): Promise<LocalStateSchema['legacy_recents'][]> {
     return this.guard('reading the legacy recents', (db) => listLegacyRecents(db));
@@ -234,3 +281,4 @@ export {
 } from './errors.js';
 export { TetherHeldError, TetheredError } from './tethers.js';
 export type { AppliedTether, StoredTether, StoredTetherWithRepo } from './tethers.js';
+export type { JournalCheckpoint, JournalEntry } from './journal.js';

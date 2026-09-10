@@ -141,7 +141,7 @@ export async function connectHomeService(checkout: string): Promise<SocketClient
  */
 export async function openClient(
   checkout: string,
-  opts: { init?: boolean } = {},
+  opts: { init?: boolean; maintenance?: boolean } = {},
 ): Promise<OrkClient> {
   const client = await connectHomeService(checkout);
   try {

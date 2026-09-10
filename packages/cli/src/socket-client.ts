@@ -389,11 +389,24 @@ export class SocketClient implements OrkClient {
    * is what registers the result and what has to agree with itself about which
    * directory it locked (specification `01M21RJYQP`, decision 3).
    */
-  async openRepo(checkout: string, opts: { init?: boolean } = {}): Promise<RepoOpenResult> {
+  async openRepo(
+    checkout: string,
+    opts: { init?: boolean; maintenance?: boolean } = {},
+  ): Promise<RepoOpenResult> {
     if (this.session === null) await this.openSession();
     const response = await this.post({
       op: 'repo.open',
-      args: [{ checkout, ...(opts.init === true ? { init: true } : {}) }],
+      args: [
+        {
+          checkout,
+          ...(opts.init === true ? { init: true } : {}),
+          // A maintenance open: past this home's own fence, and refusing every
+          // ordinary operation on the way through (`01M21W89QQ`). It is how
+          // `ork migrate --shared-daemon` reaches a repository an interrupted
+          // conversion left fenced.
+          ...(opts.maintenance === true ? { maintenance: true } : {}),
+        },
+      ],
     });
     if (!response.ok) throw new RpcError(response.error.message, response.error.code, response.error.details);
     const opened = response.result as RepoOpenResult;

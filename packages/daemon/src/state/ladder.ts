@@ -212,6 +212,68 @@ const BASE_STEPS: Record<string, Migration> = {
         .execute();
     },
   },
+
+  /**
+   * The migration journal: what a cutover did to one repository
+   * (`01M21W89QQ`).
+   *
+   * "Migration ID; schema/format targets; per-repository source and result
+   * commit IDs; backup inventory and hashes; source identity; checkpoint and
+   * error" (specification `01M21RJYQP`, decision 6). It is data *about* a
+   * conversion and not schema versioning — the ledger is the schema version —
+   * which is why it is an application table here and why a schema-only upgrade
+   * or a fresh initialization writes no row into it.
+   *
+   * Its rows do not reference `registrations`. A journal that a deleted
+   * registration cascaded away would be a recovery record destroyed by the
+   * thing it exists to recover from, and the same row has to be readable when
+   * the repository is not registered at all — a conversion whose publication
+   * never committed has a fence and a backup set and no registration to hang
+   * them on. The registration ID is stored as the plain text it is.
+   *
+   * The primary key is a synthetic ID rather than the pair, so an ordinary
+   * single-column key can address a row; the pair is unique beside it, which
+   * is what actually forbids two journal rows for one repository in one
+   * migration.
+   */
+  '0005_migration_journal': {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        .createTable('migration_journal')
+        .addColumn('id', 'text', (c) => c.primaryKey().notNull())
+        .addColumn('migration_id', 'text', (c) => c.notNull())
+        .addColumn('registration_id', 'text', (c) => c.notNull())
+        .addColumn('scope', 'text', (c) => c.notNull())
+        .addColumn('common_dir', 'text', (c) => c.notNull())
+        .addColumn('schema_target', 'text', (c) => c.notNull())
+        .addColumn('format_target', 'integer', (c) => c.notNull())
+        .addColumn('source_head', 'text', (c) => c.notNull())
+        .addColumn('result_head', 'text')
+        .addColumn('source_identity', 'text', (c) => c.notNull())
+        .addColumn('backup_dir', 'text', (c) => c.notNull())
+        .addColumn('backup_hash', 'text', (c) => c.notNull())
+        .addColumn('checkpoint', 'text', (c) => c.notNull())
+        .addColumn('error', 'text')
+        .addColumn('updated_at', 'text', (c) => c.notNull())
+        .execute();
+
+      // One journal row per repository per migration. A second conversion of
+      // the same repository is a different migration ID and a different row,
+      // so the history of a repository's conversions is the rows that name it.
+      await db.schema
+        .createIndex('migration_journal_target')
+        .on('migration_journal')
+        .columns(['migration_id', 'registration_id'])
+        .unique()
+        .execute();
+
+      await db.schema
+        .createIndex('migration_journal_registration')
+        .on('migration_journal')
+        .columns(['registration_id'])
+        .execute();
+    },
+  },
 };
 
 /**

@@ -735,7 +735,7 @@ export const REPO_EVICTION_MS = 30_000;
 /**
  * A repository's state, as far as the states an open context moves between go.
  *
- * Three of them now. `ready` and `failed` are the two a format-3 repository
+ * Four of them now. `ready` and `failed` are the two a format-3 repository
  * moves between. `migrate-required` is the third, and it is a state rather
  * than a bare refusal because decision 2's table gives it a **handle**: "open
  * returns a handle usable only for info, migration status, and migration
@@ -743,11 +743,18 @@ export const REPO_EVICTION_MS = 30_000;
  * handle and answers three operations is a context that exists, and a
  * subscriber watching a repository being converted is owed the transition.
  *
- * The remaining rows of that table — `unopened`, `maintenance`,
- * `owned-elsewhere`, `unavailable` — are conditions of a repository with no
- * live context, and they stay refusal codes.
+ * `maintenance` is the fourth, and it is the state a repository is in while
+ * *this* home converts it: "the existing service owner runs maintenance inside
+ * itself, closes admission for only the target batch, drains that batch, and
+ * acquires its repository locks ... The service keeps unrelated ready
+ * repositories available" (decision 9). It is a live context refusing, which
+ * is exactly what closed admission for one target looks like from outside.
+ *
+ * The remaining rows of that table — `unopened`, `owned-elsewhere`,
+ * `unavailable` — are conditions of a repository with no live context, and
+ * they stay refusal codes.
  */
-export type RepoState = 'ready' | 'failed' | 'migrate-required';
+export type RepoState = 'ready' | 'failed' | 'migrate-required' | 'maintenance';
 
 /**
  * Why a service stopped, as the durable marker records it.

@@ -28,6 +28,7 @@ import {
 } from './taxonomy.js';
 import type { ActivityCommit } from './protocol.js';
 import { activityKeyOf } from './snapshot.js';
+import { classifyFormat, formatUnsupportedError, type FormatVerdict } from './format.js';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
@@ -250,16 +251,46 @@ export class OrkStore {
   private cachedActivity: Map<string, string> | null = null;
   private identityFlags: string[] = [];
   private observedFormat = MANIFEST_FORMAT;
+  private observedStamp: unknown = MANIFEST_FORMAT;
 
   /**
    * The format stamp this branch was opened at, which is not necessarily the
-   * one this build writes: a format-1 branch stays at 1 until the migration
+   * one this build writes: a format-2 branch stays at 2 until the conversion
    * restamps it. Read by anything that has to know whether it is looking at
    * migrated data. Read-only, because the stamp is a property of the branch and
    * changing it is the migration's job, not an assignment.
    */
   get format(): number {
     return this.observedFormat;
+  }
+
+  /**
+   * The Git seam this store's children go through.
+   *
+   * Exposed for one caller: the format-3 conversion, which runs *inside* a
+   * repository context and must produce its `git bundle`, its commit and its
+   * verification through the same supervised runner as every ordinary write
+   * (`01M21W89QQ`). A conversion that spawned Git directly would be a writer
+   * this repository's lock does not fence, in the one operation where an
+   * unfenced writer matters most.
+   */
+  get gitSeam(): GitSeam {
+    return this.seam;
+  }
+
+  /**
+   * The stamp exactly as the manifest carries it — including the shapes that
+   * are not a number at all.
+   *
+   * `format` above answers the last *numeric* stamp seen, which is what a
+   * reader that already knows the branch is servable wants. This one is what
+   * the classification needs: a manifest with no format, or with a string
+   * where the number should be, is not a format-2 branch to be converted, and
+   * a getter that folded it into a number would lose exactly that difference
+   * (`format.ts`, `classifyFormat`).
+   */
+  get stamp(): unknown {
+    return this.observedStamp;
   }
 
   private constructor(
@@ -501,6 +532,44 @@ export class OrkStore {
     await this.checkManifest();
   }
 
+  /**
+   * Re-read the stamp and answer this build's verdict on it, rather than
+   * throwing on anything but the current format.
+   *
+   * What the shared daemon runs at every acquisition. `revalidateFormat` above
+   * is the library gate and refuses everything outside the range; the service
+   * needs the difference between the two refusals, because one of them
+   * (`migrate-required`) still hands the caller a handle and answers three
+   * operations on it (specification `01M21RJYQP`, decision 2).
+   *
+   * A format newer than this build still throws: there is no state for it and
+   * no command that fixes it.
+   */
+  async revalidateVerdict(): Promise<FormatVerdict> {
+    const found = await this.readStamp();
+    const verdict = classifyFormat(found);
+    if (verdict === 'unsupported') throw formatUnsupportedError(found, this.dataDir);
+    return verdict;
+  }
+
+  /**
+   * Open a store for the service: no gate, and the verdict beside it.
+   *
+   * The one door a daemon opens a repository through. `openUnchecked` skips
+   * the gate entirely and is the conversion's own door; this skips it and then
+   * *classifies*, so a below-floor branch comes back as a store the migration
+   * operations can address and an above-ceiling one comes back as a refusal.
+   */
+  static async openClassified(
+    cwd: string,
+    opts: StoreOptions = {},
+  ): Promise<{ store: OrkStore; verdict: FormatVerdict }> {
+    const store = await OrkStore.openUnchecked(cwd, opts);
+    const verdict = classifyFormat(store.stamp);
+    if (verdict === 'unsupported') throw formatUnsupportedError(store.stamp, store.dataDir);
+    return { store, verdict };
+  }
+
   private async checkManifest(): Promise<void> {
     assertFormatSupported(await this.readStamp());
   }
@@ -515,9 +584,11 @@ export class OrkStore {
     try {
       const manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
       const found = (manifest as { format?: unknown })?.format;
+      this.observedStamp = found;
       if (typeof found === 'number') this.observedFormat = found;
       return found;
     } catch {
+      this.observedStamp = undefined;
       return undefined;
     }
   }

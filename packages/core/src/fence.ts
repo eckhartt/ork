@@ -227,14 +227,28 @@ export function fenceExists(gitCommonDir: string): boolean {
  *   migration operations get past it, and they do so by not going through
  *   here at all.
  */
-export function fenceRefusal(
-  reading: FenceReading,
-  home: string,
-): { code: string; message: string } | null {
+export interface FenceRefusal {
+  code: string;
+  message: string;
+  /**
+   * True where this home is the fence's owner.
+   *
+   * The refusal is the same either way — a fence always denies ordinary
+   * admission — but the *resume* is not: "only the maintenance owner named in
+   * the fence may resume automatically". So a caller opening a repository
+   * deliberately for maintenance reads this to know whether it is entitled to,
+   * and an ordinary acquisition ignores it.
+   */
+  owned: boolean;
+}
+
+export function fenceRefusal(reading: FenceReading, home: string): FenceRefusal | null {
   if (reading.kind === 'none') return null;
   if (reading.kind === 'unreadable') {
     return {
       code: ORK_MIGRATION_INCOMPLETE,
+      // A fence nobody can read names no owner, so nobody may resume on it.
+      owned: false,
       message:
         `this repository carries a maintenance fence that cannot be read (${reading.reason}). ` +
         'a fence nobody can read is not an absent one: the repository stays closed until an ' +
@@ -245,6 +259,7 @@ export function fenceRefusal(
   const owned = fence.home === home;
   return {
     code: ORK_MIGRATION_INCOMPLETE,
+    owned,
     message: owned
       ? `a migration of this repository (${fence.migration}) stopped at '${fence.phase}' and its ` +
         `maintenance fence is still in place. this home (${home}) owns it and can resume it: run ` +

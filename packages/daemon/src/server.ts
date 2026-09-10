@@ -38,6 +38,10 @@ import {
   VIEW_OPS,
   TETHER_OPS,
   NAV_OPS,
+  MIGRATION_OPS,
+  fenceRefusal,
+  readFence,
+  type MigrationOp,
   type NavOp,
   type NavigationForm,
   type NavigationOutcome,
@@ -75,6 +79,8 @@ import {
   type UntetherResult,
 } from '@ork/core';
 import { RepositoryRegistry, type Session } from './repo/registry.js';
+import type { RepositoryContext } from './repo/context.js';
+import { migrationStatus, runRepositoryMigration } from './repo/migration.js';
 import { supervisionFor, type Supervision } from './repo/runner.js';
 import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
@@ -313,6 +319,14 @@ const isViewOp = (op: string): boolean => (VIEW_OPS as readonly string[]).includ
 /** The handle-requiring tether family: `tether` and `untether`. */
 const isTetherOp = (op: string): boolean => (TETHER_OPS as readonly string[]).includes(op);
 const isNavOp = (op: string): boolean => (NAV_OPS as readonly string[]).includes(op);
+/**
+ * The two operations a repository below format 3 still answers
+ * (`01M21W89QQ`). They require a handle, like the view, tether and navigation
+ * families, and unlike every other handle-requiring op they are *not* refused
+ * by the migrate-required state — that is what makes migrate-required an
+ * addressable condition rather than a dead end.
+ */
+const isMigrationOp = (op: string): boolean => (MIGRATION_OPS as readonly string[]).includes(op);
 
 /**
  * How a navigation ended, as the daemon's own waiting code sees it.
@@ -657,7 +671,12 @@ export class OrkDaemon {
       supervision: () => this.supervision(),
       ...(opts?.evictionMs !== undefined ? { evictionMs: opts.evictionMs } : {}),
       ...(opts?.evictionSchedule ? { schedule: opts.evictionSchedule } : {}),
-      ...(opts?.repoFence ? { fence: opts.repoFence } : {}),
+      // The maintenance fence, for real (`01M21W89QQ`). It reads
+      // `<common>/ork/migration.json` and answers with the refusal decision 9
+      // gives, naming the owning home; the registry calls it under the
+      // repository lock. An option still overrides it, which is how a test
+      // fences a repository without writing one.
+      fence: opts?.repoFence ?? ((commonDir) => fenceRefusal(readFence(commonDir), this.home)),
     });
     const sweepMs = opts?.sessionSweepMs ?? SESSION_SWEEP_MS;
     if (sweepMs > 0) {
@@ -1508,7 +1527,11 @@ export class OrkDaemon {
       }
       if (op === 'repo.open') {
         const [input] = request.args;
-        const asked = (input ?? {}) as { checkout?: unknown; init?: unknown };
+        const asked = (input ?? {}) as {
+          checkout?: unknown;
+          init?: unknown;
+          maintenance?: unknown;
+        };
         if (typeof asked.checkout !== 'string' || asked.checkout.length === 0) {
           return answer({
             ok: false,
@@ -1525,6 +1548,14 @@ export class OrkDaemon {
             result: await this.registry.open(session, {
               checkout: asked.checkout as string,
               ...(asked.init === true ? { init: true } : {}),
+              // A maintenance open is how a fenced repository is reached at
+              // all: "expose migration status, resume, and recovery
+              // inspection without normal graph admission" (specification
+              // `01M21RJYQP`, decision 9). It hands back a handle whose
+              // context refuses every ordinary operation, and it is still
+              // refused outright when the fence names another home — only
+              // the owner may resume.
+              ...(asked.maintenance === true ? { maintenance: true } : {}),
             }),
           }),
         );
@@ -1581,6 +1612,25 @@ export class OrkDaemon {
           ),
         );
       }
+      if (isMigrationOp(op)) {
+        // A pin, not merely a handle record: the conversion runs against a
+        // live context — its store, its lane, its supervised runner and the
+        // repository lock it holds — so the context has to be made live and
+        // held there for as long as this takes.
+        const pinned = await this.registry.acquireHandle(session, request.handle);
+        return answer(
+          await this.accept(async () => {
+            try {
+              return await this.handleMigrationOp(op as MigrationOp, pinned.context);
+            } catch (err) {
+              const e = err as Error & { code?: string; details?: unknown };
+              return { ok: false, error: refusalOf(e) };
+            } finally {
+              pinned.release();
+            }
+          }),
+        );
+      }
       if (isTetherOp(op)) {
         // The second daemon family that *requires* a handle, and for the same
         // reason the view ops do: a tether is repository-qualified, and the
@@ -1618,10 +1668,17 @@ export class OrkDaemon {
       return answer(
         await this.accept(async () => {
           try {
-            const result = await context.run(async () => {
-              const method = context.client[op] as (...a: unknown[]) => Promise<unknown>;
-              return method.apply(context.client, request.args);
-            }, write);
+            const result = await context.run(
+              async () => {
+                const method = context.client[op] as (...a: unknown[]) => Promise<unknown>;
+                return method.apply(context.client, request.args);
+              },
+              write,
+              // The op name, so a migrate-required repository can answer the
+              // one store operation it still serves — `info` — and refuse the
+              // rest with the code that names the command (`01M21W89QQ`).
+              op,
+            );
             // A mutation is a change this repository's subscribers are owed,
             // in its own sequence. The watcher is the belt-and-braces path for
             // edits that never came through here at all.
@@ -1745,6 +1802,8 @@ export class OrkDaemon {
       case 'view.write':
       case 'tether':
       case 'untether':
+      case 'migration.status':
+      case 'migration.start':
         // Answered by `handleViewOp` and `handleTetherOp`, which have the
         // registration the handle named. Unreachable here, and typed so the
         // compiler agrees.
@@ -1912,6 +1971,42 @@ export class OrkDaemon {
       id,
       form: newTab === true ? 'new-tab' : 'plain',
     });
+  }
+
+  /**
+   * The two operations a repository below format 3 answers, and the only two
+   * that reach a fenced repository at all.
+   *
+   * They are the daemon's own, not the store's: what they are about is a
+   * repository this build declines to read as a graph, so there is nothing for
+   * a `ClientOp` to ask. `migration.start` runs decision 9's repository-scoped
+   * maintenance inside this ready service — the target's admission closes, its
+   * lane drains, and every other repository this service holds goes on
+   * answering throughout.
+   */
+  private async handleMigrationOp(op: MigrationOp, context: RepositoryContext): Promise<RpcResponse> {
+    if (op === 'migration.status') {
+      return {
+        ok: true,
+        result: await migrationStatus({
+          home: this.home,
+          context,
+          localState: this.localState,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      result: await runRepositoryMigration({
+        home: this.home,
+        context,
+        registry: this.registry,
+        localState: this.localState,
+        // The ladder this build knows, which is what the journal row records
+        // as the schema target beside the format target.
+        ladder: LocalState.schema,
+      }),
+    };
   }
 
   private async handleTetherOp(

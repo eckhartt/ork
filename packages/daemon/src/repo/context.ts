@@ -4,8 +4,11 @@ import {
   DirectClient,
   ORK_REPO_FAILED,
   ORK_REPO_UNAVAILABLE,
+  ORK_SERVICE_MAINTENANCE,
   OrkError,
   OrkStore,
+  migrateRequiredError,
+  type FormatVerdict,
   type GraphSnapshot,
   type OrkInfo,
   type RepoIncarnation,
@@ -20,6 +23,17 @@ import {
 } from './identity.js';
 import type { RepoLock } from './lock.js';
 import type { SupervisedRunner } from './runner.js';
+
+/**
+ * The store-answered operations a migrate-required repository still serves.
+ *
+ * One of them, and it is `info`: "open returns a handle usable only for info,
+ * migration status, and migration start" (specification `01M21RJYQP`, decision
+ * 2). The other two are daemon operations — no store answers them — so they
+ * never reach a context's `run` at all, which is why this set has one member
+ * and not three.
+ */
+export const MIGRATE_REQUIRED_OPS: ReadonlySet<string> = new Set(['info']);
 
 /**
  * One repository, as the daemon holds it: "a repository context owns one
@@ -197,15 +211,29 @@ export class RepositoryContext {
     // that everything the store then does happens under it.
     const dirFd = openDirectory(input.registration.commonDir);
     let store: OrkStore;
+    let verdict: FormatVerdict = 'current';
     try {
       // The store is built *with* the runner, so there is no window in which
       // this context has a store whose git children run unfenced — including
       // the ones `OrkStore.open` itself makes, which are the first writes a
       // fresh worktree ever sees.
       const opts = { spawnGit: input.runner.spawn };
-      store = input.init
-        ? await OrkStore.init(input.checkout, opts)
-        : await OrkStore.open(input.checkout, opts);
+      if (input.init) {
+        // A fresh init writes this build's format, which is 3: "normal new
+        // stores accept only format 3 and fresh init creates it through the
+        // daemon" (specification `01M21RJYQP`, decision 9). There is nothing
+        // to classify — the store was just written by this build.
+        store = await OrkStore.init(input.checkout, opts);
+      } else {
+        // Not `OrkStore.open`: the service needs the difference between "this
+        // build cannot read that" and "that has not been converted yet", and
+        // the library gate collapses both into one refusal. A newer format
+        // still throws from in here, which is right — there is no state for
+        // it and no handle worth issuing.
+        const classified = await OrkStore.openClassified(input.checkout, opts);
+        store = classified.store;
+        verdict = classified.verdict;
+      }
     } catch (err) {
       input.runner.closeAdmission();
       await input.runner.settle();
@@ -224,8 +252,84 @@ export class RepositoryContext {
       input.onPinned ?? (() => {}),
       input.onIdle ?? (() => {}),
     );
+    if (verdict === 'migrate-required') {
+      // Decision 2's table: "graph format below 3 → migrate-required: open
+      // returns a handle usable only for info, migration status, and migration
+      // start; ordinary operations are rejected". So the context exists, and
+      // it exists refusing.
+      //
+      // No watcher. A watcher's whole job is to reload the graph a subscriber
+      // is looking at, and nothing may look at this one; the conversion that
+      // ends this state tears the context down when it publishes, and the
+      // repository is classified again on the way back in.
+      context.enterMigrateRequired();
+      return context;
+    }
     context.watch();
     return context;
+  }
+
+  /**
+   * Enter `migrate-required`, which is where a below-format-3 repository
+   * opens and stays until it is converted.
+   *
+   * Separate from `markFailed`/`markReady` because it is not a failure and it
+   * is not sticky in the same way: `failed` is left by a successful reload,
+   * and this is left only by a conversion, through a rebuild of the context.
+   */
+  /**
+   * Close this one repository's admission for maintenance, and answer with the
+   * restore.
+   *
+   * "The existing service owner runs maintenance inside itself, closes
+   * admission for only the target batch, drains that batch, and acquires its
+   * repository locks ... The service keeps unrelated ready repositories
+   * available" (decision 9). This is the "closes admission for only the
+   * target" half, and its being a method on *one context* is the "only the
+   * target" half: nothing global is touched and no other repository can
+   * observe it.
+   *
+   * The restore is for the failure path. A conversion that stops for explicit
+   * recovery leaves the fence in place — the repository stays shut whatever
+   * this says — but one that refuses before it has fenced anything must not
+   * leave a repository closed with nothing to reopen it.
+   */
+  enterMaintenance(): () => void {
+    const previous = this.repoState;
+    const failure = this.failure;
+    this.repoState = 'maintenance';
+    this.failure = null;
+    this.announce();
+    let restored = false;
+    return () => {
+      if (restored || this.repoState !== 'maintenance') return;
+      restored = true;
+      this.repoState = previous;
+      this.failure = failure;
+      this.announce();
+    };
+  }
+
+  /**
+   * Wait for this repository to be quiet: its lane empty and its write queue
+   * drained.
+   *
+   * The "drains that batch" half. It is a wait and not a cancellation —
+   * "client disconnection never cancels accepted work", and neither does a
+   * conversion: work this service already accepted finishes first.
+   */
+  async drain(): Promise<void> {
+    await this.settle();
+    while (this.pendingWrites > 0) {
+      await new Promise((done) => setTimeout(done, 10));
+      await this.settle();
+    }
+  }
+
+  private enterMigrateRequired(): void {
+    this.repoState = 'migrate-required';
+    this.failure = null;
+    this.announce();
   }
 
   /**
@@ -320,7 +424,9 @@ export class RepositoryContext {
   ): Promise<void> {
     await this.onLane(async () => {
       this.validate();
-      this.requireReady();
+      // No op name: a subscription *is* an ordinary operation, and a
+      // migrate-required repository has no graph to snapshot.
+      this.requireServable();
       const snapshot = await this.client.snapshot();
       this.subscribers.add(subscriber);
       emit(snapshot, this.seq);
@@ -432,8 +538,28 @@ export class RepositoryContext {
     }
   }
 
-  /** Refuse an ordinary operation while the graph will not load. */
-  private requireReady(): void {
+  /**
+   * Refuse an ordinary operation this repository is in no state to answer.
+   *
+   * Two refusals, and the op name is what separates them from the three
+   * operations that are *not* ordinary. A migrate-required repository answers
+   * `info` — a client has to be able to ask what it is holding — and answers
+   * the migration operations, which do not come through here at all because no
+   * store answers them.
+   */
+  private requireServable(op?: string): void {
+    if (this.repoState === 'maintenance') {
+      throw new OrkError(
+        `this repository is being converted by this ork service right now and admits no ordinary ` +
+          'work until that finishes. every other repository this service holds is unaffected; ' +
+          'this one answers again when the conversion publishes and its fence comes off',
+        ORK_SERVICE_MAINTENANCE,
+      );
+    }
+    if (this.repoState === 'migrate-required') {
+      if (op !== undefined && MIGRATE_REQUIRED_OPS.has(op)) return;
+      throw migrateRequiredError(this.store.stamp, this.commonDir);
+    }
     if (this.repoState !== 'failed') return;
     throw new OrkError(
       `the graph at ${this.commonDir} could not be loaded: ${this.failure ?? 'unknown reason'}. ` +
@@ -508,9 +634,9 @@ export class RepositoryContext {
    * daemon's side they are the same fact — the repository that was registered
    * is not there.
    */
-  async run<T>(what: () => Promise<T>, write = false): Promise<T> {
+  async run<T>(what: () => Promise<T>, write = false, op?: string): Promise<T> {
     this.validate();
-    this.requireReady();
+    this.requireServable(op);
     // A read is answered from the last completed graph, immediately, and its
     // caller is told the sequence that graph was completed at. It does not
     // join the lane: a repository in the middle of a ten-minute sync still
@@ -521,7 +647,7 @@ export class RepositoryContext {
       // write: the fingerprint checked at admission may be minutes old if this
       // write queued behind a slow one.
       this.validate();
-      this.requireReady();
+      this.requireServable(op);
       try {
         return await what();
       } catch (err) {

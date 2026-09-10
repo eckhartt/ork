@@ -82,11 +82,10 @@ export interface IndexSpec {
  * Steps `0002_application_state` and `0003_repository_views` add the
  * arrangement (`01M21W86W9`): the singleton application-state row, the legacy
  * recents an open-list entry may point at, and one view row per registration.
- * Step `0004_tethers` adds the tether table (`01M21W88E2`). They arrive
+ * Step `0004_tethers` adds the tether table (`01M21W88E2`) and step
+ * `0005_migration_journal` the cutover journal (`01M21W89QQ`). They arrive
  * *beside* step `0001`, never as edits to it — a step is frozen the day it
  * ships.
- *
- * The migration journal is still a later ticket's step.
  */
 export const SCHEMA = {
   registrations: {
@@ -266,6 +265,64 @@ export const SCHEMA = {
     },
     foreignKeys: {
       registration_id: { table: 'registrations', column: 'id' },
+    },
+  },
+
+  /**
+   * The migration journal: "Migration ID; schema/format targets; per-repository
+   * source and result commit IDs; backup inventory and hashes; source
+   * identity; checkpoint and error. Separate retained manifest permits
+   * recovery when the database cannot open."
+   *
+   * Data about a cutover, not versioning — the ledger is the schema version,
+   * and this table is what a conversion writes down about one repository
+   * (`01M21W89QQ`). Step `0005_migration_journal` builds it.
+   *
+   * Note what it does *not* have: a foreign key to `registrations`. Every
+   * other table here is furniture for a registration and dies with it; this
+   * one is the record of what was done to a repository, and a cascade would
+   * delete the evidence at exactly the moment somebody needed it. The
+   * "separate retained manifest" clause is the same instinct one level out —
+   * the journal document under the migration-ID directory says all of this
+   * again, in a file, for the case where the database will not open at all.
+   */
+  migration_journal: {
+    columns: {
+      /** `<migration id>:<registration id>`, so a single column addresses a row. */
+      id: { type: 'text', primaryKey: true },
+      migration_id: { type: 'text' },
+      registration_id: { type: 'text' },
+      /** `initial` for the whole-home cutover, `later` for one import. */
+      scope: { type: 'text' },
+      /** The repository, by the identity that outlives its registration row. */
+      common_dir: { type: 'text' },
+      /** The ladder this migration targeted, as its step names, JSON. */
+      schema_target: { type: 'text' },
+      format_target: { type: 'integer' },
+      source_head: { type: 'text' },
+      result_head: { type: 'text', nullable: true },
+      /** The incarnation fingerprint the conversion was prepared against, JSON. */
+      source_identity: { type: 'text' },
+      /** The migration-ID directory this repository's recovery set is under. */
+      backup_dir: { type: 'text' },
+      /** SHA-256 of the immutable inventory. Never a checkpoint's hash. */
+      backup_hash: { type: 'text' },
+      /** The phase reached: the fence's phases, plus `complete`. */
+      checkpoint: { type: 'text' },
+      error: { type: 'text', nullable: true },
+      updated_at: { type: 'text' },
+    },
+    indexes: {
+      migration_journal_target: {
+        columns: ['migration_id', 'registration_id'],
+        unique: true,
+        partial: false,
+      },
+      migration_journal_registration: {
+        columns: ['registration_id'],
+        unique: false,
+        partial: false,
+      },
     },
   },
 } as const satisfies Readonly<Record<string, TableSpec>>;

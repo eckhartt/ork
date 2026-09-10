@@ -57,12 +57,43 @@ export const UPGRADE_KILL_POINTS = [
   'upgrade-verified',
 ] as const;
 
-/** Every declared point, fresh and upgrade alike. */
-export const KILL_POINTS = [...FRESH_KILL_POINTS, ...UPGRADE_KILL_POINTS] as const;
+/**
+ * The points one repository's format-3 conversion passes (`01M21W89QQ`).
+ *
+ * Testing gate 10 asks for a failure "after every migration checkpoint and
+ * after each Git commit before journal publication", and specifically for the
+ * boundary where the graph is converted and nothing has been published: "kill
+ * the maintenance host and try opening the repository from another ready home:
+ * the durable fence must refuse it". A thrown error would unwind through the
+ * `finally` that takes the context out of maintenance; only a real death
+ * leaves the fence standing on its own.
+ */
+export const MIGRATION_KILL_POINTS = [
+  /** The fence is durable at `prepared`. Nothing is backed up and nothing converted. */
+  'migration-prepared',
+  /** The recovery set is written, verified and hashed; the fence names it. */
+  'migration-backed-up',
+  /** The migration commit exists and is verified. Nothing is published. */
+  'migration-converted',
+  /** Local state has committed the result head. The fence is still there. */
+  'migration-published',
+  /** The legacy sources are retired. The fence has not been removed yet. */
+  'migration-pre-fence-removal',
+  /** The fence is gone. The journal does not say complete yet. */
+  'migration-fence-removed',
+] as const;
+
+/** Every declared point, fresh, upgrade and migration alike. */
+export const KILL_POINTS = [
+  ...FRESH_KILL_POINTS,
+  ...UPGRADE_KILL_POINTS,
+  ...MIGRATION_KILL_POINTS,
+] as const;
 
 export type FreshKillPoint = (typeof FRESH_KILL_POINTS)[number];
 export type UpgradeKillPoint = (typeof UPGRADE_KILL_POINTS)[number];
-export type KillPoint = FreshKillPoint | UpgradeKillPoint;
+export type MigrationKillPoint = (typeof MIGRATION_KILL_POINTS)[number];
+export type KillPoint = FreshKillPoint | UpgradeKillPoint | MigrationKillPoint;
 
 export const KILL_ENV = 'ORK_LOCAL_STATE_KILL_AT';
 

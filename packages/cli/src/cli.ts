@@ -1725,9 +1725,83 @@ function renderMigration(result: MigrationResult): void {
   else out.write(`committed ${result.commit.slice(0, 9)}  (record: ${MIGRATION_RECORD_FILE})\n`);
 }
 
+/**
+ * `ork migrate --shared-daemon`: the format-3 conversion, run as
+ * repository-scoped maintenance inside the ready service (`01M21W89QQ`).
+ *
+ * Through the daemon and not around it, which is the opposite of the taxonomy
+ * migration below it and for a reason worth stating: that one converts a
+ * branch the service declines to open *as a graph*, and it is the only writer
+ * in the world at that moment. This one converts a repository the service is
+ * holding — it has its lock, its context and its supervised runner — and the
+ * one thing that must not happen is a second writer taking that repository
+ * while a conversion is in it. So the conversion runs inside the owner.
+ */
+async function runSharedDaemonMigration(json: boolean): Promise<void> {
+  let client: OrkClient | null = null;
+  try {
+    // A maintenance open: it reaches a repository this home has already fenced
+    // with an interrupted conversion, which an ordinary open cannot.
+    client = await openClient(orkCheckout(), { maintenance: true });
+    if (!(client instanceof SocketClient)) {
+      fail(
+        'ork migrate --shared-daemon runs inside the ork service, and this client is not talking ' +
+          'to one. start it with `ork daemon start`',
+        json,
+        'ORK_NO_DAEMON',
+      );
+      return;
+    }
+    const response = await client.send('migration.start', []);
+    if (!response.ok) {
+      fail(response.error.message, json, response.error.code);
+      return;
+    }
+    const result = response.result as {
+      migration: string;
+      commit: string | null;
+      sourceHead: string;
+      format: { from: unknown; to: number };
+      claimsCleared: number;
+      retainedUnmigrated: number;
+      backupDir: string | null;
+      resumed: boolean;
+      recognized: boolean;
+    };
+    if (json) {
+      printJson(result);
+      return;
+    }
+    const out = process.stdout;
+    if (result.commit === null) {
+      out.write(`already format ${result.format.to} — nothing to convert\n`);
+      return;
+    }
+    out.write(
+      `${result.resumed ? 'resumed' : 'migrate'}: graph format ${JSON.stringify(result.format.from)} → ` +
+        `${result.format.to}  (migration ${result.migration})\n`,
+    );
+    out.write(`  ${result.claimsCleared} legacy claims cleared\n`);
+    out.write(`  ${result.retainedUnmigrated} layout documents retained unmigrated, byte-identical\n`);
+    if (result.recognized) {
+      out.write('  the graph commit was already there: recognized by its marker and diff\n');
+    }
+    out.write(`  backups: ${result.backupDir}\n`);
+    out.write(`committed ${result.commit.slice(0, 9)}  (from ${result.sourceHead.slice(0, 9)})\n`);
+  } catch (err) {
+    fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+  } finally {
+    await client?.close().catch(() => {});
+  }
+}
+
 program
   .command('migrate')
   .description('rewrite this data branch to the current format, in one commit')
+  .option(
+    '--shared-daemon',
+    'convert this repository to graph format 3 inside the running ork service',
+  )
   .option(
     '--adopt-seed-types',
     'add every seed node type this branch is missing — a taxonomy change, not a format one',
@@ -1737,11 +1811,26 @@ program
   .option('--json', 'machine-readable output')
   .action(
     async (opts: {
+      sharedDaemon?: boolean;
       adoptSeedTypes?: boolean;
       overrides?: string;
       dryRun?: boolean;
       json?: boolean;
     }) => {
+      // The format-3 conversion. First, because it is the one this build's
+      // migrate-required refusal names, and because the flags below belong to
+      // the older conversion and have no meaning for it.
+      if (opts.sharedDaemon) {
+        if (opts.adoptSeedTypes || opts.overrides || opts.dryRun) {
+          fail(
+            '--shared-daemon is the format-3 conversion and takes no other flags: ' +
+              '--adopt-seed-types, --overrides and --dry-run belong to the taxonomy migration',
+            !!opts.json,
+            'ORK_USAGE',
+          );
+        }
+        return runSharedDaemonMigration(!!opts.json);
+      }
       // Adopting seed types is the other sense of "make this branch current",
       // and it is a different operation: the branch is already at this format,
       // so it goes through the client — a daemon, if one is up — rather than

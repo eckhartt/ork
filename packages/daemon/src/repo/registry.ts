@@ -176,7 +176,7 @@ export interface RegistryOptions {
    * so that this ticket does not name a refusal the ticket that owns it has
    * not chosen yet.
    */
-  fence?: (commonDir: string) => { code: string; message: string } | null;
+  fence?: (commonDir: string) => { code: string; message: string; owned?: boolean } | null;
 }
 
 export class RepositoryRegistry {
@@ -223,7 +223,9 @@ export class RepositoryRegistry {
   private readonly supervision: () => Supervision;
   private readonly evictionMs: number;
   private readonly schedule: (run: () => void, ms: number) => () => void;
-  private readonly fence: (commonDir: string) => { code: string; message: string } | null;
+  private readonly fence: (
+    commonDir: string,
+  ) => { code: string; message: string; owned?: boolean } | null;
 
   /**
    * The home-lock-only runner: the Git children that happen before any
@@ -713,7 +715,10 @@ export class RepositoryRegistry {
    * means is not known until `git` has answered: two callers naming one
    * checkout each pay a `rev-parse` and then meet at the lane.
    */
-  async open(session: Session, input: { checkout: string; init?: boolean }): Promise<RepoOpenResult> {
+  async open(
+    session: Session,
+    input: { checkout: string; init?: boolean; maintenance?: boolean },
+  ): Promise<RepoOpenResult> {
     const home = this.homeSeam();
     const resolved =
       home === null
@@ -732,7 +737,13 @@ export class RepositoryRegistry {
       );
     }
     return this.onAcquisitionLane(resolved.commonDir, () =>
-      this.openOne(session, resolved, incarnation, input.init === true),
+      this.openOne(
+        session,
+        resolved,
+        incarnation,
+        input.init === true,
+        input.maintenance === true,
+      ),
     );
   }
 
@@ -761,6 +772,7 @@ export class RepositoryRegistry {
     resolved: { commonDir: string; repoRoot: string; checkout: string },
     incarnation: RepoIncarnation,
     init: boolean,
+    maintenance: boolean,
   ): Promise<RepoOpenResult> {
     const existing = this.contexts.get(resolved.commonDir);
     if (existing !== undefined && !existing.dead) {
@@ -815,7 +827,13 @@ export class RepositoryRegistry {
     }
 
     const registration = await this.record(resolved, incarnation);
-    const context = await this.build(registration, incarnation, resolved.checkout, init);
+    const context = await this.build(
+      registration,
+      incarnation,
+      resolved.checkout,
+      init,
+      maintenance,
+    );
     const pin = context.pin();
     try {
       return await this.issue(session, context, registration, resolved.checkout, incarnation);
@@ -840,6 +858,18 @@ export class RepositoryRegistry {
     incarnation: RepoIncarnation,
     checkout: string,
     init = false,
+    /**
+     * Open this repository *for maintenance*: past its own home's fence.
+     *
+     * "Expose migration status, resume, and recovery inspection without normal
+     * graph admission" (decision 9). A fenced repository must be reachable by
+     * the home that fenced it, or a conversion interrupted between its phases
+     * could never be finished — the resume would be refused by the fence it is
+     * there to remove. It is not a way past *another* home's fence, and the
+     * context it produces refuses every ordinary operation regardless of
+     * format.
+     */
+    maintenance = false,
   ): Promise<RepositoryContext> {
     const commonDir = registration.commonDir;
     // An eviction of this repository that has not finished releasing the lock
@@ -848,9 +878,21 @@ export class RepositoryRegistry {
     // so racing it would report our own teardown as ORK_REPO_OWNED_ELSEWHERE.
     const teardown = this.evicting.get(commonDir);
     if (teardown !== undefined) await teardown;
-    const fenced = this.fence(commonDir);
-    if (fenced !== null) throw new OrkError(fenced.message, fenced.code);
     const lock = acquireRepoLock(commonDir);
+    // The fence, read **under the lock**: "all new homes must check it under
+    // the repository lock before ordinary open, regardless of graph format"
+    // (specification `01M21RJYQP`, decision 9). Under the lock and not before
+    // it, because the writer that creates a fence holds this lock, and a check
+    // that ran outside it could read the directory in the instant between the
+    // conversion taking ownership and writing its fence.
+    //
+    // The lock is given back on the refusal: a fenced repository this home is
+    // not converting is one this home owns nothing of.
+    const fenced = this.fence(commonDir);
+    if (fenced !== null && !(maintenance && fenced.owned === true)) {
+      lock.release();
+      throw new OrkError(fenced.message, fenced.code);
+    }
     // The runner is built here, between the lock and the store, because it is
     // the lock's descriptor it hands down: every git child of this context
     // inherits *this* open file description, which is what keeps the
@@ -874,6 +916,13 @@ export class RepositoryRegistry {
       // keeps the lock either.
       lock.release();
       throw err;
+    }
+    if (fenced !== null) {
+      // Reached only through a maintenance open, and the state is what keeps
+      // that door narrow: the repository is admitted to its own home's
+      // migration operations and to nothing else, whatever its graph format
+      // says.
+      context.enterMaintenance();
     }
     this.contexts.set(commonDir, context);
     // Nothing pins a freshly built context until its caller does, so the
@@ -1168,6 +1217,48 @@ export class RepositoryRegistry {
     if (live !== null) await live.close().catch(() => {});
   }
 
+
+  /**
+   * The live context of one **repository**, by its common directory, or null.
+   *
+   * A look, like `contextOf` above: nothing built, nothing locked, nothing
+   * pinned. The repository-scoped maintenance uses it to find the context it
+   * has already been handed a pin on.
+   */
+  contextAt(commonDir: string): RepositoryContext | null {
+    const context = this.contexts.get(commonDir);
+    return context === undefined || context.dead ? null : context;
+  }
+
+  /**
+   * Take a context out of service and close it, whatever is pinning it.
+   *
+   * The one caller is a finished conversion (`01M21W89QQ`). Eviction refuses
+   * while a pin is held, and rightly — a pin means an operation is running —
+   * but the operation running here is the conversion itself, and what it has
+   * just changed is the *format of the data underneath its own store*. That
+   * store is now stale by construction: it was opened as format 2 and the
+   * branch is format 3.
+   *
+   * So the context is retired rather than reloaded. Handles survive, as they
+   * do across an ordinary eviction, and the next operation through one of them
+   * reacquires the repository — fence, incarnation, lock, classification, the
+   * whole of `build` — and finds a format-3 store this time.
+   */
+  async retire(context: RepositoryContext): Promise<void> {
+    const commonDir = context.commonDir;
+    if (this.contexts.get(commonDir) === context) this.contexts.delete(commonDir);
+    this.cancelEviction(commonDir);
+    for (const handle of this.handles.values()) {
+      if (handle.commonDir === commonDir) handle.context = null;
+    }
+    const teardown = context.close().catch(() => {});
+    this.evicting.set(commonDir, teardown);
+    void teardown.then(() => {
+      if (this.evicting.get(commonDir) === teardown) this.evicting.delete(commonDir);
+    });
+    await teardown;
+  }
 
   /** Every open context — what a drain sums its pending commits across. */
   get contextsOpen(): RepositoryContext[] {
