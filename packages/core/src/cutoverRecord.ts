@@ -119,6 +119,16 @@ export interface CutoverRecord {
   seed: { source: string | null; why: string; preferences: GlobalPreferences } | null;
   /** True once the publication transaction has committed. */
   published: boolean;
+  /**
+   * The phase this cutover had reached when it stopped for explicit recovery.
+   *
+   * `state` becomes `failed` at a recovery stop, and a state that replaced the
+   * phase would throw away the one fact a resume needs: how far it got. So the
+   * phase moves here and `ork migrate resume` puts it back — which is the
+   * command that clears a `failed` record, and the reason a failed cutover is
+   * no longer a home nothing can finish.
+   */
+  stoppedAt?: CutoverPhase | null;
 }
 
 export function cutoverRecordPath(migrationDir: string): string {
@@ -203,15 +213,22 @@ export function findCutovers(
 /**
  * The cutover that is still in play, if there is one.
  *
- * `ready` is finished and `failed` is stopped; both are history. Anything
- * else is a home that entered maintenance and did not leave it, and decision
- * 2's table says what that means: "an interrupted initial cutover keeps the
- * home in maintenance on restart".
+ * `ready` is the only finished state. A cutover that stopped for explicit
+ * recovery is emphatically *not* history: decision 2's table says
+ * "maintenance fails or is interrupted → maintenance, **across restarts,
+ * until explicit recovery**", so a `failed` record keeps its home in
+ * maintenance exactly as an interrupted one does. It was history in the first
+ * draft of this file, and the consequence was a home that came back ready
+ * with every repository still fenced, its imports unpublished, and no command
+ * that could finish or undo any of it.
+ *
+ * What separates the two now is not whether the home waits, but what may move
+ * it on: an interrupted cutover resumes on its own when the operation runs
+ * again, while a `failed` one resumes only when an operator says so by name
+ * (`ork migrate resume <id>`).
  */
 export function unfinishedCutover(
   cutovers: readonly { dir: string; record: CutoverRecord }[],
 ): { dir: string; record: CutoverRecord } | null {
-  return (
-    cutovers.find(({ record }) => record.state !== 'ready' && record.state !== 'failed') ?? null
-  );
+  return cutovers.find(({ record }) => record.state !== 'ready') ?? null;
 }

@@ -27,6 +27,17 @@ export interface RepositoryCheckpoint {
   /** The registration this conversion is for. */
   registration: string;
   commonDir: string;
+  /**
+   * The checkout the conversion ran against.
+   *
+   * The common directory is the repository's identity, and it is not a
+   * directory anybody opens: a recovery command that has only the manifest to
+   * read needs the working checkout to point a client at, and deriving one
+   * from `<checkout>/.git` is a guess that is wrong for every bare repository
+   * and every linked worktree. Optional because journals written before this
+   * field existed are still journals.
+   */
+  checkout?: string;
   branch: string;
   /**
    * How far this repository got. `complete` is past the last fence phase: the

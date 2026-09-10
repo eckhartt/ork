@@ -1495,8 +1495,9 @@ export class OrkDaemon {
             : `the ork service for ${this.home} is in maintenance: its initial cutover ` +
               `${held.migration} stopped in '${held.phase}'` +
               (held.error === null ? '' : ` — ${held.error}`) +
-              '. no ordinary request is admitted until it finishes. resume it with ' +
-              '`ork migrate --shared-daemon --initial`; health and stop still answer',
+              '. no ordinary request is admitted until it finishes. read what it left with ' +
+              `\`ork migrate status ${held.migration}\` and continue it with ` +
+              `\`ork migrate resume ${held.migration}\`; health and stop still answer`,
       };
     }
     return {
@@ -2116,6 +2117,7 @@ export class OrkDaemon {
       declared?: unknown;
       recents?: unknown;
       tabExport?: unknown;
+      resume?: unknown;
     };
     const declared = Array.isArray(asked.declared)
       ? asked.declared.filter((entry): entry is string => typeof entry === 'string')
@@ -2129,6 +2131,10 @@ export class OrkDaemon {
         declared,
         recentsPath: typeof asked.recents === 'string' ? asked.recents : null,
         tabExportPath: typeof asked.tabExport === 'string' ? asked.tabExport : null,
+        // `ork migrate resume <id>` sets this and nothing else does: a cutover
+        // that stopped for explicit recovery is continued by name, never by an
+        // ordinary re-run of the cutover command (`01M21W8AJ4`).
+        ...(asked.resume === true ? { resume: true } : {}),
         enterMaintenance: () => this.enterWholeHomeMaintenance(),
       });
       return { ok: true, result };

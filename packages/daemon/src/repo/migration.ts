@@ -286,6 +286,11 @@ export async function runRepositoryMigration(input: MigrationInput): Promise<Mig
         entry: {
           registration,
           commonDir,
+          // The checkout, so a recovery command that has only this document
+          // can point a client at the repository. Deriving one from the
+          // common directory is a guess that is wrong for every linked
+          // worktree (`01M21W8AJ4`).
+          checkout: context.registration.checkout,
           branch: context.store.branch,
           phase: 'prepared',
           sourceHead: plan.head,
@@ -441,6 +446,7 @@ export async function runRepositoryMigration(input: MigrationInput): Promise<Mig
           entry: {
             registration,
             commonDir,
+            checkout: context.registration.checkout,
             branch: context.store.branch,
             phase: resuming.phase,
             sourceHead: plan.head,

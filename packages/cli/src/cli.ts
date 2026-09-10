@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import {
   ALL_OPS,
   EXIT_UNKNOWN,
+  homeOf,
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
   MIGRATION_RECORD_FILE,
@@ -50,6 +51,13 @@ import {
   stopService,
 } from './service.js';
 import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
+import {
+  migrationPruneCommand,
+  migrationRecoverCommand,
+  migrationRestoreCommand,
+  migrationResumeCommand,
+  migrationStatusCommand,
+} from './recovery.js';
 import {
   defaultSkillDirs,
   gatedSkillsFor,
@@ -1888,7 +1896,7 @@ async function runInitialCutoverCommand(opts: {
   }
 }
 
-program
+const migrate = program
   .command('migrate')
   .description('rewrite this data branch to the current format, in one commit')
   .option(
@@ -2014,6 +2022,96 @@ program
         fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
       }
     },
+  );
+
+/**
+ * The operator's commands for a migration that did not finish.
+ *
+ * Subcommands of `migrate` rather than a family of their own, because they are
+ * the same operation's other faces: `--shared-daemon` converts, and these five
+ * are how a conversion that stopped is read, continued, inspected, undone and
+ * eventually forgotten. Every one of them answers without ordinary graph
+ * admission — `status` reads files and starts nothing at all — because the
+ * home they are run against is in maintenance by definition and its database
+ * may be the reason (specification `01M21RJYQP`, decision 9).
+ */
+migrate
+  .command('status')
+  .description('what this home\'s migrations are, read from the retained manifest — no service needed')
+  .argument('[id]', 'the migration id, or an unambiguous prefix of one')
+  .option('--repo <path>', 'inspect the maintenance fence on one repository instead')
+  .option('--json', 'machine-readable output')
+  .action(async (id: string | undefined, opts: { repo?: string; json?: boolean }) =>
+    migrationStatusCommand({
+      home: homeOf(),
+      id: id ?? null,
+      repo: opts.repo ?? null,
+      json: !!opts.json,
+    }),
+  );
+
+migrate
+  .command('resume')
+  .description('continue a migration that stopped, under the ownership that makes it safe')
+  .argument('<id>', 'the migration id, or an unambiguous prefix of one')
+  .option('--json', 'machine-readable output')
+  .action(async (id: string, opts: { json?: boolean }) =>
+    migrationResumeCommand({ home: homeOf(), id, json: !!opts.json }),
+  );
+
+migrate
+  .command('recover')
+  .description('stage the retained backups into a recovery location and report both heads — changes nothing live')
+  .argument('[id]', 'the migration id, or an unambiguous prefix of one')
+  .option('--repo <path>', 'inspect one repository\'s fence, for a migration another home owns')
+  .option('--delete-fence', 'refused: a fence is removed by a resume that verified publication, and by nothing else')
+  .option('--register-afresh', 'refused: a second registration of a half-converted repository is a second live authority')
+  .option('--json', 'machine-readable output')
+  .action(
+    async (
+      id: string | undefined,
+      opts: { repo?: string; deleteFence?: boolean; registerAfresh?: boolean; json?: boolean },
+    ) =>
+      migrationRecoverCommand({
+        home: homeOf(),
+        id: id ?? null,
+        repo: opts.repo ?? null,
+        deleteFence: !!opts.deleteFence,
+        registerAfresh: !!opts.registerAfresh,
+        json: !!opts.json,
+      }),
+  );
+
+migrate
+  .command('restore')
+  .description('put a retained backup back over live data, capturing the current state first')
+  .argument('<id>', 'the migration whose backups to restore from')
+  .option('--repo <path>', 'the repository to restore')
+  .option('--local-state', "restore this home's state.sqlite3 instead")
+  .option('--json', 'machine-readable output')
+  .action(async (id: string, opts: { repo?: string; localState?: boolean; json?: boolean }) =>
+    migrationRestoreCommand({
+      home: homeOf(),
+      id,
+      repo: opts.repo ?? null,
+      localState: !!opts.localState,
+      json: !!opts.json,
+    }),
+  );
+
+migrate
+  .command('prune')
+  .description('remove retained recovery sets, on your explicit say-so — never the last one')
+  .argument('[ids...]', 'the migrations to prune; default is every finished one')
+  .option('--keep <n>', 'keep this many of the newest (at least one, always)', '1')
+  .option('--json', 'machine-readable output')
+  .action(async (ids: string[], opts: { keep?: string; json?: boolean }) =>
+    migrationPruneCommand({
+      home: homeOf(),
+      ids,
+      keep: Number.parseInt(opts.keep ?? '1', 10),
+      json: !!opts.json,
+    }),
   );
 
 // ── sessions ──────────────────────────────────────────────────────────

@@ -178,6 +178,19 @@ export interface CutoverInput {
   tabExportPath?: string | null;
   /** Take the home into whole-home maintenance. Answers the leave. */
   enterMaintenance: () => () => void;
+  /**
+   * The operator said, by name, to continue a cutover that stopped for
+   * explicit recovery.
+   *
+   * A cutover that merely *died* — the process was killed, the machine went
+   * down — resumes when the operation runs again, because nothing decided
+   * anything about it. A cutover that **stopped** did decide: some head, some
+   * worktree or some partial state was not what the manifest recorded, and
+   * decision 9 says that stops for explicit recovery. So it stays stopped
+   * until a person has looked and typed `ork migrate resume <id>`, and this
+   * flag is that person.
+   */
+  resume?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -526,6 +539,22 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
     );
   }
   const resumed = existing !== null;
+  // A cutover that stopped for explicit recovery is resumed by name and by
+  // nobody else. Without that, `ork migrate --shared-daemon --initial` run
+  // again would walk straight past a stop that exists to be looked at — and
+  // the operator would learn nothing about the head, the worktree or the
+  // partial state that caused it.
+  if (existing !== null && existing.record.state === 'failed' && input.resume !== true) {
+    throw new OrkError(
+      `the cutover ${existing.record.migration} of ${home} stopped for explicit recovery` +
+        `${existing.record.stoppedAt === null || existing.record.stoppedAt === undefined ? '' : ` at '${existing.record.stoppedAt}'`}` +
+        `${existing.record.error === null ? '' : `: ${existing.record.error}`}. ` +
+        'nothing was rolled back and every file is preserved. read what it left with ' +
+        `\`ork migrate status ${existing.record.migration}\`, and when you have dealt with the ` +
+        `reason, continue it by name with \`ork migrate resume ${existing.record.migration}\``,
+      ORK_MIGRATION_INCOMPLETE,
+    );
+  }
   const migration = existing?.record.migration ?? newMigrationId();
   const migrationDir = existing?.dir ?? migrationDirPath(home, migration);
   mkdirSync(migrationDir, { recursive: true });
@@ -548,6 +577,18 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
   const leave = input.enterMaintenance();
   const finishWholeHome = beginWholeHomeWork();
   let record: CutoverRecord = existing?.record ?? freshRecord(migration, home);
+  if (record.state === 'failed') {
+    // Back to the phase it stopped in, and the error cleared: from here the
+    // phase machine reads exactly as it would have if the process had simply
+    // been killed there. The `stoppedAt` field is what makes that possible,
+    // and a record from before it existed resumes from `prepared`, which is
+    // idempotent.
+    record = checkpointCutover(migrationDir, record, {
+      state: record.stoppedAt ?? 'prepared',
+      error: null,
+      stoppedAt: null,
+    });
+  }
   let session: { id: string } | null = null;
 
   try {
@@ -828,6 +869,31 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
       killPoint('cutover-staged', env);
     }
 
+    // The imports are still there, before anything else is done with them.
+    //
+    // A record that says `staged` beside a database with no staging rows is
+    // not a resume that may publish. The rows were parsed from legacy sources
+    // the conversion then destroyed — `layout/main.json` loses its migrated
+    // keys, the legacy tether file is retired — so a publication computed
+    // without them would write this build's defaults and present them as the
+    // reader's own settings. "Resume must neither lose imports nor clear
+    // newly created claims" (testing gate 10): losing them is a recovery
+    // stop, and a recovery stop preserves everything.
+    if (record.state !== 'prepared' && !record.published) {
+      const imports = await stagedImports(state, migration);
+      const expected = repositories.filter((repository) => repository.available).length;
+      if (imports.repositories.length < expected) {
+        throw recoveryStop(
+          home,
+          `this cutover reached '${record.state}' and its staging rows are gone: ${expected} ` +
+            `repositories were imported and local state holds ${imports.repositories.length}. ` +
+            'the legacy sources they were parsed from have already been converted, so they ' +
+            'cannot be read again — recover the local-state database this cutover was staged ' +
+            'into rather than publishing defaults over the reader\'s settings',
+        );
+      }
+    }
+
     // The conversions. Every declared available repository, one at a time,
     // each inside the context that already holds its lock — so every Git
     // child of every conversion is fenced by the same descriptor as an
@@ -921,7 +987,17 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
     const error = (err as Error).message;
     const stopped = (err as { code?: string }).code === ORK_MIGRATION_INCOMPLETE;
     try {
-      checkpointCutover(migrationDir, record, { error, ...(stopped ? { state: 'failed' } : {}) });
+      // A recovery stop keeps the phase it stopped in, in `stoppedAt`, rather
+      // than throwing it away with the state. `ork migrate resume <id>` puts
+      // it back, and that command is the only thing that can: this is what
+      // makes a `failed` record something an operator can finish or undo
+      // instead of a home nothing can move (`01M21W8AJ4`).
+      checkpointCutover(migrationDir, record, {
+        error,
+        ...(stopped && record.state !== 'failed'
+          ? { state: 'failed' as const, stoppedAt: record.state }
+          : {}),
+      });
     } catch {
       /* recording why it stopped must not replace the reason it stopped */
     }
@@ -967,6 +1043,7 @@ function freshRecord(migration: string, home: string): CutoverRecord {
     legacyEndpoints: [],
     seed: null,
     published: false,
+    stoppedAt: null,
   };
 }
 

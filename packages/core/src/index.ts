@@ -31,3 +31,4 @@ export * from './migrationJournal.js';
 export * from './legacySources.js';
 export * from './upgradeResponder.js';
 export * from './cutoverRecord.js';
+export * from './recovery.js';
