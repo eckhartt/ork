@@ -430,6 +430,48 @@ describe('quiescence blocks, and nothing busy is killed', () => {
     expect(after.format).toBe(MANIFEST_FORMAT);
   }, 240_000);
 
+  it('names the live legacy daemon process its own diagnostics recorded', async () => {
+    const daemon = await elect('legacy-process');
+    const socket = homeSocketPath(daemon.home);
+    const alpha = await makeLegacyRepo('with-a-daemon', { rail: { mode: 'auto' } });
+    const recents = await writeRecents([
+      { path: alpha.repo, name: 'with-a-daemon', lastOpened: '2026-09-05T12:00:00.000Z' },
+    ]);
+
+    // What a per-repository daemon of the old shape left beside its socket.
+    // This process's own PID stands in for it: it is alive, which is the only
+    // thing the probe asks — "do not rely on a health timeout as proof that an
+    // old writer exited", so a live PID at the recorded number blocks whether
+    // or not anything answers on the endpoint.
+    const diagnostics = join(alpha.commonDir, 'ork', 'service.json');
+    await mkdir(join(alpha.commonDir, 'ork'), { recursive: true });
+    await writeFile(
+      diagnostics,
+      JSON.stringify({
+        ork: 'service',
+        version: 1,
+        state: 'ready',
+        pid: process.pid,
+        startedAt: '2026-09-01T00:00:00.000Z',
+        home: alpha.commonDir,
+      }),
+    );
+
+    const id = await session(socket);
+    const error = refusal(await rpc(socket, { op: 'cutover.start', args: [{ recents }], session: id }));
+    expect(error.code).toBe('ORK_CUTOVER_BLOCKED');
+    expect(error.message).toContain(`pid ${process.pid}`);
+    expect(error.message).toContain(diagnostics);
+    expect(error.message).toContain('nothing here will signal it');
+
+    // The operator's old daemon exits and takes its diagnostics with it.
+    await rm(diagnostics);
+    const report = ok(
+      await rpc(socket, { op: 'cutover.start', args: [{ recents }], session: id }),
+    ) as CutoverReport;
+    expect(report.state).toBe('ready');
+  }, 240_000);
+
   it('blocks on a declared repository another home is holding, rather than writing it off', async () => {
     const other = await elect('other-home');
     const daemon = await elect('contested');
