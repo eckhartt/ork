@@ -73,6 +73,12 @@ export const MIGRATION_KILL_POINTS = [
   'migration-prepared',
   /** The recovery set is written, verified and hashed; the fence names it. */
   'migration-backed-up',
+  /**
+   * The migration commit exists, and the fence still says `backed-up`. Git's
+   * commit and the fence's advance are two writes, and a death between them
+   * is the one a resume has to recognize rather than replan around.
+   */
+  'migration-committed',
   /** The migration commit exists and is verified. Nothing is published. */
   'migration-converted',
   /** Local state has committed the result head. The fence is still there. */

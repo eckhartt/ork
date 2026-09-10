@@ -388,27 +388,42 @@ export async function runRepositoryMigration(input: MigrationInput): Promise<Mig
           );
         }
         if (resuming.phase === 'backed-up') {
-          // The recovery set exists and no commit was made. Plan again from
-          // the files as they stand, and hold that plan against the record the
-          // inventory froze: a plan that no longer matches it is a repository
-          // that changed under a fence, which is an explicit-recovery stop and
-          // not something to convert around.
-          plan = await planFormat3(context.store.dataDir, context.store.branch, {
-            migrationId: migration,
-            seam,
-          });
-          const record = inventory.conversion;
-          if (
-            plan.head !== record.sourceHead ||
-            plan.expectedTree !== record.expectedTree ||
-            plan.marker !== record.marker
-          ) {
-            throw recoveryStop(
-              commonDir,
-              `the repository changed while it was fenced at 'backed-up': the recorded ` +
-                `transformation is ${record.sourceHead} → ${record.expectedTree ?? 'unrecorded'} ` +
-                `and planning it now gives ${plan.head} → ${plan.expectedTree ?? 'unrecorded'}`,
-            );
+          // The recovery set exists. Whether the commit was made is not
+          // something the fence can say: Git's commit and the fence's advance
+          // are two writes, and a process can die between them. So the
+          // recorded transformation is asked for first — its marker above its
+          // source head, verified by its recorded diff — and a resume that
+          // finds it carries the record forward exactly as a `graph-converted`
+          // resume would. Replanning from the files first would see the
+          // converted HEAD as a repository that changed under the fence, and
+          // refuse its own finished work.
+          const recorded = planFromInventory(context.store.dataDir, context.store.branch, inventory);
+          if ((await findCompletedConversion(recorded, { seam })) !== null) {
+            plan = recorded;
+            applicable = false;
+          } else {
+            // No commit was made. Plan again from the files as they stand,
+            // and hold that plan against the record the inventory froze: a
+            // plan that no longer matches it is a repository that changed
+            // under a fence, which is an explicit-recovery stop and not
+            // something to convert around.
+            plan = await planFormat3(context.store.dataDir, context.store.branch, {
+              migrationId: migration,
+              seam,
+            });
+            const record = inventory.conversion;
+            if (
+              plan.head !== record.sourceHead ||
+              plan.expectedTree !== record.expectedTree ||
+              plan.marker !== record.marker
+            ) {
+              throw recoveryStop(
+                commonDir,
+                `the repository changed while it was fenced at 'backed-up': the recorded ` +
+                  `transformation is ${record.sourceHead} → ${record.expectedTree ?? 'unrecorded'} ` +
+                  `and planning it now gives ${plan.head} → ${plan.expectedTree ?? 'unrecorded'}`,
+              );
+            }
           }
         } else {
           // Past the graph commit. This resume verifies and publishes; it
@@ -467,6 +482,9 @@ export async function runRepositoryMigration(input: MigrationInput): Promise<Mig
       // the operator's own `git`.
       context.validate();
       commit = (await applyFormat3(plan, { seam })) as string;
+      // The commit is in Git and the fence still says `backed-up`: the
+      // boundary a resume recognizes by the marker, not by the fence.
+      killPoint('migration-committed', env);
       const verification = await verifyFormat3(plan, commit, { seam });
       if (!verification.ok) {
         throw recoveryStop(

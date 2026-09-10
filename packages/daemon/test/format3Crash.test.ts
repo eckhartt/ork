@@ -290,6 +290,9 @@ afterAll(async () => {
 const FENCE_AFTER: Record<MigrationKillPoint, string | null> = {
   'migration-prepared': 'prepared',
   'migration-backed-up': 'backed-up',
+  // The commit exists and the fence has not moved: the resume must recognize
+  // the commit by its marker rather than replan and refuse its own work.
+  'migration-committed': 'backed-up',
   'migration-converted': 'graph-converted',
   'migration-published': 'published',
   'migration-pre-fence-removal': 'published',
