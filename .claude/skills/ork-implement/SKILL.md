@@ -112,14 +112,19 @@ lets the ork app raise this ticket's tab when the user attaches to your
 session, and show your session's live state on the node. It is not the claim
 and substitutes for nothing above.
 
-Two failure rules, and only two:
+Three failure rules, and only three:
 
 - **`ORK_TETHERED`** — this session already holds a tether to a *different*
-  node. **Stop and report.** You are inside a session that already owns other
-  work — most likely a subagent that inherited its parent's
-  `$ATC_SESSION_ID` — and re-pointing that tether would corrupt the fleet
-  view. The error names the node currently held and the `--retether` escape;
-  using that escape is a deliberate human or orchestrator call, not yours.
+  node, in this repository or in another. **Stop and report.** You are inside a
+  session that already owns other work — most likely a subagent that inherited
+  its parent's `$ATC_SESSION_ID` — and re-pointing that tether would corrupt
+  the fleet view. The error names the node currently held and the
+  `--retether` escape; using that escape is a deliberate human or
+  orchestrator call, not yours.
+- **`ORK_TETHER_HELD`** — another atc session already holds this ticket's
+  node. **Stop and report**, and do not reach for `--retether`: it does not
+  take a node from its holder, and both bindings are left exactly as they were.
+  A node somebody else is working is a question for a human, not a flag.
 - **Any other failure** (`ORK_SERVICE_STARTING`, `ORK_NO_ATC`,
   `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_BUILD_MISMATCH`,
   anything else) — log it and proceed untethered. **No retry loop.** The work

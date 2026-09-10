@@ -119,22 +119,30 @@ the lock is for, and the command cannot tell.
 When agent sessions run under **atc**, a session can declare which node it is
 working on — a **tether**. The ork app then raises that node's tab when the
 user attaches to the session in atc, and shows the session's live state on the
-node. A tether is machine-local daemon state, never written to node files, and
+node. A tether is machine-local service state, never written to node files, and
 distinct from a **binding** (repo-truth `pr`/`branch`).
+
+A tether names **this repository's** node: `ork tether` and `ork untether`
+act on the repository the command is run in, so the same node ID in another
+clone is a different node and a different tether.
 
 ```sh
 ork tether <ref>                    # tether the calling session ($ATC_SESSION_ID) to a node
 ork tether <ref> --session <atc-id> # orchestrator fallback: tether a spawned session by atc id
 ork tether <ref> --retether         # the only way to move an existing tether to a different node
 ork untether <ref>                  # clear that node's tether, whoever holds it — idempotent
-ork tethers                         # list live tethers with session state
+ork tethers                         # every tether on this machine, with its repository and state
 ```
 
-A session already tethered to a *different* node is refused with
-`ORK_TETHERED` (the message names the held node and the `--retether`
-escape) — that guard is what stops a subagent's inherited `$ATC_SESSION_ID`
-from silently re-pointing its parent's tether. Tethering the same node again
-is a no-op success. Every tether command needs the ork service for this home
+Both sides are **first-wins**. A session already tethered to a *different*
+node — in this repository or any other — is refused with `ORK_TETHERED` (the
+message names the held node and the `--retether` escape); that guard is what
+stops a subagent's inherited `$ATC_SESSION_ID` from silently re-pointing its
+parent's tether. A node another session already holds is refused with
+`ORK_TETHER_HELD`, which `--retether` does **not** override: the node is
+theirs until they release it or their session exits, and the refusal leaves
+both bindings exactly as they were. Tethering the same node again is a no-op
+success. Every tether command needs the ork service for this home
 (a command that cannot reach one fails saying why —
 `ORK_SERVICE_STARTING`, `ORK_SERVICE_HOST`,
 `ORK_SOCKET_OVERRIDE_STALE`); `ork tether` additionally needs the daemon's
@@ -145,7 +153,8 @@ is a different build from the `ork` on PATH, so no ordinary operation may
 pass between them — the message names both build IDs, the installation the
 running daemon came from, and the recovery (`ork daemon stop`, wait for the
 drain, then start again from the installation you mean to run). Tethers are
-cleared automatically when the session exits.
+cleared automatically when the session exits, and they survive a service
+restart — listed as unverified until atc's fleet has been seen whole again.
 
 ### Spawning a worker (the orchestrator recipe)
 
