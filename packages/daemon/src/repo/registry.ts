@@ -1249,9 +1249,12 @@ export class RepositoryRegistry {
     const commonDir = context.commonDir;
     if (this.contexts.get(commonDir) === context) this.contexts.delete(commonDir);
     this.cancelEviction(commonDir);
-    for (const handle of this.handles.values()) {
-      if (handle.commonDir === commonDir) handle.context = null;
-    }
+    // Handles are left pointing at the context that is about to be dead, which
+    // is exactly what an ordinary eviction leaves behind: `acquireHandle` sees
+    // a dead context and reacquires. Nulling them would look like invalidation
+    // to `requireHandleRecord`, and invalidation is a different fact with a
+    // different remedy — a registration that is gone, not a store that was put
+    // down on purpose.
     const teardown = context.close().catch(() => {});
     this.evicting.set(commonDir, teardown);
     void teardown.then(() => {
