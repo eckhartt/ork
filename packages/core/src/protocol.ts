@@ -46,6 +46,34 @@ export interface BodyConflictDetails {
   expected: string;
 }
 
+/**
+ * The conflict details carried by an error, or null when it carries none.
+ *
+ * `details` rides the envelope as `unknown` — it is the machine-readable half
+ * of *some* refusal and only the code says which — so the one caller that acts
+ * on it rather than printing it needs the shape checked rather than asserted.
+ * A draft reconciles against `body` and `bodyVersion` (`01M21W87H9`), and
+ * reconciling against a cast that happened to be wrong would put whatever a
+ * malformed envelope carried in front of the reader as their node's text.
+ *
+ * Deliberately structural and not gated on the code: a caller that has already
+ * branched on `ORK_BODY_CONFLICT` is asking whether the payload it was
+ * promised is really there. The two fields it reconciles against are required;
+ * the two it only reports are defaulted rather than fatal.
+ */
+export function bodyConflictDetails(value: unknown): BodyConflictDetails | null {
+  const details = (value as { details?: unknown } | null | undefined)?.details;
+  if (details === null || typeof details !== 'object') return null;
+  const { id, body, bodyVersion, expected } = details as Record<string, unknown>;
+  if (typeof body !== 'string' || typeof bodyVersion !== 'string') return null;
+  return {
+    id: typeof id === 'string' ? id : '',
+    body,
+    bodyVersion,
+    expected: typeof expected === 'string' ? expected : '',
+  };
+}
+
 /** What a release answers with: the node, who held it, and whether it was forced. */
 export interface ReleaseResult {
   node: NodeSnapshot;

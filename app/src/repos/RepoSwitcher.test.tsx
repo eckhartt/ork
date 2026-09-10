@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import type { DraftMark } from '../editor/drafts.js';
 import { SwitcherView } from './RepoSwitcher.js';
 import {
   NO_REPOS,
@@ -23,11 +24,11 @@ import {
  * answer.
  */
 
-const draw = (repos: ReposState, unsaved: (registration: string) => boolean = () => false) =>
+const draw = (repos: ReposState, mark: (registration: string) => DraftMark = () => 'none') =>
   renderToStaticMarkup(
     createElement(SwitcherView, {
       repos,
-      unsaved,
+      mark,
       onSelect: () => {},
       onClose: () => {},
       onOpen: () => {},
@@ -124,8 +125,23 @@ describe('the switcher', () => {
   });
 
   it('marks a repository holding unsaved text, from wherever the reader is', () => {
-    const html = draw(selectRepo(two(), 'reg-b'), (registration) => registration === 'reg-a');
+    const html = draw(selectRepo(two(), 'reg-b'), (registration) =>
+      registration === 'reg-a' ? 'unsaved' : 'none',
+    );
     expect(html).toContain('unsaved changes');
+    expect(html).not.toContain('could not be saved');
+  });
+
+  it('marks a save error apart from unsaved text, in a repository nobody is looking at', () => {
+    // "A save error in an inactive repository shows in the switcher and
+    // survives navigation until explicit discard" (`01M21W87H9`). The reader
+    // is in reg-b; the failure is in reg-a, and it is not the same news as
+    // text that is merely on its way.
+    const html = draw(selectRepo(two(), 'reg-b'), (registration) =>
+      registration === 'reg-a' ? 'error' : 'none',
+    );
+    expect(html).toContain('could not be saved');
+    expect(html).not.toContain('unsaved changes');
   });
 
   it('offers an Open beside the list', () => {

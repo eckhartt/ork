@@ -1200,7 +1200,17 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       const body = (await res.json()) as RpcResponse;
       const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
       if (abandoned !== null) throw abandoned;
-      if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
+      if (!body.ok) {
+        // `details` travels with the refusal, not just the code and the prose:
+        // a body conflict carries the competing text, and the draft that lost
+        // reconciles against it in the same breath as the refusal rather than
+        // one round trip later, during which it could move again
+        // (`01M21W87H9`).
+        throw Object.assign(new Error(body.error.message), {
+          code: body.error.code,
+          details: body.error.details,
+        });
+      }
       return body.result as T;
     },
     [],

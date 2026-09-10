@@ -1,5 +1,10 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { canonicalBody, type NodeSnapshot } from '@ork/core/types';
+import {
+  bodyConflictDetails,
+  canonicalBody,
+  type GraphSnapshot,
+  type NodeSnapshot,
+} from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 import { currentRepo } from '../launch/repoScope.js';
@@ -45,7 +50,46 @@ const PERMANENT = new Set([
   // should be unreachable from here — see runSave — and is listed so that if
   // it ever is reached it fails visibly rather than forever.
   'ORK_PRECONDITION_REQUIRED',
+  // The registration this draft was typed in no longer names a checkout the
+  // service will serve. Only an explicit Open can answer that, and it makes a
+  // *new* registration — so this draft's target is not coming back, and a
+  // retry loop would be a spinner against a repository that is gone.
+  'ORK_REPO_UNAVAILABLE',
 ]);
+
+/**
+ * Why a save cannot land, in the reader's terms rather than the daemon's.
+ *
+ * "Deleted, frozen or unavailable targets retain the recovery copy and show
+ * the specific reason they cannot save" (specification `01M21RJYQP`,
+ * decision 5). The specific reason is the point: the daemon's own prose is
+ * written for an agent reading JSON, and a person looking at text they typed
+ * needs to be told what happened to the node they typed it into, and what is
+ * left of it.
+ */
+const REASONS: Readonly<Record<string, string>> = {
+  ORK_NOT_FOUND:
+    'this node is no longer in the graph — it was deleted or renamed elsewhere, so there is ' +
+    'nothing left to save into. your text is kept here until you copy or discard it',
+  ORK_FROZEN:
+    'this node is frozen and no longer accepts edits — your text is kept here until you copy ' +
+    'or discard it',
+  ORK_VALIDATION:
+    'the graph refused this text — your text is kept here until you copy or discard it',
+  ORK_REPO_UNAVAILABLE:
+    'this repository is unavailable — the checkout it was registered at is gone or has been ' +
+    'replaced, so nothing can be saved into it. your text is kept here until you copy or ' +
+    'discard it',
+  ORK_BODY_CONFLICT:
+    'this node was edited elsewhere while you were typing — your text is kept here, ' +
+    'unsaved, and the node now shows the other edit',
+};
+
+/** The reason for a refusal, in this app's words where it has any. */
+function reasonFor(code: string | undefined, err: unknown): string {
+  if (code !== undefined && REASONS[code] !== undefined) return REASONS[code]!;
+  return (err as Error | null)?.message || 'save failed';
+}
 
 /**
  * The one representation both sides compare: canonical body text
@@ -56,7 +100,46 @@ const PERMANENT = new Set([
  */
 export const docText = (body: string): string => canonicalBody(body);
 
-export type SaveState = 'clean' | 'dirty' | 'saving' | 'saved' | 'error' | 'held';
+export type SaveState =
+  | 'clean'
+  | 'dirty'
+  | 'saving'
+  | 'saved'
+  | 'error'
+  | 'held'
+  /**
+   * Reconciliation displaced this draft: the node now shows somebody else's
+   * text and the text that lost is held as a recovery copy behind Copy and
+   * Discard (`01M21W87H9`). Not an error — nothing is being retried and the
+   * editor is usable again — but not clean either, because text the reader
+   * typed is still not on disk and nothing but they can decide where it goes.
+   */
+  | 'recovered';
+
+/**
+ * Text the app will not save on its own, kept until the reader says what to do
+ * with it.
+ *
+ * "Otherwise display current stored text and retain the old draft behind Copy
+ * / Discard. Copy leaves recovery text available; Discard explicitly removes
+ * it. Unresolved recovery copies count as unsaved during close" (specification
+ * `01M21RJYQP`, decision 5).
+ *
+ * It is a separate field from the draft rather than a state of it because both
+ * can exist at once: once the editor is showing the stored text the reader can
+ * type on top of it, and that new draft has a new base and saves normally,
+ * while the displaced text is still here waiting to be copied or discarded.
+ */
+export interface RecoveryCopy {
+  /** The text that lost, exactly as it was typed. */
+  text: string;
+  /** Why it could not be saved, in the reader's terms. */
+  reason: string;
+  /** The refusal behind it, for the reader who wants the code. */
+  code: string | null;
+  /** The body that displaced it, so the reader can see what they lost to. */
+  displacedBy: string;
+}
 
 export interface DraftStatus {
   state: SaveState;
@@ -123,6 +206,24 @@ interface Entry {
   base: string | null;
   /** The last body this node was seen to have in the graph. */
   observed: string | null;
+  /**
+   * Which edit this draft's text belongs to: bumped on every keystroke, never
+   * reset.
+   *
+   * "A draft contains registration, full node ID, base body/version, text,
+   * edit generation, and save state. … A successful response acknowledges the
+   * sent generation, not newer local edits" (specification `01M21RJYQP`,
+   * decision 5). A save records the generation it was sent for and the
+   * acknowledgement is matched against it, so an answer for an edit the reader
+   * has already moved past cannot report their newer text as saved.
+   */
+  generation: number;
+  /** The generation the in-flight save was sent for, or null when none is. */
+  sent: number | null;
+  /** The refusal code behind the current error state, if it had one. */
+  errorCode: string | null;
+  /** Text displaced by reconciliation, kept until Copy or Discard. */
+  recovery: RecoveryCopy | null;
   status: DraftStatus;
 }
 
@@ -181,12 +282,35 @@ export interface StrandedDraft {
    *  repository's node and the retry goes back through the right handle. */
   scope: string;
   nodeId: string;
+  /**
+   * Which of the two shapes of unresolved text this row is.
+   *
+   * A `draft` is text the app is still willing to save — it failed, and Retry
+   * means something. A `recovery` copy is text reconciliation displaced: the
+   * node shows somebody else's edit now, and only Copy or Discard resolves it.
+   * One node can produce both rows at once, which is why the key carries this.
+   */
+  kind: 'draft' | 'recovery';
+  /** Stable identity for a row: registration, node and kind. */
+  key: string;
   state: SaveState;
   error: string | null;
   /** Carried so the text stays reachable even when the node is not. */
   text: string;
 }
 let stranded: StrandedDraft[] = [];
+
+/**
+ * What one repository is holding, as the switcher marks it.
+ *
+ * "Per-repository unsaved/error markers remain visible in the switcher"
+ * (specification `01M21RJYQP`, decision 7) — two markers, not one: text that
+ * is merely on its way to the daemon is not the same news as text that cannot
+ * get there, and a reader deciding whether to close a repository needs to be
+ * able to tell them apart from another repository's canvas.
+ */
+export type DraftMark = 'none' | 'unsaved' | 'error';
+let marks: ReadonlyMap<string, DraftMark> = new Map();
 
 const hasText = (entry: Entry): boolean => entry.pending !== null || entry.read !== null;
 
@@ -206,10 +330,25 @@ function recomputeStranded(): void {
   const next: StrandedDraft[] = [];
   for (const entry of entries.values()) {
     const { state, error } = entry.status;
+    // The recovery copy first: it is the older text, and it is the row that
+    // cannot go away on its own.
+    if (entry.recovery !== null) {
+      next.push({
+        scope: entry.scope,
+        nodeId: entry.nodeId,
+        kind: 'recovery',
+        key: `${draftKey(entry.scope, entry.nodeId)}\nrecovery`,
+        state: 'recovered',
+        error: entry.recovery.reason,
+        text: entry.recovery.text,
+      });
+    }
     if (state !== 'error' && state !== 'held') continue;
     next.push({
       scope: entry.scope,
       nodeId: entry.nodeId,
+      kind: 'draft',
+      key: `${draftKey(entry.scope, entry.nodeId)}\ndraft`,
       state,
       error,
       text: materialize(entry) ?? '',
@@ -220,8 +359,7 @@ function recomputeStranded(): void {
     next.every((d, i) => {
       const previous = stranded[i]!;
       return (
-        d.scope === previous.scope &&
-        d.nodeId === previous.nodeId &&
+        d.key === previous.key &&
         d.state === previous.state &&
         d.error === previous.error &&
         d.text === previous.text
@@ -230,8 +368,25 @@ function recomputeStranded(): void {
   if (!same) stranded = next;
 }
 
+/** The switcher's per-repository markers, recomputed with the stranded list. */
+function recomputeMarks(): void {
+  const next = new Map<string, DraftMark>();
+  for (const entry of entries.values()) {
+    const { state } = entry.status;
+    const stuck = state === 'error' || state === 'held' || entry.recovery !== null;
+    const mark: DraftMark = stuck ? 'error' : hasText(entry) ? 'unsaved' : 'none';
+    if (mark === 'none') continue;
+    // Error wins: a repository holding both has the news the reader acts on.
+    if (mark === 'error' || next.get(entry.scope) === undefined) next.set(entry.scope, mark);
+  }
+  const same =
+    next.size === marks.size && [...next].every(([scope, mark]) => marks.get(scope) === mark);
+  if (!same) marks = next;
+}
+
 function notify(): void {
   recomputeStranded();
+  recomputeMarks();
   for (const listener of listeners) listener();
 }
 
@@ -253,6 +408,10 @@ function entryFor(nodeId: string, scope: string = draftScope()): Entry {
       savedFrom: null,
       base: null,
       observed: null,
+      generation: 0,
+      sent: null,
+      errorCode: null,
+      recovery: null,
       status: CLEAN,
     };
     entries.set(key, entry);
@@ -269,7 +428,9 @@ function publish(entry: Entry, state: SaveState, error: string | null = null, re
   const previous = entry.status;
   const next: DraftStatus = {
     state,
-    pending: hasText(entry),
+    // An unresolved recovery copy is text the reader typed that is not on
+    // disk, whatever the live draft is doing.
+    pending: hasText(entry) || entry.recovery !== null,
     error,
     revision: previous.revision + (reseed ? 1 : 0),
   };
@@ -311,6 +472,8 @@ export function noteEdit(nodeId: string, read: () => string): void {
   entry.read = read;
   entry.pending = null;
   entry.attempts = 0;
+  // A new edit, so a save already out is answering for an older one.
+  entry.generation += 1;
   if (isHeld(entry)) {
     publish(entry, 'held', entry.status.error);
     return;
@@ -339,22 +502,35 @@ async function runSave(entry: Entry, text: string): Promise<void> {
     publish(entry, 'error', 'this editor does not know which body it is replacing — reopen the node');
     return;
   }
+  // Which edit this save is for. The answer acknowledges *this* generation:
+  // anything the reader typed after it is a newer edit that this save's
+  // success says nothing about (specification `01M21RJYQP`, decision 5).
+  const generation = entry.generation;
   entry.inflight = text;
+  entry.sent = generation;
   publish(entry, 'saving');
   try {
     if (!saver) throw new Error('no connection to the daemon');
     const committed = await saver(entry.scope, entry.nodeId, text, base);
     const stored = docText(committed.body);
-    if (entry.inflight !== text) return; // discarded or superseded mid-flight
+    // Two guards, and they answer different questions. `sent` says whether
+    // this is still the save this entry is waiting on — a late answer from an
+    // abandoned one must mark nothing, in this repository or any other, since
+    // every entry is its own object under its own registration. `inflight`
+    // says whether the text it carried is still the text that was sent.
+    if (entry.sent !== generation || entry.inflight !== text) return;
     entry.inflight = null;
+    entry.sent = null;
     entry.attempts = 0;
+    entry.errorCode = null;
     // The committed version is what the next save from this draft replaces.
     entry.base = committed.bodyVersion;
     // Remember what landed until the graph reflects it; observeBody retires it.
     entry.saved = stored;
     entry.savedFrom = entry.observed;
-    if (hasText(entry) && materialize(entry) !== text) {
+    if (hasText(entry) && materialize(entry) !== stored) {
       // Typed again while the save was in flight: the newer text is unsaved.
+      // The acknowledgement was for `generation`, and the reader has moved on.
       if (isHeld(entry)) return;
       publish(entry, 'dirty');
       arm(entry, SAVE_DEBOUNCE_MS);
@@ -366,26 +542,183 @@ async function runSave(entry: Entry, text: string): Promise<void> {
     entry.unloadSent = null;
     publish(entry, 'saved');
   } catch (err) {
-    if (entry.inflight !== text) return;
+    if (entry.sent !== generation || entry.inflight !== text) return;
     entry.inflight = null;
+    entry.sent = null;
     entry.attempts += 1;
     if (isHeld(entry)) return; // froze mid-flight; keep the hold
     const code = (err as { code?: string }).code;
+    const message = reasonFor(code, err);
+    entry.errorCode = code ?? null;
     // A conflict is not a failure of the connection or of the text — it is
-    // somebody else's edit, and the message has to say so, because the user's
-    // next move is to look at what they wrote rather than to press Retry. The
-    // recovery UI that offers their text back beside the current one is
-    // `01M21W87H9`; until then the draft is kept and surfaced as stranded,
-    // which is what makes the text recoverable at all.
-    const message =
-      code === 'ORK_BODY_CONFLICT'
-        ? 'this node was edited elsewhere while you were typing — your text is kept here, ' +
-          'unsaved, and the node now shows the other edit'
-        : (err as Error).message || 'save failed';
+    // somebody else's edit, and the refusal carries it. Reconcile against it
+    // here rather than waiting for the graph to catch up: the competing text
+    // arrived with the refusal, and one round trip later it could have moved
+    // again (`01M21W87H9`).
+    if (code === 'ORK_BODY_CONFLICT') {
+      const details = bodyConflictDetails(err);
+      if (details !== null) {
+        reconcile(entry, details.body, details.bodyVersion, message, code);
+        return;
+      }
+    }
     publish(entry, 'error', message);
     if (!code || !PERMANENT.has(code)) {
       arm(entry, Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), RETRY_MAX_MS));
     }
+  }
+}
+
+/**
+ * What comparing a draft with the stored body decides.
+ *
+ * "After conflict/reconnect, compare canonical representations: stored text
+ * equal to draft means saved; stored version equal to base allows conditional
+ * autosave; otherwise display current stored text and retain the old draft
+ * behind Copy / Discard" (specification `01M21RJYQP`, decision 5).
+ */
+export type ReconcileOutcome =
+  /** The stored text *is* the draft: somebody stored it, so it is saved. */
+  | 'saved'
+  /** Nothing has moved past this draft's base: a conditional save can resume. */
+  | 'resume'
+  /** The stored text is newer and different: it is shown, the draft is kept. */
+  | 'recovered'
+  /** Nothing to reconcile — no text here. */
+  | 'clean';
+
+/**
+ * Put one draft beside what the graph actually stores, and decide.
+ *
+ * The comparison is over canonical representations on both sides (`docText`),
+ * because that is the representation the version is computed over: text that
+ * differs only by a trailing newline is the same body, and telling the reader
+ * they lost an edit to it would be a lie.
+ */
+function reconcile(
+  entry: Entry,
+  storedBody: string,
+  storedVersion: string,
+  reason: string,
+  code: string | null,
+): ReconcileOutcome {
+  const body = docText(storedBody);
+  const text = materialize(entry);
+  const displaced = entry.observed;
+  entry.observed = body;
+  if (text === null) {
+    // Nothing typed here. Adopt what is stored, so the next draft is written
+    // against it.
+    entry.base = storedVersion;
+    return 'clean';
+  }
+  if (text === body) {
+    // The stored text is this draft. However it got there — our own save whose
+    // answer was lost, an identical edit elsewhere — the text the reader typed
+    // is on disk, and calling it unsaved would send them looking for an edit
+    // they have not lost.
+    disarm(entry);
+    entry.pending = null;
+    entry.read = null;
+    entry.inflight = null;
+    entry.sent = null;
+    entry.unloadSent = null;
+    entry.attempts = 0;
+    entry.errorCode = null;
+    entry.base = storedVersion;
+    entry.saved = body;
+    entry.savedFrom = displaced;
+    publish(entry, 'saved');
+    return 'saved';
+  }
+  if (storedVersion === entry.base) {
+    // The stored body is still exactly what this draft was written against, so
+    // the precondition it names is current again and an ordinary conditional
+    // autosave can carry it. Nothing is displaced and nothing is shown.
+    entry.attempts = 0;
+    entry.errorCode = null;
+    publish(entry, 'dirty');
+    arm(entry, SAVE_DEBOUNCE_MS);
+    return 'resume';
+  }
+  // The node moved somewhere this draft cannot be saved onto without throwing
+  // away the edit that got there first. Show that edit and keep this text.
+  disarm(entry);
+  entry.recovery = { text, reason, code, displacedBy: body };
+  entry.pending = null;
+  entry.read = null;
+  entry.inflight = null;
+  entry.sent = null;
+  entry.unloadSent = null;
+  entry.attempts = 0;
+  entry.errorCode = null;
+  entry.base = storedVersion;
+  // The stored body is what a (re)mounting editor seeds from until the graph
+  // broadcast catches up — the conflict's own reply is ahead of it.
+  entry.saved = body;
+  entry.savedFrom = displaced;
+  publish(entry, 'recovered', reason, true);
+  return 'recovered';
+}
+
+/**
+ * Reconcile one draft against a body the caller has in hand.
+ *
+ * The two callers are the conflict — which arrives carrying the competing body
+ * — and a fresh snapshot, which is how a reconnect gets here.
+ */
+export function reconcileDraft(
+  nodeId: string,
+  stored: { body: string; bodyVersion: string },
+  at?: string,
+): ReconcileOutcome {
+  const entry = entryAt(nodeId, at);
+  if (!entry) return 'clean';
+  return reconcile(
+    entry,
+    stored.body,
+    stored.bodyVersion,
+    REASONS.ORK_BODY_CONFLICT!,
+    'ORK_BODY_CONFLICT',
+  );
+}
+
+/**
+ * Reconcile a repository's stranded drafts against a fresh snapshot.
+ *
+ * This is the reconnect half of decision 5's rule, and it is driven from the
+ * snapshot rather than from the editor because the draft that needs it is
+ * usually not the one on screen: "reconnect creates a new session, reacquires
+ * each subscribed repository, and takes new snapshots" (decision 4), and the
+ * text left stranded by whatever the disconnect interrupted may belong to a
+ * node in another tab, or in a repository the reader is not looking at.
+ *
+ * Only drafts the app has stopped saving are reconciled. A draft still being
+ * typed is never touched by an arriving body — that rule predates this one and
+ * is what stops a broadcast overwriting a half-written sentence.
+ */
+export function reconcileFromSnapshot(registration: string, snapshot: GraphSnapshot): void {
+  const stuck = [...entries.values()].filter(
+    (entry) =>
+      entry.scope === registration &&
+      entry.status.state === 'error' &&
+      // Only a draft the graph has already refused *for this reason*. A draft
+      // stranded by a freeze or a deletion has no competing text to be
+      // reconciled with, and a transient failure retries on its own — and its
+      // retry, naming the same base, either commits or arrives here as a
+      // conflict. Reconciling those from every snapshot would re-arm a save
+      // the daemon has already answered.
+      entry.errorCode === 'ORK_BODY_CONFLICT' &&
+      hasText(entry),
+  );
+  if (stuck.length === 0) return;
+  const byId = new Map(snapshot.nodes.map((node) => [node.fm.id, node]));
+  for (const entry of stuck) {
+    const node = byId.get(entry.nodeId);
+    // A node that is not in the snapshot is not a reconciliation: there is no
+    // stored text to compare with, and the draft keeps saying so.
+    if (node === undefined) continue;
+    reconcile(entry, node.body, node.bodyVersion, REASONS.ORK_BODY_CONFLICT!, 'ORK_BODY_CONFLICT');
   }
 }
 
@@ -437,15 +770,56 @@ export async function flushAllDrafts(at?: string): Promise<void> {
  * held or errored, or text that is simply still unsaved after the flush.
  */
 export function unsavedIn(at: string): string | null {
-  const outstanding = [...entries.values()].filter(
-    (entry) => entry.scope === at && hasText(entry),
-  );
+  const mine = [...entries.values()].filter((entry) => entry.scope === at);
+  // An unresolved recovery copy is unsaved text too, and it is the one kind a
+  // flush can never clear: "unresolved recovery copies count as unsaved during
+  // close" (specification `01M21RJYQP`, decision 5). It is reported first
+  // because it is the one the reader has to answer by hand.
+  const recovering = mine.filter((entry) => entry.recovery !== null);
+  if (recovering.length > 0) {
+    return recovering.length === 1
+      ? `${recovering[0]!.recovery!.reason} — copy it or discard it before closing`
+      : `${recovering.length} drafts are waiting to be copied or discarded`;
+  }
+  const outstanding = mine.filter((entry) => hasText(entry));
   if (outstanding.length === 0) return null;
   const failed = outstanding.find((entry) => entry.status.error !== null);
   if (failed !== undefined) return failed.status.error;
   return outstanding.length === 1
     ? 'one draft is still unsaved'
     : `${outstanding.length} drafts are still unsaved`;
+}
+
+/** The recovery copy one node is holding in one repository, if any. */
+export function recoveryOf(nodeId: string, at?: string): RecoveryCopy | null {
+  return entryAt(nodeId, at)?.recovery ?? null;
+}
+
+/**
+ * Drop one recovery copy — the explicit half of Copy / Discard.
+ *
+ * Copy has no counterpart here on purpose: "Copy leaves recovery text
+ * available; Discard explicitly removes it" (specification `01M21RJYQP`,
+ * decision 5). Putting the text on the clipboard is not a decision about the
+ * text, and a Copy that also cleared it would lose it for anyone who copied to
+ * read it somewhere else and then changed their mind.
+ */
+export function discardRecovery(nodeId: string, at?: string): void {
+  const entry = entryAt(nodeId, at);
+  if (!entry || entry.recovery === null) return;
+  entry.recovery = null;
+  // The state was only 'recovered' because of that copy. Anything else — a new
+  // draft typed on top of the stored text, a fresh failure — is its own news
+  // and keeps saying what it says.
+  if (entry.status.state === 'recovered') publish(entry, 'clean', null);
+  // The row goes whether or not the state moved, so the lists are recomputed
+  // either way.
+  notify();
+}
+
+/** Which edit this node's draft is on. The save that answers names one. */
+export function draftGeneration(nodeId: string, at?: string): number {
+  return entryAt(nodeId, at)?.generation ?? 0;
 }
 
 /**
@@ -524,10 +898,15 @@ export function discardDraft(nodeId: string, at?: string): void {
   entry.pending = null;
   entry.read = null;
   entry.inflight = null;
+  entry.sent = null;
+  entry.errorCode = null;
   entry.unloadSent = null;
   entry.saved = null;
   entry.savedFrom = null;
-  publish(entry, 'clean', null, true);
+  // A recovery copy is not touched: it is its own row with its own Discard,
+  // and dropping the draft typed *on top of* the stored text is not a decision
+  // about the older text that was displaced to make room for it.
+  publish(entry, entry.recovery === null ? 'clean' : 'recovered', entry.recovery?.reason ?? null, true);
 }
 
 /** Unsaved text for a node, if any. */
@@ -641,6 +1020,22 @@ export function useStrandedDrafts(): StrandedDraft[] {
 }
 
 /**
+ * What each repository is holding, for the switcher.
+ *
+ * Keyed by registration, and only for the repositories with something to say —
+ * which is what lets a marker stay visible for a repository whose canvas is
+ * not on screen, "per-repository unsaved/error markers remain visible in the
+ * switcher" (specification `01M21RJYQP`, decision 7).
+ */
+export function draftMarks(): ReadonlyMap<string, DraftMark> {
+  return marks;
+}
+
+export function useDraftMarks(): ReadonlyMap<string, DraftMark> {
+  return useSyncExternalStore(subscribe, draftMarks);
+}
+
+/**
  * Wires the store to the daemon. Called once from the app shell so drafts
  * keep saving (and retrying) no matter which page or panel is mounted.
  *
@@ -649,7 +1044,27 @@ export function useStrandedDrafts(): StrandedDraft[] {
  * identity being stable; it only ever calls the latest one.
  */
 export function useDraftTransport(): void {
-  const { rpcOn, rpcOnUnload } = useOrk();
+  const { rpcOn, rpcOnUnload, graphs } = useOrk();
+
+  /**
+   * Every repository's graph, as it arrives, put beside the drafts a conflict
+   * stranded (`01M21W87H9`).
+   *
+   * `graphs` takes a new identity on every snapshot and every event, which is
+   * exactly the moment to compare: a reconnect "reacquires each subscribed
+   * repository and takes new snapshots" (specification `01M21RJYQP`, decision
+   * 4), and so does an ordinary broadcast of somebody else's write. It is
+   * driven from the shell rather than from the editor because the stranded
+   * draft is usually not the node on screen — it may be in another tab, or in
+   * a repository this window is not showing — and from here rather than from
+   * the connection because the store is wired *into* the connection and a
+   * connection that imported it back would close the circle.
+   */
+  useEffect(() => {
+    for (const [registration, graph] of graphs) {
+      if (graph.snapshot !== null) reconcileFromSnapshot(registration, graph.snapshot);
+    }
+  }, [graphs]);
 
   useEffect(() => {
     // Through the registration the draft was typed in, never through the

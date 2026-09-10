@@ -1,6 +1,12 @@
 import { useOrk } from '../data/connection.js';
 import { chassisInvoke, chooseRepo } from '../launch/open.js';
-import { flushAllDrafts, forgetDrafts, unsavedIn, useStrandedDrafts } from '../editor/drafts.js';
+import {
+  flushAllDrafts,
+  forgetDrafts,
+  unsavedIn,
+  useDraftMarks,
+  type DraftMark,
+} from '../editor/drafts.js';
 import { closeRepo } from './close.js';
 import { flushRepository, repositoryKeys } from '../state/arrangement.js';
 import { hasPending } from '../state/saves.js';
@@ -37,16 +43,43 @@ function Count({ repo }: { repo: OpenRepo }) {
   return <span className="text-status-active">{repo.count}</span>;
 }
 
+/**
+ * What one repository's drafts want from the reader, as one glyph.
+ *
+ * Two markers, not one: text still on its way to the daemon is ordinary and
+ * clears itself, while text that cannot get there — a failed save, or a
+ * recovery copy waiting to be copied or discarded — is the reader's to answer
+ * and is the reason a close will be refused. "Per-repository unsaved/error
+ * markers remain visible in the switcher" (specification `01M21RJYQP`,
+ * decision 7), from every other repository, which is where the reader is when
+ * a background save fails.
+ */
+function Mark({ mark }: { mark: DraftMark }) {
+  if (mark === 'none') return null;
+  if (mark === 'unsaved') {
+    return (
+      <span className="text-warning" title="unsaved changes">
+        •
+      </span>
+    );
+  }
+  return (
+    <span className="text-danger" title="edits here could not be saved">
+      !
+    </span>
+  );
+}
+
 function Row({
   repo,
   selected,
-  unsaved,
+  mark,
   onSelect,
   onClose,
 }: {
   repo: OpenRepo;
   selected: boolean;
-  unsaved: boolean;
+  mark: DraftMark;
   onSelect: () => void;
   onClose: () => void;
 }) {
@@ -69,11 +102,7 @@ function Row({
         <span className="max-w-[14rem] truncate">{repo.name}</span>
         {/* An unsaved or failed draft belongs to the repository it was typed
             in, and stays visible from every other one. */}
-        {unsaved && (
-          <span className="text-warning" title="unsaved changes">
-            •
-          </span>
-        )}
+        <Mark mark={mark} />
         {state !== null && (
           <span className={isReady(repo.state) ? 'text-ink-500' : 'text-danger'}>{state}</span>
         )}
@@ -98,14 +127,14 @@ function Row({
  */
 export function SwitcherView({
   repos,
-  unsaved,
+  mark,
   onSelect,
   onClose,
   onOpen,
 }: {
   repos: ReposState;
-  /** Whether this registration is holding text that is not on disk. */
-  unsaved: (registration: string) => boolean;
+  /** What this registration's drafts want from the reader, if anything. */
+  mark: (registration: string) => DraftMark;
   onSelect: (key: string) => void;
   onClose: (repo: OpenRepo) => void;
   onOpen: () => void;
@@ -124,7 +153,7 @@ export function SwitcherView({
           key={repo.key}
           repo={repo}
           selected={repo.key === repos.selected}
-          unsaved={repo.registration !== null && unsaved(repo.registration)}
+          mark={repo.registration === null ? 'none' : mark(repo.registration)}
           onSelect={() => onSelect(repo.key)}
           onClose={() => onClose(repo)}
         />
@@ -153,11 +182,11 @@ export function SwitcherView({
  *  the way `close.ts` orders it, and the Open the chassis's own picker. */
 export function RepoSwitcher() {
   const { repos, selectRepository, closeRepository, noteCloseFailure } = useOrk();
-  const stranded = useStrandedDrafts();
+  const marks = useDraftMarks();
   return (
     <SwitcherView
       repos={repos}
-      unsaved={(registration) => stranded.some((draft) => draft.scope === registration)}
+      mark={(registration) => marks.get(registration) ?? 'none'}
       onSelect={selectRepository}
       onOpen={() => void chooseRepo(chassisInvoke)}
       onClose={(repo) =>
