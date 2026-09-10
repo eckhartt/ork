@@ -242,6 +242,33 @@ export const NAV_OPS = ['zoom'] as const;
 export const MIGRATION_OPS = ['migration.status', 'migration.start'] as const;
 
 /**
+ * The whole-home cutover: the one-time conversion of this Ork home from
+ * per-repository daemons and Git-stored presentation to the shared service.
+ *
+ * A daemon op with no handle at all, and it is the only op in the protocol
+ * that is neither refused by whole-home maintenance nor able to run without
+ * it. Both halves matter:
+ *
+ * - **No handle**, because its subject is the home. It opens the repositories
+ *   it converts itself, under an internal session, so there is nothing for a
+ *   caller to name and a handle offered here is rejected the way a global op
+ *   rejects one.
+ * - **Admitted during maintenance**, because a cutover interrupted between
+ *   checkpoints leaves the home in maintenance across restarts, and the
+ *   resume that finishes it is this same op. "Expose migration status, resume,
+ *   and recovery inspection without normal graph admission" (decision 9) — an
+ *   op refused by the state it exists to leave would be a home with no way out
+ *   of it.
+ *
+ * `migration.start` beside it is the *later* import: one repository, inside an
+ * already ready service. This one is the initial batch and it is a different
+ * shape — it takes the whole home into maintenance, imports the legacy
+ * application's state once, and admits nothing until every declared repository
+ * has published.
+ */
+export const CUTOVER_OPS = ['cutover.start'] as const;
+
+/**
  * The session surface: how a client becomes a client at all.
  *
  * `session.open` validates the exact build and answers with a cryptographically
@@ -282,6 +309,7 @@ export const DAEMON_OPS = [
   ...TETHER_OPS,
   ...NAV_OPS,
   ...MIGRATION_OPS,
+  ...CUTOVER_OPS,
 ] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 export type GlobalOp = (typeof GLOBAL_OPS)[number];
@@ -291,6 +319,7 @@ export type ViewOp = (typeof VIEW_OPS)[number];
 export type TetherOp = (typeof TETHER_OPS)[number];
 export type NavOp = (typeof NAV_OPS)[number];
 export type MigrationOp = (typeof MIGRATION_OPS)[number];
+export type CutoverOp = (typeof CUTOVER_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -471,6 +500,26 @@ export const ORK_GRAPH_FORMAT_UNSUPPORTED = 'ORK_GRAPH_FORMAT_UNSUPPORTED';
  * is named either way, and only the owner is told it may resume.
  */
 export const ORK_MIGRATION_INCOMPLETE = 'ORK_MIGRATION_INCOMPLETE';
+
+/**
+ * Returned by the legacy endpoint responder while the cutover is running.
+ *
+ * The one code in this table that never comes from the ork service. It is
+ * answered at a *retired* address — the per-repository socket an old daemon
+ * bound, `<common>/ork/ork.sock` — by a responder the cutover stands up for
+ * exactly as long as whole-home maintenance lasts (decision 9).
+ *
+ * It exists because an empty socket path is not a refusal: an inherited client
+ * would read `ECONNREFUSED` as "no daemon here" and start the old one, which
+ * is the single writer the cutover is in the middle of excluding. So the
+ * address answers, and what it says is "upgrade" rather than "try again".
+ *
+ * Its window is bounded on both sides. Before it, quiescence: nothing may be
+ * listening there or the cutover blocks. After it, the format gate: the branch
+ * is at format 3 and a fresh old client refuses on its own, which is why the
+ * responder is removed at `ready` and not one step earlier.
+ */
+export const ORK_UPGRADE_REQUIRED = 'ORK_UPGRADE_REQUIRED';
 
 /**
  * An application-state patch whose references do not hold: an open-list entry

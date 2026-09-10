@@ -89,17 +89,42 @@ export const MIGRATION_KILL_POINTS = [
   'migration-fence-removed',
 ] as const;
 
-/** Every declared point, fresh, upgrade and migration alike. */
+/**
+ * The points the whole-home initial cutover passes (`01M21W8A89`).
+ *
+ * The same reasoning as the per-repository points beside them, one level out:
+ * "inject failure after every migration checkpoint", and only a real death
+ * proves it. A thrown error unwinds through the `finally` that would take the
+ * home out of whole-home maintenance and release its pins; a SIGKILL leaves
+ * the record, the fences, the retired entry point and the staging rows exactly
+ * as they were at that instant, which is the state a resume has to cope with.
+ */
+export const CUTOVER_KILL_POINTS = [
+  /** The record is at `prepared`: entry points retired, responders bound, nothing staged. */
+  'cutover-prepared',
+  /** Every import is a staging row and the record says so. No graph is converted. */
+  'cutover-staged',
+  /** The publication transaction has committed. The entry points are still retired. */
+  'cutover-published',
+] as const;
+
+/** Every declared point, fresh, upgrade, migration and cutover alike. */
 export const KILL_POINTS = [
   ...FRESH_KILL_POINTS,
   ...UPGRADE_KILL_POINTS,
   ...MIGRATION_KILL_POINTS,
+  ...CUTOVER_KILL_POINTS,
 ] as const;
 
 export type FreshKillPoint = (typeof FRESH_KILL_POINTS)[number];
 export type UpgradeKillPoint = (typeof UPGRADE_KILL_POINTS)[number];
 export type MigrationKillPoint = (typeof MIGRATION_KILL_POINTS)[number];
-export type KillPoint = FreshKillPoint | UpgradeKillPoint | MigrationKillPoint;
+export type CutoverKillPoint = (typeof CUTOVER_KILL_POINTS)[number];
+export type KillPoint =
+  | FreshKillPoint
+  | UpgradeKillPoint
+  | MigrationKillPoint
+  | CutoverKillPoint;
 
 export const KILL_ENV = 'ORK_LOCAL_STATE_KILL_AT';
 

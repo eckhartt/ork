@@ -134,7 +134,23 @@ export function acquireRepoLock(commonDir: string): RepoLock {
  * taking is none.
  */
 export function repoLockHeld(commonDir: string): boolean {
-  const path = repoLockPath(commonDir);
+  return lockHeld(repoLockPath(commonDir));
+}
+
+/**
+ * Is the advisory lock on this file currently held by anyone?
+ *
+ * The same probe, on any lock file. The cutover uses it on the chassis's
+ * `<home>/ui.lock` — the window's own single-instance proof, held for the life
+ * of that window — because "a process whose quiescence cannot be established
+ * blocks migration" and an open window is a process whose quiescence has not
+ * been established (specification `01M21RJYQP`, decision 9).
+ *
+ * A lock is the right probe for that and a PID file is not: the kernel drops
+ * it when its holder dies, so this never reports a crashed window as a live
+ * one, and it sees a window this user cannot otherwise identify in a listing.
+ */
+export function lockHeld(path: string): boolean {
   try {
     statSync(path);
   } catch {

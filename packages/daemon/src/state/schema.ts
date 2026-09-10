@@ -82,8 +82,10 @@ export interface IndexSpec {
  * Steps `0002_application_state` and `0003_repository_views` add the
  * arrangement (`01M21W86W9`): the singleton application-state row, the legacy
  * recents an open-list entry may point at, and one view row per registration.
- * Step `0004_tethers` adds the tether table (`01M21W88E2`) and step
- * `0005_migration_journal` the cutover journal (`01M21W89QQ`). They arrive
+ * Step `0004_tethers` adds the tether table (`01M21W88E2`), step
+ * `0005_migration_journal` the cutover journal (`01M21W89QQ`) and step
+ * `0006_cutover_staging` the initial cutover's staging rows (`01M21W8A89`).
+ * They arrive
  * *beside* step `0001`, never as edits to it — a step is frozen the day it
  * ships.
  */
@@ -320,6 +322,54 @@ export const SCHEMA = {
       },
       migration_journal_registration: {
         columns: ['registration_id'],
+        unique: false,
+        partial: false,
+      },
+    },
+  },
+
+  /**
+   * Cutover staging: the legacy imports, parsed and validated, waiting for
+   * the transaction that publishes them (`01M21W8A89`).
+   *
+   * The one table here that is not durable state a reader ever sees. Its rows
+   * exist between decision 9's `staged` and `published` checkpoints and the
+   * publication transaction deletes them, so a home that has finished its
+   * cutover has an empty one — and a home that has not is holding, in this
+   * table, imports that no longer exist anywhere else: the format-3
+   * conversion strips the migrated keys out of `layout/main.json` and retires
+   * the legacy tether file, so the sources these rows were parsed from are
+   * gone by the time publication runs.
+   *
+   * It is typed loosely on purpose: `kind` says which of the imports a row
+   * is, `key` is that kind's natural key (a canonical common directory, or
+   * the empty string for the singletons), `ordinal` is the order within the
+   * kind, and `payload` is the validated document. Publication is where each
+   * kind becomes a row in a table with a real shape.
+   *
+   * No foreign key to `registrations`, and that is the point of `key`: these
+   * rows are written *before* the repositories are opened and registered, and
+   * publication is what joins a staged common directory to the registration
+   * that resolving it produced.
+   */
+  cutover_staging: {
+    columns: {
+      /** `<migration id>:<kind>:<key>`, so one column addresses a row. */
+      id: { type: 'text', primaryKey: true },
+      migration_id: { type: 'text' },
+      /** Which import this row is. */
+      kind: { type: 'text' },
+      /** The canonical common directory, or '' for a singleton. */
+      key: { type: 'text' },
+      /** Order within the kind: the open list's order, the recents' order. */
+      ordinal: { type: 'integer' },
+      /** The validated document, JSON. */
+      payload: { type: 'text' },
+      created_at: { type: 'text' },
+    },
+    indexes: {
+      cutover_staging_batch: {
+        columns: ['migration_id', 'kind', 'ordinal'],
         unique: false,
         partial: false,
       },

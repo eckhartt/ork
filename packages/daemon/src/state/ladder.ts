@@ -274,6 +274,57 @@ const BASE_STEPS: Record<string, Migration> = {
         .execute();
     },
   },
+
+  /**
+   * Cutover staging: the parsed legacy imports, durable before a single graph
+   * commit is made (`01M21W8A89`).
+   *
+   * "Parse and validate local-state imports into staging SQLite rows"
+   * (specification `01M21RJYQP`, decision 9, checkpoint 3). The rows are a
+   * table rather than a document for one reason, and it is a hard one: the
+   * format-3 conversion **strips the migrated presentation keys out of**
+   * `layout/main.json` and retires the legacy tether file. A cutover that
+   * parsed after converting would find the reader's preferences gone and
+   * import defaults in their place, and a cutover that parsed into memory
+   * would lose them to any crash between staging and publication — which is
+   * exactly the interval decision 9 requires a resume to survive "without
+   * losing imports".
+   *
+   * It is deliberately shapeless. A staging row holds a validated document on
+   * its way into a *typed* table, and the kinds it carries — the seeded
+   * preferences, one row per repository's presentation and tabs, one per
+   * unresolved legacy recent, and the open list with its selection — have
+   * different shapes. Giving each its own table would freeze several schemas
+   * for data that lives for the length of one operation and is deleted by the
+   * transaction that publishes it. So: a kind, a natural key, an order, and
+   * the document.
+   *
+   * The key is a *common directory* and never a registration ID, because
+   * staging runs before the conversions do and a repository's registration
+   * may not exist yet. Publication is what joins the two.
+   */
+  '0006_cutover_staging': {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        .createTable('cutover_staging')
+        .addColumn('id', 'text', (c) => c.primaryKey().notNull())
+        .addColumn('migration_id', 'text', (c) => c.notNull())
+        .addColumn('kind', 'text', (c) => c.notNull())
+        .addColumn('key', 'text', (c) => c.notNull())
+        .addColumn('ordinal', 'integer', (c) => c.notNull())
+        .addColumn('payload', 'text', (c) => c.notNull())
+        .addColumn('created_at', 'text', (c) => c.notNull())
+        .execute();
+
+      // Publication reads one migration's rows of one kind in order, and a
+      // resume reads them all back. Nothing ever scans the table whole.
+      await db.schema
+        .createIndex('cutover_staging_batch')
+        .on('cutover_staging')
+        .columns(['migration_id', 'kind', 'ordinal'])
+        .execute();
+    },
+  },
 };
 
 /**

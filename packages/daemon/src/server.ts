@@ -39,6 +39,7 @@ import {
   TETHER_OPS,
   NAV_OPS,
   MIGRATION_OPS,
+  CUTOVER_OPS,
   fenceRefusal,
   readFence,
   type MigrationOp,
@@ -81,6 +82,7 @@ import {
 import { RepositoryRegistry, type Session } from './repo/registry.js';
 import type { RepositoryContext } from './repo/context.js';
 import { migrationStatus, runRepositoryMigration } from './repo/migration.js';
+import { interruptedCutover, runInitialCutover, type CutoverResult } from './cutover.js';
 import { supervisionFor, type Supervision } from './repo/runner.js';
 import { STREAM_NOT_ATTACHED, STREAM_SESSION_INVALID, type EventStream } from './repo/stream.js';
 import { AtcListener, atcEventsSocketPath, type AtcSession } from './atc.js';
@@ -329,6 +331,29 @@ const isNavOp = (op: string): boolean => (NAV_OPS as readonly string[]).includes
 const isMigrationOp = (op: string): boolean => (MIGRATION_OPS as readonly string[]).includes(op);
 
 /**
+ * The whole-home cutover op.
+ *
+ * Its own predicate rather than a member of any family above, because it obeys
+ * neither rule they do: it takes no handle at all, and it is admitted while
+ * the service is in whole-home maintenance. Both follow from its subject being
+ * the *home* — it opens the repositories it converts itself, and a cutover
+ * interrupted between checkpoints leaves the home in maintenance until this
+ * same op finishes it (specification `01M21RJYQP`, decisions 2 and 9).
+ */
+const isCutoverOp = (op: string): boolean => (CUTOVER_OPS as readonly string[]).includes(op);
+
+/**
+ * The ops a home in whole-home maintenance still answers.
+ *
+ * The cutover itself, and the three session ops a client needs to name itself
+ * before it can ask for anything: a session is a credential and `cutover.start`
+ * requires one like every other op, so refusing `session.open` here would
+ * refuse the cutover by refusing its prerequisite.
+ */
+const maintenanceAdmits = (op: string): boolean =>
+  isCutoverOp(op) || op === 'session.open' || op === 'session.close' || op === 'session.heartbeat';
+
+/**
  * How a navigation ended, as the daemon's own waiting code sees it.
  *
  * `unknown` covers both ways of not hearing back — the deadline, and the
@@ -514,6 +539,15 @@ export class OrkDaemon {
   private readonly repoHint: string | null;
   /** What `/health` and `service.json` call this service right now. */
   private state: ServiceState = 'starting';
+  /**
+   * The interrupted initial cutover this home is held by, or null.
+   *
+   * Beside `localStateHold` and for the same reason: whole-home maintenance
+   * has two causes and an operator reading the controls has to be told which
+   * one has them. This one is left by `cutover.start`; the other by explicit
+   * recovery.
+   */
+  private cutoverHold: { migration: string; phase: string; error: string | null } | null = null;
   /**
    * The service epoch: minted here, fresh on every start, and what a control
    * stop must name. A crash and a force-stop are followed by a new epoch by
@@ -824,10 +858,28 @@ export class OrkDaemon {
     });
     daemon.atc.on('attach', (session: AtcSession) => daemon.onAtcAttach(session));
     daemon.atc.start();
-    // A home held in maintenance by a failed local-state migration never
-    // reaches ready; ordinary requests are turned away with
-    // ORK_SERVICE_MAINTENANCE until it is recovered.
-    if (daemon.localStateHold === null) daemon.state = 'ready';
+    // An interrupted initial cutover keeps this home in maintenance.
+    //
+    // "starting | initial cutover ... required, or an interrupted initial
+    // cutover found | maintenance" (specification `01M21RJYQP`, decision 2).
+    // A cutover that died between checkpoints left its record, its fences,
+    // its staged imports and a retired CLI shim behind; admitting ordinary
+    // work over that would be a service running on half a conversion. The
+    // record is a small document under `<home>/migrations/`, read with no
+    // SQLite and no Git, and `cutover.start` is the op that finishes it.
+    if (daemon.localStateHold === null) {
+      const interrupted = interruptedCutover(home);
+      if (interrupted !== null) {
+        daemon.cutoverHold = {
+          migration: interrupted.record.migration,
+          phase: interrupted.record.state,
+          error: interrupted.record.error,
+        };
+        daemon.state = 'maintenance';
+      } else {
+        daemon.state = 'ready';
+      }
+    }
     // Last, because it announces readiness: the native host and the chassis
     // both learn that this home is served by reading this file, and it must
     // not say ready before the socket is bound and answering.
@@ -1429,12 +1481,22 @@ export class OrkDaemon {
       };
     }
     if (this.state === 'maintenance') {
+      // Two causes, and an operator has to be told which one has them: a
+      // schema upgrade or fresh initialization finishes on its own, while an
+      // interrupted cutover waits for the command that resumes it.
+      const held = this.cutoverHold;
       return {
         code: ORK_SERVICE_MAINTENANCE,
         message:
-          `the ork service for ${this.home} is in maintenance: it is doing whole-home work on ` +
-          'local state and admits no ordinary request until that is complete. health and stop ' +
-          'still answer (ork daemon status)',
+          held === null
+            ? `the ork service for ${this.home} is in maintenance: it is doing whole-home work ` +
+              'on local state and admits no ordinary request until that is complete. health and ' +
+              'stop still answer (ork daemon status)'
+            : `the ork service for ${this.home} is in maintenance: its initial cutover ` +
+              `${held.migration} stopped in '${held.phase}'` +
+              (held.error === null ? '' : ` — ${held.error}`) +
+              '. no ordinary request is admitted until it finishes. resume it with ' +
+              '`ork migrate --shared-daemon --initial`; health and stop still answer',
       };
     }
     return {
@@ -1477,7 +1539,19 @@ export class OrkDaemon {
     // what lets "closed admission" and "completes what it accepted" both be
     // true at once (specification `01M21RJYQP`, decision 2).
     const closed = this.admissionRefusal();
-    if (closed !== null) return { ok: false, error: closed };
+    // One exemption, and it is narrow: whole-home maintenance admits the
+    // cutover and the session ops that make it addressable at all.
+    //
+    // "Expose migration status, resume, and recovery inspection without normal
+    // graph admission" (decision 9). A cutover interrupted between checkpoints
+    // keeps this home in maintenance across restarts, and the operation that
+    // finishes it is `cutover.start` — an op refused by the state it exists to
+    // leave would be a home with no way out of it. Draining and starting are
+    // *not* exempt: those are a service on its way somewhere else, and there
+    // is nothing for a cutover to run inside.
+    if (closed !== null && !(this.state === 'maintenance' && maintenanceAdmits(op))) {
+      return { ok: false, error: closed };
+    }
     return this.handleSessionRpc(op, request, ui);
   }
 
@@ -1611,6 +1685,13 @@ export class OrkDaemon {
             this.handleNavOp(op as NavOp, record.registration, record.checkout, request.args),
           ),
         );
+      }
+      if (isCutoverOp(op)) {
+        // No handle: this op's subject is the home, and it opens the
+        // repositories it converts itself under a session of its own. A handle
+        // offered here is rejected exactly as a global op rejects one.
+        this.registry.rejectHandle(request.handle);
+        return answer(await this.accept(() => this.handleCutoverOp(request.args)));
       }
       if (isMigrationOp(op)) {
         // A pin, not merely a handle record: the conversion runs against a
@@ -1790,6 +1871,7 @@ export class OrkDaemon {
       case 'session.open':
       case 'session.close':
       case 'session.heartbeat':
+      case 'cutover.start':
       case 'repo.open':
       case 'repo.close':
       case 'ui.credentials':
@@ -1984,6 +2066,71 @@ export class OrkDaemon {
    * lane drains, and every other repository this service holds goes on
    * answering throughout.
    */
+  /**
+   * Whole-home maintenance, entered by the cutover and left only by it.
+   *
+   * "Whole-home maintenance is used only for initial cutover or a SQLite
+   * schema upgrade" (decision 2), and this is the cutover's half. The state
+   * moves to `maintenance` and every ordinary request is refused with
+   * `ORK_SERVICE_MAINTENANCE` until the leave is taken; the controls answer
+   * throughout, because the listener was bound before any of this and never
+   * stops.
+   *
+   * The leave is idempotent and is only ever taken on the way out through
+   * `ready`. A cutover that stops keeps the home here across restarts, which
+   * is what decision 2's table means by "maintenance fails or is interrupted →
+   * maintenance, across restarts, until explicit recovery".
+   */
+  enterWholeHomeMaintenance(): () => void {
+    const previous = this.state;
+    this.state = 'maintenance';
+    this.writeDiagnostics();
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      // Never back into `draining` or `stopped`: a stop accepted while the
+      // cutover ran has already closed admission, and the cutover finishing is
+      // not a reason to reopen it. Everything else becomes ready — including
+      // `maintenance`, which is what this service started in when it found an
+      // interrupted cutover, and leaving it there after the resume finished
+      // would be a home that could never come back.
+      this.state = previous === 'draining' || previous === 'stopped' ? previous : 'ready';
+      this.cutoverHold = null;
+      this.writeDiagnostics();
+    };
+  }
+
+  /**
+   * `cutover.start`: run, or finish, this home's initial cutover.
+   *
+   * The arguments are the operator's declarations, and every one of them is
+   * optional — a home whose legacy recents are where the chassis left them and
+   * whose old UI supplied no export needs none of them.
+   */
+  private async handleCutoverOp(args: unknown[]): Promise<RpcResponse> {
+    const [input] = args;
+    const asked = (input ?? {}) as {
+      declared?: unknown;
+      recents?: unknown;
+      tabExport?: unknown;
+    };
+    const declared = Array.isArray(asked.declared)
+      ? asked.declared.filter((entry): entry is string => typeof entry === 'string')
+      : [];
+    const result: CutoverResult = await runInitialCutover({
+      home: this.home,
+      registry: this.registry,
+      localState: this.localState,
+      ladder: LocalState.schema,
+      declared,
+      recentsPath: typeof asked.recents === 'string' ? asked.recents : null,
+      tabExportPath: typeof asked.tabExport === 'string' ? asked.tabExport : null,
+      enterMaintenance: () => this.enterWholeHomeMaintenance(),
+    });
+    return { ok: true, result };
+  }
+
   private async handleMigrationOp(op: MigrationOp, context: RepositoryContext): Promise<RpcResponse> {
     if (op === 'migration.status') {
       return {

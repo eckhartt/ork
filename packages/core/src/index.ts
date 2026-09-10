@@ -28,3 +28,6 @@ export * from './gitObjects.js';
 export * from './format3.js';
 export * from './migrationBackup.js';
 export * from './migrationJournal.js';
+export * from './legacySources.js';
+export * from './upgradeResponder.js';
+export * from './cutoverRecord.js';
