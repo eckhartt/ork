@@ -237,7 +237,12 @@ describe.skipIf(HOST === null)('a SIGKILL inside fresh initialization is reconci
  * Both are real spawned daemons on the real host; the seam adds a step, not a
  * different code path.
  */
-const PROBE_STEP = '0005_probe';
+// Numbered past every shipped step. Ladder order is string order, so a probe
+// that sorted *between* real steps would make a home's own ledger read as out
+// of order rather than as a prefix — which is why this number moves every time
+// the ladder grows (it reached `0005` at the migration journal and `0006` at
+// the cutover's staging rows).
+const PROBE_STEP = '0007_probe';
 const WITH_PROBE = { ORK_LOCAL_STATE_TEST_STEPS: PROBE_STEP };
 
 /** The phase each upgrade interruption point must leave the record in. */
