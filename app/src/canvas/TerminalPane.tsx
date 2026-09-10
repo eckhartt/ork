@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
+import { useOrk } from '../data/connection.js';
 import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
 import { MaximizeButton } from './MaximizeButton.js';
 import type { Maximized } from './maximize.js';
@@ -74,6 +75,17 @@ export function TerminalPane({
   focusRef,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
+  /**
+   * The selected repository's checkout, for the chassis's own decision about
+   * where a *new* shell opens: the launch checkout, else this, else the user's
+   * home (specification `01M21RJYQP`, decision 7).
+   *
+   * A ref, and read at the moment the endpoint is asked for, because the ask
+   * must not re-run when the selection moves: the shell is the window's, and a
+   * second ask gets the endpoint that already exists whatever it names here.
+   */
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = useOrk().repo.path;
   const [trouble, setTrouble] = useState<string | null>(null);
   /**
    * The shell's parting words, or null while it is alive. This is the whole of
@@ -190,7 +202,7 @@ export function TerminalPane({
     const observer = new ResizeObserver(refit);
     observer.observe(host);
 
-    void invoke<{ url: string }>('terminal_endpoint')
+    void invoke<{ url: string }>('terminal_endpoint', { selected: selectedRef.current })
       .then((endpoint) => {
         if (closed) return;
         const ws = new WebSocket(endpoint.url);

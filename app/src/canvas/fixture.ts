@@ -1,4 +1,5 @@
 import {
+  bodyVersion,
   statusCategory,
   type EdgeSpec,
   type GraphSnapshot,
@@ -9,6 +10,9 @@ import {
 import { absolutePositionsOf, sizesOf, type OrkFlowNode } from './compose.js';
 
 /** Fixtures and shared checks for the canvas tests. Nothing imports this at runtime. */
+
+/** Every fixture node has an empty body, and they all name the same version. */
+const EMPTY_BODY_VERSION = bodyVersion('');
 
 /** The plain category words, which most types use as their names. */
 const WORK: StatusDecl[] = [
@@ -106,6 +110,7 @@ export function node(
       ...(options.meta ? { meta: options.meta } : {}),
     },
     body: '',
+    bodyVersion: EMPTY_BODY_VERSION,
     file: `nodes/${id}.md`,
     derived: {
       // Derived the way the daemon derives it rather than passed in, so a

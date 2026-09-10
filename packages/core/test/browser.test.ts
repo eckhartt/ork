@@ -73,12 +73,26 @@ describe('the @ork/core/types entry', () => {
     // and that is only possible on this side of the line. It takes an
     // `OrkConfig` type-only, so the YAML parser stays out of the closure.
     expect(modulesIn(closure)).toEqual([
+      // Canonical body text and body versions: the snapshot carries them and
+      // the editor compares against them, so both sides compute them one way.
+      // It imports nothing at all, which is why its SHA-256 is longhand.
+      'body.ts',
       'browser.ts',
+      // Build identity: the webview names its own build and reads the
+      // daemon's, so the manifest shape and the mismatch vocabulary are shared
+      // with the daemon rather than re-declared in the app.
+      'build.ts',
       'graph.ts',
       'protocol.ts',
       'snapshot.ts',
       'status.ts',
       'types.ts',
+      // The arrangement's persistence boundary: the page produces the
+      // documents and the daemon validates them, and one validator on two
+      // sides is what makes a shape the page writes and a shape the daemon
+      // stores the same shape. Pure functions of their argument — no
+      // filesystem, no SQLite, no React (`01M21W86W9`).
+      'viewState.ts',
     ]);
   });
 

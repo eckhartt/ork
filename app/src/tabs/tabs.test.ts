@@ -241,6 +241,30 @@ describe('the URL mirror', () => {
     expect(reconcile(null, here, here)).toEqual({ kind: 'idle' });
   });
 
+  it('does not let a default root route overwrite a restored focus', () => {
+    // "Restore tabs before initializing the URL mirror: a default root route
+    // must not overwrite restored focus" (specification `01M21RJYQP`, decision
+    // 7). The window opened at `/` because nothing else was said, and the tab
+    // it restored is what was said — so the address bar follows the tab.
+    const restored = at('01ghi');
+    expect(reconcile(null, { focus: ROOT, sel: null, mode: null }, restored)).toEqual({
+      kind: 'mirror',
+      at: restored,
+    });
+  });
+
+  it('still lets an explicit node route win over a restored focus', () => {
+    // A deep link or a launch target IS a request, and it beats what this
+    // window was looking at last time.
+    expect(reconcile(null, at('01xyz'), at('01ghi'))).toEqual({ kind: 'adopt', at: at('01xyz') });
+    // And so does a root route that carries a selection or a mode: neither is
+    // a route nobody asked for.
+    expect(reconcile(null, { focus: ROOT, sel: '01a', mode: null }, at('01ghi')).kind).toBe('adopt');
+    expect(reconcile(null, { focus: ROOT, sel: null, mode: 'subtree' }, at('01ghi')).kind).toBe(
+      'adopt',
+    );
+  });
+
   it('treats the mode and the selection as part of the address, not extras', () => {
     expect(sameLocation(here, { ...here, mode: null })).toBe(false);
     expect(sameLocation(here, { ...here, sel: null })).toBe(false);

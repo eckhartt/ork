@@ -1,99 +1,94 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { OfflineBanner, OfflineNotice, refusalText } from './OfflineBanner.js';
+import { OfflineBanner, OfflineNotice } from './OfflineBanner.js';
 
 /**
  * The offline banner as actual markup, no DOM required — the same way the
- * welcome page is pinned next door. What matters is what the banner offers
- * and what it does not: an action only where there is a chassis to act, no
- * second ask while one is in flight, and a refusal reported rather than
- * swallowed by a button that looks pressable and is not.
+ * welcome page is pinned next door. What matters is what the banner offers and
+ * what it does not: one action, Reconnect, and only where the connection hands
+ * one over.
  */
 
 const notice = (props: Parameters<typeof OfflineNotice>[0]): string =>
   renderToStaticMarkup(createElement(OfflineNotice, props));
 
-const banner = (error: string | null = null): string =>
-  renderToStaticMarkup(createElement(OfflineBanner, { error }));
-
-/** The attribute, not the `disabled:` variant the button is styled with. */
-const DISABLED = 'disabled=""';
-
 describe('OfflineNotice', () => {
   it('reports the connection’s own reason where it has one', () => {
-    const out = notice({ error: 'no daemon endpoint' });
-    expect(out).toContain('daemon offline');
-    expect(out).toContain('no daemon endpoint');
+    const out = notice({ error: 'the ork service for this home is starting' });
+    expect(out).toContain('service offline');
+    expect(out).toContain('the ork service for this home is starting');
   });
 
   it('says what the graph underneath is when a socket just dropped', () => {
     // `onOffline(null)` — no reason to give, and the reader still needs to
-    // know the cards below are the last thing the daemon sent.
+    // know the cards below are the last thing the service sent.
     expect(notice({ error: null })).toContain('last graph it sent');
   });
 
-  it('offers the relaunch when there is a chassis to ask', () => {
-    const out = notice({ error: null, onRelaunch: () => {} });
-    expect(out).toContain('Relaunch daemon');
-    expect(out).not.toContain(DISABLED);
+  it('offers Reconnect when the connection hands one over', () => {
+    const out = notice({ error: null, onReconnect: () => {} });
+    expect(out).toContain('Reconnect');
   });
 
-  it('offers nothing to press when there is not', () => {
-    const out = notice({ error: null, onRelaunch: null });
+  it('offers nothing to press when it does not', () => {
+    const out = notice({ error: null, onReconnect: null });
     expect(out).not.toContain('<button');
-    expect(out).toContain('daemon offline');
+    expect(out).toContain('service offline');
   });
 
-  it('disables the relaunch while an open is in flight', () => {
-    // The chassis refuses a second open as busy; the button says so before
-    // the ask rather than after it.
-    const out = notice({ error: null, onRelaunch: () => {}, pending: true });
-    expect(out).toContain('Relaunch daemon');
-    expect(out).toContain(DISABLED);
+  it('has no second button: there is no daemon of this window’s own to relaunch', () => {
+    // The per-window daemon went with the cutover. An unexplained drop is
+    // retried automatically on the ladder, so there is nothing a "Relaunch"
+    // could add that Reconnect does not already do.
+    const out = notice({ error: null, onReconnect: () => {} });
+    expect(out).not.toContain('Relaunch');
+    expect(out.match(/<button/g) ?? []).toHaveLength(1);
   });
+});
 
-  it('reports a refused relaunch rather than a button that did nothing', () => {
+/**
+ * The banner when the service was stopped on purpose. It is a different thing
+ * from "the connection dropped": nothing is broken, nothing is being retried,
+ * and the button is the one action that resumes it (specification
+ * `01M21RJYQP`, decision 2 — only Reconnect clears the suppression).
+ */
+describe('an intentional stop', () => {
+  it('says the service is stopped rather than offline, and offers Reconnect', () => {
     const out = notice({
       error: null,
-      onRelaunch: () => {},
-      refusal: 'another open is in flight',
+      stopped: 'the ork service was stopped on purpose (intentional stop #2)',
+      onReconnect: () => {},
     });
-    expect(out).toContain('another open is in flight');
-  });
-});
-
-describe('OfflineBanner', () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it('offers the relaunch under the chassis', () => {
-    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
-    const out = banner();
-    expect(out).toContain('Relaunch daemon');
-    expect(out).not.toContain(DISABLED);
+    expect(out).toContain('service stopped');
+    expect(out).not.toContain('service offline');
+    expect(out).toContain('intentional stop #2');
+    expect(out).toContain('Reconnect');
   });
 
-  it('offers it nowhere else — browser dev has no daemon of its own', () => {
-    vi.stubGlobal('window', {});
-    const out = banner('no daemon endpoint');
-    expect(out).not.toContain('Relaunch');
+  it('shows the marker’s words in place of the dropped-socket line', () => {
+    const out = notice({ error: 'the connection dropped', stopped: 'stopped on purpose' });
+    expect(out).toContain('stopped on purpose');
+    expect(out).not.toContain('the connection dropped');
+  });
+
+  it('passes the connection’s Reconnect straight through the banner', () => {
+    const out = renderToStaticMarkup(
+      createElement(OfflineBanner, {
+        error: null,
+        stopped: 'stopped on purpose',
+        onReconnect: () => {},
+      }),
+    );
+    expect(out).toContain('Reconnect');
+    expect(out).toContain('stopped on purpose');
+  });
+
+  it('draws no action at all when the connection offers none', () => {
+    const out = renderToStaticMarkup(
+      createElement(OfflineBanner, { error: 'dropped', stopped: null }),
+    );
     expect(out).not.toContain('<button');
-    // Still says the connection is down; only the action is missing.
-    expect(out).toContain('no daemon endpoint');
-  });
-});
-
-describe('refusalText', () => {
-  it('carries the chassis’s own words — a command rejects with a string', () => {
-    expect(refusalText('another open is in flight')).toBe('another open is in flight');
-  });
-
-  it('takes an Error’s message where one arrives instead', () => {
-    expect(refusalText(new Error('no repo to relaunch'))).toBe('no repo to relaunch');
-  });
-
-  it('says something sayable for a refusal with no words at all', () => {
-    expect(refusalText(undefined)).toContain('refused');
-    expect(refusalText({})).toContain('refused');
+    expect(out).toContain('dropped');
   });
 });

@@ -100,48 +100,80 @@ the same canvas, and this puts the node in front of them instead of asking
 them to go and find it. It prints nothing of substance and changes nothing on
 the graph.
 
+It reaches the window whatever repository is in front of it: the node you name
+is a node of *your* repository, and the window opens or selects that repository
+before it frames anything. If the reader is looking at another one, they are
+moved to yours.
+
 Plain `zoom` lands on the tab the reader is in and never opens one. That is
 the polite default, and it has one silent failure: a node their filter is
 hiding has no card to frame, so the panel opens on it and the canvas does not
-move. `--new-tab` is the answer — a tab of its own, showing the node and
-everything within two hops of it, framed and selected there. Reach for it when
-the node may well be filtered out of what they are looking at, or when what
-you are about to discuss is the node *and its surroundings*; reach for plain
-`zoom` the rest of the time, since a tab is theirs to close.
+move. `--new-tab` is the answer — a tab already anchored at that node if they
+have one, otherwise a fresh one showing the node and everything within two hops
+of it, framed and selected there. Reach for it when the node may well be
+filtered out of what they are looking at, or when what you are about to discuss
+is the node *and its surroundings*; reach for plain `zoom` the rest of the
+time, since a tab is theirs to close.
 
-It fails out loud rather than pretending: no app window connected is
-`ORK_NO_UI`, and an unknown ref is `ORK_NOT_FOUND` like anywhere else. A
-reader who has locked the camera has locked out your zoom too — that is what
-the lock is for, and the command cannot tell.
+It reports what the window did rather than that a frame was sent, so every
+failure is one you can branch on:
+
+- `ORK_NO_UI` — no app window is attached. Nothing was sent and nothing was
+  launched; ask the person to open ork.
+- `ORK_NOT_FOUND` — an unknown ref, exactly as anywhere else.
+- `ORK_NAV_REFUSED` — the window could not reach that repository, and says
+  why.
+- `ORK_NAV_TARGET_INVALID` — the window got there and the graph no longer
+  holds that node.
+- `ORK_UNKNOWN_DELIVERY`, exit 3 — the window took it and did not answer
+  within five seconds. It may well have moved: look at the window, do not send
+  it again.
+
+A reader who has locked the camera has locked out your zoom too — that is what
+the lock is for. The repository and the tab still change; only the camera
+holds, and the command cannot tell.
 
 ## Sessions on nodes: tethers
 
 When agent sessions run under **atc**, a session can declare which node it is
 working on — a **tether**. The ork app then raises that node's tab when the
 user attaches to the session in atc, and shows the session's live state on the
-node. A tether is machine-local daemon state, never written to node files, and
+node. A tether is machine-local service state, never written to node files, and
 distinct from a **binding** (repo-truth `pr`/`branch`).
+
+A tether names **this repository's** node: `ork tether` and `ork untether`
+act on the repository the command is run in, so the same node ID in another
+clone is a different node and a different tether.
 
 ```sh
 ork tether <ref>                    # tether the calling session ($ATC_SESSION_ID) to a node
 ork tether <ref> --session <atc-id> # orchestrator fallback: tether a spawned session by atc id
 ork tether <ref> --retether         # the only way to move an existing tether to a different node
 ork untether <ref>                  # clear that node's tether, whoever holds it — idempotent
-ork tethers                         # list live tethers with session state
+ork tethers                         # every tether on this machine, with its repository and state
 ```
 
-A session already tethered to a *different* node is refused with
-`ORK_TETHERED` (the message names the held node and the `--retether`
-escape) — that guard is what stops a subagent's inherited `$ATC_SESSION_ID`
-from silently re-pointing its parent's tether. Tethering the same node again
-is a no-op success. Every tether command needs a live ork daemon
-(`ORK_NO_DAEMON` otherwise); `ork tether` additionally needs the daemon's
+Both sides are **first-wins**. A session already tethered to a *different*
+node — in this repository or any other — is refused with `ORK_TETHERED` (the
+message names the held node and the `--retether` escape); that guard is what
+stops a subagent's inherited `$ATC_SESSION_ID` from silently re-pointing its
+parent's tether. A node another session already holds is refused with
+`ORK_TETHER_HELD`, which `--retether` does **not** override: the node is
+theirs until they release it or their session exits, and the refusal leaves
+both bindings exactly as they were. Tethering the same node again is a no-op
+success. Every tether command needs the ork service for this home
+(a command that cannot reach one fails saying why —
+`ORK_SERVICE_STARTING`, `ORK_SERVICE_HOST`,
+`ORK_SOCKET_OVERRIDE_STALE`); `ork tether` additionally needs the daemon's
 atc connection (`ORK_NO_ATC`), a usable atc session (`ORK_NO_ATC_SESSION`)
 and resolution inside the polling deadline (`ORK_ATC_TIMEOUT`).
-`ORK_STALE_DAEMON` is not about atc at all: the daemon serving this repo is
-an older build than the `ork` on PATH and does not know the op — the message
-names both builds and both script paths, and the fix is to relaunch the app
-the CLI ships with. Tethers are cleared automatically when the session exits.
+`ORK_BUILD_MISMATCH` is not about atc at all: the daemon serving this repo
+is a different build from the `ork` on PATH, so no ordinary operation may
+pass between them — the message names both build IDs, the installation the
+running daemon came from, and the recovery (`ork daemon stop`, wait for the
+drain, then start again from the installation you mean to run). Tethers are
+cleared automatically when the session exits, and they survive a service
+restart — listed as unverified until atc's fleet has been seen whole again.
 
 ### Spawning a worker (the orchestrator recipe)
 
@@ -158,18 +190,58 @@ session, so fanning out five workers adds zero tabs until the user looks.
 
 ```sh
 ork create <type> "Title" --parent <ref> --body-stdin   # types: feature|bug|spike|doc|research|diagram|group|decision
-ork body <ref> --stdin      # replace a node body (research findings go here)
+ork body <ref> --json       # read the body AND the version it is at
+ork body <ref> --stdin --expect-body-version <version>   # replace the body you read
 ork status <ref> done       # feature: todo | active | done | dropped — per type
 ork archive <ref>           # hide it without changing what happened to it
 ork edge add <ref> <type> <target>   # relates|implements|supersedes|blocks
 ork bind <ref> --pr 142 --branch feat/x
 ```
 
+**A body write replaces the body you read, and only that one.** `--stdin`
+replaces the whole document, so read it first — and the read is what the write
+is conditional on: `--expect-body-version` names the version you read, and a
+write without it is refused with `ORK_PRECONDITION_REQUIRED`. If somebody
+edited the node in between, the write is refused with `ORK_BODY_CONFLICT`
+carrying their text and its version; read again, redo your edit on top of what
+is there, and save against the version you just read. Nothing is ever written
+by a refused save.
+
+Read with `--json` when you are about to write: it answers with `body` and
+`bodyVersion` in one read, and two separate reads — the text, then the
+version — can straddle somebody else's commit. Metadata is not part of a body
+version: a claim, a status or a title moving under you does not conflict your
+save.
+
 **Bodies are read in the app, not the terminal.** Every body you write — a
 ticket, findings, a close-out — renders as markdown in a panel somebody reads
 later. Write a document: headings, lists, blank lines between thoughts. A
 terminal-compressed paragraph of run-on clauses is unreadable there, and the
 record is the product.
+
+## Claiming work
+
+```sh
+ork claim <ref> --owner <label>      # take it: prints the node ID, owner and token
+ork claim <ref> --json               # no --owner: read the claim that is there
+ork release <ref> --token <token>    # give it back
+ork release <ref> --force            # break somebody else's, deliberately
+```
+
+**One claim, one winner.** Two sessions racing for one node produce one claim
+and one `ORK_CLAIM_CONFLICT` naming the owner — including when both use the
+same label, because a label is reusable and an equal label is not proof of the
+same claimant. **Keep the token**: a release that does not name the current one
+answers `ORK_CLAIM_TOKEN_MISMATCH` and changes nothing.
+
+**If a claim's answer is lost, read it — never claim again.** `ork claim <ref>
+--json` says who holds it and with which token, which is exactly the question a
+repeated acquisition cannot answer. Claims survive disconnect and restart, and
+never expire; `--force` is how a claim whose holder is gone is broken, and it
+is a deliberate act, not a retry.
+
+`ork meta` cannot write `claimed` or `claimToken` — it refuses them rather
+than appearing to work.
 
 Notes:
 - `blocked` is derived from incoming `blocks` edges — never set it.

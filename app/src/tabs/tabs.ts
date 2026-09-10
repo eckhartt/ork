@@ -609,11 +609,38 @@ export function reconcile(
   url: CanvasLocation,
   tab: CanvasLocation,
 ): MirrorStep {
-  if (mirrored === null || !sameLocation(mirrored, url)) {
+  if (mirrored === null) {
+    if (sameLocation(url, tab)) return { kind: 'idle' };
+    // The first reconcile of a window whose tabs were RESTORED. "Restore tabs
+    // before initializing the URL mirror: a default root route must not
+    // overwrite restored focus" (specification `01M21RJYQP`, decision 7).
+    //
+    // A default root route is not an address anybody asked for — it is where
+    // the window opens when nothing else was said — so the restored tab wins
+    // and the address bar follows it. An explicit node route is a request, and
+    // it still wins, which is what makes a deep link beat a restored view.
+    //
+    // Unreachable for a window that is not restoring: a fresh tab list is
+    // seeded FROM the URL, so the two already agree and the answer is idle.
+    if (isDefaultRoute(url)) return { kind: 'mirror', at: tab };
+    return { kind: 'adopt', at: url };
+  }
+  if (!sameLocation(mirrored, url)) {
     return sameLocation(url, tab) ? { kind: 'idle' } : { kind: 'adopt', at: url };
   }
   if (!sameLocation(tab, url)) return { kind: 'mirror', at: tab };
   return { kind: 'idle' };
+}
+
+/**
+ * The address a window with nothing to say opens on: the root, nothing
+ * selected, no subtree.
+ *
+ * Exported because it is a rule and not an implementation detail — what counts
+ * as "no route was asked for" is the same question the launch target asks.
+ */
+export function isDefaultRoute(at: CanvasLocation): boolean {
+  return at.focus === ROOT && at.sel === null && at.mode === null;
 }
 
 /** The canvas route's path, as this file has to recognise it in a raw URL. */

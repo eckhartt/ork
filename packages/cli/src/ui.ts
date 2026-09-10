@@ -1,9 +1,16 @@
-import type { GraphSnapshot, NodeSnapshot } from '@ork/core';
+import { EXIT_UNKNOWN, isUnknownOutcome, type GraphSnapshot, type NodeSnapshot } from '@ork/core';
 
 /**
  * Output discipline: --json output and exit codes are a public API.
- * Exit 0 = success, 1 = any failure. JSON errors go to stdout as
- * { "error": { "code", "message" } } so scripts never parse prose.
+ *
+ * Exit 0 = completed, 1 = every rejected or failed outcome and every usage
+ * error, 3 = the two unknown classes — a mutation whose reply was lost, and a
+ * navigation whose result never came (specification `01M21RJYQP`, decision 4).
+ * The identifier, not the exit status, is the precise signal; the status is
+ * what a shell script can branch on without parsing anything.
+ *
+ * JSON errors go to stdout as { "error": { "code", "message" } } so scripts
+ * never parse prose.
  */
 
 /**
@@ -34,7 +41,14 @@ export function nodeJson(node: NodeSnapshot, withBody = false): Record<string, u
   };
   if (node.derived.blocked) out.blockers = node.derived.blockers;
   if (node.derived.superseded) out.supersededBy = node.derived.supersededBy;
-  if (withBody) out.body = node.body;
+  if (withBody) {
+    out.body = node.body;
+    // Paired with the body it names: a caller that reads a body out of JSON is
+    // the caller that will write one back, and it needs the version in the
+    // same document rather than from a second read that could straddle
+    // somebody else's commit (`01M21W85DD`).
+    out.bodyVersion = node.bodyVersion;
+  }
   return out;
 }
 
@@ -127,5 +141,8 @@ export function printJson(value: unknown): void {
 export function fail(message: string, json: boolean, code = 'ORK_ERROR'): never {
   if (json) printJson({ error: { code, message } });
   else process.stderr.write(`ork: ${message}\n`);
-  process.exit(1);
+  // One rule, in one place: an unknown outcome is not a failure and must not
+  // be reported as one. A script that branches on 1 would treat "it may have
+  // committed" as "it did not", which is the mistake that produces duplicates.
+  process.exit(isUnknownOutcome(code) ? EXIT_UNKNOWN : 1);
 }

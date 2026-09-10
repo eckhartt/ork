@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
 const execFileP = promisify(execFile);
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
@@ -21,6 +21,21 @@ afterEach(async () => {
   scratch = [];
 });
 
+/**
+ * Stop the service these commands elected.
+ *
+ * Every `ork` here runs with the ambient `ORK_HOME` — `scripts/test-home.mjs`'s
+ * throwaway one — and since the CLI stopped opening stores directly, the first
+ * command in a home *elects a service* there and leaves it running. Three of
+ * them were found idling after a full run. A stopped home is not a broken one:
+ * the next command elects again.
+ */
+afterAll(async () => {
+  await new Promise<void>((done) => {
+    execFile(process.execPath, [CLI, 'daemon', 'stop', '--json'], () => done());
+  });
+});
+
 interface RunResult {
   stdout: string;
   stderr: string;
@@ -32,6 +47,20 @@ async function ork(cwd: string, args: string[]): Promise<RunResult> {
     execFile(process.execPath, [CLI, ...args], { cwd }, (err, stdout, stderr) => {
       resolvePromise({ stdout, stderr, code: err ? ((err as { code?: number }).code ?? 1) : 0 });
     });
+  });
+}
+
+/** The same, in an Ork home of this test's own. */
+async function orkAt(home: string, cwd: string, args: string[]): Promise<RunResult> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      process.execPath,
+      [CLI, ...args],
+      { cwd, env: { ...process.env, ORK_HOME: home } },
+      (err, stdout, stderr) => {
+        resolvePromise({ stdout, stderr, code: err ? ((err as { code?: number }).code ?? 1) : 0 });
+      },
+    );
   });
 }
 
@@ -100,7 +129,7 @@ async function dataCommit(dataDir: string, subject: string): Promise<void> {
   );
 }
 
-async function legacyRepo(): Promise<Fixture> {
+async function legacyRepo(home: string | null = null): Promise<Fixture> {
   const repo = await mkdtemp(join(tmpdir(), 'ork-migrate-cli-'));
   scratch.push(repo);
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
@@ -109,7 +138,10 @@ async function legacyRepo(): Promise<Fixture> {
     ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
     { cwd: repo },
   );
-  const init = await orkJson(repo, ['init']);
+  const init =
+    home === null
+      ? await orkJson(repo, ['init'])
+      : JSON.parse((await orkAt(home, repo, ['init', '--json'])).stdout);
   const dataDir: string = init.dataDir;
 
   await writeFile(join(dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
@@ -134,6 +166,11 @@ async function legacyRepo(): Promise<Fixture> {
     }
   }
   return { repo, dataDir, ids };
+}
+
+/** The same fixture, built entirely inside one Ork home. */
+async function legacyRepoAt(home: string): Promise<Fixture> {
+  return legacyRepo(home);
 }
 
 async function writeOverrides(fixture: Fixture): Promise<string> {
@@ -165,6 +202,18 @@ describe('ork migrate', () => {
     expect(result.format).toEqual({ from: 1, to: 2 });
     expect(await stampOf(fixture.dataDir)).toBe(2);
     expect(await headSha(fixture.dataDir)).toBe(result.commit);
+
+    // Format 1 goes to 2 and then to 3, in that order and through two tools:
+    // this build serves format 3, so the branch is migrate-required until the
+    // second conversion runs, and the refusal names it (`01M21W89QQ`).
+    const midway = await ork(fixture.repo, ['ls', '--all']);
+    expect(midway.code, midway.stdout + midway.stderr).toBe(1);
+    expect(midway.stderr).toMatch(/ORK_MIGRATE_REQUIRED|format 2/);
+    expect(midway.stderr).toMatch(/ork migrate --shared-daemon/);
+
+    const converted = await orkJson(fixture.repo, ['migrate', '--shared-daemon']);
+    expect(converted.format).toEqual({ from: 2, to: 3 });
+    expect(await stampOf(fixture.dataDir)).toBe(3);
 
     // The binary reads its own migrated branch, and every dead word is gone.
     const listed = await orkJson(fixture.repo, ['ls', '--all']);
@@ -200,6 +249,7 @@ describe('ork migrate', () => {
     expect(again.code).toBe(0);
     expect(again.stdout).toMatch(/already migrated/);
     expect(await headSha(fixture.dataDir)).toBe(sha);
+    await orkJson(fixture.repo, ['migrate', '--shared-daemon']);
     const listed = await orkJson(fixture.repo, ['ls', '--all']);
     expect(listed.nodes.find((node: any) => node.title === 'glossary').status).toBe('living');
   });
@@ -242,6 +292,79 @@ describe('ork migrate', () => {
    * refuse an unmigrated branch until this tool runs is pinned in core, where
    * the bounds can be passed as arguments instead of shipped.
    */
+  it('--recents and --tab-export are the whole-home cutover’s, and say so without it', async () => {
+    const fixture = await legacyRepo();
+    const misused = await ork(fixture.repo, [
+      'migrate',
+      '--shared-daemon',
+      '--recents',
+      '/does/not/matter.json',
+    ]);
+    expect(misused.code).toBe(1);
+    expect(misused.stderr).toMatch(/whole-home cutover/);
+    expect(misused.stderr).toMatch(/add --initial/);
+    // And nothing ran: the branch is where it was.
+    expect(await stampOf(fixture.dataDir)).toBe(1);
+  });
+
+  it('--initial cuts the whole home over and prints what the agents must do', async () => {
+    // Its own Ork home, because a cutover is a thing that happens to a home
+    // exactly once and the ambient throwaway home is shared by every case in
+    // this file.
+    const home = await mkdtemp(join(tmpdir(), 'ork-cutover-home-'));
+    scratch.push(home);
+    // The whole fixture is built inside that home, never the ambient one: a
+    // repository the ambient service has opened has its lock held elsewhere,
+    // and a declared repository whose lock is held elsewhere *blocks* the
+    // cutover rather than becoming an unresolved recent — which is what the
+    // case below asserts on purpose.
+    const fixture = await legacyRepoAt(home);
+    // Format 1 → 2 through the taxonomy conversion first: "format 1 goes to 2
+    // and then to 3, in that order", and the cutover is the second half.
+    await orkAt(home, fixture.repo, ['migrate', '--overrides', await writeOverrides(fixture)]);
+    expect(await stampOf(fixture.dataDir)).toBe(2);
+
+    const recents = join(home, 'recent-repos.json');
+    await writeFile(
+      recents,
+      JSON.stringify({
+        version: 1,
+        repos: [{ path: fixture.repo, name: 'fixture', lastOpened: '2026-09-05T12:00:00.000Z' }],
+      }),
+    );
+
+    try {
+      const cutover = await orkAt(home, fixture.repo, [
+        'migrate',
+        '--shared-daemon',
+        '--initial',
+        '--recents',
+        recents,
+      ]);
+      expect(cutover.code, cutover.stdout + cutover.stderr).toBe(0);
+      expect(cutover.stdout).toMatch(/^cutover: .* is ready/m);
+      expect(cutover.stdout).toMatch(/imported +/);
+      expect(cutover.stdout).toMatch(/seeded from/);
+      expect(cutover.stdout).toMatch(/active agents must, before resuming:/);
+      expect(cutover.stdout).toMatch(/acquire a new claim token/);
+      expect(cutover.stdout).toMatch(/tether again/);
+      expect(await stampOf(fixture.dataDir)).toBe(3);
+
+      // And the home will not do it twice: the seed happens once.
+      const again = await orkAt(home, fixture.repo, [
+        'migrate',
+        '--shared-daemon',
+        '--initial',
+        '--recents',
+        recents,
+      ]);
+      expect(again.code).toBe(1);
+      expect(again.stderr).toMatch(/seed happens once/);
+    } finally {
+      await orkAt(home, fixture.repo, ['daemon', 'stop', '--json']);
+    }
+  }, 180_000);
+
   it('is the command the format error names, and it will not run backwards', async () => {
     const fixture = await legacyRepo();
     await writeFile(join(fixture.dataDir, 'manifest.json'), JSON.stringify({ format: 9 }) + '\n');
@@ -249,12 +372,17 @@ describe('ork migrate', () => {
 
     const listed = await ork(fixture.repo, ['ls']);
     expect(listed.code).toBe(1);
-    expect(listed.stderr).toMatch(/data branch format is 9, this build expects 2 — migrate first/);
+    // The service's refusal, not the library gate's: a format past this build
+    // has no state and no remedy but a newer ork (`ORK_GRAPH_FORMAT_UNSUPPORTED`).
+    expect(listed.stderr).toMatch(/newer ork wrote it/);
 
     // And the tool declines to "fix" it by rewriting newer data to an older
     // shape, which is exactly what the stamp exists to stop.
     const migrated = await ork(fixture.repo, ['migrate']);
     expect(migrated.code).toBe(1);
-    expect(migrated.stderr).toMatch(/newer than this build's 2 — upgrade ork/);
+    expect(migrated.stderr).toMatch(/newer than this build's 3 — upgrade ork/);
+    const shared = await ork(fixture.repo, ['migrate', '--shared-daemon']);
+    expect(shared.code).toBe(1);
+    expect(shared.stderr).toMatch(/newer ork wrote it/);
   });
 });

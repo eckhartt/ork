@@ -58,10 +58,10 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 ```
 
 - **Claimed** — name who holds it. **Never take a claim that is not yours**, and
-  never clear one to make room. That key is the only protection another session
-  has against you, and two sessions inside one slice is the exact failure it
-  exists to prevent. If you believe a claim is stale, say so and let a human
-  break it.
+  never break one to make room. `ork release --force` exists and is not yours
+  to reach for: the claim is the only protection another session has against
+  you, and two sessions inside one slice is the exact failure it exists to
+  prevent. If you believe a claim is stale, say so and let a human break it.
 - **Blocked** — name the blockers by title and short id. The blocker is work
   that has to land first; building past it is building against a design that has
   not happened yet.
@@ -71,14 +71,29 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 ## Claim it first
 
 ```sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the node ID, owner and token
 ork status <ticket> active
 ```
 
-**The `claimed` key is the claim.** The frontier tests that key and nothing
-else, so the ticket is yours the moment it is set and stays yours until it is
-cleared. Moving the status is the courtesy half: it tells a human reading the
-listing that somebody is on it. Neither substitutes for the other.
+**Acquisition is one operation with one winner.** Two sessions racing for one
+ticket produce one claim and one `ORK_CLAIM_CONFLICT` naming the owner — under
+your own label too, because a label is reusable and an equal label is not proof
+that the claim is yours. Moving the status is the courtesy half: it tells a
+human reading the listing that somebody is on it. Neither substitutes for the
+other.
+
+**Keep the token.** It is what releases the claim later, and it is printed once.
+
+**If the acquisition's answer never arrives, read the claim — never claim
+again:**
+
+```sh
+ork claim <ticket> --json     # no --owner: who holds it, and with which token
+```
+
+It answers with the owner and token if you won and with somebody else's name if
+you lost. A second acquisition cannot tell you either thing: it conflicts
+whoever holds the claim.
 
 Claim **before** the reading, not after. Reading is the expensive part, and a
 ticket claimed at the end of it is a ticket two sessions may both have read.
@@ -97,21 +112,27 @@ lets the ork app raise this ticket's tab when the user attaches to your
 session, and show your session's live state on the node. It is not the claim
 and substitutes for nothing above.
 
-Two failure rules, and only two:
+Three failure rules, and only three:
 
 - **`ORK_TETHERED`** — this session already holds a tether to a *different*
-  node. **Stop and report.** You are inside a session that already owns other
-  work — most likely a subagent that inherited its parent's
-  `$ATC_SESSION_ID` — and re-pointing that tether would corrupt the fleet
-  view. The error names the node currently held and the `--retether` escape;
-  using that escape is a deliberate human or orchestrator call, not yours.
-- **Any other failure** (`ORK_NO_DAEMON`, `ORK_NO_ATC`,
-  `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_STALE_DAEMON`,
+  node, in this repository or in another. **Stop and report.** You are inside a
+  session that already owns other work — most likely a subagent that inherited
+  its parent's `$ATC_SESSION_ID` — and re-pointing that tether would corrupt
+  the fleet view. The error names the node currently held and the
+  `--retether` escape; using that escape is a deliberate human or
+  orchestrator call, not yours.
+- **`ORK_TETHER_HELD`** — another atc session already holds this ticket's
+  node. **Stop and report**, and do not reach for `--retether`: it does not
+  take a node from its holder, and both bindings are left exactly as they were.
+  A node somebody else is working is a question for a human, not a flag.
+- **Any other failure** (`ORK_SERVICE_STARTING`, `ORK_NO_ATC`,
+  `ORK_NO_ATC_SESSION`, `ORK_ATC_TIMEOUT`, `ORK_BUILD_MISMATCH`,
   anything else) — log it and proceed untethered. **No retry loop.** The work
-  still lands on the graph; only tab-follow is lost. `ORK_STALE_DAEMON`
-  means the running daemon is an older build than this `ork`: report it to
-  the owner in your close-out and do not invent an explanation involving
-  wrappers, guards or worktrees — the message already names both builds.
+  still lands on the graph; only tab-follow is lost. `ORK_BUILD_MISMATCH`
+  means the running daemon is a different build from this `ork`: report it
+  to the owner in your close-out and do not invent an explanation involving
+  wrappers, guards or worktrees — the message already names both builds and
+  the way out.
 
 Tethering the ticket you already hold is a no-op success, so a restarted
 session runs the same step again safely.
@@ -165,10 +186,15 @@ the slice quietly — the breakdown was approved at that granularity.
 If you cannot finish, **release it** rather than sit on it:
 
 ```sh
-ork meta <ticket> claimed=          # the empty value deletes the key
+ork release <ticket> --token <token>   # the token acquisition printed
 ork status <ticket> todo
-ork untether <ticket>               # if you tethered — idempotent, safe blind
+ork untether <ticket>                  # if you tethered — idempotent, safe blind
 ```
+
+A release that names the wrong token, or none, answers
+`ORK_CLAIM_TOKEN_MISMATCH` and changes nothing — the claim you meant to give
+back is still yours. Read the current one with `ork claim <ticket> --json` and
+release again.
 
 Then close out anyway. A released ticket with a close-out behind it is a head
 start for the next session; a released ticket with nothing behind it is the same
@@ -181,9 +207,15 @@ it** — `--stdin` replaces the whole body, so a write composed from memory
 silently deletes whatever you did not remember:
 
 ```sh
-ork body <ticket>                      # read it whole, first
-ork body <ticket> --stdin              # the same document, criteria ticked off
+ork body <ticket> --json               # read it whole, first — body and version
+ork body <ticket> --stdin --expect-body-version <version>   # criteria ticked off
 ```
+
+The write names the version that read answered with. Without it the write is
+refused (`ORK_PRECONDITION_REQUIRED`); if a reviewer edited the ticket while
+you were building, `ORK_BODY_CONFLICT` hands you their text and writes
+nothing — read again, tick your boxes on top of theirs, save against the
+version you just read.
 
 A criterion you cannot tick is not finished. Either it is done and the box is
 checked, or it is not and this ticket is not `done` yet — an unticked box
@@ -231,9 +263,17 @@ start the next one.
   takes `--json`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "Stream the
   executor's output (`01kz9v2q3r`)" — never a bare ULID.
-- `ork meta <ref> <key>=` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork meta <ref> <key>=` with an empty value deletes the key — every key but
+  the two a claim is made of. `claimed` and `claimToken` are protected, and
+  `ork meta` refuses them outright rather than appearing to work.
+- `ork claim <ref> --owner <label>` takes a claim and prints its token,
+  `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
+  --token <token>` gives it back, `ork release <ref> --force` breaks it.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: `blocked` comes from incoming `blocks`

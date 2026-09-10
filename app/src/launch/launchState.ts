@@ -1,19 +1,16 @@
 /**
- * Where the chassis stands with respect to a repo, as the page reads it, and
- * the two routings that hang off it: which surface the page shows, and which
- * zone of the welcome page answers a failure.
+ * Where this window stands with respect to a repository, as the page reads it,
+ * and the two routings that hang off it: which surface the page shows, and
+ * which zone of the welcome page answers a failure.
  *
- * The shape mirrors `app/src-tauri/src/launch.rs` — a union tagged on `state`
- * with camelCase tags, read once via the `launch_state` command and pushed
- * thereafter as `ork:launch-state`. Everything here is data in, data out, so
- * what the page does with a launch state can be pinned without a chassis, a
- * daemon or a DOM.
+ * It is *derived*, and that is the change the shared daemon made. The chassis
+ * used to run a launch state machine per window and push its transitions; it
+ * owns no daemon now, so it names the target and the service answers whether it
+ * can be served (specification `01M21RJYQP`, decision 7). `launchStateOf` is
+ * where the two halves meet, and everything here is data in, data out — so what
+ * the page does with a launch state can be pinned without a chassis, a daemon
+ * or a DOM.
  */
-
-export interface LaunchEndpoint {
-  port: number;
-  token: string;
-}
 
 /** Who asked for the open. The welcome page words the lead-in differently for
  *  the two; nothing else branches on it. */
@@ -30,8 +27,45 @@ export interface LaunchFailure {
 export type LaunchState =
   | { state: 'noRepo' }
   | { state: 'opening'; path: string }
-  | { state: 'running'; path: string; endpoint: LaunchEndpoint }
+  | { state: 'running'; path: string }
   | LaunchFailure;
+
+/**
+ * The repository as the connection reports it: what the chassis asked for, and
+ * how the service answered. Structurally `RepoView` in `data/connection.tsx`,
+ * declared here so this module stays free of it.
+ */
+export interface RepoReport {
+  path: string | null;
+  source: LaunchSource;
+  failure: { code: string; message: string } | null;
+  opened: boolean;
+}
+
+/**
+ * The launch state, from the target and the answer.
+ *
+ * The order is the rule. A failure wins over everything, because a repository
+ * that cannot be served is the one thing the reader has to act on. Then
+ * `opened`, which is sticky for the life of a target: a connection that drops
+ * under an open graph is an offline banner over that graph, not a window that
+ * has stopped having a repository. Then a target still opening, and finally no
+ * target at all, which is the welcome page.
+ */
+export function launchStateOf(repo: RepoReport): LaunchState {
+  if (repo.path === null) return NO_REPO;
+  if (repo.failure !== null) {
+    return {
+      state: 'failed',
+      path: repo.path,
+      code: repo.failure.code,
+      message: repo.failure.message,
+      source: repo.source,
+    };
+  }
+  if (repo.opened) return { state: 'running', path: repo.path };
+  return { state: 'opening', path: repo.path };
+}
 
 /** Nothing open and nothing trying — also what the page falls back to when the
  *  chassis cannot be asked, since it is the chassis's own default. */
@@ -49,11 +83,11 @@ export const ORK_NOT_INITIALIZED = 'ORK_NOT_INITIALIZED';
  * second, one rung lower: there is a folder, and everything else is still to
  * be made.
  *
- * Only ever a *user* failure here. The `Settled` arm of `advance()` in
- * `app/src-tauri/src/launch.rs` turns a boot-sourced one into plain `noRepo`
- * before it can become a failure at all, so nothing carrying this code and
- * `source: 'boot'` reaches this page: launched in a folder that is not a repo,
- * "no repo yet" is the state, and the page shows its plain welcome.
+ * A boot launch in a folder that is not a repository still reaches this page
+ * carrying it, because the service is the thing that says so and the chassis no
+ * longer degrades anything on the way. `failureZone` is where that is answered:
+ * the offer to make a repository is only ever an answer to a folder somebody
+ * went and chose.
  */
 export const ORK_NO_REPO = 'ORK_NO_REPO';
 
@@ -129,9 +163,9 @@ export function failureZone(failure: LaunchFailure): FailureZone {
     };
   }
   // Answering this one means making a repository out of a folder, which is
-  // only ever an answer to a folder the user went and chose. A boot-sourced
-  // one cannot arrive (see ORK_NO_REPO above); were the chassis ever to send
-  // one, reporting it beats initializing whatever directory ork launched in.
+  // only ever an answer to a folder the user went and chose. A boot-sourced one
+  // does arrive — ork launched in a directory that is not a repository — and
+  // reporting it beats offering to `git init` whatever the terminal was in.
   if (code === ORK_NO_REPO && source === 'user') {
     return { zone: 'init', path, createRepo: true, lead: `${path} is not a git repository.` };
   }

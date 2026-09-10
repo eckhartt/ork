@@ -15,11 +15,7 @@ import {
  * nothing else, and a failure the page can fix is offered rather than reported.
  */
 
-const RUNNING: LaunchState = {
-  state: 'running',
-  path: '/work/ork',
-  endpoint: { port: 4321, token: 'tok' },
-};
+const RUNNING: LaunchState = { state: 'running', path: '/work/ork' };
 
 const failed = (code: string, over: Partial<LaunchFailure> = {}): LaunchFailure => ({
   state: 'failed',
@@ -131,6 +127,21 @@ describe('failureZone', () => {
     // the user intact instead of falling into the offer.
     const zone = failureZone(failed('ORK_FORMAT', { message: 'migrate first' }));
     expect(zone).toMatchObject({ zone: 'error', code: 'ORK_FORMAT', message: 'migrate first' });
+  });
+
+  it('shows a missing Bun as the install guidance the chassis wrote', () => {
+    // The prerequisite failure a Dock launch produces: no bun anywhere the
+    // GUI's PATH can see. The page has no special case for it and must not
+    // grow one — the chassis's message is the actionable text, and the error
+    // zone carries it through verbatim.
+    const guidance =
+      'ork runs on Bun 1.4.2 or newer, and could not find it on this machine.\n' +
+      'probed: /usr/bin/bun, /Users/me/.bun/bin/bun\n' +
+      'install Bun from https://bun.sh, or set ORK_BUN to the bun binary to use.';
+    const zone = failureZone(failed('ORK_NO_BUN', { message: guidance }));
+    expect(zone).toMatchObject({ zone: 'error', code: 'ORK_NO_BUN', message: guidance });
+    expect(zone.zone === 'error' && zone.message).toContain('1.4.2');
+    expect(zone.zone === 'error' && zone.message).toContain('ORK_BUN');
   });
 
   it('offers to make a repository of a chosen folder that is not one', () => {

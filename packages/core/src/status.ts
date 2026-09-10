@@ -1,4 +1,5 @@
 import type { OrkConfig } from './config.js';
+import { CLAIM_KEY, CLAIM_TOKEN_KEY } from './types.js';
 
 /**
  * The status taxonomy, both layers.
@@ -151,8 +152,39 @@ export function isInPlay(node: NodeStatusFacts, config?: OrkConfig): boolean {
  * active status is precisely the bug that let the canvas offer claimed work.
  */
 export function isClaimed(meta: Record<string, unknown> | undefined): boolean {
-  const claimed = meta?.claimed;
+  const claimed = meta?.[CLAIM_KEY];
   return claimed !== undefined && claimed !== null && claimed !== false && claimed !== '';
+}
+
+/** A claim, as it reads off a node: who holds it, and which claim it is. */
+export interface ClaimState {
+  /** The owner label, or null when nothing holds this node. */
+  owner: string | null;
+  /**
+   * The claim token, or null.
+   *
+   * Null with a non-null owner is a *legacy* claim: a `claimed` key written by
+   * the metadata idiom this replaced, before acquisition minted tokens. It
+   * blocks acquisition exactly like any other claim and cannot be released
+   * normally — there is no token to give — so `--force` is its only exit. The
+   * cutover clears every one of them (specification `01M21RJYQP`, decision 9).
+   */
+  token: string | null;
+}
+
+/**
+ * Read the claim off a node's metadata.
+ *
+ * One reader for the CLI, the daemon and the canvas, for the same reason
+ * `isTakeable` is one predicate: three hand-rolled versions of "is this
+ * claimed, and by whom" is how they came to disagree the last time.
+ */
+export function claimOf(meta: Record<string, unknown> | undefined): ClaimState {
+  const token = meta?.[CLAIM_TOKEN_KEY];
+  return {
+    owner: isClaimed(meta) ? String(meta?.[CLAIM_KEY]) : null,
+    token: typeof token === 'string' && token.length > 0 ? token : null,
+  };
 }
 
 export interface TakeabilityInput extends NodeStatusFacts {

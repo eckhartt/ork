@@ -14,7 +14,7 @@ import {
   nextAtcDelay,
   type AtcSession,
 } from '../src/atc.js';
-import { OrkDaemon } from '../src/server.js';
+import { electDaemon, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -311,6 +311,7 @@ describe('OrkDaemon with atc', () => {
   });
 
   afterAll(async () => {
+    releaseHomes();
     await rm(repo, { recursive: true, force: true });
   });
 
@@ -321,7 +322,7 @@ describe('OrkDaemon with atc', () => {
     cleanups.push(() => {
       delete process.env.ORK_ATC_EVENTS_SOCKET;
     });
-    const daemon = await OrkDaemon.start({ repoRoot: repo });
+    const daemon = await electDaemon(join(dir, `home-${serial++}`));
     cleanups.push(() => daemon.stop());
     await until('daemon sees the fleet', () => daemon.atc.agentSessions.has('uuid-1'));
     expect(daemon.atc.connection).toBe('connected');
@@ -332,10 +333,10 @@ describe('OrkDaemon with atc', () => {
     cleanups.push(() => {
       delete process.env.ORK_ATC_EVENTS_SOCKET;
     });
-    const daemon = await OrkDaemon.start({ repoRoot: repo });
+    const daemon = await electDaemon(join(dir, `home-${serial++}`));
     cleanups.push(() => daemon.stop());
     expect(daemon.atc.connection).toBe('never');
-    // Everything it does today: the store answers over the unix socket.
+    // Everything it does today: the service answers over the unix socket.
     const http = await import('node:http');
     const body = await new Promise<string>((resolve, reject) => {
       const req = http.request(

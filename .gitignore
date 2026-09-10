@@ -4,3 +4,5 @@ dist/
 .DS_Store
 target/
 app/src-tauri/resources/
+# The build manifest: minted per build, never committed (scripts/build-manifest.mjs).
+ork-build.json

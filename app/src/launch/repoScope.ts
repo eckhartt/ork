@@ -1,27 +1,32 @@
 /**
- * Which repo this window has open, as something a store key can be built from
- * synchronously.
+ * Which repository this window has *selected*, as something a store key can be
+ * built from synchronously.
  *
- * Web storage is per origin, and this app is one origin however many repos are
- * open in it — so a key that does not name its repo is a key two repos take
- * turns overwriting (decision `01M11DYFC3`, requirements). `sessionStorage`
- * survives the navigation `reload_root` does on every repo switch, which is
- * the case in one window; `localStorage` would be shared across windows too.
+ * It is the **registration** — the daemon's own identity for a repository at a
+ * verified filesystem incarnation — and not the path. Two checkouts of one
+ * repository (a linked worktree and its main checkout) are one registration and
+ * must share one set of tabs and drafts; two independent clones with matching
+ * node IDs are two registrations and must share none, "so that matching node
+ * IDs do not alias drafts or tethers" (specification `01M21RJYQP`, decision 3).
+ *
+ * Web storage is per origin, and this app is one origin however many
+ * repositories are open in it — so a key that does not name its registration is
+ * a key two repositories take turns overwriting.
  *
  * A module value rather than context, because the readers are lazy `useState`
- * initializers: they run once, at mount, and the answer has to be there
- * already. It is — `LaunchGate` sets it the moment the chassis says `running`,
- * and the graph mounts only for `running`, so by the time anything under the
- * gate reads this the repo is known.
+ * initializers and module-scope stores: they run once, at mount, and the answer
+ * has to be there already. It is — the connection writes it synchronously
+ * whenever the selection moves, before the render that mounts anything for the
+ * new selection.
  *
- * Null outside the chassis (browser dev against a manual daemon) and on the
- * welcome page: one repo, one document, nothing to keep apart.
+ * Null with nothing selected — the welcome page — and in browser dev before a
+ * repository has been opened.
  */
 
 let open: string | null = null;
 
-export function setCurrentRepo(path: string | null): void {
-  open = path;
+export function setCurrentRepo(registration: string | null): void {
+  open = registration;
 }
 
 export function currentRepo(): string | null {
@@ -29,11 +34,10 @@ export function currentRepo(): string | null {
 }
 
 /**
- * `base`, scoped to the repo it belongs to.
+ * `base`, scoped to the registration it belongs to.
  *
- * The bare key when there is no repo: the welcome page has no per-repo state
- * to keep, and browser dev has one repo, so a suffix there would only be a
- * suffix.
+ * The bare key when there is none: the welcome page has no per-repository
+ * state to keep, so a suffix there would only be a suffix.
  */
 export function repoScopedKey(base: string, repo: string | null): string {
   return repo === null ? base : `${base}:${repo}`;

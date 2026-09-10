@@ -5,13 +5,15 @@ import { randomBytes } from 'node:crypto';
 
 import {
   ACTIVITY_FORMAT,
-  git,
-  gitOk,
+  directGit,
+  gitSeam,
   HISTORY_FORMAT,
-  lastActivityByNode,
   parseActivityLog,
   RECENCY_FORMAT,
+  type GitSeam,
+  type GitSpawn,
 } from './git.js';
+import { bodyVersion, canonicalBody } from './body.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
 import { newUlid, slugify } from './ids.js';
@@ -26,6 +28,7 @@ import {
 } from './taxonomy.js';
 import type { ActivityCommit } from './protocol.js';
 import { activityKeyOf } from './snapshot.js';
+import { classifyFormat, formatUnsupportedError, type FormatVerdict } from './format.js';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
@@ -33,19 +36,28 @@ import {
   MIN_MANIFEST_FORMAT,
 } from './defaults.js';
 import {
+  claimOf,
   defaultStatus,
   isTerminalCategory,
   statusCategory,
   statusNames,
   statusesOf,
+  type ClaimState,
 } from './status.js';
 import { validateFrontmatter } from './validate.js';
 import {
+  CLAIM_KEY,
+  CLAIM_TOKEN_KEY,
   OrkAppAuthoredError,
+  OrkBodyConflictError,
+  OrkClaimConflictError,
+  OrkClaimTokenMismatchError,
   OrkError,
   OrkFormatError,
   OrkFrozenError,
   OrkNotInitializedError,
+  OrkPreconditionRequiredError,
+  PROTECTED_META_KEYS,
   type EdgeSpec,
   type NodeFrontmatter,
   type NodeStatus,
@@ -55,10 +67,88 @@ import {
 
 export const DATA_BRANCH = 'orchestrator';
 
+/**
+ * Refuse a generic mutation *input* that names a protected claim field.
+ *
+ * "Ordinary setMeta, create metadata, and other generic mutation inputs cannot
+ * write or clear either protected field" (specification `01M21RJYQP`, decision
+ * 5). Refused rather than stripped, and refused for a *no-op* write too: a
+ * caller who typed `claimed=` and got success back would believe it had
+ * released a claim it still holds, which is the exact failure claims exist to
+ * prevent.
+ */
+function refuseProtectedMeta(meta: Record<string, unknown>, what: string): void {
+  const named = PROTECTED_META_KEYS.filter((key) => Object.hasOwn(meta, key));
+  if (named.length === 0) return;
+  throw new OrkError(
+    `${named.join(' and ')} ${named.length === 1 ? 'is a protected claim field' : 'are protected claim fields'} ` +
+      `and ${what} cannot write ${named.length === 1 ? 'it' : 'them'}: take a claim with \`ork claim ` +
+      '<ref> --owner <label>\` and give it back with `ork release <ref> --token <token>`',
+    'ORK_VALIDATION',
+  );
+}
+
+/**
+ * The same rule again, structurally: whatever a patch did to the draft, the
+ * two protected fields came out of it exactly as they went in.
+ *
+ * `refuseProtectedMeta` reads the *input* of the two mutations that take an
+ * arbitrary metadata object today. This reads the *result* of every mutation
+ * there is, so a later one that grows a metadata surface inherits the rule
+ * instead of quietly escaping it.
+ */
+function assertClaimUnchanged(
+  id: string,
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown> | undefined,
+): void {
+  for (const key of PROTECTED_META_KEYS) {
+    if (before?.[key] === after?.[key]) continue;
+    throw new OrkError(
+      `${key} is a protected claim field on ${id} — only claim and release may write it`,
+      'ORK_VALIDATION',
+    );
+  }
+}
+
+/** A claim just acquired: the node it is on, its owner, and its token. */
+export interface ClaimHold {
+  node: OrkNode;
+  owner: string;
+  token: string;
+}
+
+/** A claim just given back, and how. */
+export interface ClaimRelease {
+  node: OrkNode;
+  /** Who held it, or null when nothing did (a forced release of free work). */
+  owner: string | null;
+  /** True when the token was not checked because `--force` said not to. */
+  forced: boolean;
+}
+
 export interface StoreOptions {
   branch?: string;
   /** Override the data worktree location. Default: <git-common-dir>/ork/worktree. */
   worktreeDir?: string;
+  /**
+   * How this store starts Git processes. Default: as direct children of this
+   * process (`spawnGitDirectly`), which is right for library, CLI, migration
+   * and test code.
+   *
+   * The daemon passes the supervised runner instead, so that every Git child
+   * of a repository context inherits the home and repository lock descriptors
+   * and keeps both locks held until it exits — the fence that makes a daemon
+   * SIGKILL mid-commit safe (specification `01M21RJYQP`, decision 2). A store
+   * built without one is unfenced by construction, which is why the daemon's
+   * source is scanned for exactly that (`no-direct-git.test.ts`).
+   */
+  spawnGit?: GitSpawn;
+}
+
+/** The seam a set of store options asks for; the direct one by default. */
+function seamOf(opts: StoreOptions): GitSeam {
+  return opts.spawnGit === undefined ? directGit : gitSeam(opts.spawnGit);
 }
 
 export interface CreateNodeInput {
@@ -161,10 +251,11 @@ export class OrkStore {
   private cachedActivity: Map<string, string> | null = null;
   private identityFlags: string[] = [];
   private observedFormat = MANIFEST_FORMAT;
+  private observedStamp: unknown = MANIFEST_FORMAT;
 
   /**
    * The format stamp this branch was opened at, which is not necessarily the
-   * one this build writes: a format-1 branch stays at 1 until the migration
+   * one this build writes: a format-2 branch stays at 2 until the conversion
    * restamps it. Read by anything that has to know whether it is looking at
    * migrated data. Read-only, because the stamp is a property of the branch and
    * changing it is the migration's job, not an assignment.
@@ -173,30 +264,69 @@ export class OrkStore {
     return this.observedFormat;
   }
 
+  /**
+   * The Git seam this store's children go through.
+   *
+   * Exposed for one caller: the format-3 conversion, which runs *inside* a
+   * repository context and must produce its `git bundle`, its commit and its
+   * verification through the same supervised runner as every ordinary write
+   * (`01M21W89QQ`). A conversion that spawned Git directly would be a writer
+   * this repository's lock does not fence, in the one operation where an
+   * unfenced writer matters most.
+   */
+  get gitSeam(): GitSeam {
+    return this.seam;
+  }
+
+  /**
+   * The stamp exactly as the manifest carries it — including the shapes that
+   * are not a number at all.
+   *
+   * `format` above answers the last *numeric* stamp seen, which is what a
+   * reader that already knows the branch is servable wants. This one is what
+   * the classification needs: a manifest with no format, or with a string
+   * where the number should be, is not a format-2 branch to be converted, and
+   * a getter that folded it into a number would lose exactly that difference
+   * (`format.ts`, `classifyFormat`).
+   */
+  get stamp(): unknown {
+    return this.observedStamp;
+  }
+
   private constructor(
     readonly repoRoot: string,
     readonly dataDir: string,
     readonly branch: string,
     public config: OrkConfig,
+    /**
+     * Every Git child this store produces goes through here, for the store's
+     * whole life. The daemon's is the supervised runner; everyone else's is
+     * the direct spawner.
+     */
+    private readonly seam: GitSeam,
   ) {}
 
   // ── discovery / init ────────────────────────────────────────────────
 
-  static async repoRootOf(cwd: string): Promise<string> {
+  static async repoRootOf(cwd: string, seam: GitSeam = directGit): Promise<string> {
     try {
-      return await git(cwd, 'rev-parse', '--show-toplevel');
+      return await seam.git(cwd, 'rev-parse', '--show-toplevel');
     } catch {
       throw new OrkError(`not inside a git repository: ${cwd}`, 'ORK_NO_REPO');
     }
   }
 
-  private static async commonDir(repoRoot: string): Promise<string> {
-    const dir = await git(repoRoot, 'rev-parse', '--git-common-dir');
+  private static async commonDir(repoRoot: string, seam: GitSeam): Promise<string> {
+    const dir = await seam.git(repoRoot, 'rev-parse', '--git-common-dir');
     return isAbsolute(dir) ? dir : resolve(repoRoot, dir);
   }
 
-  private static async branchExists(repoRoot: string, branch: string): Promise<boolean> {
-    return gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
+  private static async branchExists(
+    repoRoot: string,
+    branch: string,
+    seam: GitSeam,
+  ): Promise<boolean> {
+    return seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`);
   }
 
   /** Open an initialized store. Adopts origin/<branch> on a fresh clone. */
@@ -218,10 +348,11 @@ export class OrkStore {
    */
   static async openUnchecked(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
-    const repoRoot = await OrkStore.repoRootOf(cwd);
-    if (!(await OrkStore.branchExists(repoRoot, branch))) {
-      if (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
-        await git(repoRoot, 'branch', branch, `origin/${branch}`);
+    const seam = seamOf(opts);
+    const repoRoot = await OrkStore.repoRootOf(cwd, seam);
+    if (!(await OrkStore.branchExists(repoRoot, branch, seam))) {
+      if (await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
+        await seam.git(repoRoot, 'branch', branch, `origin/${branch}`);
       } else {
         throw new OrkNotInitializedError(branch);
       }
@@ -234,10 +365,11 @@ export class OrkStore {
   /** Create the orphan data branch and seed it. Idempotent: opens if present. */
   static async init(cwd: string, opts: StoreOptions = {}): Promise<OrkStore> {
     const branch = opts.branch ?? DATA_BRANCH;
-    const repoRoot = await OrkStore.repoRootOf(cwd);
+    const seam = seamOf(opts);
+    const repoRoot = await OrkStore.repoRootOf(cwd, seam);
     const hasBranch =
-      (await OrkStore.branchExists(repoRoot, branch)) ||
-      (await gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`));
+      (await OrkStore.branchExists(repoRoot, branch, seam)) ||
+      (await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`));
     if (hasBranch) return OrkStore.open(cwd, opts);
     const store = await OrkStore.attach(repoRoot, branch, opts, true);
     await store.seed();
@@ -251,14 +383,15 @@ export class OrkStore {
     opts: StoreOptions,
     creating: boolean,
   ): Promise<OrkStore> {
-    const common = await OrkStore.commonDir(repoRoot);
+    const seam = seamOf(opts);
+    const common = await OrkStore.commonDir(repoRoot, seam);
     const dataDir = opts.worktreeDir ?? join(common, 'ork', 'worktree');
 
     const worktreeOk = async (): Promise<boolean> => {
       if (!existsSync(join(dataDir, '.git'))) return false;
-      const head = await git(dataDir, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '');
+      const head = await seam.git(dataDir, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '');
       // An unborn orphan branch still reports its name via symbolic-ref.
-      const symbolic = await git(dataDir, 'symbolic-ref', '--short', '-q', 'HEAD').catch(() => '');
+      const symbolic = await seam.git(dataDir, 'symbolic-ref', '--short', '-q', 'HEAD').catch(() => '');
       return head === branch || symbolic === branch;
     };
 
@@ -270,20 +403,20 @@ export class OrkStore {
           'ORK_WORKTREE',
         );
       }
-      await git(repoRoot, 'worktree', 'prune');
+      await seam.git(repoRoot, 'worktree', 'prune');
       await mkdir(join(common, 'ork'), { recursive: true });
       if (creating) {
-        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch);
+        await OrkStore.addOrphanWorktree(repoRoot, dataDir, branch, seam);
       } else {
         // Adding the worktree is a permanent claim on the branch: it becomes
         // checked out under .git, where the user cannot see it, and their own
         // `git switch <branch>` is refused from then on. So a branch that only
         // shares ork's name — somebody's own 'orchestrator' — has to be turned
         // away before the claim, not after it.
-        if (!(await gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
+        if (!(await seam.gitOk(repoRoot, 'cat-file', '-e', `refs/heads/${branch}:config.yml`))) {
           throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
         }
-        await git(repoRoot, 'worktree', 'add', dataDir, branch);
+        await seam.git(repoRoot, 'worktree', 'add', dataDir, branch);
       }
       claimed = true;
     }
@@ -300,15 +433,15 @@ export class OrkStore {
         throw new OrkError(`config.yml missing on '${branch}' branch`, 'ORK_CONFIG');
       }
 
-      const store = new OrkStore(repoRoot, dataDir, branch, config);
-      if (!(await gitOk(dataDir, 'config', 'user.email'))) {
+      const store = new OrkStore(repoRoot, dataDir, branch, config, seam);
+      if (!(await seam.gitOk(dataDir, 'config', 'user.email'))) {
         store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
       }
       return store;
     } catch (err) {
       // What can only be judged after the checkout — an unparseable config.yml,
       // say — still has to hand the branch back before it reports.
-      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir);
+      if (claimed) await OrkStore.releaseWorktree(repoRoot, dataDir, seam);
       throw err;
     }
   }
@@ -324,28 +457,38 @@ export class OrkStore {
     repoRoot: string,
     dataDir: string,
     branch: string,
+    seam: GitSeam,
   ): Promise<void> {
-    if (await OrkStore.gitAtLeast(repoRoot, 2, 42)) {
-      await git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
+    if (await OrkStore.gitAtLeast(repoRoot, 2, 42, seam)) {
+      await seam.git(repoRoot, 'worktree', 'add', '--orphan', '-b', branch, dataDir);
       return;
     }
-    await git(repoRoot, 'worktree', 'add', '--detach', dataDir);
-    await git(dataDir, 'switch', '--orphan', branch);
+    await seam.git(repoRoot, 'worktree', 'add', '--detach', dataDir);
+    await seam.git(dataDir, 'switch', '--orphan', branch);
   }
 
   /** `git version 2.42.0`, `git version 2.39.3 (Apple Git-146)`. */
-  private static async gitAtLeast(cwd: string, major: number, minor: number): Promise<boolean> {
-    const version = /\b(\d+)\.(\d+)/.exec(await git(cwd, '--version').catch(() => ''));
+  private static async gitAtLeast(
+    cwd: string,
+    major: number,
+    minor: number,
+    seam: GitSeam,
+  ): Promise<boolean> {
+    const version = /\b(\d+)\.(\d+)/.exec(await seam.git(cwd, '--version').catch(() => ''));
     if (!version) return false;
     const [haveMajor, haveMinor] = [Number(version[1]), Number(version[2])];
     return haveMajor > major || (haveMajor === major && haveMinor >= minor);
   }
 
   /** Give back a worktree we claimed but turned out not to be able to use. */
-  private static async releaseWorktree(repoRoot: string, dataDir: string): Promise<void> {
-    if (await gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
+  private static async releaseWorktree(
+    repoRoot: string,
+    dataDir: string,
+    seam: GitSeam,
+  ): Promise<void> {
+    if (await seam.gitOk(repoRoot, 'worktree', 'remove', '--force', dataDir)) return;
     await rm(dataDir, { recursive: true, force: true }).catch(() => {});
-    await gitOk(repoRoot, 'worktree', 'prune');
+    await seam.gitOk(repoRoot, 'worktree', 'prune');
   }
 
   private async seed(): Promise<void> {
@@ -373,6 +516,60 @@ export class OrkStore {
    * a branch, because a stamp bumped by an ordinary write would lock an old
    * binary out of a branch nobody had migrated yet.
    */
+  /**
+   * Re-read the branch's format stamp and refuse a format this build does not
+   * support — the same gate `open` runs, on a store that is already open.
+   *
+   * The daemon holds a repository context across many commands, so the gate
+   * that ran once at open is not enough: the data branch is Git, and a pull, a
+   * `git checkout` or another machine's migration can raise the stamp under a
+   * live context. Every explicit acquisition re-runs it, which is what makes
+   * "ordinary requests are accepted only when the target repository is ready"
+   * true for the second command as well as the first (specification
+   * `01M21RJYQP`, decisions 2 and 3).
+   */
+  async revalidateFormat(): Promise<void> {
+    await this.checkManifest();
+  }
+
+  /**
+   * Re-read the stamp and answer this build's verdict on it, rather than
+   * throwing on anything but the current format.
+   *
+   * What the shared daemon runs at every acquisition. `revalidateFormat` above
+   * is the library gate and refuses everything outside the range; the service
+   * needs the difference between the two refusals, because one of them
+   * (`migrate-required`) still hands the caller a handle and answers three
+   * operations on it (specification `01M21RJYQP`, decision 2).
+   *
+   * A format newer than this build still throws: there is no state for it and
+   * no command that fixes it.
+   */
+  async revalidateVerdict(): Promise<FormatVerdict> {
+    const found = await this.readStamp();
+    const verdict = classifyFormat(found);
+    if (verdict === 'unsupported') throw formatUnsupportedError(found, this.dataDir);
+    return verdict;
+  }
+
+  /**
+   * Open a store for the service: no gate, and the verdict beside it.
+   *
+   * The one door a daemon opens a repository through. `openUnchecked` skips
+   * the gate entirely and is the conversion's own door; this skips it and then
+   * *classifies*, so a below-floor branch comes back as a store the migration
+   * operations can address and an above-ceiling one comes back as a refusal.
+   */
+  static async openClassified(
+    cwd: string,
+    opts: StoreOptions = {},
+  ): Promise<{ store: OrkStore; verdict: FormatVerdict }> {
+    const store = await OrkStore.openUnchecked(cwd, opts);
+    const verdict = classifyFormat(store.stamp);
+    if (verdict === 'unsupported') throw formatUnsupportedError(store.stamp, store.dataDir);
+    return { store, verdict };
+  }
+
   private async checkManifest(): Promise<void> {
     assertFormatSupported(await this.readStamp());
   }
@@ -387,9 +584,11 @@ export class OrkStore {
     try {
       const manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
       const found = (manifest as { format?: unknown })?.format;
+      this.observedStamp = found;
       if (typeof found === 'number') this.observedFormat = found;
       return found;
     } catch {
+      this.observedStamp = undefined;
       return undefined;
     }
   }
@@ -397,13 +596,13 @@ export class OrkStore {
   // ── commits ─────────────────────────────────────────────────────────
 
   private async commitAll(message: string): Promise<boolean> {
-    let status = await git(this.dataDir, 'status', '--porcelain');
+    let status = await this.seam.git(this.dataDir, 'status', '--porcelain');
     if (await this.sweepTmpResidue(status)) {
-      status = await git(this.dataDir, 'status', '--porcelain');
+      status = await this.seam.git(this.dataDir, 'status', '--porcelain');
     }
     if (status === '') return false;
-    await git(this.dataDir, 'add', '-A');
-    await git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
+    await this.seam.git(this.dataDir, 'add', '-A');
+    await this.seam.git(this.dataDir, ...this.identityFlags, 'commit', '--quiet', '--no-verify', '-m', message);
     return true;
   }
 
@@ -466,7 +665,7 @@ export class OrkStore {
    */
   private async stampActivity(file: string): Promise<void> {
     if (this.cachedActivity === null || !file.startsWith('nodes/')) return;
-    const at = await git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
+    const at = await this.seam.git(this.dataDir, 'log', '-1', `--format=${RECENCY_FORMAT}`).catch(() => '');
     // A date we could not read is one we must not guess at: drop the cache and
     // let the next reader rebuild it from the branch.
     if (at === '') this.cachedActivity = null;
@@ -484,7 +683,7 @@ export class OrkStore {
       // commitAll staged the write before failing, so restoring the worktree
       // alone would leave the edit in the index for the next commit to carry.
       // gitOk, not git: an unborn branch has no HEAD to reset the entry to.
-      await gitOk(this.dataDir, 'reset', '--quiet', '--', file);
+      await this.seam.gitOk(this.dataDir, 'reset', '--quiet', '--', file);
     } catch {
       // Nothing left to try; the mutation's own error is already on its way up.
     }
@@ -547,7 +746,7 @@ export class OrkStore {
    */
   async lastActivity(force = false): Promise<ReadonlyMap<string, string>> {
     if (this.cachedActivity && !force) return this.cachedActivity;
-    this.cachedActivity = await lastActivityByNode(this.dataDir).catch(() => new Map());
+    this.cachedActivity = await this.seam.lastActivityByNode(this.dataDir).catch(() => new Map());
     return this.cachedActivity;
   }
 
@@ -635,7 +834,12 @@ export class OrkStore {
       if (input.parent) raw.parent = input.parent;
       if (input.edges?.length) raw.edges = input.edges;
       if (input.bindings && Object.keys(input.bindings).length) raw.bindings = input.bindings;
-      if (input.meta && Object.keys(input.meta).length) raw.meta = input.meta;
+      if (input.meta && Object.keys(input.meta).length) {
+        // A node cannot be born claimed: acquisition is its own operation, and
+        // a creation that could seed `claimed` would be one that skipped it.
+        refuseProtectedMeta(input.meta, 'create metadata');
+        raw.meta = input.meta;
+      }
       const fm = validateFrontmatter(raw, this.config);
       if (fm.parent && !graph.has(fm.parent)) {
         throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
@@ -646,7 +850,10 @@ export class OrkStore {
         }
       }
       const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
-      const node: OrkNode = { fm, body: (input.body ?? '').replace(/\s+$/, ''), file };
+      // Canonical here and not merely trimmed: what the reply carries has to
+      // be byte-identical to what a read of the file will return, or the
+      // version a caller computes from the reply is a version of nothing.
+      const node: OrkNode = { fm, body: canonicalBody(input.body ?? ''), file };
       await this.writeAndCommit(
         file,
         serializeNodeFile(node.fm, node.body),
@@ -661,7 +868,7 @@ export class OrkStore {
     /** A function when the subject can only be written once the edit is known. */
     message: string | ((node: OrkNode) => string),
     apply: (node: OrkNode, graph: Graph) => void,
-    opts: { allowFrozen?: boolean; rewritesRecord?: boolean } = {},
+    opts: { allowFrozen?: boolean; rewritesRecord?: boolean; claim?: boolean } = {},
   ): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
@@ -683,6 +890,10 @@ export class OrkStore {
         fm: JSON.parse(JSON.stringify(existing.fm)) as NodeFrontmatter,
       };
       apply(draft, graph);
+      // The claim fields, checked on the way out rather than on the way in:
+      // `opts.claim` is the only thing in this store allowed to have moved
+      // either of them, and everything else is held to what it read.
+      if (opts.claim !== true) assertClaimUnchanged(id, existing.fm.meta, draft.fm.meta);
 
       const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
       if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
@@ -703,7 +914,7 @@ export class OrkStore {
         if (!graph.has(edge.to)) throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
       }
 
-      const node: OrkNode = { file: existing.file, body: draft.body.replace(/\s+$/, ''), fm };
+      const node: OrkNode = { file: existing.file, body: canonicalBody(draft.body), fm };
       await this.writeAndCommit(
         node.file,
         serializeNodeFile(node.fm, node.body),
@@ -815,6 +1026,7 @@ export class OrkStore {
   }
 
   async setMeta(id: string, patch: Record<string, unknown>): Promise<OrkNode> {
+    refuseProtectedMeta(patch, '`ork meta`');
     return this.patchNode(id, `node: meta ${id}`, (node) => {
       const meta: Record<string, unknown> = { ...(node.fm.meta ?? {}) };
       for (const [key, value] of Object.entries(patch)) {
@@ -825,11 +1037,156 @@ export class OrkStore {
     });
   }
 
-  async setBody(id: string, body: string): Promise<OrkNode> {
+  // ── claims ──────────────────────────────────────────────────────────
+  //
+  // Four operations, and the reason they are operations rather than metadata
+  // writes: "Two agents claiming the same node get exactly one winner, and
+  // only the holder of the claim's token can release it normally."
+  //
+  // Every one of them runs through `patchNode`, so every one of them reads the
+  // graph and writes it inside *one* queued mutation. That is the whole
+  // mechanism — the check and the commit cannot be interleaved because there
+  // is nothing to interleave them with, and a second claimant queued behind
+  // the first reads a graph that already has the first claim in it.
+  //
+  // Claims survive disconnect and restart, and have no heartbeat and no
+  // expiry: they are graph state, in git, and nothing sweeps them.
+
+  /**
+   * Acquire the claim: owner label and a fresh 256-bit token, one commit.
+   *
+   * Conflicts even under an equal owner label — "owner labels are reusable and
+   * an equal label is not proof of the same claimant". After an acquisition
+   * whose response was lost, the recovery is `readClaim`, never this.
+   */
+  async acquireClaim(id: string, owner: string): Promise<ClaimHold> {
+    const label = owner.trim();
+    if (label === '') {
+      throw new OrkError('a claim needs an owner label to hold it', 'ORK_VALIDATION');
+    }
+    const token = randomBytes(32).toString('hex');
+    const node = await this.patchNode(
+      id,
+      `node: claim ${id} → ${label}`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        const current = claimOf(meta);
+        if (current.owner !== null) throw new OrkClaimConflictError(id, current.owner);
+        meta[CLAIM_KEY] = label;
+        meta[CLAIM_TOKEN_KEY] = token;
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner: label, token };
+  }
+
+  /**
+   * Claim inspection: who holds this node, and which claim it is.
+   *
+   * A read, so it does not queue behind writes and cannot fail the way an
+   * acquisition can. This is the specified recovery path after an uncertain
+   * acquisition: the token is coordination data, not a secret, so reading it
+   * back is how a claimant that lost its response learns whether it won.
+   */
+  async readClaim(id: string): Promise<ClaimState & { node: OrkNode }> {
+    const graph = await this.load();
+    const node = graph.get(id);
+    if (!node) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+    return { node, ...claimOf(node.fm.meta) };
+  }
+
+  /**
+   * Normal release: the token is compared and both fields are removed in the
+   * same queued operation, so a refusal means nothing changed.
+   */
+  async releaseClaim(id: string, token: string): Promise<ClaimRelease> {
+    let owner: string | null = null;
+    const node = await this.patchNode(
+      id,
+      () => `node: release ${id}${owner === null ? '' : ` (${owner})`}`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        const current = claimOf(meta);
+        // Absent, legacy-without-a-token, or simply not this claim: one
+        // refusal, because from the graph's side they are one fact — the
+        // token given is not the token of the claim that is there.
+        if (current.token === null || current.token !== token) {
+          throw new OrkClaimTokenMismatchError(id, current.owner);
+        }
+        owner = current.owner;
+        delete meta[CLAIM_KEY];
+        delete meta[CLAIM_TOKEN_KEY];
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner, forced: false };
+  }
+
+  /**
+   * Force-release: break the claim without its token.
+   *
+   * Separately named and separately reached, deliberately. "Force-release is
+   * explicit and does not masquerade as normal release" — it is what breaks a
+   * claim whose holder is gone, and the only exit a legacy tokenless claim
+   * has. It says what it did: the owner it broke, or nothing.
+   */
+  async forceReleaseClaim(id: string): Promise<ClaimRelease> {
+    let owner: string | null = null;
+    const node = await this.patchNode(
+      id,
+      () =>
+        owner === null
+          ? `node: force-release ${id} (was unclaimed)`
+          : `node: force-release ${id} (was ${owner})`,
+      (draft) => {
+        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+        owner = claimOf(meta).owner;
+        delete meta[CLAIM_KEY];
+        delete meta[CLAIM_TOKEN_KEY];
+        draft.fm.meta = meta;
+      },
+      { claim: true },
+    );
+    return { node, owner, forced: true };
+  }
+
+  /**
+   * Replace the body, but only the body this caller read.
+   *
+   * The precondition is not optional (`01M21W85DD`): `expectBodyVersion` names
+   * the version the new text was written against, and a save that names none
+   * is refused rather than completed, because a write that reads the current
+   * version for itself would overwrite exactly the competing edit the
+   * precondition exists to protect.
+   *
+   * The load, the comparison, the validation and the commit are one
+   * `patchNode`, and therefore one queued mutation: there is nothing to
+   * interleave between reading the current body and writing over it, so two
+   * replacements from one base produce one commit and one `ORK_BODY_CONFLICT`.
+   * The same queue is why a claim taken or a status moved in between changes
+   * nothing here — those commits do not touch the body, so the version they
+   * leave behind is the version this caller read.
+   */
+  async setBody(id: string, body: string, expectBodyVersion: string): Promise<OrkNode> {
     return this.patchNode(
       id,
       `node: body ${id}`,
       (node) => {
+        // `node.body` is the body as loaded a moment ago inside this mutation,
+        // canonical since `parseNodeFile` made it so. Comparing versions
+        // rather than text keeps one rule in one place.
+        const current = bodyVersion(node.body);
+        // Absent covers the wire as well as the type: RPC args arrive as an
+        // array, and a client that sends two of them is a client that named no
+        // precondition — which is the refusal, not a default.
+        if (typeof expectBodyVersion !== 'string' || expectBodyVersion === '') {
+          throw new OrkPreconditionRequiredError(id, current);
+        }
+        if (expectBodyVersion !== current) {
+          throw new OrkBodyConflictError(id, node.body, current, expectBodyVersion);
+        }
         node.body = body;
       },
       { rewritesRecord: true },
@@ -961,7 +1318,7 @@ export class OrkStore {
       return {
         added: result.added,
         present: result.present,
-        commit: await git(this.dataDir, 'rev-parse', 'HEAD'),
+        commit: await this.seam.git(this.dataDir, 'rev-parse', 'HEAD'),
       };
     });
   }
@@ -972,11 +1329,11 @@ export class OrkStore {
   async sync(): Promise<SyncResult> {
     return this.queue.run(async () => {
       const result: SyncResult = { pulled: false, pushed: false };
-      if (!(await gitOk(this.dataDir, 'remote', 'get-url', 'origin'))) {
+      if (!(await this.seam.gitOk(this.dataDir, 'remote', 'get-url', 'origin'))) {
         result.note = 'no origin remote';
         return result;
       }
-      const remoteHas = await gitOk(
+      const remoteHas = await this.seam.gitOk(
         this.dataDir,
         'rev-parse',
         '--verify',
@@ -985,16 +1342,16 @@ export class OrkStore {
       );
       try {
         if (remoteHas) {
-          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
           result.pulled = true;
         }
         try {
-          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
           result.pushed = true;
         } catch {
-          await git(this.dataDir, 'fetch', '--quiet', 'origin');
-          await git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
-          await git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'fetch', '--quiet', 'origin');
+          await this.seam.git(this.dataDir, 'pull', '--rebase', '--quiet', 'origin', this.branch);
+          await this.seam.git(this.dataDir, 'push', '--quiet', '-u', 'origin', this.branch);
           result.pulled = true;
           result.pushed = true;
         }
@@ -1015,7 +1372,7 @@ export class OrkStore {
   /** Append-only history for a node file (the audit log is git itself). */
   async nodeHistory(id: string): Promise<string> {
     const node = await this.getNode(id);
-    return git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
+    return this.seam.git(this.dataDir, 'log', `--format=${HISTORY_FORMAT}`, '--date=short', '--', node.file);
   }
 
   /**
@@ -1032,11 +1389,22 @@ export class OrkStore {
       );
     }
     return parseActivityLog(
-      await git(this.dataDir, 'log', '-n', String(count), `--format=${ACTIVITY_FORMAT}`),
+      await this.seam.git(this.dataDir, 'log', '-n', String(count), `--format=${ACTIVITY_FORMAT}`),
     );
   }
 
   async idle(): Promise<void> {
     await this.queue.idle();
+  }
+
+  /**
+   * How many commits are queued or running right now.
+   *
+   * A drain reports progress against this (specification `01M21RJYQP`,
+   * decision 2: "completes accepted operations and pending commits"), and an
+   * operator watching a stop needs to see it fall rather than a spinner.
+   */
+  get pendingWrites(): number {
+    return this.queue.depth;
   }
 }

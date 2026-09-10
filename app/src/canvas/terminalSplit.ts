@@ -41,44 +41,6 @@ export const DEFAULT_TERMINAL_WIDTH = 600;
 export const MIN_TERMINAL_WIDTH = 320;
 
 /** The key our object sits under, so the rest of the file stays somebody else's. */
-const TERMINAL_KEY = 'terminal';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The terminal width a stored layout asks for.
- *
- * Every unreadable shape answers with the default rather than throwing, for
- * the same reason `readPanelWidth` does: this file is on a branch a person can
- * edit and a merge can conflict over, and none of that is worth a canvas that
- * will not open. A readable number is still clamped up to the minimum — a
- * stored sliver would open as a pane too narrow to grab the divider of.
- */
-export function readTerminalWidth(stored: unknown): number {
-  if (!isRecord(stored)) return DEFAULT_TERMINAL_WIDTH;
-  const terminal = stored[TERMINAL_KEY];
-  if (!isRecord(terminal)) return DEFAULT_TERMINAL_WIDTH;
-  const width = terminal.width;
-  if (typeof width !== 'number' || !Number.isFinite(width)) return DEFAULT_TERMINAL_WIDTH;
-  return Math.max(MIN_TERMINAL_WIDTH, Math.round(width));
-}
-
-/**
- * The layout file to write back, with this width in it. Everything already in
- * the file is carried across untouched — a writer that replaced the document
- * with its own one key would delete the rest of it a save at a time.
- *
- * Only the width. Whether the pane is OPEN is not stored here: that lives in
- * session storage, because the shell survives the reload the chassis does on
- * every repo switch and the pane has to come back with it. Committing it to
- * the data branch would also make "I opened a terminal once" a commit.
- */
-export function writeTerminalWidth(stored: unknown, width: number): Record<string, unknown> {
-  return { ...(isRecord(stored) ? stored : {}), [TERMINAL_KEY]: { width: Math.round(width) } };
-}
-
 /**
  * Where a divider drag may actually put the terminal's edge, inside a run
  * `total` px wide.

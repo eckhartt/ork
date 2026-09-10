@@ -1,4 +1,5 @@
 import * as YAML from 'yaml';
+import { canonicalBody } from './body.js';
 import { OrkError, type NodeFrontmatter } from './types.js';
 
 export interface ParsedFile {
@@ -12,6 +13,14 @@ export interface ParsedFile {
  * A leading BOM is dropped first — the branch is meant to be hand-editable,
  * and Windows editors prepend one — otherwise the file would be rejected
  * for not starting with `---` when it plainly does.
+ *
+ * The body comes back **canonical** (`01M21W85DD`): CRLF normalized, trailing
+ * whitespace gone from the end of the whole body, no terminal newline. This is
+ * the read path the specification changes — a loaded node's body used to carry
+ * the serializer's newline while a just-created one did not, and a version
+ * computed over two different representations of one document would conflict
+ * a save against itself. Every reader of a node file goes through here, so
+ * this is the one place it has to be true.
  */
 export function parseNodeFile(content: string): ParsedFile {
   const normalized = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
@@ -34,7 +43,7 @@ export function parseNodeFile(content: string): ParsedFile {
   if (fm === null || typeof fm !== 'object' || Array.isArray(fm)) {
     throw new OrkError('frontmatter must be a YAML mapping', 'ORK_PARSE');
   }
-  return { fm: fm as Record<string, unknown>, body };
+  return { fm: fm as Record<string, unknown>, body: canonicalBody(body) };
 }
 
 const KEY_ORDER: (keyof NodeFrontmatter)[] = [
@@ -72,6 +81,9 @@ export function serializeNodeFile(fm: NodeFrontmatter, body: string): string {
     ordered[key] = value;
   }
   const yaml = YAML.stringify(ordered, { lineWidth: 0, indent: 2 });
-  const trimmedBody = body.replace(/\s+$/, '');
-  return `---\n${yaml}---\n${trimmedBody === '' ? '' : trimmedBody + '\n'}`;
+  // The same normalization `bodyVersion` hashes, by construction rather than
+  // by coincidence: what a file holds and what a version names must never be
+  // two different rules that happen to agree today.
+  const canonical = canonicalBody(body);
+  return `---\n${yaml}---\n${canonical === '' ? '' : canonical + '\n'}`;
 }

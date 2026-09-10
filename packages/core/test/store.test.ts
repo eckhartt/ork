@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as YAML from 'yaml';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { bodyVersion } from '../src/body.js';
 import { DirectClient } from '../src/client.js';
 import { MANIFEST_FORMAT, MIN_MANIFEST_FORMAT } from '../src/defaults.js';
 import { git, gitOk, parseNodeHistory } from '../src/git.js';
@@ -113,7 +114,10 @@ describe('the data format gate', () => {
   it('stamps the current format on a fresh branch', async () => {
     const manifest = JSON.parse(await readFile(join(store.dataDir, 'manifest.json'), 'utf8'));
     expect(manifest.format).toBe(MANIFEST_FORMAT);
-    expect(MANIFEST_FORMAT).toBe(2);
+    // The cutover's format. A fresh store is format 3 and no lower: "normal
+    // new stores accept only format 3 and fresh init creates it through the
+    // daemon" (specification `01M21RJYQP`, decision 9).
+    expect(MANIFEST_FORMAT).toBe(3);
     expect(store.format).toBe(MANIFEST_FORMAT);
   });
 
@@ -123,34 +127,35 @@ describe('the data format gate', () => {
     expect(() => assertFormatSupported(2, 1, 1)).toThrow(
       'data branch format is 2, this build expects 1 — migrate first',
     );
-    // And the reverse, which is the build the cutover ships: once ork's own
-    // branch is migrated the floor rises to 2 and format-1 data is refused the
-    // same way.
-    expect(() => assertFormatSupported(1, 2, 2)).toThrow(
-      'data branch format is 1, this build expects 2 — migrate first',
+    // And the reverse, which is the build the cutover ships: the floor rises
+    // to 3 and format-2 data is refused the same way.
+    expect(() => assertFormatSupported(2, 3, 3)).toThrow(
+      'data branch format is 2, this build expects 3 — migrate first',
     );
     // Nonsense in the stamp is not a version, it is a broken branch.
-    for (const bad of [undefined, null, '2', 2.5, 0]) {
+    for (const bad of [undefined, null, '3', 2.5, 0]) {
       expect(() => assertFormatSupported(bad), JSON.stringify(bad)).toThrow(OrkFormatError);
     }
   });
 
   it('refuses an unmigrated branch, and no ordinary write touches the stamp', async () => {
-    // The transitional era ended at the cutover: ork's own branch is migrated,
-    // the floor is up, and format-1 data gets the migrate-first refusal.
-    expect(MIN_MANIFEST_FORMAT).toBe(2);
-    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
+    // The transitional era ended at the cutover: the floor is 3, and format-2
+    // data gets the migrate-first refusal from this library gate. (The
+    // *service* answers it differently — migrate-required, with a handle — and
+    // `format.test.ts` is where that difference lives.)
+    expect(MIN_MANIFEST_FORMAT).toBe(3);
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
     await git(store.dataDir, 'add', '-A');
-    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 1');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 2');
     await expect(OrkStore.open(repo)).rejects.toThrow(
-      'data branch format is 1, this build expects 2 — migrate first',
+      'data branch format is 2, this build expects 3 — migrate first',
     );
 
     // The stamp is still the migration's alone. On a current-format branch an
     // ordinary edit leaves manifest.json byte-identical.
-    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+    await writeFile(join(store.dataDir, 'manifest.json'), JSON.stringify({ format: 3 }) + '\n');
     await git(store.dataDir, 'add', '-A');
-    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 2');
+    await git(store.dataDir, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'back to 3');
     const reopened = await OrkStore.open(repo);
     const before = await readFile(join(reopened.dataDir, 'manifest.json'), 'utf8');
     await reopened.createNode({ type: 'doc', title: 'written after the cutover' });
@@ -337,18 +342,23 @@ describe('node lifecycle', () => {
       title: 'Use Tauri',
       status: 'deciding',
     });
-    await store.setBody(dec.fm.id, 'Locked on spike evidence.');
+    await store.setBody(dec.fm.id, 'Locked on spike evidence.', bodyVersion(''));
     await store.setStatus(dec.fm.id, 'ruled');
-    await expect(store.setBody(dec.fm.id, 'rewrite history')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setBody(dec.fm.id, 'rewrite history', bodyVersion('Locked on spike evidence.'))).rejects.toThrow(OrkFrozenError);
     await expect(store.setTitle(dec.fm.id, 'nope')).rejects.toThrow(OrkFrozenError);
     await expect(store.setStatus(dec.fm.id, 'deciding')).rejects.toThrow(OrkFrozenError);
     // The refusal names what the node actually is, not what decisions used to
     // be called, and still says what to do instead.
-    const err = await store.setBody(dec.fm.id, 'x').catch((e: OrkError) => e);
+    const err = await store.setBody(dec.fm.id, 'x', bodyVersion('Locked on spike evidence.')).catch((e: OrkError) => e);
     expect((err as OrkError).message).toMatch(/^decision \S+ is ruled and frozen/);
     expect((err as OrkError).message).toMatch(/supersede it with a new decision/);
     await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
-    await expect(store.setMeta(dec.fm.id, { claimed: 'someone' })).rejects.toThrow(OrkFrozenError);
+    await expect(store.setMeta(dec.fm.id, { ticket: 'build' })).rejects.toThrow(OrkFrozenError);
+    // Claims are not an exception to freezing: "validation continues to
+    // enforce eligible writable nodes, frozen types and app-authored
+    // restrictions" (specification `01M21RJYQP`, decision 5).
+    await expect(store.acquireClaim(dec.fm.id, 'someone')).rejects.toThrow(OrkFrozenError);
+    await expect(store.forceReleaseClaim(dec.fm.id)).rejects.toThrow(OrkFrozenError);
 
     // The one legal edit on a frozen node — and it goes both ways. A node that
     // could be archived and never restored would be deletable by housekeeping,
@@ -364,15 +374,15 @@ describe('node lifecycle', () => {
     // and editing a dead question into a live one is the same forgery.
     const moot = await store.createNode({ type: 'decision', title: 'Ship on Tuesday?' });
     await store.setStatus(moot.fm.id, 'moot');
-    await expect(store.setBody(moot.fm.id, 'actually')).rejects.toThrow(OrkFrozenError);
+    await expect(store.setBody(moot.fm.id, 'actually', bodyVersion(''))).rejects.toThrow(OrkFrozenError);
 
     // `living` is a done-category status, but doc is not a freezing type — a
     // current document stays editable forever, which is why the word exists.
     const glossary = await store.createNode({ type: 'doc', title: 'glossary' });
     await store.setStatus(glossary.fm.id, 'living');
-    expect((await store.setBody(glossary.fm.id, 'a current definition')).body).toBe(
-      'a current definition',
-    );
+    expect(
+      (await store.setBody(glossary.fm.id, 'a current definition', bodyVersion(''))).body,
+    ).toBe('a current definition');
     expect((await store.setTitle(glossary.fm.id, 'the glossary')).fm.title).toBe('the glossary');
   });
 
@@ -429,11 +439,14 @@ describe('node lifecycle', () => {
       const dec = await store.createNode({ type: 'decision', title: 'frozen', status: 'ruled' });
       expect((await store.archive(dec.fm.id)).fm.archived).toBe(true);
       // Still frozen while it is away: archiving is not a way in.
-      await expect(store.setBody(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
+      await expect(store.setBody(dec.fm.id, 'x', bodyVersion(''))).rejects.toThrow(
+        OrkFrozenError,
+      );
       await expect(store.setTitle(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
       await expect(store.retype(dec.fm.id, 'doc')).rejects.toThrow(OrkFrozenError);
       await expect(store.setStatus(dec.fm.id, 'moot')).rejects.toThrow(OrkFrozenError);
-      await expect(store.setMeta(dec.fm.id, { claimed: 'x' })).rejects.toThrow(OrkFrozenError);
+      await expect(store.setMeta(dec.fm.id, { ticket: 'x' })).rejects.toThrow(OrkFrozenError);
+      await expect(store.acquireClaim(dec.fm.id, 'x')).rejects.toThrow(OrkFrozenError);
       // And it comes back out. Archiving a frozen node it could never leave
       // would be a delete, and there is no delete.
       expect((await store.restore(dec.fm.id)).fm.archived).toBeUndefined();
@@ -604,14 +617,15 @@ describe('app-authored records', () => {
 
   it('refuses setBody, setTitle and retype once written', async () => {
     const record = await sessionRecord();
-    await expect(store.setBody(record.fm.id, 'rewrote the audit record')).rejects.toThrow(
+    await expect(store.setBody(record.fm.id, 'rewrote the audit record', bodyVersion(summary))).rejects.toThrow(
       OrkAppAuthoredError,
     );
     await expect(store.setTitle(record.fm.id, 'never happened')).rejects.toThrow(OrkAppAuthoredError);
     await expect(store.retype(record.fm.id, 'doc')).rejects.toThrow(OrkAppAuthoredError);
     // Refused, not half-applied: the record on disk is the one the app wrote.
-    // (Bodies come back from disk with the serializer's trailing newline.)
-    expect((await store.load(true)).get(record.fm.id)?.body.trim()).toBe(summary);
+    // Bodies come back from disk canonical now (`01M21W85DD`), so this is an
+    // exact comparison rather than a trimmed one.
+    expect((await store.load(true)).get(record.fm.id)?.body).toBe(summary);
   });
 
   it('refuses retype into the type, so a hand-written node cannot become one', async () => {
@@ -622,7 +636,7 @@ describe('app-authored records', () => {
 
   it('carries the frozen code, so clients already treat it as permanent', async () => {
     const record = await sessionRecord();
-    const err = await store.setBody(record.fm.id, 'nope').catch((e: OrkError) => e);
+    const err = await store.setBody(record.fm.id, 'nope', bodyVersion(summary)).catch((e: OrkError) => e);
     expect(err).toBeInstanceOf(OrkAppAuthoredError);
     expect((err as OrkError).code).toBe('ORK_FROZEN');
     expect((err as OrkError).message).toMatch(/'session' records are app-authored/);
@@ -660,12 +674,14 @@ describe('app-authored records', () => {
     await store.invalidate();
 
     const receipt = await store.createNode({ type: 'receipt', title: 'issued', body: 'as issued' });
-    await expect(store.setBody(receipt.fm.id, 'reissued')).rejects.toThrow(OrkAppAuthoredError);
+    await expect(store.setBody(receipt.fm.id, 'reissued', bodyVersion('as issued'))).rejects.toThrow(OrkAppAuthoredError);
     // Bindings are graph wiring, not the record's text — still allowed.
     expect((await store.setBindings(receipt.fm.id, { pr: 7 })).fm.bindings?.pr).toBe(7);
 
     const memo = await store.createNode({ type: 'memo', title: 'ordinary' });
-    expect((await store.setBody(memo.fm.id, 'edited freely')).body).toBe('edited freely');
+    expect((await store.setBody(memo.fm.id, 'edited freely', bodyVersion(''))).body).toBe(
+      'edited freely',
+    );
   });
 });
 

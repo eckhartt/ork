@@ -159,47 +159,109 @@ scripts           # one-time bootstrap script
 ```
 
 All writes — CLI commands and app edits alike — go through one git-backed
-store with a serializing writer queue. When the daemon is running it owns
-that store: the app talks to it over WebSocket, the CLI over RPC, and it
-broadcasts every change to every client. When no daemon is running, the CLI
-opens the store directly — so `ork` works with nothing else installed or
-launched, and the graph is just as usable headless as it is under the app.
+store with a serializing writer queue, owned by the service for your ork home.
+The app talks to it over WebSocket and the CLI over RPC; it broadcasts every
+change to every client. The CLI never opens the store itself: your first `ork`
+command starts the service if one is not running, so there is exactly one
+writer per repository whether you work headless or under the app.
+
+### The shared service
+
+```sh
+ork daemon start     # elect one owner for this ork home, and serve
+ork daemon status    # what that owner is doing, without starting one
+```
+
+One ork home has one service. `ork daemon start` runs a small native host —
+found through the running build's own artifact manifest, never on your PATH —
+which takes a kernel advisory lock on `~/.ork/service.lock` and, if it wins,
+launches the daemon with that lock descriptor inherited, detached in a session
+of its own. Every simultaneous starter therefore ends up talking to the one
+owner: the losers report its endpoint and state rather than starting a second
+service. The lock, never the socket file, is what proves ownership, so a slow
+or wedged owner is reported and never taken over.
+
+The owner binds `~/.ork/daemon.sock` (0600, in an owner-only home) and writes
+`~/.ork/service.json` — its PID, start time, canonical home, build ID and
+state — which stays readable with no daemon running. `ORK_HOME` selects a
+different home, and each home is its own service. An exported `ORK_SOCKET`
+must name the service for the home you selected, or it is refused with
+`ORK_SOCKET_OVERRIDE_STALE` rather than quietly used.
+
+One service serves every repository you work in. A command opens a session on
+it, then opens the repository this invocation is about — explicit `--repo`,
+otherwise `ORK_REPO`, otherwise the working directory — and works through a
+handle on that repository:
+
+```sh
+ork ls                      # the checkout you are standing in
+ork --repo ~/code/other ls  # somewhere else, same service
+```
+
+A repository is its git common directory, so every linked worktree of one
+checkout is one repository with one queue, and a symlinked path is the same
+repository rather than a second one. Two independent clones are two
+repositories even when they hold the same node IDs, and they never see each
+other's state. The service takes a lock inside each common directory it opens,
+so a second ork home cannot become a second writer of the same graph; it is
+told `ORK_REPO_OWNED_ELSEWHERE` rather than allowed in. A repository directory
+that is replaced or removed under a running service is marked unavailable and
+its handles stop working — reaching whatever is at that path now takes an
+explicit reopen, and nothing is carried across.
 
 ## Getting started
 
 ### Prerequisites
 
-**To run ork: node ≥ 20 and git, both on your PATH.** ork does not ship
-either. The daemon runs on system Node (never pkg-compiled), and `git` is
-where the graph lives, so both are prerequisites rather than dependencies —
-the app's job is to find them, name their versions and say plainly when it
-cannot. `ork version` reports what it found:
+**To run ork: [Bun](https://bun.sh) ≥ 1.4.2 and git, both on your PATH.** ork
+does not ship either. The daemon and the CLI run on your system Bun (never
+compiled into an executable), and `git` is where the graph lives, so both are
+prerequisites rather than dependencies — the app's job is to find them, name
+their versions and say plainly when it cannot. `ork version` reports what it
+found:
 
 ```sh
 ork version
-# cli     9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
-# daemon  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
-# home    9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/9ecccf1@…
-# node    v22.11.0  /opt/homebrew/bin/node
+# cli     19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /opt/homebrew/bin/ork -> …
+# daemon  19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/current/daemon/main.mjs  (pid 50771)
+# home    19212eaa-…  9ecccf1@2026-09-06T12:00:00Z  /Users/you/.ork/versions/19212eaa-…
+# bun     1.4.2     /Users/you/.bun/bin/bun
 # git     2.51.0    /opt/homebrew/bin/git
 ```
 
-A desktop app launched from the Dock does not inherit your shell's PATH, so
-if node lives somewhere unusual (a version manager, say) the daemon spawn
-fails with `ORK_NO_NODE` naming the paths it probed. Set `ORK_NODE` to the
-node binary to use.
+The first column is the **build ID**: one UUID minted per build and carried by
+every artifact of it — the desktop app's page, the CLI, the daemon and the
+native chassis alike, from a manifest injected at build time rather than from
+anything in the environment. The second is the source revision and build time,
+which is what a human reads. A client and a daemon work together only when
+those IDs are byte-equal; anything else is refused with `ORK_BUILD_MISMATCH`,
+naming both IDs, the installation the running daemon came from, and the way
+out:
 
-**To build from source, additionally:** Node ≥ 22 (the packages alone run on
-≥ 20.19, but the app's dev server wants 22), git ≥ 2.42 recommended (older
+```sh
+ork daemon stop      # then wait for the drain, then start again from the
+                     # installation you actually mean to run
+```
+
+There is no compatibility window between builds and no automatic upgrade. The
+read-only `ork version` and the stop control keep working across a mismatch,
+because they are how you diagnose and undo one.
+
+A desktop app launched from the Dock does not inherit your shell's PATH, so
+if Bun lives somewhere unusual (a version manager, say) the daemon spawn
+fails with `ORK_NO_BUN` naming the paths it probed. Set `ORK_BUN` to the bun
+binary to use. Every entry point checks the runtime before it loads anything
+else, so a missing or too-old Bun says so in one line instead of failing in
+the module loader; a check on `node --version` proves nothing here, because
+Bun reports a Node release it has never run.
+
+**To build from source, additionally:** git ≥ 2.42 recommended (older
 versions get a fallback `init` path), and Rust stable ≥ 1.85 for the desktop
-app.
+app. Bun installs, builds and tests the repository as well as running it, so
+there is no second runtime to have.
 
 Platforms: developed and tested on macOS; should work on Linux (unix
 sockets). Windows is untested and unlikely to work yet.
-
-Prerequisites: [Bun](https://bun.sh) 1.4.2 or later installs, builds and
-tests the repository. Until the runtime cutover lands, Node 20.19 or later
-still runs the daemon and the CLI, and Git is required throughout.
 
 ```sh
 git clone https://github.com/eckhartt/ork.git && cd ork
@@ -246,8 +308,9 @@ nested containers, drag-to-connect, drill-in navigation, a markdown editor
 for node bodies, and frontier/blocked/needs-you accents driven by the same
 derived state the CLI reports.
 
-**Where the app installs to.** On launch the app copies its bundled CLI and
-daemon into `~/.ork/versions/<build>/` and points `~/.ork/current` at them;
+**Where the app installs to.** On launch the app copies its bundled CLI,
+daemon and native service host into `~/.ork/versions/<build>/` and points
+`~/.ork/current` at them;
 versions older than the previous one are pruned. "Install 'ork' command in
 PATH" writes a shim at `~/.ork/bin/ork` that runs whatever `current` names,
 and links to *that* from the first writable directory on your PATH — never
@@ -264,7 +327,7 @@ from the build before the app was replaced and a relaunch is the fix.
 Two terminals:
 
 ```sh
-node packages/daemon/dist/main.js --repo <path-to-your-repo>
+bun packages/daemon/dist/main.js --repo <path-to-your-repo>
 # prints {"port":…,"token":…}
 
 cd app && bun run dev
@@ -279,6 +342,27 @@ bun run build       # the CLI test suite runs the built dist/, so build first
 bun run test        # core, cli, daemon — on the Bun runtime
 bun run test:app    # the app's own suite
 ```
+
+### One build ID, in development too
+
+A development checkout is a build like any other. `bun run build`, `vite`,
+`tauri dev` and the test suites each make sure `ork-build.json` exists at the
+repo root and still describes the tree (`scripts/build-manifest.mjs`: the
+manifest carries a digest of the source, and a changed tree gets a fresh ID),
+and every artifact run out of the checkout — the `dist` daemon and CLI, the
+page vite serves, the chassis — reads that one file. So a dev daemon and a dev
+CLI are one build with one ID, and a literal `dev` never reaches a handshake.
+
+**A change to daemon/client contract code needs a coordinated rebuild and
+restart.** The contract is the wire protocol (`@ork/core`'s protocol and node
+model), the app's connection and build modules, and the chassis IPC surface;
+they are outside the hot-reload boundary, so an edit to one triggers a full
+page reload rather than a hot swap, and `app/src/build/hotBoundary.test.ts`
+fails if a module becomes a contract module without being declared. Rebuild
+(`bun run build`, or `bun run bundle:resources` for the packaged artifacts) and
+restart the daemon; a running daemon from before the change is a different
+build and will refuse the new client with `ORK_BUILD_MISMATCH`, which is the
+intended behaviour rather than a bug to work around.
 
 Tests are vitest throughout. The workspace `test` script runs the suites
 with `bun --bun`, which puts the test workers on Bun; a plain `bun run

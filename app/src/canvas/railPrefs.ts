@@ -23,39 +23,6 @@ export const DEFAULT_RAIL_MODE: RailMode = 'auto';
 export type RailMode = 'auto' | 'collapsed';
 
 /** The key our object sits under, so the rest of the file stays somebody else's. */
-const RAIL_KEY = 'rail';
-
-const MODES: readonly RailMode[] = ['auto', 'collapsed'];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The mode a stored layout asks for. Every unreadable shape answers with the
- * default rather than throwing, for the same reason `readView` does: the file
- * lives on a branch a person can edit, a merge can conflict over and an older
- * build can have written, and none of that is worth a canvas that will not
- * open. A mode nobody recognises means "let the width decide", which is the
- * one answer that is never wrong.
- */
-export function readRailMode(stored: unknown): RailMode {
-  if (!isRecord(stored)) return DEFAULT_RAIL_MODE;
-  const rail = stored[RAIL_KEY];
-  if (!isRecord(rail)) return DEFAULT_RAIL_MODE;
-  return MODES.find((candidate) => candidate === rail.mode) ?? DEFAULT_RAIL_MODE;
-}
-
-/**
- * The layout file to write back, with this mode in it. Everything already in
- * the file is carried across untouched, like `writeView` — a writer that
- * replaced the document with its own one key would delete the rest of it a save
- * at a time, with a commit each.
- */
-export function writeRailMode(stored: unknown, mode: RailMode): Record<string, unknown> {
-  return { ...(isRecord(stored) ? stored : {}), [RAIL_KEY]: { mode } };
-}
-
 /**
  * What the toggle does. A named flip rather than a ternary at the call site,
  * so the two modes stay a closed set that a third one would have to be added

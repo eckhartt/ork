@@ -1,10 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { parseConfig } from '@ork/core';
+import { artifactBuild, homeLockPath, homeOf, parseConfig } from '@ork/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -17,9 +18,37 @@ import {
 } from '../src/skill.js';
 
 const execFileP = promisify(execFile);
+
+/**
+ * The build this checkout is. The suite and the CLI it spawns are artifacts of
+ * the same one — they resolve the same `ork-build.json` at the repo root — so
+ * a fake daemon that wants to be talked to has to name it too.
+ */
+const BUILD = artifactBuild().id;
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
+const DAEMON = join(import.meta.dirname, '..', '..', 'daemon', 'dist', 'main.js');
 
 let repo: string;
+/**
+ * The isolated Ork home this whole suite runs against, and the elected
+ * service that owns it.
+ *
+ * Both are new since the CLI started going through the shared daemon
+ * (`01M21W82GR`): there is no direct-store path left, so every `ork` here is a
+ * client of a real service — and a suite that did not name its own home would
+ * elect one in the *user's* home and register its temporary repositories
+ * there. `ORK_HOME` is set on this process as well as on every child, because
+ * the fake daemons below answer with the home this process selected and the
+ * CLI checks an `ORK_SOCKET` override against the home it selected; the two
+ * have to be the same home for that comparison to mean anything.
+ *
+ * The daemon is spawned directly with the home lock in slot 3 rather than
+ * elected through the native host, so `bun run test` never needs cargo.
+ */
+let box: string;
+let home: string;
+let homeLockFd: number | null = null;
+let service: ChildProcess | null = null;
 
 interface RunResult {
   stdout: string;
@@ -35,7 +64,13 @@ async function ork(
     const child = execFile(
       process.execPath,
       [CLI, ...args],
-      { cwd: opts.cwd ?? repo, env: { ...process.env, ...opts.env } },
+      {
+        cwd: opts.cwd ?? repo,
+        // `ORK_HOME` first so a case that wants its own can still override it,
+        // and never absent: an `ork` with no home named is an `ork` that would
+        // elect a service in the user's real one.
+        env: { ...process.env, ORK_HOME: home, ...opts.env },
+      },
       (err, stdout, stderr) => {
         resolvePromise({
           stdout,
@@ -69,7 +104,42 @@ async function orkJson(args: string[], opts: { input?: string } = {}): Promise<a
   return JSON.parse(result.stdout);
 }
 
+/** Start the elected service for `home`, and wait for its hello line. */
+async function startService(): Promise<void> {
+  homeLockFd = openSync(homeLockPath(home), 'a', 0o600);
+  const child = spawn(
+    process.execPath,
+    [DAEMON, '--home', home, '--home-lock-fd', '3', '--no-ui'],
+    {
+      stdio: ['ignore', 'pipe', 'pipe', homeLockFd],
+      env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(box, 'no-atc.sock') },
+    },
+  );
+  service = child;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('the test service never announced itself')), 60_000);
+    let out = '';
+    child.stdout!.on('data', (chunk: Buffer) => {
+      out += chunk.toString();
+      const line = out.split('\n')[0];
+      if (line === undefined || !out.includes('\n')) return;
+      clearTimeout(timer);
+      const doc = JSON.parse(line) as { socket?: string; error?: { message: string } };
+      if (doc.error) reject(new Error(doc.error.message));
+      else resolve();
+    });
+    child.stderr!.on('data', () => {});
+    child.on('error', reject);
+  });
+}
+
 beforeAll(async () => {
+  box = await realpath(await mkdtemp(join(tmpdir(), 'ork-cli-box-')));
+  home = join(box, 'home');
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  process.env.ORK_HOME = home;
+  process.env.ORK_ATC_EVENTS_SOCKET = join(box, 'no-atc.sock');
+  await startService();
   repo = await mkdtemp(join(tmpdir(), 'ork-cli-'));
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
   await execFileP(
@@ -77,10 +147,15 @@ beforeAll(async () => {
     ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
     { cwd: repo },
   );
-});
+}, 120_000);
 
 afterAll(async () => {
+  service?.kill('SIGTERM');
+  await new Promise((done) => setTimeout(done, 250));
+  service?.kill('SIGKILL');
+  if (homeLockFd !== null) closeSync(homeLockFd);
   await rm(repo, { recursive: true, force: true });
+  await rm(box, { recursive: true, force: true });
 });
 
 describe('ork CLI', () => {
@@ -160,11 +235,22 @@ describe('ork CLI', () => {
     expect(after.blocked).toBe(false);
   });
 
-  it('body round-trips through stdin', async () => {
+  it('body round-trips through stdin, against the version it read', async () => {
     const doc = await orkJson(['create', 'doc', 'Design notes']);
-    await orkJson(['body', doc.id, '--stdin'], { input: '# Notes\n\nContent here.\n' });
+    // A creation's body is not a replacement and needs no precondition, so the
+    // version to save against comes from reading the node that creation made.
+    const read = await orkJson(['body', doc.id]);
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    await orkJson(['body', doc.id, '--stdin', '--expect-body-version', read.bodyVersion], {
+      input: '# Notes\n\nContent here.\n',
+    });
     const printed = await ork(['body', doc.id]);
+    // The display newline the plain read adds is not part of the body: the
+    // stored text ends at 'here.' and the version says so.
     expect(printed.stdout).toBe('# Notes\n\nContent here.\n');
+    const after = await orkJson(['body', doc.id]);
+    expect(after.body).toBe('# Notes\n\nContent here.');
+    expect(after.bodyVersion).not.toBe(read.bodyVersion);
   });
 
   it('session close refuses blank and thin summaries', async () => {
@@ -202,7 +288,15 @@ describe('ork CLI', () => {
       input: summary,
     });
 
-    const forged = await ork(['body', record.id, '--text', 'rewrote the audit record']);
+    const at = (await orkJson(['body', record.id])).bodyVersion;
+    const forged = await ork([
+      'body',
+      record.id,
+      '--text',
+      'rewrote the audit record',
+      '--expect-body-version',
+      at,
+    ]);
     expect(forged.code).toBe(1);
     expect(forged.stderr).toMatch(/app-authored/);
 
@@ -313,6 +407,211 @@ describe('ork meta', () => {
     const cleared = await orkJson(['meta', node.id, 'temp=']);
     expect(cleared.meta.temp).toBeUndefined();
   });
+
+  it('refuses the two protected claim fields, in both directions', async () => {
+    const node = await orkJson(['create', 'feature', 'Meta claim']);
+    const held = await orkJson(['claim', node.id, '--owner', 'warboss']);
+    for (const pair of ['claimed=someone', 'claimed=', 'claimToken=forged', 'claimToken=']) {
+      const result = await ork(['meta', node.id, pair, '--json']);
+      expect(result.code, pair).toBe(1);
+      expect(JSON.parse(result.stdout).error.code, pair).toBe('ORK_VALIDATION');
+      expect(JSON.parse(result.stdout).error.message, pair).toMatch(/protected claim field/);
+    }
+    // Nothing moved: the claim is still the one that was taken.
+    const read = await orkJson(['claim', node.id]);
+    expect(read.owner).toBe('warboss');
+    expect(read.token).toBe(held.token);
+
+    // Nor can a node be born holding one.
+    const born = await ork(['create', 'feature', 'Born claimed', '--meta', 'claimed=warboss']);
+    expect(born.code).toBe(1);
+    expect(born.stderr).toMatch(/protected claim field/);
+  });
+});
+
+/**
+ * `ork body` at the CLI boundary (`01M21W85DD`) — the contracts the
+ * specification names: `body REF --json` answers with body and version, and
+ * `body REF --stdin --expect-body-version VERSION` replaces.
+ */
+describe('ork body and its precondition', () => {
+  it('answers with body and bodyVersion together under --json', async () => {
+    const node = await orkJson(['create', 'doc', 'Versioned', '--body', 'the text']);
+    const read = await orkJson(['body', node.id]);
+    expect(read.id).toBe(node.id);
+    expect(read.body).toBe('the text');
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    // One read, not two: the version and the text it names arrive together,
+    // so a caller preparing an edit cannot straddle somebody else's commit.
+    expect(Object.keys(read)).toEqual(['id', 'body', 'bodyVersion']);
+  });
+
+  it('keeps the plain read textual, and its display newline out of the version', async () => {
+    const node = await orkJson(['create', 'doc', 'Displayed', '--body', 'one line']);
+    const printed = await ork(['body', node.id]);
+    expect(printed.code).toBe(0);
+    // The newline is the terminal's, not the body's.
+    expect(printed.stdout).toBe('one line\n');
+    expect((await orkJson(['body', node.id])).body).toBe('one line');
+  });
+
+  it('refuses a replacement that names no version, and writes nothing', async () => {
+    const node = await orkJson(['create', 'doc', 'Unconditional', '--body', 'untouched']);
+    const refused = await ork(['body', node.id, '--text', 'over the top', '--json']);
+    expect(refused.code).toBe(1);
+    const failure = JSON.parse(refused.stdout);
+    expect(failure.error.code).toBe('ORK_PRECONDITION_REQUIRED');
+    expect(failure.error.message).toContain('--expect-body-version');
+    expect((await orkJson(['body', node.id])).body).toBe('untouched');
+  });
+
+  it('refuses a stale replacement with the current body and version in JSON', async () => {
+    const node = await orkJson(['create', 'doc', 'Contested body', '--body', 'the original']);
+    const base = (await orkJson(['body', node.id])).bodyVersion;
+    await orkJson(['body', node.id, '--text', 'theirs', '--expect-body-version', base]);
+
+    const refused = await ork([
+      'body',
+      node.id,
+      '--text',
+      'mine',
+      '--expect-body-version',
+      base,
+      '--json',
+    ]);
+    expect(refused.code).toBe(1);
+    const failure = JSON.parse(refused.stdout);
+    expect(failure.error.code).toBe('ORK_BODY_CONFLICT');
+    // The refusal hands back what it protected, so the caller can act on it.
+    expect(failure.body).toBe('theirs');
+    expect(failure.expected).toBe(base);
+    expect(failure.bodyVersion).not.toBe(base);
+
+    // And that version is the one a redone edit saves against.
+    await orkJson([
+      'body',
+      node.id,
+      '--text',
+      'theirs and mine',
+      '--expect-body-version',
+      failure.bodyVersion,
+    ]);
+    expect((await orkJson(['body', node.id])).body).toBe('theirs and mine');
+  });
+
+  it('does not read the version for you: the flag is a read, not a fetch', async () => {
+    // The whole point. `ork body <ref>` has the node in hand one line before
+    // the write, and must not use it as its own precondition.
+    const node = await orkJson(['create', 'doc', 'No self-service', '--body', 'a']);
+    const refused = await ork(['body', node.id, '--text', 'b', '--json']);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout).error.code).toBe('ORK_PRECONDITION_REQUIRED');
+  });
+
+  it('refuses --expect-body-version on a read, which has nothing to precondition', async () => {
+    const node = await orkJson(['create', 'doc', 'Read only', '--body', 'a']);
+    const at = (await orkJson(['body', node.id])).bodyVersion;
+    const refused = await ork(['body', node.id, '--expect-body-version', at, '--json']);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout).error.code).toBe('ORK_VALIDATION');
+  });
+
+  it('creation needs no precondition, and its body is where the first version comes from', async () => {
+    // "Creation's initial body is not a replacement and needs no precondition."
+    const node = await orkJson(['create', 'doc', 'Born with a body', '--body', 'as written']);
+    // The version the first replacement names comes from reading it back —
+    // creation answers with the node, not with its body.
+    const read = await orkJson(['body', node.id]);
+    expect(read.body).toBe('as written');
+    expect(read.bodyVersion).toMatch(/^body-v1:[0-9a-f]{64}$/);
+    await orkJson(['body', node.id, '--text', 'revised', '--expect-body-version', read.bodyVersion]);
+    expect((await orkJson(['body', node.id])).body).toBe('revised');
+  });
+});
+
+/**
+ * `ork claim` and `ork release` at the CLI boundary (`01M21W853G`) — the
+ * contracts the specification names: `claim REF --owner LABEL`,
+ * `claim REF --json` for inspection, `release REF --token TOKEN`, and
+ * `release REF --force`.
+ */
+describe('ork claim / ork release', () => {
+  it('prints the full node ID, owner and token, in prose and in JSON', async () => {
+    const node = await orkJson(['create', 'feature', 'Claimable']);
+
+    const printed = await ork(['claim', node.id, '--owner', 'warboss']);
+    expect(printed.code).toBe(0);
+    expect(printed.stdout).toContain('claimed by warboss');
+    // The *full* ID, not the ten-character short form the first line carries.
+    expect(printed.stdout).toContain(node.id);
+    const token = /token\s+([0-9a-f]{64})/.exec(printed.stdout)?.[1];
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+
+    const read = await orkJson(['claim', node.id]);
+    expect(read).toMatchObject({ id: node.id, claimed: true, owner: 'warboss', token });
+    expect(read.node.meta).toMatchObject({ claimed: 'warboss', claimToken: token });
+  });
+
+  it('conflicts with an ORK_CLAIM_CONFLICT that names the owner', async () => {
+    const node = await orkJson(['create', 'feature', 'Contested']);
+    await orkJson(['claim', node.id, '--owner', 'warboss']);
+
+    const again = await ork(['claim', node.id, '--owner', 'nob', '--json']);
+    expect(again.code).toBe(1);
+    const failure = JSON.parse(again.stdout);
+    expect(failure.error.code).toBe('ORK_CLAIM_CONFLICT');
+    expect(failure.owner).toBe('warboss');
+
+    // The same label is not a way back in, so the re-claim idiom is gone.
+    const same = await ork(['claim', node.id, '--owner', 'warboss', '--json']);
+    expect(same.code).toBe(1);
+    expect(JSON.parse(same.stdout).error.code).toBe('ORK_CLAIM_CONFLICT');
+  });
+
+  it('inspects a node nothing holds without claiming it', async () => {
+    const node = await orkJson(['create', 'feature', 'Unheld']);
+    const read = await orkJson(['claim', node.id]);
+    expect(read).toMatchObject({ id: node.id, claimed: false, owner: null, token: null });
+    expect((await ork(['claim', node.id])).stdout).toContain('unclaimed');
+  });
+
+  it('releases with the current token and refuses a stale or absent one', async () => {
+    const node = await orkJson(['create', 'feature', 'Released']);
+    const held = await orkJson(['claim', node.id, '--owner', 'warboss']);
+
+    const wrong = await ork(['release', node.id, '--token', 'f'.repeat(64), '--json']);
+    expect(wrong.code).toBe(1);
+    expect(JSON.parse(wrong.stdout).error.code).toBe('ORK_CLAIM_TOKEN_MISMATCH');
+    expect((await orkJson(['claim', node.id])).token).toBe(held.token);
+
+    // Neither flag is a usage the CLI guesses at: it says how to read the
+    // token rather than reading it itself, because reading-then-releasing is
+    // exactly the unconditional write the token exists to prevent.
+    const bare = await ork(['release', node.id, '--json']);
+    expect(bare.code).toBe(1);
+    expect(JSON.parse(bare.stdout).error.message).toMatch(/ork claim <ref> --json/);
+    const both = await ork(['release', node.id, '--force', '--token', held.token, '--json']);
+    expect(both.code).toBe(1);
+    expect(JSON.parse(both.stdout).error.message).toMatch(/do not pass --token/);
+
+    const given = await orkJson(['release', node.id, '--token', held.token]);
+    expect(given).toMatchObject({ id: node.id, released: true, owner: 'warboss', forced: false });
+    expect(given.node.meta.claimed).toBeUndefined();
+    expect(given.node.meta.claimToken).toBeUndefined();
+  });
+
+  it('force-releases under its own name, and never under release --token', async () => {
+    const node = await orkJson(['create', 'feature', 'Forced']);
+    await orkJson(['claim', node.id, '--owner', 'a session that went away']);
+
+    const broken = await ork(['release', node.id, '--force']);
+    expect(broken.code).toBe(0);
+    expect(broken.stdout).toContain('forced');
+    expect((await orkJson(['claim', node.id])).claimed).toBe(false);
+
+    const json = await orkJson(['release', node.id, '--force']);
+    expect(json).toMatchObject({ released: true, owner: null, forced: true });
+  });
 });
 
 describe('ork ls --tree', () => {
@@ -407,8 +706,9 @@ describe('ork export', () => {
     expect(dump.config.edgeTypes).toContain('supersedes');
     expect(dump.problems).toEqual([]);
     const exported = dump.nodes.find((n: any) => n.id === node.id);
-    // Bodies come back exactly as the file stores them, trailing newline and all.
-    expect(exported.body).toBe('export me\n');
+    // Bodies come back canonical (`01M21W85DD`): the serializer's terminal
+    // newline is the file's, not the body's, and a version is taken over this.
+    expect(exported.body).toBe('export me');
     expect(exported.blocked).toBe(false);
   });
 
@@ -616,7 +916,7 @@ describe('ork frontier', () => {
     const afterDone = await ticket('Unblocked by done gate');
     const archivedGate = await ticket('Archived gate');
     const afterArchived = await ticket('Unblocked by archived gate');
-    const claimed = await ticket('Claimed ticket', ['--meta', 'claimed=warboss']);
+    const claimed = await ticket('Claimed ticket');
     const active = await ticket('Active ticket');
     const claimedBlocked = await ticket('Claimed but blocked');
     // The other three actionable types, each born at its own todo name.
@@ -631,12 +931,24 @@ describe('ork frontier', () => {
     const archivedTodo = await ticket('Archived ticket');
     const sub = await orkJson(['create', 'decision', 'Sub ticket', '--parent', free.id]);
 
+    // Claimed through acquisition, which is the only way there is: create
+    // metadata cannot seed `claimed`, so a claimed fixture is a claim.
+    await orkJson(['claim', claimed.id, '--owner', 'warboss']);
+
     await orkJson(['edge', 'add', openGate.id, 'blocks', waiting.id]);
     await orkJson(['edge', 'add', openGate.id, 'blocks', claimedBlocked.id]);
     await orkJson(['edge', 'add', doneGate.id, 'blocks', afterDone.id]);
     await orkJson(['edge', 'add', archivedGate.id, 'blocks', afterArchived.id]);
 
-    await orkJson(['body', doneGate.id, '--text', 'resolved before freezing']);
+    const gateAt = (await orkJson(['body', doneGate.id])).bodyVersion;
+    await orkJson([
+      'body',
+      doneGate.id,
+      '--text',
+      'resolved before freezing',
+      '--expect-body-version',
+      gateAt,
+    ]);
     await orkJson(['status', doneGate.id, 'ruled']);
     await orkJson(['archive', archivedGate.id]);
     await orkJson(['status', active.id, 'deciding']);
@@ -781,13 +1093,13 @@ describe('ork frontier', () => {
     const before = await orkJson(['frontier', map.id]);
     expect(before.nodes.map((n: any) => n.id)).toContain(ids.free);
 
-    await orkJson(['meta', ids.free, 'claimed=warboss']);
+    const held = await orkJson(['claim', ids.free, '--owner', 'warboss']);
     const during = await orkJson(['frontier', map.id]);
     expect(during.nodes.map((n: any) => n.id)).not.toContain(ids.free);
     // A claim is a claim regardless of status: still `proposed`, still unblocked.
     expect((await orkJson(['show', ids.free])).status).toBe('proposed');
 
-    await orkJson(['meta', ids.free, 'claimed=']);
+    await orkJson(['release', ids.free, '--token', held.token]);
     const after = await orkJson(['frontier', map.id]);
     expect(after.nodes.map((n: any) => n.id)).toContain(ids.free);
   });
@@ -1306,10 +1618,12 @@ describe('ork write-skill', () => {
     expect(closeAt).toBeGreaterThan(writeAt);
     expect(skill).toContain('bricked');
 
-    // Claiming: the key is the mechanism, the status beside it is convention.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    // Claiming: one operation with one winner, and the status beside it is
+    // convention. The metadata idiom is gone from every recipe (`01M21W853G`).
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> deciding');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
+    expect(skill).toMatch(/ORK_CLAIM_CONFLICT/);
+    expect(skill).toContain('ork release <ticket> --token <token>');
     // The close-out is a markdown document from the shipped shape, not a blob.
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
@@ -1446,10 +1760,11 @@ describe('ork write-skill', () => {
     // HITL discipline: claim, release, never answer the human's side. The
     // claim is the meta key — the status is the courtesy half, and the skill
     // has to say which is which or a session releases the wrong one.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> deciding');
-    expect(skill).toMatch(/The claim is the `claimed` meta key, alone/);
-    expect(skill).toMatch(/ork meta <ticket> claimed=\s+#/);
+    expect(skill).toMatch(/The claim either wins or it does not/);
+    expect(skill).toContain('ork release <ticket> --token <token>');
+    expect(skill).toContain('ork claim <ticket> --json');
     expect(skill).toContain('ork status <ticket> proposed');
     expect(skill).toMatch(/has broken it/);
 
@@ -1620,7 +1935,7 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/What did the builders\s+read\?/);
 
     // Carried over from the skills either side of it.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork prompt close.md');
     expect(skill).toContain('ork session close --node <spec> --stdin');
     expect(skill).toMatch(/Bodies render as markdown in the app/);
@@ -1737,10 +2052,10 @@ describe('ork write-skill', () => {
     // Carried over verbatim from the skills either side of it. A build ticket
     // is a feature, so its own vocabulary is the plain one — and the claim is
     // still the meta key, whatever the status beside it says.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> active');
-    expect(skill).toContain('| a claim | the `claimed` meta key |');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
+    expect(skill).toContain('| a claim | `ork claim` and `ork release`');
+    expect(skill).toMatch(/The claim wins or it conflicts/);
     expect(skill).toMatch(/status back to `todo`/);
     expect(skill).toContain('ork status <ticket> done');
     expect(skill).toMatch(/One slice per session/);
@@ -1849,11 +2164,14 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/Never take a claim that is not yours/);
     expect(skill).toMatch(/stop and report which, and what it means/);
 
-    // Claim first, and the claim is the key — the phrasing ork-tickets uses.
-    expect(skill).toContain('ork meta <ticket> claimed=<your name>');
+    // Claim first, with the operation — and the re-claim idiom replaced by
+    // the inspection that is now the only recovery from a lost answer.
+    expect(skill).toContain('ork claim <ticket> --owner <your name>');
     expect(skill).toContain('ork status <ticket> active');
-    expect(skill).toMatch(/The `claimed` key is the claim/);
-    const claimAt = skill.indexOf('ork meta <ticket> claimed=<your name>');
+    expect(skill).toMatch(/Acquisition is one operation with one winner/);
+    expect(skill).toContain('ork claim <ticket> --json');
+    expect(skill).toMatch(/never claim\s*\n?again/);
+    const claimAt = skill.indexOf('ork claim <ticket> --owner <your name>');
     const briefAt = skill.indexOf('## Brief yourself from the graph');
     expect(claimAt).toBeGreaterThan(-1);
     expect(briefAt).toBeGreaterThan(claimAt);
@@ -1874,15 +2192,19 @@ describe('ork write-skill', () => {
     expect(skill).toMatch(/One ticket per session/);
     expect(skill).toContain('ork-tickets');
     expect(skill).toMatch(/do not restate\s*\n?it, build to it/);
-    expect(skill).toContain('ork meta <ticket> claimed=');
+    expect(skill).toContain('ork release <ticket> --token <token>');
+    expect(skill).toMatch(/ORK_CLAIM_TOKEN_MISMATCH/);
     expect(skill).toContain('ork status <ticket> todo');
 
-    // Finishing: read the body before replacing it, then the bindings this
+    // Finishing: read the body before replacing it — and the read is what the
+    // replacement is conditional on (`01M21W85DD`) — then the bindings this
     // type actually declares, then the done-category status, then the record.
-    const readAt = skill.indexOf('ork body <ticket>  ');
-    const writeAt = skill.indexOf('ork body <ticket> --stdin');
+    const readAt = skill.indexOf('ork body <ticket> --json');
+    const writeAt = skill.indexOf('ork body <ticket> --stdin --expect-body-version');
     expect(readAt).toBeGreaterThan(-1);
     expect(writeAt).toBeGreaterThan(readAt);
+    expect(skill).toContain('ORK_PRECONDITION_REQUIRED');
+    expect(skill).toContain('ORK_BODY_CONFLICT');
     expect(skill).toContain('ork bind <ticket> --pr 142 --branch feat/x');
     expect(skill).toContain('ork status <ticket> done');
     expect(skill).toContain('ork prompt close.md');
@@ -2238,6 +2560,54 @@ describe('ork write-skill', () => {
  * graph. There is no daemon in this suite, so the two cases here are the
  * refusals; a real broadcast is the daemon suite's to prove.
  */
+/**
+ * Every request the CLI sends now carries an envelope: a correlation ID, the
+ * logical session, and — for anything but a global op — the repository handle
+ * (specification `01M21RJYQP`, decision 4). The stubs below answer the two
+ * handshake ops so the exchange is the real one, and the assertions look at
+ * the envelope as well as the op.
+ */
+interface StubRequest {
+  op: string;
+  args: unknown[];
+  id?: string;
+  session?: string;
+  handle?: string;
+}
+
+const STUB_SESSION = 'stub-session';
+const STUB_HANDLE = 'stub-handle';
+
+/** The handshake half of a stub daemon; null for anything else to answer. */
+function stubReply(request: StubRequest, id: string, title: string): unknown | null {
+  if (request.op === 'session.open') {
+    return { ok: true, result: { session: STUB_SESSION, epoch: 'stub-epoch', build: BUILD } };
+  }
+  if (request.op === 'repo.open') {
+    return {
+      ok: true,
+      result: {
+        handle: STUB_HANDLE,
+        session: STUB_SESSION,
+        epoch: 'stub-epoch',
+        registration: {
+          id: 'stub-registration',
+          commonDir: '/stub/.git',
+          incarnation: { device: '1', inode: '2', birth: '3' },
+          checkout: '/stub',
+          displayName: 'stub',
+          availability: 'available',
+        },
+        info: { repoRoot: '/stub', dataDir: '/stub/.git/ork/worktree', branch: 'orchestrator', config: {} },
+        availability: 'available',
+      },
+    };
+  }
+  if (request.op === 'session.close') return { ok: true, result: { closed: true, handles: 1 } };
+  if (request.op === 'resolve') return { ok: true, result: { fm: { id, title } } };
+  return null;
+}
+
 describe('ork zoom', () => {
   it('reports an unknown ref as ORK_NOT_FOUND, exactly as show does', async () => {
     // Resolution happens BEFORE the transport is inspected, so a typo reads as
@@ -2267,23 +2637,25 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
-        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
-          op: string;
-          args: unknown[];
-        };
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
         posted.push(request);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify(
-            request.op === 'resolve'
-              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed zoom' } } }
-              : { ok: true, result: { delivered: 2 } },
+            stubReply(request, node.id, 'Stubbed zoom') ?? {
+              ok: true,
+              result: { navigation: 'nav-stub', outcome: 'navigated', reason: null },
+            },
           ),
         );
       });
@@ -2292,15 +2664,124 @@ describe('ork zoom', () => {
     try {
       const result = await ork(['zoom', 'stubbed', '--json'], { env: { ORK_SOCKET: socketPath } });
       expect(result.code, result.stdout + result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: false, delivered: 2 });
+      expect(JSON.parse(result.stdout)).toEqual({
+        id: node.id,
+        newTab: false,
+        navigation: 'nav-stub',
+        outcome: 'navigated',
+        reason: null,
+      });
       // The flag rides the op as a second argument, and a plain zoom says so
       // rather than omitting it: the daemon should not have to tell "the CLI
       // did not ask" apart from "the CLI asked for the tab on screen".
-      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, false] });
+      const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
+      expect(zoom?.args).toEqual([node.id, false]);
+      // The envelope: a correlation ID and the session on every request, and
+      // — since the follow ticket — the repository handle. "Explicit zoom
+      // carries the CLI's repository handle and full resolved node ID"
+      // (specification `01M21RJYQP`, decision 8): two clones hold matching node
+      // IDs, and a window told to navigate to a bare one would have to guess.
+      expect(zoom?.session).toBe(STUB_SESSION);
+      expect(zoom?.id).toMatch(/^[0-9a-f]{16}$/);
+      expect(zoom?.handle).toBe(STUB_HANDLE);
+      // The graph read that resolved the ref did carry one.
+      const resolved = (posted as StubRequest[]).find((request) => request.op === 'resolve');
+      expect(resolved?.handle).toBe(STUB_HANDLE);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  /**
+   * A stub service that answers `zoom` with whatever the window said, so the
+   * three outcomes and their exit statuses can be driven without a webview.
+   */
+  async function withZoomStub(
+    nodeId: string,
+    title: string,
+    reply: Record<string, unknown>,
+    run: (socketPath: string) => Promise<void>,
+  ): Promise<void> {
+    const socketPath = join(await mkdtemp(join(tmpdir(), 'ork-zoom-')), 'd.sock');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(stubReply(request, nodeId, title) ?? reply));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      await run(socketPath);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it('exits 3 on ORK_UNKNOWN_DELIVERY — the move may well have happened', async () => {
+    // The second unknown class. "A vanished UI or acknowledgement timeout
+    // returns unknown delivery rather than claiming navigation" (decision 8),
+    // and the exit-status rule is one rule about both unknown classes: 3, and
+    // look at the window rather than sending it again.
+    const node = await orkJson(['create', 'feature', 'Silent window']);
+    await withZoomStub(
+      node.id,
+      'Silent window',
+      {
+        ok: false,
+        error: { code: 'ORK_UNKNOWN_DELIVERY', message: 'the ork window did not answer' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(3);
+        expect(JSON.parse(result.stdout).error.code).toBe('ORK_UNKNOWN_DELIVERY');
+      },
+    );
+  });
+
+  it('exits 1 on a refusal, naming it, rather than reporting a move nobody made', async () => {
+    const node = await orkJson(['create', 'feature', 'Refused zoom']);
+    await withZoomStub(
+      node.id,
+      'Refused zoom',
+      {
+        ok: true,
+        result: { navigation: 'nav-r', outcome: 'refused', reason: 'that repository is unavailable' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(1);
+        const doc = JSON.parse(result.stdout);
+        expect(doc.error.code).toBe('ORK_NAV_REFUSED');
+        expect(doc.error.message).toContain('that repository is unavailable');
+      },
+    );
+  });
+
+  it('exits 1 on a target the window could not find', async () => {
+    const node = await orkJson(['create', 'feature', 'Vanished target']);
+    await withZoomStub(
+      node.id,
+      'Vanished target',
+      {
+        ok: true,
+        result: { navigation: 'nav-i', outcome: 'invalid', reason: 'the node is not there' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(1);
+        expect(JSON.parse(result.stdout).error.code).toBe('ORK_NAV_TARGET_INVALID');
+      },
+    );
   });
 
   it('sends --new-tab as the flag on the same op, and reports it back', async () => {
@@ -2313,23 +2794,25 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
-        const request = JSON.parse(Buffer.concat(chunks).toString()) as {
-          op: string;
-          args: unknown[];
-        };
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
         posted.push(request);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify(
-            request.op === 'resolve'
-              ? { ok: true, result: { fm: { id: node.id, title: 'Stubbed new-tab zoom' } } }
-              : { ok: true, result: { delivered: 1 } },
+            stubReply(request, node.id, 'Stubbed new-tab zoom') ?? {
+              ok: true,
+              result: { navigation: 'nav-stub-tab', outcome: 'navigated', reason: null },
+            },
           ),
         );
       });
@@ -2340,8 +2823,16 @@ describe('ork zoom', () => {
         env: { ORK_SOCKET: socketPath },
       });
       expect(result.code, result.stdout + result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: true, delivered: 1 });
-      expect(posted).toContainEqual({ op: 'zoom', args: [node.id, true] });
+      expect(JSON.parse(result.stdout)).toEqual({
+        id: node.id,
+        newTab: true,
+        navigation: 'nav-stub-tab',
+        outcome: 'navigated',
+        reason: null,
+      });
+      const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
+      expect(zoom?.args).toEqual([node.id, true]);
+      expect(zoom?.handle).toBe(STUB_HANDLE);
 
       // And the human-readable line says where it went, because "zoomed X" on
       // a canvas that did not move is the confusion the flag exists to end.
@@ -2368,7 +2859,11 @@ describe('ork zoom', () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        // A daemon a client may work with is one of the same build; anything
+        // else is refused at connect before an op is composed.
+        // `home` too: an explicit ORK_SOCKET is checked against the home this
+        // CLI selected, and a stub that names no home is a stale override.
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
         return;
       }
       const chunks: Buffer[] = [];
@@ -2469,7 +2964,7 @@ describe('a fresh repo, in the new vocabulary end to end', () => {
     expect(offered).toEqual([feature.id, bug.id, spike.id, decision.id]);
 
     // Claim: the frontier gives it up without the status moving at all.
-    await cliJson(['meta', feature.id, 'claimed=warboss']);
+    await cliJson(['claim', feature.id, '--owner', 'warboss']);
     expect((await cliJson(['frontier', map.id])).nodes.map((n: any) => n.id)).not.toContain(
       feature.id,
     );
@@ -2725,15 +3220,27 @@ describe('ork ls / search --since', () => {
   let group: any;
 
   const cli = (args: string[]) => ork(args, { cwd: recent });
+  /**
+   * Back-date the commit a command just made.
+   *
+   * The writer is the daemon now, not this process, so `GIT_AUTHOR_DATE` in
+   * the CLI's environment reaches nothing — which is the point of the shared
+   * service and not a gap in it. Amending the data branch's HEAD is the same
+   * fact stated where the commit actually happened, and the recency map reads
+   * author dates out of `git log` either way.
+   */
+  let dataDir: string;
+  async function backdate(at: string): Promise<void> {
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--amend', '--no-edit', '--date', at],
+      { cwd: dataDir, env: { ...process.env, GIT_AUTHOR_DATE: at } },
+    );
+  }
   const cliJson = async (args: string[], opts: { input?: string; at?: string } = {}) => {
-    const result = await ork([...args, '--json'], {
-      input: opts.input,
-      cwd: recent,
-      // The store's `git commit` inherits this process's environment, so this
-      // is how a test writes a node that was genuinely touched long ago.
-      ...(opts.at ? { env: { GIT_AUTHOR_DATE: opts.at } } : {}),
-    });
+    const result = await ork([...args, '--json'], { input: opts.input, cwd: recent });
     expect(result.code, result.stdout + result.stderr).toBe(0);
+    if (opts.at !== undefined) await backdate(opts.at);
     return JSON.parse(result.stdout);
   };
 
@@ -2745,7 +3252,7 @@ describe('ork ls / search --since', () => {
       ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
       { cwd: recent },
     );
-    await cliJson(['init']);
+    dataDir = (await cliJson(['init'])).dataDir;
     group = await cliJson(['create', 'group', 'Quiet corner']);
     old = await cliJson(['create', 'feature', 'Settled long ago', '--parent', group.id], {
       at: '2020-01-02T00:00:00+00:00',
@@ -2826,21 +3333,42 @@ describe('ork ls / search --since', () => {
  * store, because that is exactly the situation it exists to diagnose.
  */
 describe('ork version', () => {
+  /**
+   * A home with nothing serving it.
+   *
+   * This suite's own home has a live service — every other command needs one
+   * — and `ork version`'s whole point is that it works when there is none, so
+   * these two cases name an empty home of their own. It never starts one:
+   * `ork version` resolves the socket path and reads it, and starting a
+   * service to report that none is running would be the opposite of what the
+   * command is for.
+   */
+  let quiet: string;
+  beforeAll(async () => {
+    quiet = await mkdtemp(join(tmpdir(), 'ork-version-quiet-'));
+  });
+  afterAll(async () => {
+    await rm(quiet, { recursive: true, force: true });
+  });
+
   it('names this CLI and reports no daemon for a repo with none', async () => {
-    const report = await orkJson(['version'], {});
-    // 'dev' is the honest answer from a tsc build; bundle-resources injects
-    // the real stamp, which scripts/smoke-resources.mjs checks on the artifact.
-    expect(report.cli.build).toBe('dev');
+    const result = await ork(['version', '--json'], { env: { ORK_HOME: quiet } });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout);
+    // The checkout's own manifest, the same one this suite resolved: a
+    // development CLI is a build like any other, never the literal `dev` the
+    // handshake refuses.
+    expect(report.cli.build).toBe(BUILD);
+    expect(report.cli.manifest.revision).toBe(artifactBuild().revision);
     expect(report.cli.script).toContain('main.js');
     expect(report.daemon).toBeNull();
-    expect(report.stale).toBe(false);
-    expect(report.missingOps).toEqual([]);
+    expect(report.mismatch).toBe(false);
   });
 
   it('prints two columns and exits 0 without a daemon', async () => {
-    const result = await ork(['version']);
+    const result = await ork(['version'], { env: { ORK_HOME: quiet } });
     expect(result.code).toBe(0);
-    expect(result.stdout).toMatch(/^cli {5}dev {2}\S+/m);
+    expect(result.stdout).toMatch(new RegExp(`^cli {5}${BUILD} {2}\\S+`, 'm'));
     expect(result.stdout).toContain('daemon  none running for this repo');
   });
 
@@ -2849,20 +3377,32 @@ describe('ork version', () => {
     // `ork version` must be able to name the build the `ork` on PATH would
     // run, which is not necessarily the one executing.
     const home = await mkdtemp(join(tmpdir(), 'ork-version-home-'));
-    const build = 'aaa111@2026-09-07T00:00:00Z';
-    const version = join(home, 'versions', build.replace(/:/g, '-'));
+    const build = '0b3d8f1e-2c4a-4d6b-9f10-7a5c3e8d2b41';
+    const version = join(home, 'versions', build);
     await mkdir(version, { recursive: true });
-    await writeFile(join(version, 'BUILD'), `${build}\n`);
-    await symlink(join('versions', build.replace(/:/g, '-')), join(home, 'current'));
+    await writeFile(
+      join(version, 'ork-build.json'),
+      JSON.stringify({
+        id: build,
+        revision: 'aaa111',
+        digest: 'd41d8cd9',
+        builtAt: '2026-09-07T00:00:00Z',
+        label: 'aaa111@2026-09-07T00:00:00Z',
+      }),
+    );
+    await symlink(join('versions', build), join(home, 'current'));
     try {
       const result = await ork(['version', '--json'], { env: { ORK_HOME: home } });
       expect(result.code, result.stdout + result.stderr).toBe(0);
       const report = JSON.parse(result.stdout);
       expect(report.home.build).toBe(build);
+      expect(report.home.manifest.label).toBe('aaa111@2026-09-07T00:00:00Z');
       expect(report.home.current).toContain('versions');
       // The prerequisites ork surfaces rather than ships.
-      expect(report.node.path).toBeTruthy();
-      expect(report.node.version).toMatch(/^v\d+\./);
+      expect(report.bun.path).toBeTruthy();
+      expect(report.bun.version).toMatch(/^\d+\.\d+\./);
+      // Bun's own version, never the Node release Bun reports emulating.
+      expect(report.bun.version).not.toBe(process.versions.node);
       expect(report.git.version).toMatch(/^\d+\./);
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -2874,7 +3414,7 @@ describe('ork version', () => {
     const result = await ork(['version'], { env: { ORK_HOME: home } });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('nothing installed — launch the ork app');
-    expect(result.stdout).toMatch(/^node {4}v\d+\./m);
+    expect(result.stdout).toMatch(/^bun {5}\d+\.\d+\./m);
     expect(result.stdout).toMatch(/^git {5}\d+\./m);
   });
 });
@@ -2885,8 +3425,10 @@ describe('ork version', () => {
  * silently reverted by the next regeneration. This guard makes that drift
  * loud: it renders every generated skill from this repo's own data branch and
  * demands the checked-in copies match byte for byte. When it fails, the fix
- * is always `npx tsc -b packages/cli && node packages/cli/dist/main.js
+ * is always `bun run build && ORK_HOME=$(mktemp -d) bun packages/cli/dist/main.js
  * write-skill` after changing the generator — never editing SKILL.md by hand.
+ * The scratch ORK_HOME matters: every CLI command is an election now, and one
+ * run without it starts a service in your real Ork home.
  */
 describe('checked-in skills track the generator', () => {
   it('.claude/skills matches a regeneration from the live taxonomy', async () => {
@@ -2919,4 +3461,87 @@ describe('checked-in skills track the generator', () => {
       ).toBe(expected);
     }
   });
+});
+
+/**
+ * Which checkout a command is about, and the fact that every one of them goes
+ * through the shared home service (`01M21W82GR`).
+ *
+ * The whole suite above is already the second half of that: there is no
+ * direct-store path left, so every `ork` in this file is a client of the
+ * daemon started in `beforeAll`. What is left to prove here is the selector —
+ * explicit `--repo`, then `ORK_REPO`, then the working directory — and that a
+ * second checkout of one repository reaches one graph through one service.
+ */
+describe('which checkout a command is about', () => {
+  let other: string;
+  let mine: any;
+  let theirs: any;
+
+  beforeAll(async () => {
+    other = await mkdtemp(join(tmpdir(), 'ork-other-'));
+    await execFileP('git', ['init', '-b', 'main'], { cwd: other });
+    await execFileP(
+      'git',
+      ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
+      { cwd: other },
+    );
+    await ork(['init'], { cwd: other });
+    mine = JSON.parse((await ork(['create', 'feature', 'Here', '--json'])).stdout);
+    theirs = JSON.parse(
+      (await ork(['create', 'feature', 'Over there', '--json'], { cwd: other })).stdout,
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await rm(other, { recursive: true, force: true });
+  });
+
+  const ids = (result: RunResult): string[] =>
+    JSON.parse(result.stdout).nodes.map((node: any) => node.id);
+
+  it('takes --repo, then ORK_REPO, then the working directory, in that order', async () => {
+    // The working directory, which is this suite's own repo.
+    expect(ids(await ork(['ls', '--json']))).toContain(mine.id);
+    // ORK_REPO wins over it.
+    expect(ids(await ork(['ls', '--json'], { env: { ORK_REPO: other } }))).toEqual([theirs.id]);
+    // And an explicit --repo wins over ORK_REPO.
+    expect(
+      ids(await ork(['--repo', repo, 'ls', '--json'], { env: { ORK_REPO: other } })),
+    ).toContain(mine.id);
+    expect(
+      ids(await ork(['--repo', other, 'ls', '--json'], { env: { ORK_REPO: repo } })),
+    ).toEqual([theirs.id]);
+  }, 60_000);
+
+  it('reads one graph from a second checkout of the same repository', async () => {
+    // A linked worktree is a second place to stand in one repository, and the
+    // service opens it as one registration and one context — so a node created
+    // from the main checkout is there from the worktree, through the same
+    // daemon and with no second store anywhere.
+    const worktree = await mkdtemp(join(tmpdir(), 'ork-wt-'));
+    await rm(worktree, { recursive: true, force: true });
+    await execFileP('git', ['worktree', 'add', '-q', worktree, '-b', `side-${Date.now()}`], {
+      cwd: repo,
+    });
+    try {
+      const listed = await ork(['ls', '--json'], { cwd: worktree });
+      expect(listed.code, listed.stdout + listed.stderr).toBe(0);
+      expect(ids(listed)).toContain(mine.id);
+      // And a write from the worktree is visible from the main checkout.
+      const made = JSON.parse(
+        (await ork(['create', 'feature', 'From the worktree', '--json'], { cwd: worktree })).stdout,
+      );
+      expect(ids(await ork(['ls', '--json']))).toContain(made.id);
+    } finally {
+      await execFileP('git', ['worktree', 'remove', '--force', worktree], { cwd: repo }).catch(
+        () => {},
+      );
+    }
+  }, 60_000);
+
+  it('keeps two repositories apart in one service', async () => {
+    expect(ids(await ork(['ls', '--json'], { cwd: other }))).not.toContain(mine.id);
+    expect(ids(await ork(['ls', '--json']))).not.toContain(theirs.id);
+  }, 60_000);
 });

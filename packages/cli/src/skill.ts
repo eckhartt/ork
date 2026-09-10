@@ -216,48 +216,80 @@ the same canvas, and this puts the node in front of them instead of asking
 them to go and find it. It prints nothing of substance and changes nothing on
 the graph.
 
+It reaches the window whatever repository is in front of it: the node you name
+is a node of *your* repository, and the window opens or selects that repository
+before it frames anything. If the reader is looking at another one, they are
+moved to yours.
+
 Plain \`zoom\` lands on the tab the reader is in and never opens one. That is
 the polite default, and it has one silent failure: a node their filter is
 hiding has no card to frame, so the panel opens on it and the canvas does not
-move. \`--new-tab\` is the answer — a tab of its own, showing the node and
-everything within two hops of it, framed and selected there. Reach for it when
-the node may well be filtered out of what they are looking at, or when what
-you are about to discuss is the node *and its surroundings*; reach for plain
-\`zoom\` the rest of the time, since a tab is theirs to close.
+move. \`--new-tab\` is the answer — a tab already anchored at that node if they
+have one, otherwise a fresh one showing the node and everything within two hops
+of it, framed and selected there. Reach for it when the node may well be
+filtered out of what they are looking at, or when what you are about to discuss
+is the node *and its surroundings*; reach for plain \`zoom\` the rest of the
+time, since a tab is theirs to close.
 
-It fails out loud rather than pretending: no app window connected is
-\`ORK_NO_UI\`, and an unknown ref is \`ORK_NOT_FOUND\` like anywhere else. A
-reader who has locked the camera has locked out your zoom too — that is what
-the lock is for, and the command cannot tell.
+It reports what the window did rather than that a frame was sent, so every
+failure is one you can branch on:
+
+- \`ORK_NO_UI\` — no app window is attached. Nothing was sent and nothing was
+  launched; ask the person to open ork.
+- \`ORK_NOT_FOUND\` — an unknown ref, exactly as anywhere else.
+- \`ORK_NAV_REFUSED\` — the window could not reach that repository, and says
+  why.
+- \`ORK_NAV_TARGET_INVALID\` — the window got there and the graph no longer
+  holds that node.
+- \`ORK_UNKNOWN_DELIVERY\`, exit 3 — the window took it and did not answer
+  within five seconds. It may well have moved: look at the window, do not send
+  it again.
+
+A reader who has locked the camera has locked out your zoom too — that is what
+the lock is for. The repository and the tab still change; only the camera
+holds, and the command cannot tell.
 
 ## Sessions on nodes: tethers
 
 When agent sessions run under **atc**, a session can declare which node it is
 working on — a **tether**. The ork app then raises that node's tab when the
 user attaches to the session in atc, and shows the session's live state on the
-node. A tether is machine-local daemon state, never written to node files, and
+node. A tether is machine-local service state, never written to node files, and
 distinct from a **binding** (repo-truth \`pr\`/\`branch\`).
+
+A tether names **this repository's** node: \`ork tether\` and \`ork untether\`
+act on the repository the command is run in, so the same node ID in another
+clone is a different node and a different tether.
 
 \`\`\`sh
 ork tether <ref>                    # tether the calling session ($ATC_SESSION_ID) to a node
 ork tether <ref> --session <atc-id> # orchestrator fallback: tether a spawned session by atc id
 ork tether <ref> --retether         # the only way to move an existing tether to a different node
 ork untether <ref>                  # clear that node's tether, whoever holds it — idempotent
-ork tethers                         # list live tethers with session state
+ork tethers                         # every tether on this machine, with its repository and state
 \`\`\`
 
-A session already tethered to a *different* node is refused with
-\`ORK_TETHERED\` (the message names the held node and the \`--retether\`
-escape) — that guard is what stops a subagent's inherited \`$ATC_SESSION_ID\`
-from silently re-pointing its parent's tether. Tethering the same node again
-is a no-op success. Every tether command needs a live ork daemon
-(\`ORK_NO_DAEMON\` otherwise); \`ork tether\` additionally needs the daemon's
+Both sides are **first-wins**. A session already tethered to a *different*
+node — in this repository or any other — is refused with \`ORK_TETHERED\` (the
+message names the held node and the \`--retether\` escape); that guard is what
+stops a subagent's inherited \`$ATC_SESSION_ID\` from silently re-pointing its
+parent's tether. A node another session already holds is refused with
+\`ORK_TETHER_HELD\`, which \`--retether\` does **not** override: the node is
+theirs until they release it or their session exits, and the refusal leaves
+both bindings exactly as they were. Tethering the same node again is a no-op
+success. Every tether command needs the ork service for this home
+(a command that cannot reach one fails saying why —
+\`ORK_SERVICE_STARTING\`, \`ORK_SERVICE_HOST\`,
+\`ORK_SOCKET_OVERRIDE_STALE\`); \`ork tether\` additionally needs the daemon's
 atc connection (\`ORK_NO_ATC\`), a usable atc session (\`ORK_NO_ATC_SESSION\`)
 and resolution inside the polling deadline (\`ORK_ATC_TIMEOUT\`).
-\`ORK_STALE_DAEMON\` is not about atc at all: the daemon serving this repo is
-an older build than the \`ork\` on PATH and does not know the op — the message
-names both builds and both script paths, and the fix is to relaunch the app
-the CLI ships with. Tethers are cleared automatically when the session exits.
+\`ORK_BUILD_MISMATCH\` is not about atc at all: the daemon serving this repo
+is a different build from the \`ork\` on PATH, so no ordinary operation may
+pass between them — the message names both build IDs, the installation the
+running daemon came from, and the recovery (\`ork daemon stop\`, wait for the
+drain, then start again from the installation you mean to run). Tethers are
+cleared automatically when the session exits, and they survive a service
+restart — listed as unverified until atc's fleet has been seen whole again.
 
 ### Spawning a worker (the orchestrator recipe)
 
@@ -278,18 +310,58 @@ session, so fanning out five workers adds zero tabs until the user looks.
 
 \`\`\`sh
 ork create <type> "Title" --parent <ref> --body-stdin   # types: ${authorable.join('|')}
-ork body <ref> --stdin      # replace a node body (research findings go here)
+ork body <ref> --json       # read the body AND the version it is at
+ork body <ref> --stdin --expect-body-version <version>   # replace the body you read
 ork status <ref> ${statusFor(config, example, 'done')}       # ${example}: ${statusNames(example, config).join(' | ')} — per type
 ork archive <ref>           # hide it without changing what happened to it
 ork edge add <ref> <type> <target>   # ${config.edgeTypes.join('|')}
 ork bind <ref> --pr 142 --branch feat/x
 \`\`\`
 
+**A body write replaces the body you read, and only that one.** \`--stdin\`
+replaces the whole document, so read it first — and the read is what the write
+is conditional on: \`--expect-body-version\` names the version you read, and a
+write without it is refused with \`ORK_PRECONDITION_REQUIRED\`. If somebody
+edited the node in between, the write is refused with \`ORK_BODY_CONFLICT\`
+carrying their text and its version; read again, redo your edit on top of what
+is there, and save against the version you just read. Nothing is ever written
+by a refused save.
+
+Read with \`--json\` when you are about to write: it answers with \`body\` and
+\`bodyVersion\` in one read, and two separate reads — the text, then the
+version — can straddle somebody else's commit. Metadata is not part of a body
+version: a claim, a status or a title moving under you does not conflict your
+save.
+
 **Bodies are read in the app, not the terminal.** Every body you write — a
 ticket, findings, a close-out — renders as markdown in a panel somebody reads
 later. Write a document: headings, lists, blank lines between thoughts. A
 terminal-compressed paragraph of run-on clauses is unreadable there, and the
 record is the product.
+
+## Claiming work
+
+\`\`\`sh
+ork claim <ref> --owner <label>      # take it: prints the node ID, owner and token
+ork claim <ref> --json               # no --owner: read the claim that is there
+ork release <ref> --token <token>    # give it back
+ork release <ref> --force            # break somebody else's, deliberately
+\`\`\`
+
+**One claim, one winner.** Two sessions racing for one node produce one claim
+and one \`ORK_CLAIM_CONFLICT\` naming the owner — including when both use the
+same label, because a label is reusable and an equal label is not proof of the
+same claimant. **Keep the token**: a release that does not name the current one
+answers \`ORK_CLAIM_TOKEN_MISMATCH\` and changes nothing.
+
+**If a claim's answer is lost, read it — never claim again.** \`ork claim <ref>
+--json\` says who holds it and with which token, which is exactly the question a
+repeated acquisition cannot answer. Claims survive disconnect and restart, and
+never expire; \`--force\` is how a claim whose holder is gone is broken, and it
+is a deliberate act, not a retry.
+
+\`ork meta\` cannot write \`claimed\` or \`claimToken\` — it refuses them rather
+than appearing to work.
 
 Notes:
 ${rules.join('\n')}
@@ -519,7 +591,7 @@ wherever a ref is wanted, so the readable form is also the usable one.
 | the resolution | the same body, rewritten before the ticket is closed |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | the frontier | \`ork frontier <map>\` |
-| a claim | the \`claimed\` meta key |
+| a claim | \`ork claim\` and \`ork release\` — the \`claimed\` key with its token |
 | the fog | prose in the map body, under "Not yet specified" |
 | out of scope | a \`${ruledOut}\` ticket, archived, plus a line in the map body |
 
@@ -687,23 +759,26 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    \`ork frontier <map>\`. **Claim it before any work**, so concurrent sessions
    skip it:
    \`\`\`sh
-   ork meta <ticket> claimed=<your name>
+   ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
    ork status <ticket> ${working}
    \`\`\`
-   **The \`claimed\` key is the claim** — the frontier tests that key and nothing
-   else, so the ticket is yours the moment it is set and stays yours until it
-   is cleared. Moving the status is the courtesy half: it tells a human reading
-   the map what is happening. Neither substitutes for the other.
+   **The claim is one operation and it either wins or it does not.** A ticket
+   somebody already holds answers \`ORK_CLAIM_CONFLICT\` naming its owner — even
+   under your own label, because a label is not proof of a claimant. **Keep the
+   token it printed**: it is what releases the claim, and \`ork claim <ticket>
+   --json\` reads it back if you lose it. Moving the status is the courtesy
+   half: it tells a human reading the map what is happening. Neither
+   substitutes for the other.
 3. **Check the flag.** \`hitl=yes\` means the human resolves it with you. If they
-   are not here, release the claim (\`ork meta <ticket> claimed=\` — the empty
-   value deletes the key), set the status back to \`${open}\`, and say so. Do not
-   answer it for them.
+   are not here, release the claim (\`ork release <ticket> --token <token>\`),
+   set the status back to \`${open}\`, and say so. Do not answer it for them.
 4. **Resolve it.** Zoom as needed: \`ork show <ref> --body\` on any related or
    resolved ticket, \`ork backlinks <ref>\` for what points at it. Follow whatever
    the map's **Notes** section tells you to.
 5. **Write the resolution into the ticket body, and only then close it:**
    \`\`\`sh
-   ork body <ticket> --stdin      # the answer, and what it rules out
+   ork body <ticket> --json       # the question, and the version it is at
+   ork body <ticket> --stdin --expect-body-version <version>   # the answer, and what it rules out
    ork status <ticket> ${resolved}       # freezes the body — irreversibly
    \`\`\`
    **This order is not a style preference.** A \`${t.ticket}\` freezes the instant it
@@ -711,6 +786,12 @@ The user arrives with a map. Without a named ticket, you pick the next one.
    way to ever write the answer into it — the resolution is bricked, and the
    only repair is a whole new ticket. Write, verify with \`ork body <ticket>\`,
    then close.
+
+   The write is conditional on the read: \`--expect-body-version\` names the
+   version the \`--json\` read answered with, and a write without it is refused
+   with \`ORK_PRECONDITION_REQUIRED\`. \`ORK_BODY_CONFLICT\` means somebody
+   edited the ticket while you were composing — it carries their text, and
+   nothing was written; read again and redo your answer on top of theirs.
 6. **Update the map.** Graduate the fog this answer made specifiable into new
    tickets (create, then wire \`${t.blocks}\` in a second pass) and clear those
    patches from "Not yet specified". If the answer put a ticket past the
@@ -756,8 +837,15 @@ going has stopped reading the map it is acting on.
 - \`ork ls <ref>\`, \`ork show <ref> --body\`, \`ork search <query>\`,
   \`ork backlinks <ref>\` read; \`ork create\`, \`ork body\`, \`ork status\`,
   \`ork meta\`, \`ork edge add\`, \`ork archive\`, \`ork restore\` write.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and requires that version from a read first — \`ork body <ref>
+  --json\` answers with \`body\` and \`bodyVersion\` together.
 - **There is no delete.** \`ork archive\` is the only removal, \`ork restore\`
   reverses it, and archived nodes stay readable with \`--all\`.
 - Bodies render as markdown in the app's panel. Write documents — headings,
@@ -972,20 +1060,24 @@ Claim the ticket before the first question, so a concurrent session does not
 work it too:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the claim's token — keep it
 ork status <ticket> ${working}
 \`\`\`
 
-**The claim is the \`claimed\` meta key, alone.** That key is what a concurrent
-session tests before taking a ticket; the status beside it is how a human
-reading the map sees that somebody is on it. Setting the status without the key
-claims nothing.
+**The claim either wins or it does not.** A ticket somebody already holds
+answers \`ORK_CLAIM_CONFLICT\` naming its owner, under your own label as much as
+anybody's; the status beside a won claim is how a human reading the map sees
+that somebody is on it. Setting the status claims nothing on its own.
+
+**Keep the token the acquisition printed** — it is what releases the claim.
+\`ork claim <ticket> --json\` reads it back if it is lost, which is the whole
+recovery path: never claim twice to find out whether you claimed.
 
 \`hitl=yes\` means this ticket resolves **only** through live exchange. If the
 human is not here — or leaves mid-interview — release it and stop:
 
 \`\`\`sh
-ork meta <ticket> claimed=          # empty value deletes the key
+ork release <ticket> --token <token>
 ork status <ticket> ${open}
 \`\`\`
 
@@ -997,7 +1089,9 @@ costs nothing. Faking the other half costs the decision.
 Once ACKed, write the resolution into the body **before** closing:
 
 \`\`\`sh
-ork body <ticket> --stdin      # the question as finally understood, the answer,
+ork body <ticket> --json       # the question, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>
+                               # the question as finally understood, the answer,
                                # the alternatives weighed and why they lost
 ork body <ticket>              # read it back
 ork status <ticket> ${resolved}       # freezes the body — irreversibly
@@ -1065,11 +1159,17 @@ ork ls --type ${t.glossary}   # if the search comes up empty
 next question:
 
 \`\`\`sh
-ork body <glossary>                  # read it whole
-ork body <glossary> --stdin          # write it back whole, with the new entry
+ork body <glossary> --json           # read it whole, and the version it is at
+ork body <glossary> --stdin --expect-body-version <version>   # write it back whole
 \`\`\`
 
-A body write replaces the whole body, so read before you write. Do not batch
+A body write replaces the whole body, so read before you write — and the write
+says which body it replaces. \`--expect-body-version\` names the version that
+read answered with; without it the write is refused
+(\`ORK_PRECONDITION_REQUIRED\`), and if another session added a term while you
+were composing, \`ORK_BODY_CONFLICT\` hands you their glossary instead of
+overwriting it. Read again, add your entry to theirs, save against the version
+you just read. Do not batch
 glossary updates to the end: the batch is what gets dropped when the session
 runs long, and the term you did not write down is the one the next session
 re-litigates.
@@ -1105,9 +1205,17 @@ ruling lives where the work is.
   takes \`--json\`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "the glossary
   (\`01kz9v2q3r\`)" — never a bare ULID.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - There is no delete. \`ork archive <ref>\` is the only removal, and
@@ -1406,9 +1514,13 @@ Often the map's last ticket is "assemble the spec". Claim it before you start,
 so a concurrent session does not do it too:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>   # the key is the claim
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> ${statusFor(config, t.ticket, 'active')}
 \`\`\`
+
+An already-claimed ticket answers \`ORK_CLAIM_CONFLICT\` naming its owner, so a
+concurrent session cannot take it from you and you cannot take it from one.
+Release it with \`ork release <ticket> --token <token>\` if you stop short.
 
 Its resolution — written into the body **before** \`ork status <ticket> ${resolved}\`,
 which freezes it irreversibly — is a short pointer: the spec exists, here is its
@@ -1436,12 +1548,20 @@ enough to act on cold — and pipe it to \`ork session close --node <spec> --std
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes \`--json\`; failures exit 1.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
 - There is no delete. \`ork archive <ref>\` is the only removal, and
   \`ork restore <ref>\` reverses it.
 `;
@@ -1533,12 +1653,14 @@ and name the spec by title and short id in the group's body.`;
 
   const finish = t.bindings.length
     ? `\`\`\`sh
-ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
+ork body <ticket> --json               # read it whole, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>   # criteria checked off
 ork bind <ticket>${t.bindings.includes('pr') ? ' --pr 142' : ''}${t.bindings.includes('branch') ? ' --branch feat/x' : ''}
 ork status <ticket> ${built}
 \`\`\``
     : `\`\`\`sh
-ork body <ticket> --stdin              # criteria checked off, notes for the reviewer
+ork body <ticket> --json               # read it whole, and the version it is at
+ork body <ticket> --stdin --expect-body-version <version>   # criteria checked off
 ork status <ticket> ${built}
 \`\`\``;
 
@@ -1579,7 +1701,7 @@ ork show <spec> --body
 | what it builds from | ${t.implements ? `an \`${t.implements}\` edge to the spec` : 'the build group it lives in'} |
 | blocking | a \`${t.blocks}\` edge — \`A ${t.blocks} B\` means A must close before B is takeable |
 | ready for an agent | \`ork frontier <build group>\` |
-| a claim | the \`claimed\` meta key |
+| a claim | \`ork claim\` and \`ork release\` — the \`claimed\` key with its token |
 
 A build ticket is a **\`${t.build}\`, not a \`${t.ticket}\`**. The planning tickets under a
 map each ask a question and freeze the answer; these do work. Nothing here
@@ -1749,18 +1871,20 @@ check, the self-brief from the graph, the close-out.
 Claim it before any work, so concurrent sessions skip it:
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> ${working}
 \`\`\`
 
-**The \`claimed\` key is the claim.** The frontier tests that key alone, so the
-ticket is yours the moment it is set — the status beside it is what tells a
-human reading the listing that somebody is on it.
+**The claim wins or it conflicts.** A ticket somebody already holds answers
+\`ORK_CLAIM_CONFLICT\` naming its owner — a second acquisition is never how you
+find out whether the first one landed; \`ork claim <ticket> --json\` is. The
+status beside the claim is what tells a human reading the listing that somebody
+is on it.
 
 **One slice per session.** A session that builds three has planned the second
 and third against a spec it stopped re-reading after the first, and a tracer
 bullet nobody demoed is just a horizontal slice with better paperwork. Release
-what you do not finish — \`ork meta <ticket> claimed=\` with an empty value, and
+what you do not finish — \`ork release <ticket> --token <token>\` — and put the
 status back to \`${todo}\`.
 
 Finish by checking off every acceptance criterion in the body:
@@ -1777,9 +1901,17 @@ not as a recap of yours.
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes \`--json\`; failures exit 1.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: \`blocked\` comes from incoming \`${t.blocks}\`
@@ -1911,10 +2043,10 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 \`\`\`
 
 - **Claimed** — name who holds it. **Never take a claim that is not yours**, and
-  never clear one to make room. That key is the only protection another session
-  has against you, and two sessions inside one slice is the exact failure it
-  exists to prevent. If you believe a claim is stale, say so and let a human
-  break it.
+  never break one to make room. \`ork release --force\` exists and is not yours
+  to reach for: the claim is the only protection another session has against
+  you, and two sessions inside one slice is the exact failure it exists to
+  prevent. If you believe a claim is stale, say so and let a human break it.
 - **Blocked** — name the blockers by title and short id. The blocker is work
   that has to land first; building past it is building against a design that has
   not happened yet.
@@ -1924,14 +2056,29 @@ ork frontier <parent> --blocked    # what is waiting, and on what — by name
 ## Claim it first
 
 \`\`\`sh
-ork meta <ticket> claimed=<your name>
+ork claim <ticket> --owner <your name>   # prints the node ID, owner and token
 ork status <ticket> ${working}
 \`\`\`
 
-**The \`claimed\` key is the claim.** The frontier tests that key and nothing
-else, so the ticket is yours the moment it is set and stays yours until it is
-cleared. Moving the status is the courtesy half: it tells a human reading the
-listing that somebody is on it. Neither substitutes for the other.
+**Acquisition is one operation with one winner.** Two sessions racing for one
+ticket produce one claim and one \`ORK_CLAIM_CONFLICT\` naming the owner — under
+your own label too, because a label is reusable and an equal label is not proof
+that the claim is yours. Moving the status is the courtesy half: it tells a
+human reading the listing that somebody is on it. Neither substitutes for the
+other.
+
+**Keep the token.** It is what releases the claim later, and it is printed once.
+
+**If the acquisition's answer never arrives, read the claim — never claim
+again:**
+
+\`\`\`sh
+ork claim <ticket> --json     # no --owner: who holds it, and with which token
+\`\`\`
+
+It answers with the owner and token if you won and with somebody else's name if
+you lost. A second acquisition cannot tell you either thing: it conflicts
+whoever holds the claim.
 
 Claim **before** the reading, not after. Reading is the expensive part, and a
 ticket claimed at the end of it is a ticket two sessions may both have read.
@@ -1950,21 +2097,27 @@ lets the ork app raise this ticket's tab when the user attaches to your
 session, and show your session's live state on the node. It is not the claim
 and substitutes for nothing above.
 
-Two failure rules, and only two:
+Three failure rules, and only three:
 
 - **\`ORK_TETHERED\`** — this session already holds a tether to a *different*
-  node. **Stop and report.** You are inside a session that already owns other
-  work — most likely a subagent that inherited its parent's
-  \`$ATC_SESSION_ID\` — and re-pointing that tether would corrupt the fleet
-  view. The error names the node currently held and the \`--retether\` escape;
-  using that escape is a deliberate human or orchestrator call, not yours.
-- **Any other failure** (\`ORK_NO_DAEMON\`, \`ORK_NO_ATC\`,
-  \`ORK_NO_ATC_SESSION\`, \`ORK_ATC_TIMEOUT\`, \`ORK_STALE_DAEMON\`,
+  node, in this repository or in another. **Stop and report.** You are inside a
+  session that already owns other work — most likely a subagent that inherited
+  its parent's \`$ATC_SESSION_ID\` — and re-pointing that tether would corrupt
+  the fleet view. The error names the node currently held and the
+  \`--retether\` escape; using that escape is a deliberate human or
+  orchestrator call, not yours.
+- **\`ORK_TETHER_HELD\`** — another atc session already holds this ticket's
+  node. **Stop and report**, and do not reach for \`--retether\`: it does not
+  take a node from its holder, and both bindings are left exactly as they were.
+  A node somebody else is working is a question for a human, not a flag.
+- **Any other failure** (\`ORK_SERVICE_STARTING\`, \`ORK_NO_ATC\`,
+  \`ORK_NO_ATC_SESSION\`, \`ORK_ATC_TIMEOUT\`, \`ORK_BUILD_MISMATCH\`,
   anything else) — log it and proceed untethered. **No retry loop.** The work
-  still lands on the graph; only tab-follow is lost. \`ORK_STALE_DAEMON\`
-  means the running daemon is an older build than this \`ork\`: report it to
-  the owner in your close-out and do not invent an explanation involving
-  wrappers, guards or worktrees — the message already names both builds.
+  still lands on the graph; only tab-follow is lost. \`ORK_BUILD_MISMATCH\`
+  means the running daemon is a different build from this \`ork\`: report it
+  to the owner in your close-out and do not invent an explanation involving
+  wrappers, guards or worktrees — the message already names both builds and
+  the way out.
 
 Tethering the ticket you already hold is a no-op success, so a restarted
 session runs the same step again safely.
@@ -2010,10 +2163,15 @@ the slice quietly — the breakdown was approved at that granularity.
 If you cannot finish, **release it** rather than sit on it:
 
 \`\`\`sh
-ork meta <ticket> claimed=          # the empty value deletes the key
+ork release <ticket> --token <token>   # the token acquisition printed
 ork status <ticket> ${todo}
-ork untether <ticket>               # if you tethered — idempotent, safe blind
+ork untether <ticket>                  # if you tethered — idempotent, safe blind
 \`\`\`
+
+A release that names the wrong token, or none, answers
+\`ORK_CLAIM_TOKEN_MISMATCH\` and changes nothing — the claim you meant to give
+back is still yours. Read the current one with \`ork claim <ticket> --json\` and
+release again.
 
 Then close out anyway. A released ticket with a close-out behind it is a head
 start for the next session; a released ticket with nothing behind it is the same
@@ -2026,9 +2184,15 @@ it** — \`--stdin\` replaces the whole body, so a write composed from memory
 silently deletes whatever you did not remember:
 
 \`\`\`sh
-ork body <ticket>                      # read it whole, first
-ork body <ticket> --stdin              # the same document, criteria ticked off
+ork body <ticket> --json               # read it whole, first — body and version
+ork body <ticket> --stdin --expect-body-version <version>   # criteria ticked off
 \`\`\`
+
+The write names the version that read answered with. Without it the write is
+refused (\`ORK_PRECONDITION_REQUIRED\`); if a reviewer edited the ticket while
+you were building, \`ORK_BODY_CONFLICT\` hands you their text and writes
+nothing — read again, tick your boxes on top of theirs, save against the
+version you just read.
 
 A criterion you cannot tick is not finished. Either it is done and the box is
 checked, or it is not and this ticket is not \`${built}\` yet — an unticked box
@@ -2073,9 +2237,17 @@ start the next one.
   takes \`--json\`; failures exit 1.
 - Refer to nodes by title and short id in anything a human reads — "Stream the
   executor's output (\`01kz9v2q3r\`)" — never a bare ULID.
-- \`ork meta <ref> <key>=\` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
-- \`ork body <ref> --stdin\` **replaces** the body. Read it first.
+- \`ork meta <ref> <key>=\` with an empty value deletes the key — every key but
+  the two a claim is made of. \`claimed\` and \`claimToken\` are protected, and
+  \`ork meta\` refuses them outright rather than appearing to work.
+- \`ork claim <ref> --owner <label>\` takes a claim and prints its token,
+  \`ork claim <ref> --json\` reads the claim that is there, \`ork release <ref>
+  --token <token>\` gives it back, \`ork release <ref> --force\` breaks it.
+- \`ork body <ref> --stdin --expect-body-version <version>\` **replaces** the
+  body, and only the body you read: \`ork body <ref> --json\` answers with
+  \`body\` and \`bodyVersion\` together, and the write names that version.
+  Without it: \`ORK_PRECONDITION_REQUIRED\`. Against a version somebody has
+  moved past: \`ORK_BODY_CONFLICT\`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners.
 - Derived states are never stored: \`blocked\` comes from incoming \`${t.blocks}\`
@@ -2182,7 +2354,8 @@ file in the repo. Write the document to a temp file, then:
 
 \`\`\`sh
 ork create diagram "Title" --parent <ref> --body-file <path>   # new diagram
-ork body <ref> --file <path>                                   # revise one
+ork body <ref> --json                                          # read: body + version
+ork body <ref> --file <path> --expect-body-version <version>   # revise one
 \`\`\`
 
 The app renders the body in a **sandboxed iframe with scripts blocked**, so the

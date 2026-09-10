@@ -11,33 +11,19 @@ use std::path::Path;
 /// nothing else, so the id has to be the whole message.
 pub const RECENT_ID: &str = "ork-open-recent:";
 
-/// The same, for the submenu that spawns a workspace instead of replacing the
-/// repo in this window (decision `01M11DYFC3`, rule 5).
-///
-/// A second prefix rather than a modifier, because a native menu event carries
-/// an id and nothing else: there is no Cmd-click to read. The two prefixes are
-/// disjoint — `ork-open-recent-new:` does not start with `ork-open-recent:`,
-/// the separator being `-` rather than `:` — so an id means exactly one of
-/// them.
-pub const RECENT_NEW_WINDOW_ID: &str = "ork-open-recent-new:";
-
 pub fn recent_id(path: &str) -> String {
     format!("{RECENT_ID}{path}")
 }
 
-pub fn recent_new_window_id(path: &str) -> String {
-    format!("{RECENT_NEW_WINDOW_ID}{path}")
-}
-
 /// The repo an id names, or None for every other item on the bar.
+///
+/// There is one Open Recent submenu now, and one prefix. The second one — the
+/// entries that spawned a window of their own — went with the multi-window
+/// model: "its open-in-new-window entries go with the multi-window model"
+/// (specification `01M21RJYQP`, decision 7). Every recent opens into the one
+/// window this home has.
 pub fn recent_path(id: &str) -> Option<&str> {
     id.strip_prefix(RECENT_ID)
-}
-
-/// The repo an id names for the new-window submenu, or None for everything
-/// else — the replacing submenu's ids included.
-pub fn recent_new_window_path(id: &str) -> Option<&str> {
-    id.strip_prefix(RECENT_NEW_WINDOW_ID)
 }
 
 /// One entry of the submenu.
@@ -58,12 +44,6 @@ pub struct RecentItem {
 /// the list being keyed on it.
 pub fn recent_items(repos: &[Recent]) -> Vec<RecentItem> {
     items(repos, recent_id)
-}
-
-/// The same entries, labelled the same, carrying the ids that spawn a
-/// workspace rather than replace this window's repo.
-pub fn recent_new_window_items(repos: &[Recent]) -> Vec<RecentItem> {
-    items(repos, recent_new_window_id)
 }
 
 fn items(repos: &[Recent], id_of: impl Fn(&str) -> String) -> Vec<RecentItem> {
@@ -193,40 +173,18 @@ mod tests {
         assert_eq!(recent_path("ork-open-repo"), None);
     }
 
-    // — replace versus spawn —
+
+    // — one submenu, one verb —
 
     #[test]
-    fn the_new_window_submenu_says_the_same_things() {
-        let repos = vec![recent("/work/ork"), recent("/spike/ork")];
-        let replacing: Vec<String> =
-            recent_items(&repos).into_iter().map(|item| item.label).collect();
-        let spawning: Vec<String> =
-            recent_new_window_items(&repos).into_iter().map(|item| item.label).collect();
-        assert_eq!(replacing, spawning, "one list, two verbs — the labels are the list");
-    }
-
-    #[test]
-    fn a_new_window_id_carries_the_path_the_click_opens() {
-        let items = recent_new_window_items(&[recent("/work/ork")]);
-        assert_eq!(recent_new_window_path(&items[0].id), Some("/work/ork"));
-    }
-
-    #[test]
-    fn the_two_submenus_never_answer_for_each_other() {
-        // The prefixes overlap as text, which is exactly why this is pinned:
-        // a replacing click that read as a spawn would open a second window
-        // every time somebody used Open Recent.
-        let replacing = recent_id("/work/ork");
-        let spawning = recent_new_window_id("/work/ork");
-        assert_eq!(recent_new_window_path(&replacing), None);
-        assert_eq!(recent_path(&spawning), None);
-        assert_eq!(recent_path(&replacing), Some("/work/ork"));
-        assert_eq!(recent_new_window_path(&spawning), Some("/work/ork"));
-    }
-
-    #[test]
-    fn the_new_window_item_names_no_repo_for_the_rest_of_the_bar() {
-        assert_eq!(recent_new_window_path("ork-open-repo-new"), None);
-        assert_eq!(recent_new_window_path("ork-quit"), None);
+    fn every_recent_opens_into_the_one_window_this_home_has() {
+        // The second submenu went with the multi-window model. What is pinned
+        // here is that no id from the rest of the bar reads as a recent, which
+        // is what would open a repository on a Quit.
+        let items = recent_items(&[recent("/work/ork")]);
+        assert_eq!(recent_path(&items[0].id), Some("/work/ork"));
+        assert_eq!(recent_path("ork-open-repo"), None);
+        assert_eq!(recent_path("ork-quit"), None);
+        assert_eq!(recent_path("ork-install-cli"), None);
     }
 }
