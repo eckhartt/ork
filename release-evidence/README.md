@@ -109,3 +109,34 @@ Nineteen probes, all passing, covering the three the gate names:
   writer, the migration command, the per-repository daemon and the one-shot
   initializer. Each refuses on the format stamp, and the data branch is exactly
   where the conversion left it.
+
+---
+
+## Gate 12 — one build, four artifacts, confirmed on the shipped bundle
+
+Gate 12's five scenarios are automated: `scripts/smoke-resources.mjs` runs cold
+start, two-repository edit, stop, reopen and upgrade in that order against the
+packaged artifacts, along with the missing-Bun guidance from the shim and from
+a Dock launch (135 checks, exit 0).
+
+One part of it is a hand check, because the smoke script mints a fresh build ID
+at the top of every run and so can never be looking at a bundle built earlier.
+After `bun run tauri build --bundles app`, confirm that the four artifacts of
+the shipped `ork.app` are the four the bundler produced, and that the frontend
+inside it names the same build:
+
+```sh
+APP=app/src-tauri/target/release/bundle/macos/ork.app/Contents/Resources/resources
+diff app/src-tauri/resources/ork-build.json "$APP/ork-build.json"
+shasum -a 256 app/src-tauri/resources/{cli/ork.mjs,daemon/main.mjs,host/ork-service-host} \
+              "$APP"/{cli/ork.mjs,daemon/main.mjs,host/ork-service-host}
+grep -l "$(python3 -c 'import json;print(json.load(open("app/src-tauri/resources/ork-build.json"))["id"])')" app/dist/assets/*.js
+```
+
+Confirmed 2026-09-10 for build `35d3f99a-5041-4248-8a6e-9589ba202224`: the
+manifests are byte-identical, the CLI, the daemon and the native host have
+matching SHA-256 in the bundle and in `resources/`, and `app/dist/assets/`
+carries that same ID — which is the UI's share of it, injected by the vite
+build that `beforeBuildCommand` runs immediately after the bundler. The ID does
+not appear in a `grep` of the Mach-O binary because Tauri embeds `app/dist`
+compressed; the frontend asset is where to look.
