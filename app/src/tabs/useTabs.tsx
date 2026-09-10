@@ -21,7 +21,8 @@ import { useNavigate } from '@tanstack/react-router';
 import type { CameraChannel } from '../canvas/camera.js';
 import { currentRepo } from '../launch/repoScope.js';
 import { canvasNavigation } from '../pages/canvasSearch.js';
-import { readTabs, storeTabs, writeTabs } from './persist.js';
+import { fromSnapshot, toSnapshot } from './persist.js';
+import { restoredView, saveTabs } from '../state/arrangement.js';
 import { tabStoreFor } from './registry.js';
 import {
   activeTab,
@@ -60,33 +61,41 @@ export function TabsProvider({ at, children }: { at: CanvasLocation; children: R
   // left — and a store created here would be torn down by that switch
   // (specification `01M21RJYQP`, decision 7).
   const repo = currentRepo();
+  // Seeded from what local state held for THIS registration, read by the
+  // connection before the repository was ever selected — so the first render
+  // is the reader's own arrangement rather than a fresh tab that is about to
+  // be replaced. A repository with nothing stored, or whose stored snapshot
+  // was refused, gets one tab at `at`.
   const store = tabStoreFor(repo ?? '', at, () =>
-    createTabStore(readTabs(globalThis.sessionStorage, repo, at)),
+    createTabStore(fromSnapshot(repo === null ? null : (restoredView(repo)?.tabs ?? null), at)),
   );
 
   /**
-   * Write the list back on every change that a reload would be able to see.
+   * Write the list back on every change a restart would be able to see.
    *
    * Subscribed rather than driven from the gestures, so there is one writer
    * and nothing to forget: a transition added later persists by existing. The
    * cost of that is being called for changes that are not persisted at all —
    * a camera request raised and settled, a lock toggled — so the guard is the
    * serialized document itself. Comparing what would be WRITTEN is the only
-   * comparison that cannot drift from what `storeTabs` actually keeps, and it
+   * comparison that cannot drift from what `toSnapshot` actually keeps, and it
    * is what keeps a divider drag (which raises a `region-refit` per frame)
-   * from being a `sessionStorage` write per frame.
+   * from queueing a save per frame.
+   *
+   * The first call is deliberately NOT saved: the seed above is what was just
+   * read back, and writing it out again would be a window telling the daemon
+   * what the daemon told it. What goes out is what the reader changed.
    */
   useEffect(() => {
-    let written: string | null = null;
-    const save = () => {
-      const state = store.getState();
-      const next = storeTabs(state);
+    if (repo === null) return;
+    let written = JSON.stringify(toSnapshot(store.getState()));
+    return store.subscribe(() => {
+      const snapshot = toSnapshot(store.getState());
+      const next = JSON.stringify(snapshot);
       if (next === written) return;
       written = next;
-      writeTabs(globalThis.sessionStorage, repo, state);
-    };
-    save();
-    return store.subscribe(save);
+      saveTabs(repo, snapshot);
+    });
   }, [store, repo]);
 
   return <TabsContext.Provider value={store}>{children}</TabsContext.Provider>;

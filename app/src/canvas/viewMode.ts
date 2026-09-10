@@ -2,10 +2,14 @@
  * How a canvas draws the containment tree, and which way the tree runs.
  *
  * Presentation only. `parent:` is still frontmatter, positions are still never
- * stored, and nothing here changes a document — the whole of this file is one
- * small object that lives in `layout/`, beside whatever else a canvas comes to
- * remember about itself. A view mode is a fact about how someone likes to look
- * at the graph, which is exactly what that directory is for.
+ * stored, and nothing here changes a document: a view mode is stored in this
+ * machine's local state, as one field of a repository's graph presentation
+ * (`state/arrangement.ts`). It used to live in a `layout/` document on the
+ * data branch, which meant toggling it was a commit — "presentation changes
+ * produce no Git commits" (specification `01M21RJYQP`, decision 7) ended that.
+ *
+ * What is left here is the vocabulary and the defaults. Reading and writing
+ * are `@ork/core`'s `viewState`, which the daemon validates with.
  */
 
 /**
@@ -44,47 +48,6 @@ export const DEFAULT_VIEW: CanvasView = { mode: 'nested', direction: 'RIGHT' };
  * from being a migration.
  */
 export const CANVAS_ID = 'main';
-
-/** The key our object sits under, so the rest of the file stays somebody else's. */
-const VIEW_KEY = 'view';
-
-const MODES: readonly ViewMode[] = ['nested', 'tree'];
-const DIRECTIONS: readonly TreeDirection[] = ['RIGHT', 'DOWN'];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The view a stored layout asks for.
- *
- * Every unreadable shape answers with the default rather than throwing: this
- * file is on a git branch that a person can edit, a merge can conflict over and
- * an older build can have written, and none of those are worth a canvas that
- * refuses to open. A mode nobody recognises means "draw it the ordinary way",
- * which is the one answer that is never wrong.
- */
-export function readView(stored: unknown): CanvasView {
-  if (!isRecord(stored)) return DEFAULT_VIEW;
-  const view = stored[VIEW_KEY];
-  if (!isRecord(view)) return DEFAULT_VIEW;
-  const mode = MODES.find((candidate) => candidate === view.mode) ?? DEFAULT_VIEW.mode;
-  const direction =
-    DIRECTIONS.find((candidate) => candidate === view.direction) ?? DEFAULT_VIEW.direction;
-  return { mode, direction };
-}
-
-/**
- * The layout file to write back, with this view in it.
- *
- * Everything already in the file is carried across untouched. Canvas state is
- * going to accumulate — what is open, where the camera was — and a writer that
- * replaced the document with its own one key would delete whatever it did not
- * happen to know about, one save at a time and with a commit each.
- */
-export function writeView(stored: unknown, view: CanvasView): Record<string, unknown> {
-  return { ...(isRecord(stored) ? stored : {}), [VIEW_KEY]: { ...view } };
-}
 
 export function sameView(a: CanvasView, b: CanvasView): boolean {
   return a.mode === b.mode && a.direction === b.direction;

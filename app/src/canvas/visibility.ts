@@ -46,63 +46,6 @@ export const NO_DEVIATIONS: VisibilityDeviations = {
   showArchived: false,
 };
 
-/** The key our object sits under in the layout document. */
-const VISIBILITY_KEY = 'visibility';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The deviations a stored layout carries. Every unreadable shape answers with
- * no deviations — the config-computed default — for the same reason `readView`
- * does: the file lives on a branch people edit and merges conflict over, and
- * none of that is worth a canvas that opens wrong. Falling back to the default
- * is the one answer that is never stale.
- */
-export function readVisibility(stored: unknown): VisibilityDeviations {
-  if (!isRecord(stored)) return NO_DEVIATIONS;
-  const visibility = stored[VISIBILITY_KEY];
-  if (!isRecord(visibility)) return NO_DEVIATIONS;
-  const reveal = Array.isArray(visibility.reveal)
-    ? visibility.reveal.filter((entry): entry is string => typeof entry === 'string')
-    : [];
-  return {
-    reveal: new Set(reveal),
-    showArchived: visibility.showArchived === true,
-  };
-}
-
-function hasDeviations(deviations: VisibilityDeviations): boolean {
-  return deviations.reveal.size > 0 || deviations.showArchived;
-}
-
-/**
- * The layout file to write back, with these deviations in it — or with the key
- * gone when there are none. Deviations-only holds in the file too: an untouched
- * canvas stores nothing, which is what lets a config change win on it later.
- * Everything else in the document is carried across untouched, like
- * `writeView` — canvas state accumulates, and a writer that replaced the file
- * with its own key would delete the rest a save at a time.
- */
-export function writeVisibility(
-  stored: unknown,
-  deviations: VisibilityDeviations,
-): Record<string, unknown> {
-  const rest = { ...(isRecord(stored) ? stored : {}) };
-  delete rest[VISIBILITY_KEY];
-  if (!hasDeviations(deviations)) return rest;
-  return {
-    ...rest,
-    [VISIBILITY_KEY]: {
-      // Sorted so the same deviations always write the same file — this goes
-      // out as a commit, and click order is not a fact worth a diff.
-      reveal: [...deviations.reveal].sort(),
-      showArchived: deviations.showArchived,
-    },
-  };
-}
-
 export function sameVisibility(a: VisibilityDeviations, b: VisibilityDeviations): boolean {
   return (
     a.showArchived === b.showArchived &&

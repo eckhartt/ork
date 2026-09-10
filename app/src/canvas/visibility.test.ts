@@ -10,10 +10,8 @@ import {
   deviationsFrom,
   hiddenTypesFor,
   hideArchivedFor,
-  readVisibility,
   restingFilter,
   sameVisibility,
-  writeVisibility,
   type VisibilityDeviations,
 } from './visibility.js';
 
@@ -140,82 +138,6 @@ describe('deviations', () => {
   });
 });
 
-describe('the layout document', () => {
-  it('round-trips deviations through the stored shape', () => {
-    const dev = deviations({ reveal: new Set(['session']), showArchived: true });
-    expect(readVisibility(writeVisibility(null, dev))).toEqual(dev);
-    expect(sameVisibility(readVisibility(writeVisibility({}, dev)), dev)).toBe(true);
-  });
-
-  it('stores nothing for an untouched canvas — deviations only, in the file too', () => {
-    // The whole mechanism: no stored key means the config-computed default,
-    // which is what lets a config change win here later.
-    expect(writeVisibility({}, NO_DEVIATIONS)).toEqual({});
-    expect(writeVisibility(null, NO_DEVIATIONS)).toEqual({});
-  });
-
-  it('removes the key when the deviations return to none', () => {
-    const written = writeVisibility(
-      { visibility: { reveal: ['session'] }, view: { mode: 'tree' } },
-      NO_DEVIATIONS,
-    );
-    expect(written).toEqual({ view: { mode: 'tree' } });
-  });
-
-  it('keeps everything else in the layout file', () => {
-    const stored = { view: { mode: 'tree', direction: 'DOWN' }, camera: { x: 1 } };
-    const written = writeVisibility(stored, deviations({ showArchived: true }));
-    expect(written.view).toEqual({ mode: 'tree', direction: 'DOWN' });
-    expect(written.camera).toEqual({ x: 1 });
-    expect(written.visibility).toEqual({ reveal: [], showArchived: true });
-  });
-
-  it('falls back to no deviations for anything it cannot read', () => {
-    // Unreadable or stale state means the defaults, never a broken canvas —
-    // same contract as readView, same reasons.
-    for (const stored of [
-      null,
-      undefined,
-      42,
-      'visibility',
-      [],
-      {},
-      { visibility: null },
-      { visibility: 'session' },
-      { visibility: ['session'] },
-    ]) {
-      expect(readVisibility(stored)).toEqual(NO_DEVIATIONS);
-    }
-  });
-
-  it('reads the readable half of a partly broken entry', () => {
-    expect(readVisibility({ visibility: { reveal: 'session', showArchived: true } })).toEqual(
-      deviations({ showArchived: true }),
-    );
-    expect(readVisibility({ visibility: { reveal: ['session', 7, null] } })).toEqual(
-      deviations({ reveal: new Set(['session']) }),
-    );
-    expect(readVisibility({ visibility: { reveal: ['session'], showArchived: 'yes' } })).toEqual(
-      deviations({ reveal: new Set(['session']) }),
-    );
-  });
-
-  it('writes the reveal list sorted, so equal deviations write equal files', () => {
-    const a = writeVisibility(null, deviations({ reveal: new Set(['b', 'a']) }));
-    const b = writeVisibility(null, deviations({ reveal: new Set(['a', 'b']) }));
-    expect(a).toEqual(b);
-    expect((a.visibility as { reveal: string[] }).reveal).toEqual(['a', 'b']);
-  });
-
-  it('compares deviations by value, which is what a save decides on', () => {
-    expect(sameVisibility(NO_DEVIATIONS, deviations())).toBe(true);
-    expect(
-      sameVisibility(deviations({ reveal: new Set(['a']) }), deviations({ reveal: new Set(['a']) })),
-    ).toBe(true);
-    expect(sameVisibility(NO_DEVIATIONS, deviations({ showArchived: true }))).toBe(false);
-    expect(sameVisibility(NO_DEVIATIONS, deviations({ reveal: new Set(['a']) }))).toBe(false);
-  });
-});
 
 describe('the resting state against NO_FILTER', () => {
   it('differs only on the pre-engaged axes', () => {

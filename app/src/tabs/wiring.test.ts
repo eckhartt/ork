@@ -433,13 +433,18 @@ describe('the strip is chrome for the window, not for the page', () => {
 });
 
 describe('the tab list is never in the URL', () => {
-  it('lives in `sessionStorage`, under a key that names the registration', () => {
-    // Decision `01m11eymwk` §4, and the multi-repository requirement
-    // `01m11dyfc3`: web storage is per origin and this app is one however many
-    // repositories are open in it.
-    expect(PERSIST).toContain("repoScopedKey(TABS_KEY, repo)");
-    expect(BINDING).toContain('readTabs(globalThis.sessionStorage, repo, at)');
-    expect(BINDING).toContain('writeTabs(globalThis.sessionStorage, repo, state)');
+  it('lives in local state, per registration, and no longer in web storage', () => {
+    // The web-storage lifetime is over (`01M21W86W9`): the tab list is durable
+    // now, keyed by registration, and the only reader and writer are the
+    // arrangement's own. A `sessionStorage` key left anywhere in here would be
+    // a second copy of the tab list with a different lifetime.
+    expect(BINDING).toContain('restoredView(repo)?.tabs');
+    expect(BINDING).toContain('saveTabs(repo, snapshot)');
+    // The prose still names the storage it replaced; the code must not touch
+    // it, so the claim is about calls rather than about the word.
+    expect(BINDING).not.toMatch(/globalThis\.sessionStorage/);
+    expect(PERSIST).not.toMatch(/globalThis\.sessionStorage/);
+    expect(PERSIST).not.toContain('repoScopedKey');
   });
 
   it('holds one store per registration, outside React', () => {

@@ -2,6 +2,8 @@ import { useOrk } from '../data/connection.js';
 import { chassisInvoke, chooseRepo } from '../launch/open.js';
 import { flushAllDrafts, forgetDrafts, unsavedIn, useStrandedDrafts } from '../editor/drafts.js';
 import { closeRepo } from './close.js';
+import { flushRepository, repositoryKeys } from '../state/arrangement.js';
+import { hasPending } from '../state/saves.js';
 import { dockTotal, isReady, stateLabel, type OpenRepo, type ReposState } from './repos.js';
 
 /**
@@ -163,6 +165,15 @@ export function RepoSwitcher() {
           {
             flush: flushAllDrafts,
             unsaved: unsavedIn,
+            // The arrangement's own flush, beside the drafts': a repository
+            // that goes without its tabs stored would come back without them.
+            flushView: async (registration) => {
+              await flushRepository(registration);
+            },
+            viewUnsaved: (registration) =>
+              hasPending(repositoryKeys(registration))
+                ? 'this repository’s tabs and view could not be saved'
+                : null,
             forget: forgetDrafts,
             close: closeRepository,
             failed: noteCloseFailure,

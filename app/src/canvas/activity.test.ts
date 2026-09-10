@@ -13,7 +13,6 @@ import {
   type NodeEntry,
   type SystemEntry,
 } from './activity.js';
-import { readActivityOpen, writeActivityOpen } from './activityPrefs.js';
 import { TEST_CONFIG, graph, node } from './fixture.js';
 
 /** A commit at an offset (ms) from a fixed base, newest-first lists built by hand. */
@@ -493,22 +492,3 @@ describe('verb colours', () => {
 
 // ── drawer persistence ───────────────────────────────────────────────────
 
-describe('activity drawer persistence', () => {
-  it('defaults closed on every unreadable shape', () => {
-    expect(readActivityOpen(null)).toBe(false);
-    expect(readActivityOpen(undefined)).toBe(false);
-    expect(readActivityOpen('nope')).toBe(false);
-    expect(readActivityOpen({ activity: 'open' })).toBe(false);
-    expect(readActivityOpen({ activity: { open: 'yes' } })).toBe(false);
-    expect(readActivityOpen({})).toBe(false);
-  });
-
-  it('round-trips and carries the rest of the layout file untouched', () => {
-    const stored = { view: { mode: 'tree' }, somebodyElses: 1 };
-    const written = writeActivityOpen(stored, true);
-    expect(readActivityOpen(written)).toBe(true);
-    expect(written.view).toEqual({ mode: 'tree' });
-    expect(written.somebodyElses).toBe(1);
-    expect(readActivityOpen(writeActivityOpen(written, false))).toBe(false);
-  });
-});

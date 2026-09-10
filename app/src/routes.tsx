@@ -18,6 +18,7 @@ import { OfflineBanner } from './launch/OfflineBanner.js';
 import { locationFromUrl } from './tabs/tabs.js';
 import { TabStrip } from './tabs/TabStrip.js';
 import { TabsProvider } from './tabs/useTabs.js';
+import { SaveBanner } from './state/SaveBanner.js';
 import { ROOT } from './data/graph.js';
 
 /**
@@ -92,6 +93,10 @@ function Shell() {
         {/* Under the header, over the page: the dot says the socket is down, and
             this says what can be done about it. */}
         {status === 'offline' && <OfflineBanner error={error} stopped={stopped} onReconnect={reconnect} />}
+        {/* What could not be stored, and the Retry for it. Beside the
+            unsaved-text banner because they are the same promise about two
+            different things: nothing is reported saved that is not. */}
+        <SaveBanner />
         <UnsavedDrafts />
         <main className="min-h-0 flex-1">
           <Outlet />

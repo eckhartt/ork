@@ -26,40 +26,6 @@ export const MIN_PANEL_WIDTH = 320;
 export const MIN_CANVAS_WIDTH = 480;
 
 /** The key our object sits under, so the rest of the file stays somebody else's. */
-const SPLIT_KEY = 'split';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The panel width a stored layout asks for.
- *
- * Every unreadable shape answers with the default rather than throwing, for
- * the same reason `readView` does: this file is on a branch a person can edit
- * and a merge can conflict over, and none of that is worth a canvas that will
- * not open. A readable number is still clamped up to the minimum — a stored
- * sliver would open as a panel too narrow to grab the divider of.
- */
-export function readPanelWidth(stored: unknown): number {
-  if (!isRecord(stored)) return DEFAULT_PANEL_WIDTH;
-  const split = stored[SPLIT_KEY];
-  if (!isRecord(split)) return DEFAULT_PANEL_WIDTH;
-  const width = split.width;
-  if (typeof width !== 'number' || !Number.isFinite(width)) return DEFAULT_PANEL_WIDTH;
-  return Math.max(MIN_PANEL_WIDTH, Math.round(width));
-}
-
-/**
- * The layout file to write back, with this width in it. Everything already in
- * the file is carried across untouched, like `writeView` — a writer that
- * replaced the document with its own one key would delete the rest of it a
- * save at a time.
- */
-export function writePanelWidth(stored: unknown, width: number): Record<string, unknown> {
-  return { ...(isRecord(stored) ? stored : {}), [SPLIT_KEY]: { width: Math.round(width) } };
-}
-
 /**
  * Where a divider drag may actually put the panel edge, inside a row `total`
  * px wide. Pure, because this is the whole of the drag's arithmetic and the

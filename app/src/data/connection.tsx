@@ -10,8 +10,10 @@ import {
 } from 'react';
 import { GLOBAL_OPS } from '@ork/core/types';
 import type {
+  ApplicationState,
   BuildManifest,
   ClientOp,
+  OpenEntry,
   GraphSnapshot,
   OrkInfo,
   RepoOpenResult,
@@ -23,6 +25,15 @@ import { appBuildId } from './buildManifest';
 import { hasChassis, listenForThisWindow, type Unlisten } from './chassis';
 import { readServiceMarker, reconnectService, suppressionNotice } from './serviceMarker';
 import { needsMeCount } from '../canvas/wayfinder.js';
+import {
+  noteRestoredView,
+  readState,
+  readView,
+  restoredState,
+  saveOpenList,
+  setArrangementTransport,
+  type ArrangementRpc,
+} from '../state/arrangement.js';
 import type { LaunchSource } from '../launch/launchState.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import {
@@ -608,7 +619,7 @@ export interface OrkConnection {
    * went through the selected repository would write one repository's text
    * into another's node, because node IDs are not unique across repositories.
    */
-  rpcOn: <T>(registration: string | null, op: ClientOp, args?: unknown[]) => Promise<T>;
+  rpcOn: <T>(registration: string | null, op: ClientOp | ArrangementOp, args?: unknown[]) => Promise<T>;
   /**
    * Fire-and-forget RPC for page teardown in the browser. `beforeunload` and
    * `pagehide` cannot await, so the request goes out with `keepalive` (it
@@ -636,6 +647,52 @@ export function useOrk(): OrkConnection {
 
 /** The ops that take no repository handle: the daemon refuses one on them. */
 const GLOBAL = new Set<string>(GLOBAL_OPS);
+
+/**
+ * The arrangement's four operations, which are daemon ops rather than graph
+ * ops and so are not `ClientOp`s.
+ *
+ * `rpcOn` carries them because the envelope it builds is the one they need —
+ * the session on every request, and the handle on exactly the two that take
+ * one. Spelled here rather than widened to `RpcOp` so that the ops this page
+ * may send stay a short list somebody can read.
+ */
+export type ArrangementOp = 'state.read' | 'state.patch' | 'view.read' | 'view.write';
+
+/**
+ * The open list, as local state stores it: the entries that have a
+ * registration, and the selection among them.
+ *
+ * An entry whose Open has not resolved has no registration and is not in here.
+ * That is right rather than a gap: an open the daemon has not accepted is not
+ * a repository this machine has open, and storing a path under a tag that
+ * means "registration" would be storing a reference to nothing.
+ */
+export function openListOf(repos: ReposState): { open: OpenEntry[]; selected: OpenEntry | null } {
+  const open: OpenEntry[] = [];
+  for (const repo of repos.open) {
+    if (repo.registration !== null) open.push({ kind: 'registration', id: repo.registration });
+  }
+  const selected = selectedRepo(repos);
+  const id = selected?.registration ?? null;
+  return {
+    open,
+    selected: id === null ? null : { kind: 'registration', id },
+  };
+}
+
+/**
+ * Whether this list is settled enough to store.
+ *
+ * An Open in flight is a repository this window has *asked* for and the daemon
+ * has not answered about. Storing the list while one is out would write the
+ * others without it, and a window killed in that moment would come back having
+ * forgotten the repository it was in the middle of opening. Waiting costs one
+ * round trip and gets it right.
+ */
+export function settledForStorage(repos: ReposState): boolean {
+  return !repos.open.some((repo) => repo.registration === null && repo.state === 'opening');
+}
 
 /** The chassis pushes the repository this window is to show on this event. */
 const TARGET_EVENT = 'ork:launch-target';
@@ -789,19 +846,60 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   /** Who asked for the newest open. The welcome page words boot and user
    *  differently, and that is the whole of what it is for. */
   const [source, setSource] = useState<LaunchSource>('boot');
+  /**
+   * Whether the stored arrangement has been read yet.
+   *
+   * Once per window lifetime, not once per connection: a reconnect takes a
+   * fresh session and reopens what this window holds, and reading the stored
+   * list again would put back a repository the reader has since closed.
+   */
+  const restoredRef = useRef(false);
+  /**
+   * Whether an explicit launch or Open target has been applied.
+   *
+   * "An explicit valid launch/Open target wins over restored selection"
+   * (specification `01M21RJYQP`, decision 7). Set synchronously by the chassis
+   * listener, so it holds whichever of the two arrives first: an explicit
+   * target before the restore suppresses the restored selection, and one after
+   * it selects over the top.
+   */
+  const explicitRef = useRef(false);
+  /** The open list as last stored, so an unchanged list is not written again. */
+  const storedListRef = useRef<string | null>(null);
+
+  /**
+   * Store the open list and the selection, together and only when they moved.
+   *
+   * Guarded three ways, and each guard is a way of writing something wrong:
+   * before the stored list has been read this window would overwrite it with
+   * whatever it happens to hold; while an Open is in flight the list is
+   * missing the repository it is in the middle of adding; and an unchanged
+   * list is a write that says nothing.
+   */
+  const persistOpenList = useCallback((repos: ReposState) => {
+    if (!restoredRef.current || !settledForStorage(repos)) return;
+    const list = openListOf(repos);
+    const written = JSON.stringify(list);
+    if (written === storedListRef.current) return;
+    storedListRef.current = written;
+    // No debounce: an open, a close and a select are deliberate and rare, and
+    // a window killed 300 ms after one would come back having forgotten it.
+    saveOpenList(list.open, list.selected);
+  }, []);
 
   /** Write the open list, eagerly into the ref and then into the render. */
   const updateRepos = useCallback((change: (state: ReposState) => ReposState) => {
     const next = change(reposRef.current);
     if (next === reposRef.current) return;
     reposRef.current = next;
+    persistOpenList(next);
     // The draft store and the tab registry key on the registration, and both
     // are read by lazy initializers that run while a component mounts — so the
     // scope moves here, synchronously, rather than in an effect that would run
     // after the first render of whatever the new selection mounted.
     setCurrentRepo(selectedRepo(next)?.registration ?? null);
     setRepos(next);
-  }, []);
+  }, [persistOpenList]);
 
   /** Hold what arrived for one repository, and re-derive its needs-me count. */
   const noteGraph = useCallback(
@@ -855,6 +953,13 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         if (sessionRef.current !== session) return;
         const registration = repository.registration.id;
         handlesRef.current.set(registration, repository.handle);
+        // The stored view, read BEFORE this entry becomes ready — which is
+        // what makes the tab store's lazy seed and the preference hook's read
+        // the reader's own arrangement rather than a default they are about to
+        // have replaced. A canvas cannot mount until the entry resolves, and
+        // the entry does not resolve until this returns.
+        await readView(registration);
+        if (sessionRef.current !== session) return;
         updateRepos((state) =>
           resolveRepo(state, key, {
             registration,
@@ -878,6 +983,56 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       }
     },
     [noteGraph, updateRepos],
+  );
+
+  /**
+   * Put back what this machine had open, from local state.
+   *
+   * Runs once, on the first attach of a window's life, before the loop that
+   * opens the list — so the entries it adds are opened by that same loop and
+   * there is no second open path to keep in step.
+   *
+   * The selection is the delicate half. "An explicit valid launch/Open target
+   * wins over restored selection. Without one, use stored selection, including
+   * its unavailable screen; if none, use the first open entry, otherwise the
+   * welcome screen" (specification `01M21RJYQP`, decision 7) — so a target the
+   * chassis has already delivered suppresses the stored one, and one that
+   * arrives later selects over the top of it by its own Open.
+   *
+   * An entry tagged `legacy-recent` is restored exactly like a registration:
+   * its recorded path is opened, and a path that resolves to nothing becomes
+   * an entry in an unavailable state, which is the "missing legacy window can
+   * still restore an unavailable screen" case rather than an exception to it.
+   */
+  const restoreArrangement = useCallback(
+    (stored: ApplicationState) => {
+      // Seeded from what was read, so the first settled list — which is the
+      // same list — is not written straight back out.
+      storedListRef.current = JSON.stringify({
+        open: stored.open.map((entry) => ({ kind: entry.kind, id: entry.id })),
+        selected: stored.selected,
+      });
+      updateRepos((state) => {
+        let next = state;
+        const keys = new Map<string, string>();
+        for (const entry of stored.open) {
+          if (entry.checkout === '') continue;
+          const step = openRepo(next, entry.checkout);
+          next = step.state;
+          keys.set(`${entry.kind} ${entry.id}`, step.key);
+        }
+        if (explicitRef.current) return next;
+        const wanted =
+          stored.selected === null
+            ? undefined
+            : keys.get(`${stored.selected.kind} ${stored.selected.id}`);
+        // Stored selection, then the first open entry, then the welcome screen
+        // — which is what a null selection draws.
+        const selected = wanted ?? next.open[0]?.key ?? null;
+        return { ...next, selected };
+      });
+    },
+    [updateRepos],
   );
 
   const openRepository = useCallback(
@@ -951,6 +1106,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       if (disposed) return;
       setSource(target.source);
       if (target.path === null) return;
+      // Explicit, whichever order it arrives in relative to the restore: this
+      // is a launch or an Open somebody asked for, and it beats what was
+      // selected last time.
+      explicitRef.current = true;
       const failure = target.failure;
       if (failure !== null) {
         // A target the chassis could not make a graph in is still an entry: it
@@ -1003,6 +1162,65 @@ export function OrkProvider({ children }: { children: ReactNode }) {
     }, everyMs);
   }, []);
 
+  const rpcOn = useCallback(
+    async <T,>(
+      registration: string | null,
+      op: ClientOp | ArrangementOp,
+      args: unknown[] = [],
+    ): Promise<T> => {
+      const endpoint = endpointRef.current;
+      if (!endpoint) throw new Error('not connected');
+      const handle = handleFor(handlesRef.current, reposRef.current, registration);
+      // Tagged with the connection generation it was sent in. A reply that
+      // lands after a reconnect belongs to a session that is gone, and
+      // applying it would write one repository's answer into whatever the
+      // window is showing now — node IDs are not unique across repositories,
+      // so "it looks like ours" is not a check.
+      const sent = handleRef.current?.generation() ?? 0;
+      const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${endpoint.token}`,
+          // Every ordinary request names the build that sent it; the daemon
+          // refuses one that names another, or none.
+          [BUILD_HEADER]: appBuildId,
+        },
+        // The session, and — for anything but a global op — the handle. A
+        // global op that carried one would be *rejected* rather than read as
+        // a selection (specification `01M21RJYQP`, decision 4), so the two
+        // are decided here rather than by the caller.
+        body: JSON.stringify({
+          op,
+          args,
+          ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
+          ...(GLOBAL.has(op) || handle === null ? {} : { handle }),
+        }),
+      });
+      const body = (await res.json()) as RpcResponse;
+      const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
+      if (abandoned !== null) throw abandoned;
+      if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
+      return body.result as T;
+    },
+    [],
+  );
+
+
+  /**
+   * Point the arrangement at this connection, before anything can use it.
+   *
+   * Declared above the connection effect and registered in an effect of its
+   * own so that ordering is not an accident: effects run in declaration order,
+   * and the connection's first `state.read` goes out from inside the effect
+   * below. `rpcOn` is stable — it closes over refs and nothing else — so this
+   * runs once per window rather than once per broadcast.
+   */
+  useEffect(() => {
+    setArrangementTransport(rpcOn as ArrangementRpc);
+    return () => setArrangementTransport(null);
+  }, [rpcOn]);
+
   useEffect(() => {
     const handle = openConnection({
         discover: async () => {
@@ -1033,6 +1251,15 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           handlesRef.current = new Map();
           subsRef.current = new Map();
           openingRef.current = new Set();
+          // "On launch, read application state first, restore the repository
+          // list and tab snapshots, then load the selected graph" (decision
+          // 7). First, and once per window: a reconnect reopens what this
+          // window holds now, not what it started from.
+          if (!restoredRef.current) {
+            restoredRef.current = true;
+            const stored = await readState();
+            if (stored !== null) restoreArrangement(stored);
+          }
           // Every repository this window has open is reacquired, in list
           // order. One that refuses is recorded and the next is still opened:
           // a failed repository may not stop the others coming back.
@@ -1118,7 +1345,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       heartbeatRef.current = null;
       handle.dispose();
     };
-  }, [keepAlive, noteGraph, openOnService, updateRepos]);
+  }, [keepAlive, noteGraph, openOnService, restoreArrangement, updateRepos]);
 
   // Explicit Reconnect. It clears the chassis's suppression first — that is
   // what "only Reconnect clears their suppression" means — and only then asks
@@ -1163,46 +1390,6 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         // Nothing left to try, and nothing to report to: the page is going.
         return false;
       }
-    },
-    [],
-  );
-
-  const rpcOn = useCallback(
-    async <T,>(registration: string | null, op: ClientOp, args: unknown[] = []): Promise<T> => {
-      const endpoint = endpointRef.current;
-      if (!endpoint) throw new Error('not connected');
-      const handle = handleFor(handlesRef.current, reposRef.current, registration);
-      // Tagged with the connection generation it was sent in. A reply that
-      // lands after a reconnect belongs to a session that is gone, and
-      // applying it would write one repository's answer into whatever the
-      // window is showing now — node IDs are not unique across repositories,
-      // so "it looks like ours" is not a check.
-      const sent = handleRef.current?.generation() ?? 0;
-      const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${endpoint.token}`,
-          // Every ordinary request names the build that sent it; the daemon
-          // refuses one that names another, or none.
-          [BUILD_HEADER]: appBuildId,
-        },
-        // The session, and — for anything but a global op — the handle. A
-        // global op that carried one would be *rejected* rather than read as
-        // a selection (specification `01M21RJYQP`, decision 4), so the two
-        // are decided here rather than by the caller.
-        body: JSON.stringify({
-          op,
-          args,
-          ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
-          ...(GLOBAL.has(op) || handle === null ? {} : { handle }),
-        }),
-      });
-      const body = (await res.json()) as RpcResponse;
-      const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
-      if (abandoned !== null) throw abandoned;
-      if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
-      return body.result as T;
     },
     [],
   );

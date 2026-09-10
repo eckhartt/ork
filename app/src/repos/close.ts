@@ -12,10 +12,12 @@
  * that unsaved text is acceptable to drop. Everything is injected, so what a
  * close does can be pinned without a daemon, a chassis or a DOM.
  *
- * Pending *view* state is not flushed here because there is none to flush yet:
- * tabs and the open list live in memory for this window's lifetime, and
- * writing them to local state is the next ticket (`01M21W86W9`). When it lands
- * its flush goes here, beside the draft flush and before the removal.
+ * Pending **view** state is flushed beside the drafts and before the removal,
+ * and it can refuse the close for the same reason: an arrangement the service
+ * would not take is an arrangement the reader would come back to without, and
+ * closing over it is the silent loss this order exists to prevent. Drafts go
+ * first because text is the thing a person would mind losing most, and there
+ * is no reason to make them wait behind a viewport.
  */
 
 export interface CloseSteps {
@@ -23,6 +25,10 @@ export interface CloseSteps {
   flush: (registration: string) => Promise<void>;
   /** What is still unsaved there afterwards, or null. The close's verdict. */
   unsaved: (registration: string) => string | null;
+  /** Send this repository's pending tabs and presentation, and settle. */
+  flushView: (registration: string) => Promise<void>;
+  /** What of the arrangement is still unstored afterwards, or null. */
+  viewUnsaved: (registration: string) => string | null;
   /** Drop the saved drafts of a repository that is going. */
   forget: (registration: string) => void;
   /** Unsubscribe, give the handle back, take the entry off the list. */
@@ -52,6 +58,12 @@ export async function closeRepo(steps: CloseSteps, repo: Closing): Promise<boole
     const unsaved = steps.unsaved(registration);
     if (unsaved !== null) {
       steps.failed(key, unsaved);
+      return false;
+    }
+    await steps.flushView(registration);
+    const unstored = steps.viewUnsaved(registration);
+    if (unstored !== null) {
+      steps.failed(key, unstored);
       return false;
     }
     // Everything is saved by here — a close with anything outstanding never
