@@ -108,7 +108,17 @@ export interface MigrationRepositoryView {
   /** The checkout the conversion ran against, where the journal recorded one. */
   checkout: string | null;
   branch: string;
-  phase: RepositoryCheckpoint['phase'];
+  /**
+   * How far this repository got, or null where the migration recorded no
+   * checkpoint for it at all.
+   *
+   * Null is a real state and not an absence of information: the initial
+   * cutover declares its targets before it converts any of them, so a
+   * repository can be *named* by a migration, be carrying that migration's
+   * fence, and have no journal entry — which is precisely the "unrecognized
+   * partial state" decision 9 stops on.
+   */
+  phase: RepositoryCheckpoint['phase'] | null;
   sourceHead: string;
   resultHead: string | null;
   inventoryHash: string | null;
@@ -236,6 +246,28 @@ export function readMigrationDir(dir: string, id: string): MigrationSummary | nu
   if (cutover === null && journal === null && localState === null) return null;
   const repositories = (journal?.repositories ?? []).map(viewOf);
   if (cutover !== null) {
+    // A cutover's targets are its declared repositories, and its journal only
+    // holds the ones a conversion has already begun. Both belong in the view:
+    // a declared repository with no checkpoint and a fence of this migration's
+    // on it is a state a resume has to answer for.
+    const known = new Set(repositories.map((view) => view.commonDir));
+    for (const declared of cutover.repositories) {
+      if (!declared.available || declared.commonDir === null) continue;
+      if (known.has(declared.commonDir)) continue;
+      repositories.push({
+        registration: '',
+        commonDir: declared.commonDir,
+        checkout: declared.checkout,
+        branch: '',
+        phase: null,
+        sourceHead: '',
+        resultHead: null,
+        inventoryHash: null,
+        publishedAt: null,
+        fenceRemovedAt: null,
+        error: null,
+      });
+    }
     return {
       id,
       dir,
@@ -647,10 +679,15 @@ async function assessRepository(input: {
   const gitDir = gitDirFor(commonDir, inventory);
   const reasons: string[] = [];
 
+  // The branch and the head this repository is measured against. The journal
+  // is the first source and the fence is the second: a repository the cutover
+  // declared but never checkpointed has no journal entry, and everything known
+  // about it is in the fence its conversion left behind.
+  const branch = view.branch !== '' ? view.branch : (fence.fence?.branch ?? '');
+  const recordedHead = view.sourceHead !== '' ? view.sourceHead : (fence.fence?.head ?? null);
   const gone = !existsSync(commonDir);
-  const currentHead = gone
-    ? null
-    : await seam.git(gitDir, 'rev-parse', view.branch).catch(() => null);
+  const currentHead =
+    gone || branch === '' ? null : await seam.git(gitDir, 'rev-parse', branch).catch(() => null);
 
   // The recovery set, and whether it is still the one that was recorded.
   const bundle = inventory?.items.find((item) => item.kind === 'bundle')?.stored ?? null;
@@ -691,7 +728,7 @@ async function assessRepository(input: {
   let conversion: RepositoryAssessment['conversion'] = 'unknown';
   let foundCommit: string | null = null;
   if (inventory !== null && !gone) {
-    const completed = await findCompletedConversion(planFromInventory(dataDir, view.branch, inventory), {
+    const completed = await findCompletedConversion(planFromInventory(dataDir, branch, inventory), {
       seam,
     }).catch(() => null);
     if (completed !== null) {
@@ -754,24 +791,28 @@ async function assessRepository(input: {
           : `; ${postMigration.length} commit${postMigration.length === 1 ? '' : 's'} of work ` +
             'happened above it and stay untouched'),
     );
-  } else if (currentHead !== null && view.sourceHead !== '' && currentHead !== view.sourceHead) {
+  } else if (currentHead !== null && recordedHead !== null && currentHead !== recordedHead) {
     stop(
-      `the data branch moved while it was fenced at '${view.phase}': the manifest records ` +
-        `${view.sourceHead} and the branch is at ${currentHead}`,
+      `the data branch moved while it was fenced at '${fence.phase ?? view.phase ?? 'prepared'}': ` +
+        `the manifest records ${recordedHead} and the branch is at ${currentHead}`,
     );
   } else if (worktree === 'dirty') {
     stop('its data worktree has uncommitted changes: the conversion will not commit work it did not plan');
+  } else if (view.phase === null && !fence.present) {
+    reasons.push('this migration declared it and no conversion of it has begun');
   } else {
-    reasons.push(`it stopped at '${view.phase}' and the branch is where the manifest left it`);
+    reasons.push(
+      `it stopped at '${view.phase ?? fence.phase ?? 'prepared'}' and the branch is where the manifest left it`,
+    );
   }
 
   return {
     registration: view.registration,
     commonDir,
-    branch: view.branch,
+    branch,
     gitDir,
     fence,
-    recordedHead: view.sourceHead === '' ? null : view.sourceHead,
+    recordedHead,
     currentHead,
     recordedResultHead: view.resultHead,
     foundCommit,
