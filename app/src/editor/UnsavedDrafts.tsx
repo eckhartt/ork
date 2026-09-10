@@ -181,9 +181,10 @@ export function UnsavedDrafts() {
             .then(() => setCopiedKey(draft.key))
             .catch(() => setCopiedKey(null));
         },
+        // This row's copy and no other: a node displaced twice holds two.
         onDiscard: (draft) =>
           draft.kind === 'recovery'
-            ? discardRecovery(draft.nodeId, draft.scope)
+            ? discardRecovery(draft.nodeId, draft.scope, draft.recoveryId ?? undefined)
             : discardDraft(draft.nodeId, draft.scope),
       }}
     />

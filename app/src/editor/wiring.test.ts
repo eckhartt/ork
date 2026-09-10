@@ -43,7 +43,7 @@ describe('a save goes out on the registration its text was typed in', () => {
 
   it('retries a stranded row through the registration on the row', () => {
     expect(BANNER).toContain('flushDraft(draft.nodeId, draft.scope)');
-    expect(BANNER).toContain('discardRecovery(draft.nodeId, draft.scope)');
+    expect(BANNER).toContain('discardRecovery(draft.nodeId, draft.scope, draft.recoveryId ?? undefined)');
     expect(BANNER).toContain('discardDraft(draft.nodeId, draft.scope)');
   });
 });

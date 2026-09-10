@@ -10,6 +10,7 @@ import {
   flushAllDrafts,
   noteEdit,
   observeBody,
+  recoveriesOf,
   recoveryOf,
   reconcileDraft,
   reconcileFromSnapshot,
@@ -221,6 +222,64 @@ describe('reconciling a draft with the stored body', () => {
     // And discarding the live draft is not a decision about the older text.
     discardDraft('r7');
     expect(recoveryOf('r7')?.text).toBe('mine');
+  });
+
+  it('keeps every copy when a draft typed on the stored text is displaced again', async () => {
+    // Two conflicts in a row. The first draft lost to "theirs"; the reader
+    // typed on top of "theirs" and that draft lost to "theirs again". Nothing
+    // was discarded, so nothing may be gone: the second loss sits beside the
+    // first, each with its own row and its own Discard.
+    setDraftSaver(
+      vi
+        .fn()
+        .mockRejectedValueOnce(
+          Object.assign(new Error('moved on'), {
+            code: 'ORK_BODY_CONFLICT',
+            details: { id: 'r11', body: 'theirs', bodyVersion: bodyVersion('theirs'), expected: bodyVersion('') },
+          }),
+        )
+        .mockRejectedValueOnce(
+          Object.assign(new Error('moved on again'), {
+            code: 'ORK_BODY_CONFLICT',
+            details: {
+              id: 'r11',
+              body: 'theirs again',
+              bodyVersion: bodyVersion('theirs again'),
+              expected: bodyVersion('theirs'),
+            },
+          }),
+        ),
+    );
+    // A repository of its own, so the close question counts only this node.
+    const TWICE = 'reg-twice';
+    setCurrentRepo(TWICE);
+    seed('r11');
+    noteEdit('r11', () => 'first irreplaceable draft');
+    await vi.advanceTimersByTimeAsync(900);
+    expect(recoveryOf('r11', TWICE)?.text).toBe('first irreplaceable draft');
+
+    noteEdit('r11', () => 'second local draft');
+    await vi.advanceTimersByTimeAsync(900);
+    expect(draftStatus('r11', TWICE).state).toBe('recovered');
+    expect(recoveriesOf('r11', TWICE).map((copy) => copy.text)).toEqual([
+      'first irreplaceable draft',
+      'second local draft',
+    ]);
+    const rows = strandedDrafts().filter((row) => row.nodeId === 'r11' && row.scope === TWICE);
+    expect(rows.map((row) => row.text)).toEqual(['first irreplaceable draft', 'second local draft']);
+    expect(new Set(rows.map((row) => row.key)).size).toBe(2);
+    expect(unsavedIn(TWICE)).toBe('2 drafts are waiting to be copied or discarded');
+
+    // Discard is per copy. Dropping the second says nothing about the first.
+    discardRecovery('r11', TWICE, rows[1]!.recoveryId!);
+    expect(recoveriesOf('r11', TWICE).map((copy) => copy.text)).toEqual([
+      'first irreplaceable draft',
+    ]);
+    expect(draftStatus('r11', TWICE).state).toBe('recovered');
+    discardRecovery('r11', TWICE, rows[0]!.recoveryId!);
+    expect(recoveriesOf('r11', TWICE)).toEqual([]);
+    expect(draftStatus('r11', TWICE).state).toBe('clean');
+    expect(unsavedIn(TWICE)).toBeNull();
   });
 
   it('reconciles from a fresh snapshot when the refusal carried no details', async () => {

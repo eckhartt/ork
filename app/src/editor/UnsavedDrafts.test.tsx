@@ -23,6 +23,7 @@ const row = (over: Partial<StrandedDraft> = {}): StrandedDraft => ({
   nodeId: '01aaaaaaaa',
   kind: 'draft',
   key: 'reg-a\n01aaaaaaaa\ndraft',
+  recoveryId: null,
   state: 'error',
   error: 'the daemon refused it',
   text: 'the text I typed',
@@ -32,7 +33,8 @@ const row = (over: Partial<StrandedDraft> = {}): StrandedDraft => ({
 const recovery = (over: Partial<StrandedDraft> = {}): StrandedDraft =>
   row({
     kind: 'recovery',
-    key: 'reg-a\n01aaaaaaaa\nrecovery',
+    key: 'reg-a\n01aaaaaaaa\nrecovery\n1',
+    recoveryId: 1,
     state: 'recovered',
     error: 'this node was edited elsewhere while you were typing',
     ...over,
@@ -99,7 +101,7 @@ describe('the unsaved-text banner', () => {
   });
 
   it('says which row is on the clipboard', () => {
-    const html = draw([recovery()], () => 'A node', 'reg-a\n01aaaaaaaa\nrecovery');
+    const html = draw([recovery()], () => 'A node', 'reg-a\n01aaaaaaaa\nrecovery\n1');
     expect(html).toContain('copied');
   });
 });

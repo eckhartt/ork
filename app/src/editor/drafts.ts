@@ -129,8 +129,15 @@ export type SaveState =
  * can exist at once: once the editor is showing the stored text the reader can
  * type on top of it, and that new draft has a new base and saves normally,
  * while the displaced text is still here waiting to be copied or discarded.
+ *
+ * And a node holds a *list* of them, not one. The draft typed on top of the
+ * stored text can itself be displaced by a further conflict, and the text that
+ * lost the second time is no more the reader's to lose than the text that lost
+ * the first. Only Discard removes a copy; a later conflict adds one beside it.
  */
 export interface RecoveryCopy {
+  /** Which copy this is, for the row's identity and for Discard. */
+  id: number;
   /** The text that lost, exactly as it was typed. */
   text: string;
   /** Why it could not be saved, in the reader's terms. */
@@ -222,10 +229,17 @@ interface Entry {
   sent: number | null;
   /** The refusal code behind the current error state, if it had one. */
   errorCode: string | null;
-  /** Text displaced by reconciliation, kept until Copy or Discard. */
-  recovery: RecoveryCopy | null;
+  /** Text displaced by reconciliation, oldest first, each kept until Discard. */
+  recovery: RecoveryCopy[];
   status: DraftStatus;
 }
+
+/** Copies are numbered across the store, so a row's key never repeats. */
+let nextRecoveryId = 1;
+
+/** The newest copy a node holds, or null. */
+const latestRecovery = (entry: Entry): RecoveryCopy | null =>
+  entry.recovery.length === 0 ? null : entry.recovery[entry.recovery.length - 1]!;
 
 /**
  * Saves the body against the version it was written from, and answers with the
@@ -288,11 +302,14 @@ export interface StrandedDraft {
    * A `draft` is text the app is still willing to save — it failed, and Retry
    * means something. A `recovery` copy is text reconciliation displaced: the
    * node shows somebody else's edit now, and only Copy or Discard resolves it.
-   * One node can produce both rows at once, which is why the key carries this.
+   * One node can produce both rows at once, and more than one recovery row,
+   * which is why the key carries this and the copy's id.
    */
   kind: 'draft' | 'recovery';
-  /** Stable identity for a row: registration, node and kind. */
+  /** Stable identity for a row: registration, node, kind, and the copy. */
   key: string;
+  /** Which recovery copy this row is, for its Discard. Null for a draft row. */
+  recoveryId: number | null;
   state: SaveState;
   error: string | null;
   /** Carried so the text stays reachable even when the node is not. */
@@ -330,17 +347,18 @@ function recomputeStranded(): void {
   const next: StrandedDraft[] = [];
   for (const entry of entries.values()) {
     const { state, error } = entry.status;
-    // The recovery copy first: it is the older text, and it is the row that
-    // cannot go away on its own.
-    if (entry.recovery !== null) {
+    // The recovery copies first, oldest first: they are the older text, and
+    // the rows that cannot go away on their own.
+    for (const copy of entry.recovery) {
       next.push({
         scope: entry.scope,
         nodeId: entry.nodeId,
         kind: 'recovery',
-        key: `${draftKey(entry.scope, entry.nodeId)}\nrecovery`,
+        key: `${draftKey(entry.scope, entry.nodeId)}\nrecovery\n${copy.id}`,
+        recoveryId: copy.id,
         state: 'recovered',
-        error: entry.recovery.reason,
-        text: entry.recovery.text,
+        error: copy.reason,
+        text: copy.text,
       });
     }
     if (state !== 'error' && state !== 'held') continue;
@@ -349,6 +367,7 @@ function recomputeStranded(): void {
       nodeId: entry.nodeId,
       kind: 'draft',
       key: `${draftKey(entry.scope, entry.nodeId)}\ndraft`,
+      recoveryId: null,
       state,
       error,
       text: materialize(entry) ?? '',
@@ -373,7 +392,7 @@ function recomputeMarks(): void {
   const next = new Map<string, DraftMark>();
   for (const entry of entries.values()) {
     const { state } = entry.status;
-    const stuck = state === 'error' || state === 'held' || entry.recovery !== null;
+    const stuck = state === 'error' || state === 'held' || entry.recovery.length > 0;
     const mark: DraftMark = stuck ? 'error' : hasText(entry) ? 'unsaved' : 'none';
     if (mark === 'none') continue;
     // Error wins: a repository holding both has the news the reader acts on.
@@ -411,7 +430,7 @@ function entryFor(nodeId: string, scope: string = draftScope()): Entry {
       generation: 0,
       sent: null,
       errorCode: null,
-      recovery: null,
+      recovery: [],
       status: CLEAN,
     };
     entries.set(key, entry);
@@ -430,7 +449,7 @@ function publish(entry: Entry, state: SaveState, error: string | null = null, re
     state,
     // An unresolved recovery copy is text the reader typed that is not on
     // disk, whatever the live draft is doing.
-    pending: hasText(entry) || entry.recovery !== null,
+    pending: hasText(entry) || entry.recovery.length > 0,
     error,
     revision: previous.revision + (reseed ? 1 : 0),
   };
@@ -642,9 +661,14 @@ function reconcile(
     return 'resume';
   }
   // The node moved somewhere this draft cannot be saved onto without throwing
-  // away the edit that got there first. Show that edit and keep this text.
+  // away the edit that got there first. Show that edit and keep this text —
+  // beside any copy already waiting, never in its place: a draft typed on the
+  // stored text and displaced again is a second loss, not a replacement of the
+  // first, and only Discard takes a copy away.
   disarm(entry);
-  entry.recovery = { text, reason, code, displacedBy: body };
+  if (latestRecovery(entry)?.text !== text) {
+    entry.recovery.push({ id: nextRecoveryId++, text, reason, code, displacedBy: body });
+  }
   entry.pending = null;
   entry.read = null;
   entry.inflight = null;
@@ -775,10 +799,10 @@ export function unsavedIn(at: string): string | null {
   // flush can never clear: "unresolved recovery copies count as unsaved during
   // close" (specification `01M21RJYQP`, decision 5). It is reported first
   // because it is the one the reader has to answer by hand.
-  const recovering = mine.filter((entry) => entry.recovery !== null);
+  const recovering = mine.flatMap((entry) => entry.recovery);
   if (recovering.length > 0) {
     return recovering.length === 1
-      ? `${recovering[0]!.recovery!.reason} — copy it or discard it before closing`
+      ? `${recovering[0]!.reason} — copy it or discard it before closing`
       : `${recovering.length} drafts are waiting to be copied or discarded`;
   }
   const outstanding = mine.filter((entry) => hasText(entry));
@@ -790,28 +814,40 @@ export function unsavedIn(at: string): string | null {
     : `${outstanding.length} drafts are still unsaved`;
 }
 
-/** The recovery copy one node is holding in one repository, if any. */
+/** The newest recovery copy one node is holding in one repository, if any. */
 export function recoveryOf(nodeId: string, at?: string): RecoveryCopy | null {
-  return entryAt(nodeId, at)?.recovery ?? null;
+  const entry = entryAt(nodeId, at);
+  return entry === undefined ? null : latestRecovery(entry);
+}
+
+/** Every recovery copy one node is holding in one repository, oldest first. */
+export function recoveriesOf(nodeId: string, at?: string): readonly RecoveryCopy[] {
+  return entryAt(nodeId, at)?.recovery ?? [];
 }
 
 /**
- * Drop one recovery copy — the explicit half of Copy / Discard.
+ * Drop a recovery copy — the explicit half of Copy / Discard.
  *
  * Copy has no counterpart here on purpose: "Copy leaves recovery text
  * available; Discard explicitly removes it" (specification `01M21RJYQP`,
  * decision 5). Putting the text on the clipboard is not a decision about the
  * text, and a Copy that also cleared it would lose it for anyone who copied to
  * read it somewhere else and then changed their mind.
+ *
+ * `id` names the copy, as the banner's rows do. Without one, every copy the
+ * node holds goes: that is the shape a caller with one copy has always used,
+ * and a caller with several says which.
  */
-export function discardRecovery(nodeId: string, at?: string): void {
+export function discardRecovery(nodeId: string, at?: string, id?: number): void {
   const entry = entryAt(nodeId, at);
-  if (!entry || entry.recovery === null) return;
-  entry.recovery = null;
-  // The state was only 'recovered' because of that copy. Anything else — a new
-  // draft typed on top of the stored text, a fresh failure — is its own news
-  // and keeps saying what it says.
-  if (entry.status.state === 'recovered') publish(entry, 'clean', null);
+  if (!entry || entry.recovery.length === 0) return;
+  entry.recovery = id === undefined ? [] : entry.recovery.filter((copy) => copy.id !== id);
+  // The state was only 'recovered' because of a copy. With none left it is
+  // clean; anything else — a new draft typed on top of the stored text, a
+  // fresh failure — is its own news and keeps saying what it says.
+  if (entry.status.state === 'recovered' && entry.recovery.length === 0) {
+    publish(entry, 'clean', null);
+  }
   // The row goes whether or not the state moved, so the lists are recomputed
   // either way.
   notify();
@@ -906,7 +942,8 @@ export function discardDraft(nodeId: string, at?: string): void {
   // A recovery copy is not touched: it is its own row with its own Discard,
   // and dropping the draft typed *on top of* the stored text is not a decision
   // about the older text that was displaced to make room for it.
-  publish(entry, entry.recovery === null ? 'clean' : 'recovered', entry.recovery?.reason ?? null, true);
+  const latest = latestRecovery(entry);
+  publish(entry, latest === null ? 'clean' : 'recovered', latest?.reason ?? null, true);
 }
 
 /** Unsaved text for a node, if any. */
