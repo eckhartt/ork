@@ -66,101 +66,62 @@ describe('the page draws the active tab, not the address bar', () => {
   });
 });
 
-describe('a CLI zoom lands on the active tab', () => {
-  // Decision `01m11eymwk`: a plain zoom frames and selects in the tab on
-  // screen, never in an inactive one — and, until `01m12qxf1r` §6 granted
-  // `--new-tab` its exception, never in a new one either. What is pinned here
-  // is the arm the amendment did not touch: it holds by CONSTRUCTION, because
-  // the raiser and the move it is handed name no tab at all. The spawned arm
-  // is pinned further down, where the spawn path is.
-  const wiring = PAGE.slice(PAGE.indexOf('useZoomEvents({'), PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')));
+describe('navigation left the page, and what it left behind', () => {
+  // Decision 8 of `01M21RJYQP`: a follow and an `ork zoom` now open or select
+  // the target REPOSITORY, so the listener that performs one cannot live in
+  // the canvas page — the switch it performs would unmount it. It moved to
+  // `nav/driver.tsx`, above the router, and what it does is driven directly in
+  // `nav/navigate.test.ts` against a real tab store rather than pinned here as
+  // a claim about source text.
+  const DRIVER = read('../nav/driver.tsx');
+  const NAV = read('../nav/navigate.ts');
 
-  it('raises on the active tab’s camera channel, not one of its own', () => {
-    expect(wiring).toContain('raise: camera.raise');
-    // And that channel is the tab's — the same `camera` the rail's lock and
-    // the canvas read, so a locked reader has locked out the agent too.
+  it('is mounted above the router, not inside the canvas', () => {
+    const MAIN = read('../main.tsx');
+    expect(MAIN).toContain('<NavigationDriver />');
+    expect(PAGE).not.toContain('useZoomEvents');
+    expect(PAGE).not.toContain('useFollowEvents');
+  });
+
+  it('keeps one camera channel, and the page still owns it', () => {
+    // A plain navigation raises on the ACTIVE tab's channel by construction:
+    // `raiseCamera` binds to whatever tab is active when it is called, and it
+    // is the same channel the rail's lock and the canvas read — so a locked
+    // reader has locked out the agent too.
     expect(PAGE).toContain('const camera = useTabCamera();');
+    expect(NAV).toContain('store.raiseCamera(frameNode(node));');
   });
 
-  it('selects through the same move the rest of the page uses', () => {
-    // `go` writes the active tab and lets the URL follow. A second path here
-    // would be a selection the mirror never heard about.
-    expect(wiring).toContain('select: (id) => go(focusId, id)');
-  });
-
-  it('does not move the focus', () => {
-    // `focusId` is the active tab's own focus, passed straight back in: an
-    // agent may point this canvas at a node, never re-root it.
-    expect(wiring).not.toMatch(/select:.*\bfocusSubtree\b/);
-    expect(PAGE).toContain('const focusId = tab.focus;');
-  });
-
-  it('keeps one framing path — the page hands over a raiser, not an intent', () => {
-    // The `menu-zoom` intent is CONSTRUCTED in `zoom.ts` and nowhere else.
-    // The page may name it in prose (it does, right above the call); what it
-    // must never do is build one, because that is the second framing path the
-    // ruling forbids.
+  it('keeps one framing path — nobody constructs the intent but `zoom.ts`', () => {
     expect(PAGE).not.toMatch(/kind:\s*'menu-zoom'/);
+    expect(DRIVER).not.toMatch(/kind:\s*'menu-zoom'/);
+    expect(NAV).not.toMatch(/kind:\s*'menu-zoom'/);
+    expect(read('../canvas/zoom.ts')).toContain("return { kind: 'menu-zoom', id };");
   });
-});
 
-describe('an atc follow reaches the raise-or-spawn transition, and nothing else', () => {
-  // Spec `01m1ed8t8t`, section "Follow". Like the zoom above, a claim about
-  // which values reach what, made against the source: driving it would need a
-  // daemon, atc and a router. The transition itself is pure and lives in
-  // `tabs.ts` (`followStep`), tested in `tabs.test.ts`; the listener's rules
-  // and ordering are driven in `canvas/follow.test.ts`. What is pinned here
-  // is that the page hands the event to exactly that machinery.
-  const wiring = PAGE.slice(
-    PAGE.indexOf('useFollowEvents({'),
-    PAGE.indexOf('});', PAGE.indexOf('useFollowEvents({')),
-  );
-
-  it('decides with the store’s own pure transition, over the LIVE tab state', () => {
-    expect(wiring).toContain('step: (anchor) => followStep(store.getState(), anchor)');
+  it('decides raise-or-spawn with the store’s own pure transition', () => {
+    expect(NAV).toContain('followStep(store.getState(), node)');
     expect(STORE).toContain('export function followStep(');
   });
 
-  it('raises an existing tab through `setActive` — no camera event on that arm', () => {
-    // The whole no-steal rule: `setActive` is not a camera transition, so a
-    // raised tab keeps its viewport exactly where the reader left it.
-    expect(wiring).toContain('activate: store.setActive');
+  it('spawns the tab `--new-tab` composes, never one it assembled itself', () => {
+    expect(NAV).toContain('const at = neighbourhoodTab(node);');
+    expect(NAV).not.toMatch(/hops:\s*\d/);
   });
 
-  it('spawns through the SAME handler `--new-tab` uses — one spawn path, a fourth caller', () => {
-    expect(wiring).toContain('openTab: openNeighbourhoodTab');
-    expect(wiring).not.toMatch(/store\.openTab\(/);
-  });
-
-  it('gates on the follow toggle, read at delivery', () => {
-    expect(wiring).toContain('enabled: () => followEnabled');
-  });
-
-  it('never consults the camera lock', () => {
-    // The one control that stops atc moving the view is the follow toggle;
-    // the lock covers camera intents, and a raise carries none.
-    expect(wiring).not.toMatch(/\block(ed)?\b/i);
-  });
-
-  it('persists the toggle per repo, in its own key OUTSIDE the tab store', () => {
-    expect(PAGE).toContain('readFollowEnabled(globalThis.sessionStorage, currentRepo())');
-    expect(PAGE).toContain('writeFollowEnabled(globalThis.sessionStorage, currentRepo(), on)');
-    // Not a field of the persisted tab list: the tab store's versioning must
-    // not eat it, and a tab is not where a window-wide control lives.
+  it('holds the follow toggle application-wide and in memory, not per repository', () => {
+    // It used to be a per-repository sessionStorage key, which made "follow
+    // atc" mean something different depending on which canvas was in front —
+    // in a window that now follows atc BETWEEN repositories.
+    const FOLLOW = read('../nav/follow.ts');
+    expect(FOLLOW).toContain('export const followStore = new FollowStore();');
+    // The prose still names the storage it replaced; the code must not touch
+    // it, so the claim is about calls rather than about the word.
+    expect(FOLLOW).not.toMatch(/(session|local)Storage\s*[.?]/);
+    expect(PAGE).toContain('const followEnabled = useFollowEnabled();');
+    // Not a field of the persisted tab list either: the tab store's versioning
+    // must not eat it, and a tab is not where a window-wide control lives.
     expect(PERSIST).not.toMatch(/followEnabled|FOLLOW_KEY|'follow'/);
-  });
-
-  it('builds no camera intent of its own — the frame comes composed from `canvas/zoom.ts`', () => {
-    // Same rule as the zoom wiring: `menu-zoom` is constructed in the canvas
-    // modules (`frameNode`), and a page that built one would be the second
-    // framing path the ruling forbids. The listener raises it AFTER the spawn
-    // — the ordering is asserted where the listener is driven.
-    const FOLLOW = read('../canvas/follow.ts');
-    expect(FOLLOW).toContain('openTab(neighbourhoodTab(event.id));');
-    expect(FOLLOW).toContain('raise(frameNode(event.id));');
-    expect(FOLLOW.indexOf('openTab(neighbourhoodTab(event.id));')).toBeLessThan(
-      FOLLOW.indexOf('raise(frameNode(event.id));'),
-    );
   });
 });
 
@@ -270,15 +231,16 @@ describe('the node menu opens a tab through the store, and only through it', () 
     // (`zoom.test.ts` drives both arms). The plain arm is still spawn-free by
     // construction: `raise` and `select` are the active tab's channel and the
     // active tab's move, and neither can reach the store.
-    const zoomWiring = PAGE.slice(
-      PAGE.indexOf('useZoomEvents({'),
-      PAGE.indexOf('});', PAGE.indexOf('useZoomEvents({')),
-    );
-    expect(zoomWiring).toContain('openTab: openNeighbourhoodTab,');
-    // One route in, not two: the page must not spawn inline beside the
-    // handler, which would be a second set of answers about the new tab.
-    expect(zoomWiring).not.toMatch(/store\.openTab\(/);
-    expect(zoomWiring.match(/\bopenTab\b/g)).toHaveLength(1);
+    const NAV = read('../nav/navigate.ts');
+    expect(NAV).toContain("if (form === 'plain') {");
+    // The plain arm returns before it can reach a spawn: it raises on the
+    // active tab's channel and writes the active tab's location, and neither
+    // can open one.
+    const plain = NAV.slice(NAV.indexOf("if (form === 'plain') {"), NAV.indexOf('return;\n  }'));
+    expect(plain).not.toContain('store.openTab');
+    // One route in, not two: the anchored arm opens exactly one tab, through
+    // the composition `zoom.ts` owns, and nothing else in the module opens one.
+    expect(NAV.match(/store\.openTab\(/g)).toHaveLength(1);
   });
 
   it('spawns the CLI’s tab on the store’s transition, and decides nothing about it', () => {
@@ -438,7 +400,8 @@ describe('the tab list is never in the URL', () => {
     // now, keyed by registration, and the only reader and writer are the
     // arrangement's own. A `sessionStorage` key left anywhere in here would be
     // a second copy of the tab list with a different lifetime.
-    expect(BINDING).toContain('restoredView(repo)?.tabs');
+    const REGISTRY = read('./registry.ts');
+    expect(REGISTRY).toContain('restoredView(registration)?.tabs');
     expect(BINDING).toContain('saveTabs(repo, snapshot)');
     // The prose still names the storage it replaced; the code must not touch
     // it, so the claim is about calls rather than about the word.
@@ -452,8 +415,15 @@ describe('the tab list is never in the URL', () => {
     // reloading, so a store created inside the provider would be destroyed by
     // the very switch it exists to survive (specification `01M21RJYQP`,
     // decision 7).
-    expect(BINDING).toContain('tabStoreFor(repo ?? \'\'');
+    expect(BINDING).toContain('repositoryTabStore(repo ?? \'\'');
     expect(BINDING).not.toContain('useState(');
+    // And ONE function makes them, seed and all. The navigation driver now
+    // makes a store for a repository the reader has never selected — following
+    // atc into it — and a second maker without the seed would be a repository
+    // that had quietly forgotten its restored tabs.
+    const REGISTRY = read('./registry.ts');
+    expect(REGISTRY).toContain('export function repositoryTabStore(');
+    expect(read('../nav/driver.tsx')).toContain('repositoryTabStore(registration, at)');
   });
 
   it('is not something the strip could put in a URL even by accident', () => {

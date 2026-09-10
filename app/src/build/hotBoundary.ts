@@ -46,9 +46,8 @@ export const CONTRACT_MODULES: readonly string[] = [
   'app/src/state/QuitBanner.tsx',
   // The daemon's event stream, module by module: each of these reads a frame
   // off the wire and acts on it.
-  'app/src/canvas/follow.ts',
   'app/src/canvas/presence.ts',
-  'app/src/canvas/zoom.ts',
+  'app/src/nav/driver.tsx',
 ];
 
 /**
