@@ -43,6 +43,7 @@ export const CONTRACT_MODULES: readonly string[] = [
   'app/src/launch/Recents.tsx',
   'app/src/canvas/TerminalPane.tsx',
   'app/src/editor/drafts.ts',
+  'app/src/state/QuitBanner.tsx',
   // The daemon's event stream, module by module: each of these reads a frame
   // off the wire and acts on it.
   'app/src/canvas/follow.ts',
