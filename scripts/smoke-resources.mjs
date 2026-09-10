@@ -3072,6 +3072,135 @@ try {
       env: env(),
     });
   }
+
+  // 18. Graph format 3 and one repository's conversion, through the packaged
+  //     CLI (`01M21W89QQ`).
+  //
+  //     The packaged half of testing gate 10's "during a later import or
+  //     interrupted import of B, prove ordinary work in A continues". Two
+  //     repositories on one home: A at format 3, B rolled back to format 2 the
+  //     way a repository from before the cutover is. B refuses ordinary work
+  //     and names the command; `ork migrate --shared-daemon` converts it; A
+  //     answers reads and writes throughout, from the same packaged service.
+  {
+    const home = join(scratch, 'format3-home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = () => ({ ...process.env, ORK_HOME: home, ORK_BUN: BUN });
+    const cli = (args) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(),
+      });
+      let json = null;
+      try {
+        json = JSON.parse(res.stdout ?? '');
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+    const makeRepo = (name) => {
+      const repo = join(realpathSync(scratch), name);
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      return { repo, init: cli(['--repo', repo, 'init', '--json']) };
+    };
+
+    const a = makeRepo('fmt3-a');
+    const b = makeRepo('fmt3-b');
+    check(
+      'a fresh init through the packaged CLI writes graph format 3',
+      a.init.status === 0 &&
+        JSON.parse(readFileSync(join(a.init.json?.dataDir ?? '/nonexistent', 'manifest.json'), 'utf8'))
+          .format === 3,
+      `init ${JSON.stringify(a.init.json)} ${a.init.stderr ?? ''}`,
+    );
+
+    const nodeA = cli(['--repo', a.repo, 'create', 'feature', 'Alpha slice', '--json']).json?.id;
+    const nodeB = cli(['--repo', b.repo, 'create', 'feature', 'Beta slice', '--json']).json?.id;
+    const claimed = cli(['--repo', b.repo, 'claim', nodeB, '--owner', 'an-old-worker', '--json']);
+
+    // Roll B back to what a repository from before the cutover looks like: the
+    // format-2 stamp, and the layout document that held the window's
+    // arrangement before it became machine-local state. The service is stopped
+    // first so nothing is holding a store on it while the branch changes.
+    spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+    });
+    const dataB = b.init.json?.dataDir;
+    mkdirSync(join(dataB, 'layout'), { recursive: true });
+    writeFileSync(
+      join(dataB, 'layout', 'main.json'),
+      JSON.stringify({ view: { mode: 'nested' }, rail: { mode: 'collapsed' } }, null, 2) + '\n',
+    );
+    writeFileSync(join(dataB, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+    execFileSync('git', ['-C', dataB, 'add', '-A']);
+    execFileSync('git', ['-C', dataB, 'commit', '--quiet', '-m', 'chore: before the cutover']);
+
+    const refused = cli(['--repo', b.repo, 'ls', '--json']);
+    check(
+      'a format-2 repository refuses ordinary work and names the migration command',
+      refused.status === 1 &&
+        refused.json?.error?.code === 'ORK_MIGRATE_REQUIRED' &&
+        String(refused.json?.error?.message ?? '').includes('ork migrate --shared-daemon'),
+      `refusal ${JSON.stringify(refused.json)} ${refused.stderr ?? ''}`,
+    );
+
+    // A is unaffected: the same packaged service, a different repository.
+    const readA = cli(['--repo', a.repo, 'ls', '--json']);
+    const wroteA = cli(['--repo', a.repo, 'create', 'feature', 'Written while B was fenced', '--json']);
+    check(
+      'the other repository on that service reads and writes throughout',
+      readA.status === 0 && wroteA.status === 0 && typeof wroteA.json?.id === 'string',
+      `A read ${readA.status}, A write ${JSON.stringify(wroteA.json)}`,
+    );
+
+    const converted = cli(['--repo', b.repo, 'migrate', '--shared-daemon', '--json']);
+    check(
+      'ork migrate --shared-daemon converts it in one commit and clears the legacy claim',
+      converted.status === 0 &&
+        converted.json?.format?.to === 3 &&
+        converted.json?.claimsCleared === 1 &&
+        typeof converted.json?.commit === 'string',
+      `migrate ${JSON.stringify(converted.json)} ${converted.stderr ?? ''}`,
+    );
+    check(
+      'the fence is gone, the stamp is 3, and the layout preferences document with it',
+      !existsSync(join(realpathSync(b.repo), '.git', 'ork', 'migration.json')) &&
+        JSON.parse(readFileSync(join(dataB, 'manifest.json'), 'utf8')).format === 3 &&
+        !existsSync(join(dataB, 'layout', 'main.json')),
+      `after ${JSON.stringify(converted.json)}`,
+    );
+
+    const listedB = cli(['--repo', b.repo, 'ls', '--all', '--json']);
+    const ticket = (listedB.json?.nodes ?? []).find((node) => node.id === nodeB);
+    check(
+      'the converted repository serves, with the ticket intact and unclaimed',
+      claimed.status === 0 &&
+        listedB.status === 0 &&
+        ticket?.title === 'Beta slice' &&
+        ticket?.claimed !== 'an-old-worker',
+      `claim ${claimed.status}, listed ${JSON.stringify(ticket)}`,
+    );
+
+    // And A is still there afterwards, with both of its nodes.
+    const afterA = cli(['--repo', a.repo, 'ls', '--all', '--json']);
+    check(
+      'the repository that was never converted is untouched by the conversion',
+      afterA.status === 0 &&
+        (afterA.json?.nodes ?? []).some((node) => node.id === nodeA) &&
+        (afterA.json?.nodes ?? []).length === 2,
+      `A ${JSON.stringify((afterA.json?.nodes ?? []).map((node) => node.title))}`,
+    );
+
+    spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+    });
+  }
 } finally {
   // Every service this run elected lives under scratch, and any it did not
   // stop itself would outlive the script and keep running against a home
