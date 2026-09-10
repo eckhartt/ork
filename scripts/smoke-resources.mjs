@@ -2913,6 +2913,165 @@ try {
     });
     await new Promise((resolve) => atc.close(resolve));
   }
+
+  // 17. Navigation through the packaged CLI: the three answers `ork zoom` can
+  //     give, against a real service and a socket standing in for a window.
+  //
+  //     This is the packaged half of testing gate 9's "zoom works with Follow
+  //     off and reports no UI", plus the deadline decision 4 puts on it. The
+  //     five-second wait is spent for real rather than shortened by a seam:
+  //     the number is the contract, and a seam would prove a different one.
+  {
+    const home = join(scratch, 'nav-home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = (extra = {}) => ({
+      ...process.env,
+      ORK_HOME: home,
+      ORK_BUN: BUN,
+      // A home of this run's own, with no atc: navigation is independent of
+      // Follow and of the fleet, which is the point of the command.
+      ORK_ATC_EVENTS_SOCKET: join(scratch, 'nav-no-atc.sock'),
+      ATC_SESSION_ID: '',
+      ...extra,
+    });
+    const cli = (args, extra = {}) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(extra),
+      });
+      let json = null;
+      try {
+        json = JSON.parse(res.stdout ?? '');
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+    /** The same command, not waited on: a zoom this script has to answer. */
+    const zoomAsync = (args) =>
+      new Promise((resolve) => {
+        const child = spawn(BUN, [join(resources, 'cli/ork.mjs'), ...args], { env: env() });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => (stdout += chunk));
+        child.stderr.on('data', (chunk) => (stderr += chunk));
+        child.on('close', (status) => {
+          let json = null;
+          try {
+            json = JSON.parse(stdout);
+          } catch {
+            /* the caller reports what it got */
+          }
+          resolve({ status, stdout, stderr, json });
+        });
+      });
+
+    const repo = join(realpathSync(scratch), 'nav-a');
+    execFileSync('git', ['init', '--quiet', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    cli(['--repo', repo, 'init', '--json']);
+    const node = cli(['--repo', repo, 'create', 'feature', 'Point at me', '--json']).json?.id;
+
+    // No window: refused before anything is issued, and nothing is launched.
+    const nobody = cli(['--repo', repo, 'zoom', node, '--json']);
+    check(
+      'zoom with no window attached is ORK_NO_UI, and launches nothing',
+      nobody.status === 1 && nobody.json?.error?.code === 'ORK_NO_UI',
+      `zoom ${JSON.stringify(nobody.json)} ${nobody.stderr ?? ''}`,
+    );
+
+    // A window, as far as the service can tell: a session and an attached
+    // stream on the loopback listener, reached through the same credentials
+    // exchange the chassis uses.
+    const credentials = cli(['ui-credentials']).json;
+    const endpoint = `http://127.0.0.1:${credentials?.ui?.port}`;
+    const post = async (body) => {
+      const res = await fetch(`${endpoint}/rpc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${credentials.ui.token}`,
+          'x-ork-build': credentials.build,
+        },
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    };
+    const opened = await post({ op: 'session.open', args: [] });
+    const session = opened?.result?.session;
+    const socket = new WebSocket(
+      `ws://127.0.0.1:${credentials.ui.port}/ws?token=${encodeURIComponent(
+        credentials.ui.token,
+      )}&build=${encodeURIComponent(credentials.build)}`,
+    );
+    /** What the window answers with, or null for the window that says nothing. */
+    let answer = 'navigated';
+    const commands = [];
+    const attached = new Promise((resolve) => {
+      socket.addEventListener('message', (message) => {
+        const event = JSON.parse(message.data);
+        if (event.type === 'session.attached') resolve();
+        if (event.type !== 'navigate') return;
+        commands.push(event);
+        if (answer === null) return;
+        socket.send(
+          JSON.stringify({
+            type: 'navigation.result',
+            navigation: event.navigation,
+            outcome: answer,
+            reason: null,
+          }),
+        );
+      });
+    });
+    await new Promise((resolve) => socket.addEventListener('open', resolve));
+    socket.send(JSON.stringify({ type: 'session.attach', session }));
+    await attached;
+
+    const delivered = await zoomAsync(['--repo', repo, 'zoom', node, '--json']);
+    const command = commands[0] ?? null;
+    check(
+      'zoom reaches the attached window, naming a navigation, its registration and its checkout',
+      delivered.status === 0 &&
+        delivered.json?.outcome === 'navigated' &&
+        command?.id === node &&
+        command?.form === 'plain' &&
+        typeof command?.registration === 'string' &&
+        command?.checkout === repo &&
+        command?.navigation === delivered.json?.navigation,
+      `zoom ${JSON.stringify(delivered.json)} command ${JSON.stringify(command)}`,
+    );
+
+    const newTab = await zoomAsync(['--repo', repo, 'zoom', node, '--new-tab', '--json']);
+    check(
+      '--new-tab crosses as the form the window branches on',
+      newTab.status === 0 && commands[1]?.form === 'new-tab',
+      `zoom ${JSON.stringify(newTab.json)} command ${JSON.stringify(commands[1])}`,
+    );
+
+    // The window that takes it and says nothing. Five real seconds, because
+    // five seconds is what decision 4 promises.
+    answer = null;
+    const started = Date.now();
+    const silent = await zoomAsync(['--repo', repo, 'zoom', node, '--json']);
+    const waited = Date.now() - started;
+    check(
+      'a window that never answers is ORK_UNKNOWN_DELIVERY, exit 3, after the five-second wait',
+      silent.status === 3 &&
+        silent.json?.error?.code === 'ORK_UNKNOWN_DELIVERY' &&
+        commands.length === 3 &&
+        waited >= 4500,
+      `zoom ${JSON.stringify(silent.json)} status ${silent.status} waited ${waited}ms`,
+    );
+
+    socket.close();
+    spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+    });
+  }
 } finally {
   // Every service this run elected lives under scratch, and any it did not
   // stop itself would outlive the script and keep running against a home
