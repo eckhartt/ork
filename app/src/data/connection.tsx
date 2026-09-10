@@ -782,6 +782,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
    *  registration. Both die with the session and are taken again on reconnect. */
   const handlesRef = useRef(new Map<string, string>());
   const subsRef = useRef(new Map<string, string>());
+  /** The Opens in flight, as `<session>|<key>`. A launch target arriving while
+   *  the attach is walking the list would otherwise open one repository twice
+   *  and leave a handle nothing ever gives back. */
+  const openingRef = useRef(new Set<string>());
   /** Who asked for the newest open. The welcome page words boot and user
    *  differently, and that is the whole of what it is for. */
   const [source, setSource] = useState<LaunchSource>('boot');
@@ -839,6 +843,9 @@ export function OrkProvider({ children }: { children: ReactNode }) {
     async (key: string, path: string, session: string, follow: boolean) => {
       const endpoint = endpointRef.current;
       if (endpoint === null) return;
+      const inFlight = `${session}|${key}`;
+      if (openingRef.current.has(inFlight)) return;
+      openingRef.current.add(inFlight);
       try {
         const repository = await rpcOver<RepoOpenResult>(endpoint, {
           op: 'repo.open',
@@ -866,6 +873,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         if (sessionRef.current !== session) return;
         const refusal = refusalOf(err);
         updateRepos((state) => refuseRepo(state, key, refusal.code, refusal.message));
+      } finally {
+        openingRef.current.delete(inFlight);
       }
     },
     [noteGraph, updateRepos],
@@ -918,7 +927,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // service that will not take it back must not keep a repository the
           // reader has finished with on the list.
           try {
-            await rpcOver(endpoint, { op: 'repo.close', session, handle });
+            // The handle rides in the arguments here, not in the envelope:
+            // `repo.close` is the one repository op that *names* a handle
+            // rather than being addressed by one.
+            await rpcOver(endpoint, { op: 'repo.close', args: [handle], session });
           } catch {
             /* nothing to do here: the entry goes either way */
           }
@@ -1021,6 +1033,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // (specification `01M21RJYQP`, decision 4).
           handlesRef.current = new Map();
           subsRef.current = new Map();
+          openingRef.current = new Set();
           // Every repository this window has open is reacquired, in list
           // order. One that refuses is recorded and the next is still opened:
           // a failed repository may not stop the others coming back.

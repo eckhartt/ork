@@ -161,6 +161,29 @@ describe('the dock total', () => {
   });
 });
 
+describe('a background repository cannot block the selected one', () => {
+  it('leaves the selected entry, its state and its count untouched when another fails', () => {
+    // "A failed background repository cannot block the selected one"
+    // (`01M21W86J6`). A `repo.state` frame is a fact about one registration.
+    let state = opened(opened(NO_REPOS, '/a', 'reg-a'), '/b', 'reg-b');
+    state = selectRepo(countRepo(countRepo(state, 'reg-a', 2), 'reg-b', 1), 'reg-a');
+    const failed = stateOfRepo(state, 'reg-b', 'failed', 'the graph will not load');
+    expect(failed.selected).toBe('reg-a');
+    expect(repoAt(failed, 'reg-a')).toEqual(repoAt(state, 'reg-a'));
+    expect(repoAt(failed, 'reg-b')?.state).toBe('failed');
+  });
+
+  it('leaves the selected entry alone when a background Open is refused', () => {
+    const first = selectRepo(opened(NO_REPOS, '/a', 'reg-a'), 'reg-a');
+    const step = openRepo(first, '/b');
+    // The reader goes back to a while b is still opening, and b is refused.
+    const back = selectRepo(step.state, 'reg-a');
+    const refused = refuseRepo(back, step.key, 'ORK_REPO_OWNED_ELSEWHERE', 'another home');
+    expect(refused.selected).toBe('reg-a');
+    expect(repoAt(refused, 'reg-a')?.state).toBe('ready');
+  });
+});
+
 describe('closing', () => {
   const three = () =>
     opened(opened(opened(NO_REPOS, '/a', 'reg-a'), '/b', 'reg-b'), '/c', 'reg-c');
