@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { readSnapshot, SNAPSHOT_VERSION, type TabSnapshot } from '@ork/core/types';
 import { DEFAULT_HOPS, NO_FILTER } from '../canvas/filter.js';
@@ -200,5 +202,26 @@ describe('the two filter axes ride the tab list', () => {
     expect(predicates.touchedWithin).toBe(30);
     expect(predicates.neighbourhood).toEqual({ anchor: '01abc', hops: 1 });
     expect([...predicates.statuses]).toEqual(['todo']);
+  });
+});
+
+describe('the root focus the cutover writes agrees with the one this page reads', () => {
+  it('is the same literal on both sides of the import', () => {
+    // The cutover initializes "one root tab per imported open repository" when
+    // the legacy application supplied no tab export (`01M21W8A89`), and the
+    // tab it writes is focused on this exact string. A snapshot focused on a
+    // string this page does not recognize as the root would open on a node
+    // that is not there.
+    //
+    // It cannot be imported: `legacySources.ts` reads the filesystem and is
+    // deliberately outside `@ork/core/types`, the browser closure. So the two
+    // are pinned against each other by source text, the way this app pins
+    // every other cross-module claim it cannot render.
+    const source = readFileSync(
+      fileURLToPath(new URL('../../../packages/core/src/legacySources.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).toContain("export const ROOT_FOCUS = 'root';");
+    expect(ROOT).toBe('root');
   });
 });
