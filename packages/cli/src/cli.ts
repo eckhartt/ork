@@ -2025,6 +2025,23 @@ const migrate = program
   );
 
 /**
+ * The two options a `migrate` subcommand shares with its ancestors.
+ *
+ * Commander gives an option to the outermost command that declares it, so
+ * `--json` on `ork migrate status` lands on `migrate` (which declares one for
+ * the conversion) and `--repo` lands on the program (whose `--repo` selects
+ * the checkout). Declaring them on the subcommands as well is what puts them
+ * in `--help` where an operator looks; reading through to the ancestor is what
+ * makes them work.
+ */
+function migrateFlags(opts: { json?: boolean; repo?: string }): { json: boolean; repo: string | null } {
+  return {
+    json: !!(opts.json ?? migrate.opts<{ json?: boolean }>().json),
+    repo: opts.repo ?? program.opts<{ repo?: string }>().repo ?? null,
+  };
+}
+
+/**
  * The operator's commands for a migration that did not finish.
  *
  * Subcommands of `migrate` rather than a family of their own, because they are
@@ -2042,12 +2059,7 @@ migrate
   .option('--repo <path>', 'inspect the maintenance fence on one repository instead')
   .option('--json', 'machine-readable output')
   .action(async (id: string | undefined, opts: { repo?: string; json?: boolean }) =>
-    migrationStatusCommand({
-      home: homeOf(),
-      id: id ?? null,
-      repo: opts.repo ?? null,
-      json: !!opts.json,
-    }),
+    migrationStatusCommand({ home: homeOf(), id: id ?? null, ...migrateFlags(opts) }),
   );
 
 migrate
@@ -2056,7 +2068,7 @@ migrate
   .argument('<id>', 'the migration id, or an unambiguous prefix of one')
   .option('--json', 'machine-readable output')
   .action(async (id: string, opts: { json?: boolean }) =>
-    migrationResumeCommand({ home: homeOf(), id, json: !!opts.json }),
+    migrationResumeCommand({ home: homeOf(), id, json: migrateFlags(opts).json }),
   );
 
 migrate
@@ -2075,10 +2087,9 @@ migrate
       migrationRecoverCommand({
         home: homeOf(),
         id: id ?? null,
-        repo: opts.repo ?? null,
         deleteFence: !!opts.deleteFence,
         registerAfresh: !!opts.registerAfresh,
-        json: !!opts.json,
+        ...migrateFlags(opts),
       }),
   );
 
@@ -2093,9 +2104,8 @@ migrate
     migrationRestoreCommand({
       home: homeOf(),
       id,
-      repo: opts.repo ?? null,
       localState: !!opts.localState,
-      json: !!opts.json,
+      ...migrateFlags(opts),
     }),
   );
 
@@ -2110,7 +2120,7 @@ migrate
       home: homeOf(),
       ids,
       keep: Number.parseInt(opts.keep ?? '1', 10),
-      json: !!opts.json,
+      json: migrateFlags(opts).json,
     }),
   );
 

@@ -105,6 +105,18 @@ export type MigrationKind = 'cutover' | 'repository' | 'local-state';
 export interface MigrationRepositoryView {
   registration: string;
   commonDir: string;
+  /**
+   * The migration directory holding this repository's checkpoint journal and
+   * its recovery set.
+   *
+   * Usually the migration's own directory — and, for the initial cutover,
+   * usually not. A cutover converts each repository through the same
+   * per-repository machine a later import uses, and that machine mints a
+   * migration ID of its own for each one: the cutover's directory holds the
+   * whole-home record, and every backup and journal lives in a directory
+   * beside it. So the view carries where its evidence actually is.
+   */
+  dir: string;
   /** The checkout the conversion ran against, where the journal recorded one. */
   checkout: string | null;
   branch: string;
@@ -222,10 +234,11 @@ function leastAdvanced(entries: readonly RepositoryCheckpoint[]): string {
   return entries.length === 0 ? 'prepared' : (PHASE_ORDER[lowest] as string);
 }
 
-function viewOf(entry: RepositoryCheckpoint): MigrationRepositoryView {
+function viewOf(entry: RepositoryCheckpoint, dir: string): MigrationRepositoryView {
   return {
     registration: entry.registration,
     commonDir: entry.commonDir,
+    dir,
     checkout: entry.checkout ?? null,
     branch: entry.branch,
     phase: entry.phase,
@@ -244,7 +257,7 @@ export function readMigrationDir(dir: string, id: string): MigrationSummary | nu
   const journal = readJournal(dir);
   const localState = readLocalStateNote(dir);
   if (cutover === null && journal === null && localState === null) return null;
-  const repositories = (journal?.repositories ?? []).map(viewOf);
+  const repositories = (journal?.repositories ?? []).map((entry) => viewOf(entry, dir));
   if (cutover !== null) {
     // A cutover's targets are its declared repositories, and its journal only
     // holds the ones a conversion has already begun. Both belong in the view:
@@ -257,6 +270,7 @@ export function readMigrationDir(dir: string, id: string): MigrationSummary | nu
       repositories.push({
         registration: '',
         commonDir: declared.commonDir,
+        dir,
         checkout: declared.checkout,
         branch: '',
         phase: null,
@@ -345,6 +359,41 @@ export function listMigrations(home: string): MigrationSummary[] {
   for (const name of names.sort().reverse()) {
     const summary = readMigrationDir(join(root, name), name);
     if (summary !== null) found.push(summary);
+  }
+  return linkCutoverConversions(found);
+}
+
+/**
+ * Point each of a cutover's declared repositories at the conversion that ran
+ * for it.
+ *
+ * The initial cutover converts every declared repository through the same
+ * per-repository machine a later import uses, and that machine mints its own
+ * migration ID for each one. So the whole-home record and the per-repository
+ * evidence are in different directories, and a reader that looked only inside
+ * the cutover's own would report a cutover whose repositories had never been
+ * touched — which is a resume it would recommend running over a conversion
+ * that already happened.
+ *
+ * `found` is newest first, so the first entry for a common directory is the
+ * most recent conversion of it. Only conversions of the initial batch are
+ * adopted: a *later* import of the same repository, run long after the cutover
+ * finished, is a different migration and says nothing about this one.
+ */
+function linkCutoverConversions(found: MigrationSummary[]): MigrationSummary[] {
+  const initial = new Map<string, MigrationRepositoryView>();
+  for (const summary of found) {
+    if (summary.kind !== 'repository' || summary.scope !== 'initial') continue;
+    for (const view of summary.repositories) {
+      if (!initial.has(view.commonDir)) initial.set(view.commonDir, view);
+    }
+  }
+  if (initial.size === 0) return found;
+  for (const summary of found) {
+    if (summary.kind !== 'cutover') continue;
+    summary.repositories = summary.repositories.map((view) =>
+      view.phase === null ? (initial.get(view.commonDir) ?? view) : view,
+    );
   }
   return found;
 }
@@ -674,7 +723,7 @@ async function assessRepository(input: {
   const { home, migration, view, seam } = input;
   const commonDir = view.commonDir;
   const fence = readFenceView(commonDir, home);
-  const backupDir = repositoryBackupDir(migration.dir, view.registration);
+  const backupDir = repositoryBackupDir(view.dir, view.registration);
   const inventory = await readInventory(backupDir).catch(() => null);
   const gitDir = gitDirFor(commonDir, inventory);
   const reasons: string[] = [];
@@ -1319,9 +1368,12 @@ export async function pruneRecoverySets(input: {
       );
       continue;
     }
+    // The ids a fence may carry and still be *this* migration's: its own, and
+    // the per-repository conversions a cutover ran under ids of their own.
+    const ids = new Set<string>([summary.id, ...summary.repositories.map((view) => basename(view.dir))]);
     const fenced = summary.repositories.filter((view) => {
       const fence = readFenceView(view.commonDir, home);
-      return fence.present && (fence.migration === null || fence.migration === summary.id);
+      return fence.present && (fence.migration === null || ids.has(fence.migration));
     });
     if (fenced.length > 0) {
       kept.push(
