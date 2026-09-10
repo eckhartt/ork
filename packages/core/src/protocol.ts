@@ -220,6 +220,28 @@ export const TETHER_OPS = ['tether', 'untether'] as const;
 export const NAV_OPS = ['zoom'] as const;
 
 /**
+ * The two operations a repository below format 3 still answers.
+ *
+ * Handle-requiring daemon ops, like the view, tether and navigation families,
+ * and for a reason peculiar to them: they are the operations whose *whole
+ * point* is that the graph cannot be served yet. A `ClientOp` is a question
+ * the store answers, and the store this addresses is one this build declines
+ * to read as a graph at all — so these are answered by the daemon, off the
+ * fence document and the branch's own stamp, and `DirectClient` never sees
+ * them.
+ *
+ * `migration.status` says what the repository is and what has been done to it:
+ * the observed format, the fence if there is one, and the migration ID it
+ * names. `migration.start` runs the repository-scoped maintenance decision 9
+ * describes, inside the already elected ready service, against the one
+ * repository the handle names — and leaves every other repository serving.
+ *
+ * They are *not* refused by the migrate-required state, which is what makes
+ * migrate-required an addressable condition rather than a dead end.
+ */
+export const MIGRATION_OPS = ['migration.status', 'migration.start'] as const;
+
+/**
  * The session surface: how a client becomes a client at all.
  *
  * `session.open` validates the exact build and answers with a cryptographically
@@ -259,6 +281,7 @@ export const DAEMON_OPS = [
   ...VIEW_OPS,
   ...TETHER_OPS,
   ...NAV_OPS,
+  ...MIGRATION_OPS,
 ] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 export type GlobalOp = (typeof GLOBAL_OPS)[number];
@@ -267,6 +290,7 @@ export type RepoOp = (typeof REPO_OPS)[number];
 export type ViewOp = (typeof VIEW_OPS)[number];
 export type TetherOp = (typeof TETHER_OPS)[number];
 export type NavOp = (typeof NAV_OPS)[number];
+export type MigrationOp = (typeof MIGRATION_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -407,6 +431,46 @@ export const ORK_LOCAL_STATE_UNAVAILABLE = 'ORK_LOCAL_STATE_UNAVAILABLE';
  * to run the installation that wrote it rather than to recover anything.
  */
 export const ORK_SQLITE_SCHEMA_UNSUPPORTED = 'ORK_SQLITE_SCHEMA_UNSUPPORTED';
+
+/**
+ * The data branch is older than format 3: it must be converted before this
+ * build will serve ordinary graph operations on it.
+ *
+ * Not an error about the client and not corruption — the repository is intact
+ * and the remedy is one command — so the message **names that command**
+ * (`migrateCommandFor`), which is the whole difference between this and
+ * `ORK_GRAPH_FORMAT_UNSUPPORTED`. An agent branches on the code; a human runs
+ * the line it printed.
+ *
+ * A repository refusing with this still answers `info`, `migration.status`
+ * and `migration.start` on the same handle (specification `01M21RJYQP`,
+ * decision 2).
+ */
+export const ORK_MIGRATE_REQUIRED = 'ORK_MIGRATE_REQUIRED';
+
+/**
+ * The data branch is stamped past this build: it was written by a newer ork.
+ *
+ * The mirror image of `ORK_MIGRATE_REQUIRED` and deliberately a different
+ * code, because there is no command that fixes it. Migrating backwards is the
+ * one thing the format stamp exists to prevent, so the only remedy is running
+ * the installation that wrote the data.
+ */
+export const ORK_GRAPH_FORMAT_UNSUPPORTED = 'ORK_GRAPH_FORMAT_UNSUPPORTED';
+
+/**
+ * A maintenance fence is present on the repository's common directory.
+ *
+ * "Its existence always denies ordinary repository admission, including when
+ * the phase says publication complete. Only the maintenance owner named in the
+ * fence may resume automatically; a different home reports migration-incomplete
+ * and directs recovery through that home" (decision 9).
+ *
+ * So this is what *every* ordinary open of a fenced repository gets, from the
+ * owning home and from any other, and the message is what differs: the owner
+ * is named either way, and only the owner is told it may resume.
+ */
+export const ORK_MIGRATION_INCOMPLETE = 'ORK_MIGRATION_INCOMPLETE';
 
 /**
  * An application-state patch whose references do not hold: an open-list entry
@@ -671,12 +735,19 @@ export const REPO_EVICTION_MS = 30_000;
 /**
  * A repository's state, as far as the states an open context moves between go.
  *
- * `ready` and `failed` are those two. The other rows of decision 2's table —
- * `unopened`, `maintenance`, `migrate-required`, `owned-elsewhere`,
- * `unavailable` — are conditions of a repository that has no live context, and
- * they are reported as refusal codes rather than as a state on a subscription.
+ * Three of them now. `ready` and `failed` are the two a format-3 repository
+ * moves between. `migrate-required` is the third, and it is a state rather
+ * than a bare refusal because decision 2's table gives it a **handle**: "open
+ * returns a handle usable only for info, migration status, and migration
+ * start; ordinary operations are rejected". A condition that hands back a
+ * handle and answers three operations is a context that exists, and a
+ * subscriber watching a repository being converted is owed the transition.
+ *
+ * The remaining rows of that table — `unopened`, `maintenance`,
+ * `owned-elsewhere`, `unavailable` — are conditions of a repository with no
+ * live context, and they stay refusal codes.
  */
-export type RepoState = 'ready' | 'failed';
+export type RepoState = 'ready' | 'failed' | 'migrate-required';
 
 /**
  * Why a service stopped, as the durable marker records it.
