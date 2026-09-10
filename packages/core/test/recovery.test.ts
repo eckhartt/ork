@@ -21,6 +21,7 @@ import { INVENTORY_FILE, backUpRepository, repositoryBackupDir } from '../src/mi
 import { writeJournal, type MigrationJournal } from '../src/migrationJournal.js';
 import { migrationDirPath } from '../src/service.js';
 import {
+  ORK_RECOVERY_REFUSED,
   assessMigration,
   findMigration,
   inspectForeignFence,
@@ -527,6 +528,29 @@ describe('restoring over live data is separately explicit and captures first', (
     // And the fence is still there: a restored repository is not an admitted one.
     expect(readFence(fixture.commonDir).kind).toBe('fence');
     expect(report.notes.join(' ')).toMatch(/still in place/);
+  });
+
+  it('refuses a dirty data worktree rather than resetting away what the capture does not hold', async () => {
+    // The capture is of the branch. An uncommitted node body is not in it,
+    // and the reset that follows would discard it while the report said the
+    // previous state was captured. Refuse, and say what to do.
+    const fixture = await legacyRepository();
+    const { id } = await migrationStoppedAt(fixture, 'published');
+    const converted = await git(fixture.dataDir, 'rev-parse', fixture.branch);
+    const dirtyNode = join(fixture.dataDir, 'nodes', `${fixture.claimed}-a-ticket.md`);
+    await writeFile(dirtyNode, (await readFile(dirtyNode, 'utf8')) + '\nUncommitted irreplaceable body\n');
+
+    const migration = findMigration(fixture.home, id);
+    const assessment = await assessMigration({ home: fixture.home, migration });
+    const staging = await stageRecovery({ home: fixture.home, migration, assessment });
+    await expect(
+      restoreRepository({ home: fixture.home, staging, repository: staging.repositories[0]! }),
+    ).rejects.toMatchObject({ code: ORK_RECOVERY_REFUSED, message: expect.stringMatching(/uncommitted changes/) });
+
+    // Nothing moved, and the uncommitted text is where the operator left it.
+    expect(await git(fixture.dataDir, 'rev-parse', fixture.branch)).toBe(converted);
+    expect(await readFile(dirtyNode, 'utf8')).toContain('Uncommitted irreplaceable body');
+    expect(existsSync(join(staging.dir, 'captured', fixture.registration, 'data-branch.bundle'))).toBe(false);
   });
 
   it('captures the live database and its sidecars before restoring one over it', async () => {

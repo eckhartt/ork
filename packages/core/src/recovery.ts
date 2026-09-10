@@ -1134,6 +1134,27 @@ export async function restoreRepository(input: {
     : commonDir;
   const previousHead = await seam.git(dataDir, 'rev-parse', repository.branch).catch(() => null);
 
+  // A dirty data worktree is refused. The capture below is of the *branch* —
+  // a bundle of what is committed, and the layout documents — and the reset
+  // that follows would discard an uncommitted node body and the index
+  // without either being in it. A dirty worktree is itself a reason a
+  // migration stops for recovery, so it is exactly the state a restore is
+  // likely to meet; it is the operator's to commit or stash first, and this
+  // says so rather than reporting a capture it did not make.
+  if (dataDir !== commonDir) {
+    const dirty = await seam
+      .git(dataDir, 'status', '--porcelain', '--untracked-files=all')
+      .catch(() => '');
+    if (dirty.trim() !== '') {
+      throw new OrkError(
+        `the data worktree at ${dataDir} has uncommitted changes, and a restore's capture ` +
+          'holds only what is committed — resetting the branch would discard them. commit or ' +
+          'stash them first, then restore. nothing was restored',
+        ORK_RECOVERY_REFUSED,
+      );
+    }
+  }
+
   // ── the capture, before anything moves ───────────────────────────────
   const captured = join(input.staging.dir, 'captured', repository.registration);
   await mkdir(captured, { recursive: true });
