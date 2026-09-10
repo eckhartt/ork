@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
@@ -250,6 +250,39 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+  // Every service this suite elected lives under `box`, and a graceful stop is
+  // not enough for all of them: a resumed daemon asked to drain while its home
+  // is about to be deleted can outlive the run, and three were found idling
+  // after one. So the sweep reads each home's diagnostics for a PID and ends
+  // it — the same belt-and-braces the packaged smoke script keeps.
+  const pids = [];
+  for (const entry of readdirSync(box, { withFileTypes: true, recursive: true })) {
+    if (entry.name !== 'service.json' || !entry.isFile()) continue;
+    try {
+      const pid = JSON.parse(readFileSync(join(entry.parentPath, entry.name), 'utf8')).pid;
+      if (typeof pid === 'number' && pid > 0) pids.push(pid);
+    } catch {
+      /* a home whose diagnostics were never written has nothing to end */
+    }
+  }
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  for (let waited = 0; waited < 2000 && pids.some((pid) => running(pid)); waited += 50) {
+    await new Promise((done) => setTimeout(done, 50));
+  }
+  for (const pid of pids) {
+    if (!running(pid)) continue;
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
   await rm(box, { recursive: true, force: true });
 });
 
