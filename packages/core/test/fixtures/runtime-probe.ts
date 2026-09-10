@@ -18,6 +18,11 @@
  * This module imports nothing but `node:` builtins and `vitest`, so a suite
  * can reach it by relative path from any package, the way
  * `wrong-runtime.ts` beside it already is.
+ *
+ * Three of the four suites assert both halves. The app suite asserts the
+ * disposable-state half and records why it cannot assert the other — `elkjs`
+ * takes a `Worker` constructor Bun's test workers do not have; see
+ * `app/src/runtime.test.ts`, which fails if that ever silently changes.
  */
 import { realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
