@@ -2652,7 +2652,10 @@ describe('ork zoom', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
           JSON.stringify(
-            stubReply(request, node.id, 'Stubbed zoom') ?? { ok: true, result: { delivered: 2 } },
+            stubReply(request, node.id, 'Stubbed zoom') ?? {
+              ok: true,
+              result: { navigation: 'nav-stub', outcome: 'navigated', reason: null },
+            },
           ),
         );
       });
@@ -2661,18 +2664,26 @@ describe('ork zoom', () => {
     try {
       const result = await ork(['zoom', 'stubbed', '--json'], { env: { ORK_SOCKET: socketPath } });
       expect(result.code, result.stdout + result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: false, delivered: 2 });
+      expect(JSON.parse(result.stdout)).toEqual({
+        id: node.id,
+        newTab: false,
+        navigation: 'nav-stub',
+        outcome: 'navigated',
+        reason: null,
+      });
       // The flag rides the op as a second argument, and a plain zoom says so
       // rather than omitting it: the daemon should not have to tell "the CLI
       // did not ask" apart from "the CLI asked for the tab on screen".
       const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
       expect(zoom?.args).toEqual([node.id, false]);
       // The envelope: a correlation ID and the session on every request, and
-      // no handle on a global op — the daemon rejects one there rather than
-      // reading it as a current selection.
+      // — since the follow ticket — the repository handle. "Explicit zoom
+      // carries the CLI's repository handle and full resolved node ID"
+      // (specification `01M21RJYQP`, decision 8): two clones hold matching node
+      // IDs, and a window told to navigate to a bare one would have to guess.
       expect(zoom?.session).toBe(STUB_SESSION);
       expect(zoom?.id).toMatch(/^[0-9a-f]{16}$/);
-      expect(zoom?.handle).toBeUndefined();
+      expect(zoom?.handle).toBe(STUB_HANDLE);
       // The graph read that resolved the ref did carry one.
       const resolved = (posted as StubRequest[]).find((request) => request.op === 'resolve');
       expect(resolved?.handle).toBe(STUB_HANDLE);
@@ -2680,6 +2691,97 @@ describe('ork zoom', () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  /**
+   * A stub service that answers `zoom` with whatever the window said, so the
+   * three outcomes and their exit statuses can be driven without a webview.
+   */
+  async function withZoomStub(
+    nodeId: string,
+    title: string,
+    reply: Record<string, unknown>,
+    run: (socketPath: string) => Promise<void>,
+  ): Promise<void> {
+    const socketPath = join(await mkdtemp(join(tmpdir(), 'ork-zoom-')), 'd.sock');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, build: BUILD, manifest: artifactBuild(), home: homeOf() }));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const request = JSON.parse(Buffer.concat(chunks).toString()) as StubRequest;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(stubReply(request, nodeId, title) ?? reply));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      await run(socketPath);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  it('exits 3 on ORK_UNKNOWN_DELIVERY — the move may well have happened', async () => {
+    // The second unknown class. "A vanished UI or acknowledgement timeout
+    // returns unknown delivery rather than claiming navigation" (decision 8),
+    // and the exit-status rule is one rule about both unknown classes: 3, and
+    // look at the window rather than sending it again.
+    const node = await orkJson(['create', 'feature', 'Silent window']);
+    await withZoomStub(
+      node.id,
+      'Silent window',
+      {
+        ok: false,
+        error: { code: 'ORK_UNKNOWN_DELIVERY', message: 'the ork window did not answer' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(3);
+        expect(JSON.parse(result.stdout).error.code).toBe('ORK_UNKNOWN_DELIVERY');
+      },
+    );
+  });
+
+  it('exits 1 on a refusal, naming it, rather than reporting a move nobody made', async () => {
+    const node = await orkJson(['create', 'feature', 'Refused zoom']);
+    await withZoomStub(
+      node.id,
+      'Refused zoom',
+      {
+        ok: true,
+        result: { navigation: 'nav-r', outcome: 'refused', reason: 'that repository is unavailable' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(1);
+        const doc = JSON.parse(result.stdout);
+        expect(doc.error.code).toBe('ORK_NAV_REFUSED');
+        expect(doc.error.message).toContain('that repository is unavailable');
+      },
+    );
+  });
+
+  it('exits 1 on a target the window could not find', async () => {
+    const node = await orkJson(['create', 'feature', 'Vanished target']);
+    await withZoomStub(
+      node.id,
+      'Vanished target',
+      {
+        ok: true,
+        result: { navigation: 'nav-i', outcome: 'invalid', reason: 'the node is not there' },
+      },
+      async (socketPath) => {
+        const result = await ork(['zoom', node.id, '--json'], { env: { ORK_SOCKET: socketPath } });
+        expect(result.code).toBe(1);
+        expect(JSON.parse(result.stdout).error.code).toBe('ORK_NAV_TARGET_INVALID');
+      },
+    );
   });
 
   it('sends --new-tab as the flag on the same op, and reports it back', async () => {
@@ -2709,7 +2811,7 @@ describe('ork zoom', () => {
           JSON.stringify(
             stubReply(request, node.id, 'Stubbed new-tab zoom') ?? {
               ok: true,
-              result: { delivered: 1 },
+              result: { navigation: 'nav-stub-tab', outcome: 'navigated', reason: null },
             },
           ),
         );
@@ -2721,10 +2823,16 @@ describe('ork zoom', () => {
         env: { ORK_SOCKET: socketPath },
       });
       expect(result.code, result.stdout + result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toEqual({ id: node.id, newTab: true, delivered: 1 });
+      expect(JSON.parse(result.stdout)).toEqual({
+        id: node.id,
+        newTab: true,
+        navigation: 'nav-stub-tab',
+        outcome: 'navigated',
+        reason: null,
+      });
       const zoom = (posted as StubRequest[]).find((request) => request.op === 'zoom');
       expect(zoom?.args).toEqual([node.id, true]);
-      expect(zoom?.handle).toBeUndefined();
+      expect(zoom?.handle).toBe(STUB_HANDLE);
 
       // And the human-readable line says where it went, because "zoomed X" on
       // a canvas that did not move is the confusion the flag exists to end.

@@ -865,10 +865,11 @@ program
       if (!response.ok) fail(response.error.message, json, response.error.code);
       const { navigation, outcome, reason } = response.result as ZoomResult;
       const where = newTab ? ' in a new tab' : '';
-      if (json) printJson({ id: node.fm.id, newTab, navigation, outcome, reason });
       // The window's own three answers, and only the first is a success. A
       // refusal reported as a zoom would be the CLI claiming a move nobody
       // made — which is the whole reason the result replaced a delivery count.
+      // The failures are answered BEFORE anything is printed, so `--json`
+      // produces one document rather than a success followed by an error.
       if (outcome === 'refused') {
         fail(
           `the ork window would not navigate to ${shortId(node.fm.id)}: ` +
@@ -885,9 +886,8 @@ program
           ORK_NAV_TARGET_INVALID,
         );
       }
-      if (!json) {
-        process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
-      }
+      if (json) printJson({ id: node.fm.id, newTab, navigation, outcome, reason });
+      else process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
     }),
   );
 

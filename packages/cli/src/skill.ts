@@ -216,19 +216,38 @@ the same canvas, and this puts the node in front of them instead of asking
 them to go and find it. It prints nothing of substance and changes nothing on
 the graph.
 
+It reaches the window whatever repository is in front of it: the node you name
+is a node of *your* repository, and the window opens or selects that repository
+before it frames anything. If the reader is looking at another one, they are
+moved to yours.
+
 Plain \`zoom\` lands on the tab the reader is in and never opens one. That is
 the polite default, and it has one silent failure: a node their filter is
 hiding has no card to frame, so the panel opens on it and the canvas does not
-move. \`--new-tab\` is the answer — a tab of its own, showing the node and
-everything within two hops of it, framed and selected there. Reach for it when
-the node may well be filtered out of what they are looking at, or when what
-you are about to discuss is the node *and its surroundings*; reach for plain
-\`zoom\` the rest of the time, since a tab is theirs to close.
+move. \`--new-tab\` is the answer — a tab already anchored at that node if they
+have one, otherwise a fresh one showing the node and everything within two hops
+of it, framed and selected there. Reach for it when the node may well be
+filtered out of what they are looking at, or when what you are about to discuss
+is the node *and its surroundings*; reach for plain \`zoom\` the rest of the
+time, since a tab is theirs to close.
 
-It fails out loud rather than pretending: no app window connected is
-\`ORK_NO_UI\`, and an unknown ref is \`ORK_NOT_FOUND\` like anywhere else. A
-reader who has locked the camera has locked out your zoom too — that is what
-the lock is for, and the command cannot tell.
+It reports what the window did rather than that a frame was sent, so every
+failure is one you can branch on:
+
+- \`ORK_NO_UI\` — no app window is attached. Nothing was sent and nothing was
+  launched; ask the person to open ork.
+- \`ORK_NOT_FOUND\` — an unknown ref, exactly as anywhere else.
+- \`ORK_NAV_REFUSED\` — the window could not reach that repository, and says
+  why.
+- \`ORK_NAV_TARGET_INVALID\` — the window got there and the graph no longer
+  holds that node.
+- \`ORK_UNKNOWN_DELIVERY\`, exit 3 — the window took it and did not answer
+  within five seconds. It may well have moved: look at the window, do not send
+  it again.
+
+A reader who has locked the camera has locked out your zoom too — that is what
+the lock is for. The repository and the tab still change; only the camera
+holds, and the command cannot tell.
 
 ## Sessions on nodes: tethers
 
