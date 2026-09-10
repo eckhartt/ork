@@ -1407,6 +1407,194 @@ try {
       stop(home);
     }
 
+    // 14o. A crash in the middle of an arrangement write (`01M21W87VB`).
+    //
+    //      "A crash may lose unsaved text; durable draft recovery is excluded"
+    //      (specification `01M21RJYQP`, decision 7) — which is a promise about
+    //      the *other* half too: what was acknowledged is on disk, and nothing
+    //      is left half-written. The transaction and `synchronous FULL` are
+    //      what make that true (decision 6), and this is the check that they
+    //      do, rather than the assumption that they do.
+    //
+    //      One value is stored and acknowledged, a burst of a second value is
+    //      sent, and the process holding the database is SIGKILLed in the
+    //      middle of it — the writer, so this is the strongest version of the
+    //      crash: no drain, no close, no checkpoint. Then the file is opened
+    //      cold and the service is started again, and both have to find one of
+    //      exactly two documents.
+    {
+      const home = join(scratch, 'svc-crash');
+      mkdirSync(home, { recursive: true });
+      const build = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8')).id;
+      const rpc = (body) =>
+        new Promise((resolve) => {
+          const payload = JSON.stringify(body);
+          const req = http.request(
+            {
+              socketPath: join(home, 'daemon.sock'),
+              path: '/rpc',
+              method: 'POST',
+              timeout: 20_000,
+              agent: false,
+              headers: {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(payload),
+                'x-ork-build': build,
+              },
+            },
+            (res) => {
+              const chunks = [];
+              res.on('data', (c) => chunks.push(c));
+              res.on('end', () => {
+                try {
+                  resolve(JSON.parse(Buffer.concat(chunks).toString()));
+                } catch (err) {
+                  resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } });
+                }
+              });
+            },
+          );
+          req.on('error', (err) =>
+            resolve({ ok: false, error: { code: 'ORK_SMOKE', message: String(err) } }),
+          );
+          req.on('timeout', () => req.destroy(new Error('rpc timeout')));
+          req.end(payload);
+        });
+      const result = (answer) => (answer?.ok === true ? answer.result : null);
+
+      const repo = join(realpathSync(scratch), 'crash-repo');
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'init', '--json'], {
+        encoding: 'utf8',
+        cwd: repo,
+        env: { ...process.env, ORK_HOME: home, ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock') },
+      });
+
+      /** A snapshot big enough that writing it is not instantaneous. */
+      const snapshotOf = (marker) => ({
+        v: 2,
+        tabs: Array.from({ length: 120 }, (_, i) => ({
+          id: `${marker}-${i}`,
+          focus: 'ROOT',
+          sel: null,
+          mode: null,
+          viewport: { x: i, y: -i, zoom: 1 },
+          filter: {
+            statuses: [],
+            types: [],
+            needsMe: false,
+            frontier: false,
+            touchedWithin: null,
+            text: `${marker} `.repeat(40),
+            neighbourhood: null,
+          },
+        })),
+        activeId: `${marker}-0`,
+        mru: [],
+      });
+      const OLD = snapshotOf('old');
+      const NEW = snapshotOf('new');
+
+      const started = start(home);
+      const pid = started.line?.pid;
+      const session = result(await rpc({ op: 'session.open', args: [] }));
+      const opened = result(
+        await rpc({ op: 'repo.open', args: [{ checkout: repo }], session: session?.session }),
+      );
+      const handle = opened?.handle;
+      const stored = await rpc({
+        op: 'view.write',
+        args: [{ tabs: OLD }],
+        session: session?.session,
+        handle,
+      });
+      check(
+        'the packaged service acknowledges an arrangement before the crash',
+        started.line?.state === 'ready' && stored?.ok === true && typeof pid === 'number',
+        `host ${JSON.stringify(started.line)}, write ${JSON.stringify(stored?.error)}`,
+      );
+
+      // The burst, and the kill inside it. Nothing is awaited before the
+      // signal: the point is to land it while a write is in the driver.
+      const burst = [];
+      for (let i = 0; i < 24; i += 1) {
+        burst.push(
+          rpc({ op: 'view.write', args: [{ tabs: NEW }], session: session?.session, handle }),
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 12));
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* already gone, which the check below reports */
+      }
+      const answers = await Promise.all(burst);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      check(
+        'a SIGKILL lands mid-write: the service is gone and some writes were never answered',
+        !alive(pid) && answers.some((a) => a?.ok !== true),
+        `alive ${alive(pid)}, ok ${answers.filter((a) => a?.ok === true).length}/${answers.length}`,
+      );
+
+      // Cold, without the daemon: does the file itself come back?
+      const { Database } = await import('bun:sqlite');
+      const db = new Database(join(home, 'state.sqlite3'));
+      const integrity = db.query('pragma integrity_check').all();
+      const ladder = db
+        .query("select name from sqlite_master where type = 'table' order by name")
+        .all()
+        .map((row) => row.name);
+      const rows = db.query('select tab_snapshot from repository_views').all();
+      db.close();
+      let parsed = null;
+      let parseFailed = false;
+      try {
+        parsed = rows.length === 1 ? JSON.parse(rows[0].tab_snapshot) : null;
+      } catch {
+        parseFailed = true;
+      }
+      check(
+        'the killed database reopens intact, with one whole row and never a torn one',
+        JSON.stringify(integrity) === JSON.stringify([{ integrity_check: 'ok' }]) &&
+          ladder.includes('repository_views') &&
+          ladder.includes('application_state') &&
+          !parseFailed &&
+          rows.length === 1,
+        `integrity ${JSON.stringify(integrity)}, tables ${ladder.join(',')}, rows ${rows.length}, parsed ${!parseFailed}`,
+      );
+      check(
+        'and it holds exactly the old value or the new one, never a mixture',
+        JSON.stringify(parsed) === JSON.stringify(OLD) ||
+          JSON.stringify(parsed) === JSON.stringify(NEW),
+        `activeId ${parsed?.activeId}, tabs ${parsed?.tabs?.length}`,
+      );
+
+      // And the service agrees, which is the stronger claim: `view.read` reads
+      // the document *strictly* and hands back a refusal for a shape this build
+      // cannot read, so a half-written row would come back as `tabs: null`.
+      const restarted = start(home);
+      const session2 = result(await rpc({ op: 'session.open', args: [] }))?.session;
+      const reopened = result(
+        await rpc({ op: 'repo.open', args: [{ checkout: repo }], session: session2 }),
+      );
+      const view = result(
+        await rpc({ op: 'view.read', args: [], session: session2, handle: reopened?.handle }),
+      );
+      check(
+        'the service starts on it without maintenance and reads the row strictly',
+        restarted.line?.state === 'ready' &&
+          restarted.line?.epoch !== started.line?.epoch &&
+          view?.refusal === null &&
+          (JSON.stringify(view?.tabs) === JSON.stringify(OLD) ||
+            JSON.stringify(view?.tabs) === JSON.stringify(NEW)),
+        `host ${JSON.stringify(restarted.line)}, refusal ${JSON.stringify(view?.refusal)}, active ${view?.tabs?.activeId}`,
+      );
+      stop(home);
+    }
+
     // 14i. Repositories opened through the shared service, from the packaged
     //      artifacts (`01M21W82GR`). Two things only a real service can show:
     //      an ordinary command in a *second* checkout of one repository going
