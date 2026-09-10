@@ -3201,6 +3201,186 @@ try {
       env: env(),
     });
   }
+
+  // 19. The whole-home initial cutover, through the packaged CLI
+  //     (`01M21W8A89`).
+  //
+  //     A home of its own holding two legacy repositories, each at format 2
+  //     with its own `layout/main.json`, and the chassis's own
+  //     `recent-repos.json` naming both plus one path that is no longer there.
+  //     One `ork migrate --shared-daemon --initial` converts both, imports the
+  //     recents, seeds the shared pane settings **once** from the most
+  //     recently opened of them, and the unresolved path becomes a legacy
+  //     recent rather than a registration. Then the proof the ticket asks for:
+  //     the same command a second time is refused, and a later import of a
+  //     third repository leaves the seeded arrangement exactly as it was.
+  {
+    const home = join(scratch, 'cutover-home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = () => ({ ...process.env, ORK_HOME: home, ORK_BUN: BUN });
+    const cli = (args) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(),
+      });
+      let json = null;
+      try {
+        json = JSON.parse(res.stdout ?? '');
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+    const stop = () =>
+      spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+        encoding: 'utf8',
+        env: env(),
+      });
+
+    /** A repository as the previous build left it: format 2, a claim, a layout. */
+    const legacyRepo = (name, layout) => {
+      const repo = join(realpathSync(scratch), name);
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const init = cli(['--repo', repo, 'init', '--json']);
+      const dataDir = init.json?.dataDir;
+      const node = cli(['--repo', repo, 'create', 'feature', `${name} slice`, '--json']).json?.id;
+      cli(['--repo', repo, 'claim', node, '--owner', 'an-old-worker', '--json']);
+      stop();
+      mkdirSync(join(dataDir, 'layout'), { recursive: true });
+      writeFileSync(join(dataDir, 'layout', 'main.json'), JSON.stringify(layout, null, 2) + '\n');
+      writeFileSync(join(dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+      execFileSync('git', ['-C', dataDir, 'add', '-A']);
+      execFileSync('git', ['-C', dataDir, 'commit', '--quiet', '-m', 'chore: before the cutover']);
+      return { repo, dataDir, node };
+    };
+
+    // Alpha is the most recently opened, so alpha's arrangement is the one the
+    // window comes up with — beta's 999px panel must not be.
+    const alpha = legacyRepo('cut-alpha', {
+      split: { width: 512 },
+      terminal: { width: 700 },
+      rail: { mode: 'collapsed' },
+      activity: { open: true },
+      view: { mode: 'tree', direction: 'DOWN' },
+    });
+    const beta = legacyRepo('cut-beta', { split: { width: 999 } });
+    const vanished = join(realpathSync(scratch), 'cut-gone');
+
+    const recents = join(scratch, 'recent-repos.json');
+    writeFileSync(
+      recents,
+      JSON.stringify(
+        {
+          version: 1,
+          repos: [
+            { path: alpha.repo, name: 'cut-alpha', lastOpened: '2026-09-05T12:00:00.000Z' },
+            { path: beta.repo, name: 'cut-beta', lastOpened: '2026-09-02T12:00:00.000Z' },
+            { path: vanished, name: 'cut-gone', lastOpened: '2026-09-01T12:00:00.000Z' },
+          ],
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+
+    const cutover = cli([
+      'migrate',
+      '--shared-daemon',
+      '--initial',
+      '--recents',
+      recents,
+      '--json',
+    ]);
+    check(
+      'the packaged cutover converts every declared available repository',
+      cutover.status === 0 &&
+        cutover.json?.state === 'ready' &&
+        (cutover.json?.converted ?? []).filter((entry) => typeof entry.commit === 'string')
+          .length === 2 &&
+        (cutover.json?.converted ?? []).every((entry) => entry.claimsCleared === 1),
+      `cutover ${JSON.stringify(cutover.json)} ${cutover.stderr ?? ''}`,
+    );
+    check(
+      'both branches are stamped format 3 and neither carries a fence',
+      JSON.parse(readFileSync(join(alpha.dataDir, 'manifest.json'), 'utf8')).format === 3 &&
+        JSON.parse(readFileSync(join(beta.dataDir, 'manifest.json'), 'utf8')).format === 3 &&
+        !existsSync(join(realpathSync(alpha.repo), '.git', 'ork', 'migration.json')) &&
+        !existsSync(join(realpathSync(beta.repo), '.git', 'ork', 'migration.json')),
+      `stamps ${JSON.stringify(cutover.json?.converted)}`,
+    );
+    check(
+      'the shared pane settings are seeded from the most recently opened repository',
+      cutover.json?.seed?.source === join(realpathSync(alpha.repo), '.git') &&
+        cutover.json?.seed?.preferences?.panelWidth === 512 &&
+        cutover.json?.seed?.preferences?.terminalWidth === 700 &&
+        cutover.json?.seed?.preferences?.railMode === 'collapsed' &&
+        cutover.json?.seed?.preferences?.activityOpen === true,
+      `seed ${JSON.stringify(cutover.json?.seed)}`,
+    );
+    check(
+      'the recent that resolves to nothing is a legacy record, not a registration',
+      cutover.json?.published?.registrations === 2 &&
+        cutover.json?.published?.views === 2 &&
+        cutover.json?.published?.legacyRecents === 1 &&
+        (cutover.json?.repositories ?? []).find((entry) => entry.declared === vanished)
+          ?.available === false,
+      `published ${JSON.stringify(cutover.json?.published)}`,
+    );
+    check(
+      'the ready report tells active agents to reclaim and retether with the new CLI',
+      (cutover.json?.agentInstructions ?? []).join(' ').includes('claim token') &&
+        (cutover.json?.agentInstructions ?? []).join(' ').includes('tether again') &&
+        (cutover.json?.agentInstructions ?? []).join(' ').includes('ORK_SOCKET'),
+      `instructions ${JSON.stringify(cutover.json?.agentInstructions)}`,
+    );
+
+    // The seed happens once. A second initial batch is refused before anything
+    // is fenced, and a *later* import of a repository this home has not seen
+    // converts it while leaving the window arrangement exactly as it was.
+    const again = cli([
+      'migrate',
+      '--shared-daemon',
+      '--initial',
+      '--recents',
+      recents,
+      '--json',
+    ]);
+    check(
+      'a second initial cutover of the same home is refused: the seed happens once',
+      again.status === 1 &&
+        String(again.json?.error?.message ?? '').includes('seed happens once'),
+      `again ${JSON.stringify(again.json)} ${again.stderr ?? ''}`,
+    );
+
+    const gamma = legacyRepo('cut-gamma', { split: { width: 111 } });
+    const later = cli(['--repo', gamma.repo, 'migrate', '--shared-daemon', '--json']);
+    stop();
+    // Read the seeded arrangement out of local state directly: there is no
+    // operation that hands the whole application state to a CLI, and the point
+    // of the check is that the row the cutover wrote has not moved.
+    const { Database } = await import('bun:sqlite');
+    const db = new Database(join(home, 'state.sqlite3'), { readonly: true });
+    let arrangement = null;
+    try {
+      arrangement = db
+        .query('select preferences, global_seed_completed from application_state')
+        .get();
+    } finally {
+      db.close();
+    }
+    check(
+      'a later import converts its repository and reseeds nothing',
+      later.status === 0 &&
+        later.json?.format?.to === 3 &&
+        JSON.parse(readFileSync(join(gamma.dataDir, 'manifest.json'), 'utf8')).format === 3 &&
+        arrangement?.global_seed_completed === 1 &&
+        JSON.parse(arrangement?.preferences ?? '{}').panelWidth === 512,
+      `later ${JSON.stringify(later.json)} arrangement ${JSON.stringify(arrangement)}`,
+    );
+  }
 } finally {
   // Every service this run elected lives under scratch, and any it did not
   // stop itself would outlive the script and keep running against a home
