@@ -715,6 +715,41 @@ describe('a verified tether pins its repository', () => {
     expect(daemon.tethers.get('uuid-1')?.verified).toBe(true);
     expect(daemon.registry.contextFor(commonOf(repo))!.pins).toBe(1);
   }, 90_000);
+  it('leaves a tether whose repository is gone in place, unusable and pinning nothing', async () => {
+    const evictions = clock();
+    const home = await freshHome('unusable');
+    const repo = await makeRepo('unusable');
+    const atc = await fakeAtc([added('a1', { agentSessionID: 'uuid-1' })]);
+    const daemon = await startDaemon(home, atc.path, { evictionSchedule: evictions.schedule });
+    cleanups.push(() => daemon.stop());
+    await until('snapshot', () => daemon.atc.sessions.size === 1);
+
+    const node = (await orkJson(['create', 'feature', 'Whose repo vanished'], { cwd: repo, home })).id;
+    await orkJson(['tether', node], { cwd: repo, home, env: { ATC_SESSION_ID: 'a1' } });
+
+    // Put the context away first — a live context is pinned as it stands, and
+    // what this is about is an acquisition that cannot happen at all.
+    await atc.close();
+    await until('lost', () => daemon.atc.connection === 'lost');
+    evictions.fire();
+    await until('evicted', () => daemon.registry.contextFor(commonOf(repo)) === null, 8000);
+    await rm(repo, { recursive: true, force: true });
+
+    // The snapshot returns and verifies the session: the tether is real, and
+    // the repository it names is not there to be opened. "Repository identity
+    // failures make tethers unusable for follow without retargeting them" —
+    // so the row stays, the reason is reported, and nothing is pinned.
+    const atc2 = await fakeAtc([added('a1b', { agentSessionID: 'uuid-1' })], atc.path);
+    cleanups.push(atc2.close);
+    await until(
+      'the unusable verdict',
+      () => daemon.tethers.get('uuid-1')?.unusable !== null,
+      10_000,
+    );
+    expect(daemon.tethers.get('uuid-1')?.node).toBe(node);
+    expect(daemon.registry.contextFor(commonOf(repo))).toBeNull();
+    expect((await daemon.localState!.tethers()).map((r) => r.node)).toEqual([node]);
+  }, 90_000);
 });
 
 describe('tethers survive a daemon restart', () => {
