@@ -446,11 +446,12 @@ describe('converting one repository', () => {
       handle: b.handle,
     });
     const snapshot = ok(snapshotResponse) as {
-      nodes: { id: string; meta?: Record<string, unknown> }[];
+      nodes: { fm: { id: string; meta?: Record<string, unknown> } }[];
     };
-    const node = snapshot.nodes.find((entry) => entry.id === legacy.node);
-    expect(node?.meta?.claimed).toBeUndefined();
-    expect(node?.meta?.claimToken).toBeUndefined();
+    const node = snapshot.nodes.find((entry) => entry.fm.id === legacy.node);
+    expect(node, 'the converted graph still holds the ticket').toBeDefined();
+    expect(node!.fm.meta?.claimed).toBeUndefined();
+    expect(node!.fm.meta?.claimToken).toBeUndefined();
   }, 180_000);
 
   it('records the migration journal row, the backups and the retained layout documents', async () => {
