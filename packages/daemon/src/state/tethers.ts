@@ -50,6 +50,15 @@ export interface StoredTether {
 export interface StoredTetherWithRepo extends StoredTether {
   /** The registration's display name, for a listing a human reads. */
   repo: string;
+  /**
+   * The checkout that registration last verified, or null for a row whose
+   * registration is gone.
+   *
+   * Carried because a follow may have to *open* the repository: an attachment
+   * event names a registration, `repo.open` takes a path, and a window with
+   * that repository closed has no other way to resolve one (`01M21W893A`).
+   */
+  checkout: string | null;
   /** False where the registration has been superseded or invalidated. */
   available: boolean;
 }
@@ -103,6 +112,7 @@ export async function listTethers(db: Db): Promise<StoredTetherWithRepo[]> {
       'tethers.node as node',
       'tethers.created_at as created_at',
       'registrations.display_name as display_name',
+      'registrations.last_checkout as last_checkout',
       'registrations.availability as availability',
     ])
     .orderBy('tethers.created_at', 'asc')
@@ -113,6 +123,7 @@ export async function listTethers(db: Db): Promise<StoredTetherWithRepo[]> {
     node: row.node,
     createdAt: row.created_at,
     repo: row.display_name ?? row.registration_id,
+    checkout: row.last_checkout ?? null,
     available: row.availability === 'available',
   }));
 }

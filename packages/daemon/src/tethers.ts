@@ -43,6 +43,14 @@ export const TETHER_RECONCILE_RETRY_MS = 1_000;
 export interface TetherEntry extends StoredTether {
   /** The registration's display name — for a listing a human reads. */
   repo: string;
+  /**
+   * The checkout the registration last verified, or null.
+   *
+   * What lets a follow reach a repository this window does not have open: an
+   * attachment names a registration and `repo.open` takes a path
+   * (`01M21W893A`, and decision 8's "open/select the target repository").
+   */
+  checkout: string | null;
   /** A settled snapshot has seen this session alive. */
   verified: boolean;
   /**
@@ -143,6 +151,7 @@ export class Tethers {
           node: row.node,
           createdAt: row.createdAt,
           repo: row.repo,
+          checkout: row.checkout,
           verified: false,
           unusable: row.available ? null : 'this repository was replaced or is no longer available',
         } satisfies TetherEntry,
@@ -175,7 +184,14 @@ export class Tethers {
    * establish.
    */
   async tether(
-    input: { agentSessionID: string; registration: string; node: string; retether: boolean },
+    input: {
+      agentSessionID: string;
+      registration: string;
+      node: string;
+      retether: boolean;
+      /** The checkout the caller's handle names, for a follow that must Open. */
+      checkout?: string | null;
+    },
     live: boolean,
   ): Promise<{ applied: AppliedTether; entry: TetherEntry }> {
     const state = this.requireState();
@@ -188,6 +204,7 @@ export class Tethers {
     const entry: TetherEntry = {
       ...applied.tether,
       repo: previous?.repo ?? input.registration,
+      checkout: input.checkout ?? previous?.checkout ?? null,
       verified: applied.noop ? (previous?.verified ?? false) : false,
       unusable: applied.noop ? (previous?.unusable ?? null) : null,
     };

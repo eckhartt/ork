@@ -28,6 +28,8 @@ import {
   type TetherResult,
   type TethersResult,
   type UntetherResult,
+  ORK_NAV_REFUSED,
+  ORK_NAV_TARGET_INVALID,
   type ZoomResult,
 } from '@ork/core';
 import { homeVersusDaemon, orkHome, probeBun, probeGit, readHome } from './home.js';
@@ -857,11 +859,33 @@ program
       }
       const newTab = !!opts.newTab;
       const response = await client.send('zoom', [node.fm.id, newTab]);
+      // `ORK_NO_UI` — nobody is watching, and nothing was launched.
+      // `ORK_UNKNOWN_DELIVERY` — the window was sent this and did not answer;
+      // `fail` reads the code and exits 3, because the move may have happened.
       if (!response.ok) fail(response.error.message, json, response.error.code);
-      const { delivered } = response.result as ZoomResult;
-      if (json) printJson({ id: node.fm.id, newTab, delivered });
-      else {
-        const where = newTab ? ' in a new tab' : '';
+      const { navigation, outcome, reason } = response.result as ZoomResult;
+      const where = newTab ? ' in a new tab' : '';
+      if (json) printJson({ id: node.fm.id, newTab, navigation, outcome, reason });
+      // The window's own three answers, and only the first is a success. A
+      // refusal reported as a zoom would be the CLI claiming a move nobody
+      // made — which is the whole reason the result replaced a delivery count.
+      if (outcome === 'refused') {
+        fail(
+          `the ork window would not navigate to ${shortId(node.fm.id)}: ` +
+            `${reason ?? 'it did not say why'}`,
+          json,
+          ORK_NAV_REFUSED,
+        );
+      }
+      if (outcome === 'invalid') {
+        fail(
+          `the ork window reached that repository and its graph does not hold ` +
+            `${shortId(node.fm.id)}: ${reason ?? 'the node is not there'}`,
+          json,
+          ORK_NAV_TARGET_INVALID,
+        );
+      }
+      if (!json) {
         process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
       }
     }),

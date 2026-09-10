@@ -588,7 +588,7 @@ export class RepositoryRegistry {
   requireHandleRecord(
     session: Session,
     id: string | undefined,
-  ): { context: RepositoryContext; registration: string; handle: string } {
+  ): { context: RepositoryContext; registration: string; handle: string; checkout: string } {
     const handle = id === undefined ? undefined : this.handles.get(id);
     // Missing, foreign or from another epoch: one code for all three, because
     // from this side they are one fact — the caller named a capability it does
@@ -619,7 +619,15 @@ export class RepositoryRegistry {
         ORK_REPO_UNAVAILABLE,
       );
     }
-    return { context: handle.context, registration: handle.registration, handle: handle.id };
+    return {
+      context: handle.context,
+      registration: handle.registration,
+      handle: handle.id,
+      // The checkout the handle was taken out against. A navigation carries it
+      // so a window with this repository closed can open it — `repo.open`
+      // takes a path, and a registration ID names none (`01M21W893A`).
+      checkout: handle.checkout,
+    };
   }
 
   /**

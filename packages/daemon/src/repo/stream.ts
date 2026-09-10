@@ -48,6 +48,17 @@ export interface Subscription {
 export class EventStream {
   private open = true;
   private readonly subs = new Map<string, Subscription>();
+  /**
+   * Called once when this stream stops being live, however it stopped.
+   *
+   * A navigation in flight is waiting on this window's answer, and a window
+   * that went away is never going to send one: "a vanished UI or
+   * acknowledgement timeout returns unknown delivery rather than claiming
+   * navigation" (specification `01M21RJYQP`, decision 8). Without this the
+   * caller would wait out the full five seconds to learn something the daemon
+   * already knew.
+   */
+  private readonly closers = new Set<() => void>();
 
   constructor(
     readonly generation: number,
@@ -68,6 +79,21 @@ export class EventStream {
     if (!this.open) return false;
     this.sink.send(JSON.stringify(event));
     return true;
+  }
+
+  /** Run `on` when this stream ends. Answers with the way to take it back. */
+  onClose(on: () => void): () => void {
+    if (!this.open) {
+      on();
+      return () => {};
+    }
+    this.closers.add(on);
+    return () => this.closers.delete(on);
+  }
+
+  private closed(): void {
+    for (const on of [...this.closers]) on();
+    this.closers.clear();
   }
 
   subscribe(subscription: Subscription): void {
@@ -130,6 +156,7 @@ export class EventStream {
     for (const subscription of this.subs.values()) subscription.release();
     this.subs.clear();
     this.onClosed(this);
+    this.closed();
     try {
       this.sink.close();
     } catch {
@@ -144,6 +171,7 @@ export class EventStream {
     for (const subscription of this.subs.values()) subscription.release();
     this.subs.clear();
     this.onClosed(this);
+    this.closed();
   }
 }
 

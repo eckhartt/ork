@@ -151,7 +151,6 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * split is the point: this list is "things only a daemon can do".
  */
 export const GLOBAL_OPS = [
-  'zoom',
   // The whole home's tether table, in one answer. It stays global while
   // `tether` and `untether` became repository-qualified, and that is the shape
   // of the thing: there is one atc listener for the home and one table under
@@ -205,6 +204,22 @@ export const VIEW_OPS = ['view.read', 'view.write'] as const;
 export const TETHER_OPS = ['tether', 'untether'] as const;
 
 /**
+ * Explicit navigation: `ork zoom`, pointing the open window at a node.
+ *
+ * The third handle-requiring daemon family, and it became one with the
+ * follow ticket (`01M21W893A`). "Explicit zoom carries the CLI's repository
+ * handle and full resolved node ID" (specification `01M21RJYQP`, decision 8),
+ * for the reason the tether ops carry one: a node ID is not an identity, two
+ * clones hold matching IDs, and a window told to navigate to a bare ID would
+ * have to guess which graph it belongs to. The registration comes off the
+ * handle and never out of an argument.
+ *
+ * It was a `GLOBAL_OP` before, which was the shape of a daemon that served one
+ * repository. A global op *rejects* a handle; this one requires one.
+ */
+export const NAV_OPS = ['zoom'] as const;
+
+/**
  * The session surface: how a client becomes a client at all.
  *
  * `session.open` validates the exact build and answers with a cryptographically
@@ -243,6 +258,7 @@ export const DAEMON_OPS = [
   ...REPO_OPS,
   ...VIEW_OPS,
   ...TETHER_OPS,
+  ...NAV_OPS,
 ] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 export type GlobalOp = (typeof GLOBAL_OPS)[number];
@@ -250,6 +266,7 @@ export type SessionOp = (typeof SESSION_OPS)[number];
 export type RepoOp = (typeof REPO_OPS)[number];
 export type ViewOp = (typeof VIEW_OPS)[number];
 export type TetherOp = (typeof TETHER_OPS)[number];
+export type NavOp = (typeof NAV_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -528,6 +545,31 @@ export const ORK_UNKNOWN_DELIVERY = 'ORK_UNKNOWN_DELIVERY';
 
 /** No authenticated UI session to deliver to. */
 export const ORK_NO_UI = 'ORK_NO_UI';
+
+/**
+ * The window took the navigation and declined to perform it, with a reason.
+ *
+ * Not in the specification's identifier table, and deliberately added beside
+ * the two that are: the table names what the *daemon* answers, and decision 8
+ * gives the UI three answers of its own — "navigated, refused with a reason,
+ * or target invalid". A refusal that came back as a bare success would make
+ * `ork zoom` report a move that did not happen, and one that came back as
+ * `ORK_NO_UI` would send an agent to open a window that is already open.
+ *
+ * Refused is about the *repository*: it is unavailable, its Open was refused,
+ * or this window cannot reach it. The remedy is the reason it carries.
+ */
+export const ORK_NAV_REFUSED = 'ORK_NAV_REFUSED';
+
+/**
+ * The window reached the target repository and its graph does not hold that
+ * node — archived away, or gone in a sync since the ref was resolved.
+ *
+ * Distinct from `ORK_NAV_REFUSED` because the remedy differs: this one is a
+ * stale ref, not an unavailable repository. Either way the view the reader is
+ * looking at is left exactly as it was.
+ */
+export const ORK_NAV_TARGET_INVALID = 'ORK_NAV_TARGET_INVALID';
 
 /**
  * This service opened no loopback listener, so it has no UI credentials to
@@ -1010,9 +1052,43 @@ export interface RepoOpenResult {
   reason: string | null;
 }
 
-/** What `zoom` answers with: how many windows were pointed at the node. */
+/**
+ * Which canvas a navigation asks for: the one on screen, or a tab of its own.
+ *
+ * "Navigation commands … carry a daemon-issued navigation ID, registration,
+ * full node ID, and the form (plain or new-tab)" (specification `01M21RJYQP`,
+ * decision 4). `plain` selects and frames the node in the target tab through
+ * the existing camera intent; `new-tab` uses the anchored-tab rule — reuse the
+ * first tab in strip order anchored at the node, otherwise create one.
+ */
+export type NavigationForm = 'plain' | 'new-tab';
+
+/**
+ * What the window did with a navigation, in its own words.
+ *
+ * "The UI replies with a navigation result naming that ID: navigated, refused
+ * with a reason, or target invalid" (decision 4). Three answers rather than a
+ * boolean, because the two failures have different remedies: `refused` is
+ * about the repository (unavailable, replaced, its Open refused) and `invalid`
+ * is about the node (the graph does not hold it). A window that answers either
+ * has left the reader's view exactly as it found it.
+ */
+export type NavigationOutcome = 'navigated' | 'refused' | 'invalid';
+
+/**
+ * What `zoom` answers with: the navigation it issued, and what the window did.
+ *
+ * Not a delivery count any more. A count could only ever say how many windows
+ * were *told* — "reporting how many were told is honest; reporting how many
+ * obeyed would not be" — and the navigation result is the window saying what
+ * it did, which is the thing the count was standing in for.
+ */
 export interface ZoomResult {
-  delivered: number;
+  /** The daemon-issued ID this navigation was carried under. */
+  navigation: string;
+  outcome: NavigationOutcome;
+  /** Why, for the two outcomes that are not `navigated`. Null otherwise. */
+  reason: string | null;
 }
 
 /**
@@ -1059,48 +1135,70 @@ export type ServerEvent =
       details: BuildMismatchDetails;
     }
   /**
-   * Point the window at a node: frame it and select it. Raised by `ork zoom`,
-   * so an agent holding a ref can put it in front of whoever is watching.
+   * A navigation command: point the window at one repository's node.
    *
-   * It carries an id and a flag, and no description of a camera move. HOW a
-   * node gets framed is the canvas's own ruling — the `menu-zoom` camera
-   * event — and this event asks for that same move rather than inventing one.
-   * It is addressed to webviews only; the daemon does not send it down the
-   * unix socket, where nothing draws.
+   * "Navigation commands, whether a follow target from a real attachment or an
+   * explicit zoom, carry a daemon-issued navigation ID, registration, full
+   * node ID, and the form (plain or new-tab). The UI replies with a navigation
+   * result naming that ID" (specification `01M21RJYQP`, decision 4). After the
+   * follow ticket (`01M21W893A`) the only issuer is `ork zoom`: a follow is
+   * the window's own answer to an `attach` event, because the window owns
+   * Follow and its debounce and the daemon cannot know when that window
+   * closes. The two paths perform the *same* navigation in the app, which is
+   * what keeps them one behaviour rather than two.
    *
-   * `newTab` is `ork zoom --new-tab`: open a fresh tab on the node's
-   * neighbourhood and frame it THERE, rather than in the tab on screen
-   * (decision `01m12qxf1r` §6). It is here rather than in a second event type
-   * because both are the same request — *put this node in front of the
-   * reader* — differing only in which canvas answers it, and a daemon that
-   * had to choose between two event names would be deciding something that is
-   * the webview's to decide. What a neighbourhood is, how deep it goes and
-   * where the new tab is rooted are all app-side; the wire carries the ask.
+   * The registration is why this replaced a bare id. One service serves every
+   * repository, two clones hold matching node IDs, and a window told to
+   * navigate to an ID alone would have to guess the graph. `checkout` rides
+   * with it so a window that does not have that repository open can open it:
+   * `repo.open` takes a path, and the registration alone names none.
    *
-   * Always present, never optional: the flag is what the webview branches on,
-   * and an absent one would make "the CLI did not say" indistinguishable from
-   * "the CLI said no" at the exact place that distinction stops mattering.
-   * The daemon supplies `false` for a caller that omitted it.
+   * `form` carries what the `newTab` flag carried, in the vocabulary decision
+   * 4 names. What a neighbourhood is, how deep it goes and where a tab is
+   * rooted stay app-side; the wire carries the ask.
+   *
+   * Delivered to ONE stream — the UI session whose stream attached most
+   * recently and is not expired — never broadcast: a navigation has a caller
+   * waiting on its result, and two windows answering one ID would be two
+   * answers to one question.
    */
-  | { type: 'zoom'; id: string; newTab: boolean }
+  | {
+      type: 'navigate';
+      navigation: string;
+      registration: string;
+      checkout: string;
+      id: string;
+      form: NavigationForm;
+    }
   /**
-   * atc-driven follow: the user attached to a tethered session in atc, and
-   * every window should show the tab anchored at that session's node —
-   * raising it if it exists, spawning it if not.
+   * A real ATC attachment on a tethered session: the fleet moved, and a window
+   * that is following should move with it.
    *
-   * A sibling of `zoom`, not a reuse of it, because the two ask for different
-   * things: `zoom` is *frame this node where the reader is* (or in a tab of
-   * its own, on the flag), and a follow must NOT frame an existing tab — the
-   * reader's camera stays exactly where they left it, and only a freshly
-   * spawned tab gets framed. The zoom event cannot express frame-only-if-new,
-   * and a flag bent to mean it would make one event carry two contracts.
+   * An event *about atc*, not a command. "Only a real live attachment event may
+   * trigger automatic navigation. Events carry registration and node plus
+   * listener connection generation and sequence" (decision 8) — and the
+   * decision about what to do with it is the window's: Follow is
+   * application-wide UI state, the 300 ms debounce moved here with it, and the
+   * daemon keeps none of either any more.
    *
-   * The daemon debounces attaches (filter-then-debounce, trailing) before
-   * broadcasting, so a burst of session-cycling lands as one of these. Like
-   * `zoom` it is addressed to webviews only; each window applies its own
-   * follow toggle, which is why the event carries no opinion about it.
+   * Nothing synthesizes one. Not a reconnect snapshot, not a tether appearing,
+   * not Follow being switched on — the listener only ever emits an attach it
+   * was told about (`atc.ts`), and this only ever carries one that a tether
+   * matched.
+   *
+   * It shares the presence generation and sequence, because a reader has to be
+   * able to detect a gap across both: they are one stream of facts about one
+   * listener, and two counters would make a lost attach invisible. `checkout`
+   * rides along for the same reason it does on a navigation.
    */
-  | { type: 'follow'; id: string }
+  | {
+      type: 'attach';
+      registration: string;
+      checkout: string;
+      node: string;
+      generation: number;
+      sequence: number;
+    }
   /**
    * The whole presence picture: tri-state atc health plus the full tether
    * table. Always the full table, never deltas — it is tiny — and it is
@@ -1131,6 +1229,14 @@ export type ServerEvent =
        * presence event" (a gap in the sequence) from "atc went away and came
        * back" (a new generation), and refresh from the next settled snapshot
        * either way rather than synthesizing anything.
+       *
+       * ONE counter, shared with the `attach` events: they are two families of
+       * fact about one listener, and separate counters would make a lost
+       * attach undetectable in a presence stream that had no gap in it. A
+       * stream attaching mid-generation is sent the current picture at
+       * whatever number the last broadcast reached, so the first sequence a
+       * late window sees is a baseline rather than 1 — a reader detects a gap
+       * from the second event of a generation onward, never from the first.
        *
        * A daemon serving no session streams still numbers them, because the
        * generation is a fact about the listener rather than about who is
@@ -1279,5 +1385,25 @@ export type ClientEvent =
   | { type: 'subscribe'; id: string; handle: string }
   /** Give one subscription back. Idempotent. */
   | { type: 'unsubscribe'; id: string }
+  /**
+   * What this window did with a navigation command, naming its ID.
+   *
+   * The other half of the navigation exchange: the daemon waits 5 seconds for
+   * this frame and then answers its caller `ORK_UNKNOWN_DELIVERY` instead
+   * (specification `01M21RJYQP`, decision 4). It names the navigation rather
+   * than being positional because a window may be answering the second of two
+   * commands first — the first may be waiting on a repository Open — and a
+   * result matched by arrival order would credit the wrong caller.
+   *
+   * A result for a navigation this daemon is not waiting on is dropped in
+   * silence: a duplicate, or one for a command whose caller already gave up.
+   */
+  | {
+      type: 'navigation.result';
+      navigation: string;
+      outcome: NavigationOutcome;
+      /** Why, for `refused` and `invalid`. Null for `navigated`. */
+      reason: string | null;
+    }
   | { type: 'pty-input'; ptyId: string; data: string }
   | { type: 'pty-resize'; ptyId: string; cols: number; rows: number };

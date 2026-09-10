@@ -2,7 +2,7 @@ import http from 'node:http';
 import { chmod, mkdir, stat, unlink } from 'node:fs/promises';
 import { fstatSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   homeOf,
@@ -27,6 +27,7 @@ import {
   ORK_DRAINING,
   ORK_NO_UI,
   ORK_NO_UI_LISTENER,
+  ORK_UNKNOWN_DELIVERY,
   ORK_SERVICE_MAINTENANCE,
   ORK_SERVICE_STARTING,
   ORK_SESSION_INVALID,
@@ -36,6 +37,11 @@ import {
   ORK_LOCAL_STATE_UNAVAILABLE,
   VIEW_OPS,
   TETHER_OPS,
+  NAV_OPS,
+  type NavOp,
+  type NavigationForm,
+  type NavigationOutcome,
+  type ZoomResult,
   artifactBuild,
   buildMismatchDetails,
   buildMismatchMessage,
@@ -147,8 +153,8 @@ export interface DaemonOptions {
    * ladders. Never set in production.
    */
   localStateBatches?: number;
-  /** Test seam for the follow debounce window; production keeps ~300ms. */
-  followDebounceMs?: number;
+  /** Test seam for the navigation result deadline; production keeps 5s. */
+  navigationTimeoutMs?: number;
   /** Test seam for the presence broadcast throttle; production keeps 250ms. */
   presenceThrottleMs?: number;
   /**
@@ -202,13 +208,22 @@ export const ATC_RESOLVE_POLL_MS = 500;
 export const ATC_RESOLVE_DEADLINE_MS = 15_000;
 
 /**
- * The follow debounce: how long after the last tethered attach the `follow`
- * broadcast goes out. Trailing, and sliding — cycling through sessions in atc
- * lands exactly one tab change, on the last tethered session touched. ~300ms
- * per the follow ruling (`01m1e7p344`): short enough to feel immediate, long
- * enough to swallow a quick flick through the fleet.
+ * How long the daemon waits for a window's navigation result before telling
+ * its caller it does not know.
+ *
+ * "The daemon waits 5 seconds for the result; after that an explicit zoom
+ * returns unknown delivery" (specification `01M21RJYQP`, decision 4). It is a
+ * deadline on an *answer*, not on the move: a window that is opening a
+ * repository to reach the node may take longer than the reader is willing to
+ * wait for a shell prompt, and the honest report of that is unknown delivery
+ * rather than a failure.
+ *
+ * The follow debounce that used to live beside this is gone. It moved to the
+ * window at its existing value (`app/src/nav/follow.ts`), because the window
+ * now owns Follow and a debounce whose cancel condition lives in another
+ * process is a debounce that cannot be cancelled.
  */
-export const FOLLOW_DEBOUNCE_MS = 300;
+export const NAVIGATION_TIMEOUT_MS = 5_000;
 
 /**
  * The presence throttle: at most one `presence` broadcast per window. atc
@@ -297,6 +312,18 @@ const isViewOp = (op: string): boolean => (VIEW_OPS as readonly string[]).includ
 
 /** The handle-requiring tether family: `tether` and `untether`. */
 const isTetherOp = (op: string): boolean => (TETHER_OPS as readonly string[]).includes(op);
+const isNavOp = (op: string): boolean => (NAV_OPS as readonly string[]).includes(op);
+
+/**
+ * How a navigation ended, as the daemon's own waiting code sees it.
+ *
+ * `unknown` covers both ways of not hearing back — the deadline, and the
+ * window vanishing — because the caller is told the same thing either way and
+ * a second name would be a distinction nobody could act on.
+ */
+type NavigationSettlement =
+  | { kind: 'answered'; outcome: NavigationOutcome; reason: string | null }
+  | { kind: 'unknown' };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -537,10 +564,15 @@ export class OrkDaemon {
   private readonly localStateBatches: number;
   private readonly atcResolvePollMs: number;
   private readonly atcResolveDeadlineMs: number;
-  private readonly followDebounceMs: number;
-  /** The follow debounce in flight: the timer, and the node it will name. */
-  private followTimer: NodeJS.Timeout | null = null;
-  private followNode: string | null = null;
+  private readonly navigationTimeoutMs: number;
+  /**
+   * Navigations delivered and not yet answered, by their daemon-issued ID.
+   *
+   * A map rather than a queue because a window may answer the second command
+   * before the first — the first may be opening a repository — and a result
+   * matched by arrival order would credit the wrong caller.
+   */
+  private readonly navigations = new Map<string, (settled: NavigationSettlement) => void>();
   private readonly presenceThrottleMs: number;
   /** The presence throttle: quiet until the timer clears; dirty means a
    *  change arrived inside the window and the close must send once more. */
@@ -556,9 +588,14 @@ export class OrkDaemon {
   /** The expiry sweep, or null where one was not asked for. */
   private sessionSweep: NodeJS.Timeout | null = null;
   /**
-   * Presence sequence, within the atc listener's current connection
+   * The fleet sequence, within the atc listener's current connection
    * generation. Restarts at 1 on every new generation, which is what lets a
    * reader tell a missed event from a reconnected fleet.
+   *
+   * ONE counter for both fleet families — `presence` and `attach` — because
+   * they are two kinds of fact about one listener and a reader has to be able
+   * to detect a gap across both. Two counters would let a lost attach hide
+   * inside a presence stream with no gap in it.
    */
   private presenceSequence = 0;
   private presenceGeneration = 0;
@@ -606,7 +643,7 @@ export class OrkDaemon {
     this.localStateBatches = opts?.localStateBatches ?? 0;
     this.atcResolvePollMs = opts?.atcResolvePollMs ?? ATC_RESOLVE_POLL_MS;
     this.atcResolveDeadlineMs = opts?.atcResolveDeadlineMs ?? ATC_RESOLVE_DEADLINE_MS;
-    this.followDebounceMs = opts?.followDebounceMs ?? FOLLOW_DEBOUNCE_MS;
+    this.navigationTimeoutMs = opts?.navigationTimeoutMs ?? NAVIGATION_TIMEOUT_MS;
     this.presenceThrottleMs = opts?.presenceThrottleMs ?? PRESENCE_THROTTLE_MS;
     this.drainProgressMs = opts?.drainProgressMs ?? DRAIN_PROGRESS_MS;
     this.onDrained = opts?.onDrained ?? null;
@@ -1526,6 +1563,24 @@ export class OrkDaemon {
           await this.accept(() => this.handleViewOp(op as ViewOp, record.registration, request.args)),
         );
       }
+      if (isNavOp(op)) {
+        // The third handle-requiring daemon family. "Explicit zoom carries the
+        // CLI's repository handle and full resolved node ID" (decision 8): a
+        // window told to navigate to a bare node ID would have to guess which
+        // of this service's graphs it belongs to, and two clones hold matching
+        // IDs.
+        //
+        // `requireHandleRecord` rather than `acquireHandle`: a zoom reads no
+        // graph. Making a repository live so that a window could be *asked* to
+        // look at it would let an agent reopen an evicted repository by
+        // pointing at it.
+        const record = this.registry.requireHandleRecord(session, request.handle);
+        return answer(
+          await this.accept(() =>
+            this.handleNavOp(op as NavOp, record.registration, record.checkout, request.args),
+          ),
+        );
+      }
       if (isTetherOp(op)) {
         // The second daemon family that *requires* a handle, and for the same
         // reason the view ops do: a tether is repository-qualified, and the
@@ -1539,7 +1594,7 @@ export class OrkDaemon {
         const record = this.registry.requireHandleRecord(session, request.handle);
         return answer(
           await this.accept(() =>
-            this.handleTetherOp(op as TetherOp, record.registration, request.args),
+            this.handleTetherOp(op as TetherOp, record.registration, record.checkout, request.args),
           ),
         );
       }
@@ -1744,37 +1799,11 @@ export class OrkDaemon {
         });
         return { ok: true, result: { atc: this.atc.connection, tethers: entries } satisfies TethersResult };
       }
-      case 'zoom': {
-        const [id, newTab] = args;
-        if (typeof id !== 'string' || id.length === 0) {
-          return {
-            ok: false,
-            error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a node id' },
-          };
-        }
-        // `--new-tab`, forwarded and not interpreted: what a new tab is opened
-        // on is the webview's ruling, and a daemon with an opinion about it
-        // would be a second place to change when that ruling moves. Absent is
-        // `false` — the flag arrived after the op did, and an older CLI asking
-        // for a plain zoom should get one rather than a bad request.
-        if (newTab !== undefined && typeof newTab !== 'boolean') {
-          return {
-            ok: false,
-            error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a boolean new-tab flag' },
-          };
-        }
-        const delivered = this.navigateUi({ type: 'zoom', id, newTab: newTab === true });
-        if (delivered === 0) {
-          return {
-            ok: false,
-            error: {
-              code: 'ORK_NO_UI',
-              message: 'no ork window is connected to this repo — open the app first',
-            },
-          };
-        }
-        return { ok: true, result: { delivered } };
-      }
+      case 'zoom':
+        // Answered by `handleNavOp`, which has the registration and the
+        // checkout the handle named. Unreachable here, and typed so the
+        // compiler agrees.
+        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
     }
   }
 
@@ -1849,9 +1878,46 @@ export class OrkDaemon {
    * bind a worker to the wrong repository's node — and then to follow a real
    * attachment into the wrong graph.
    */
+  /**
+   * `ork zoom`: issue one navigation against the repository the handle names.
+   *
+   * The arguments are a node ID and the `--new-tab` flag, and neither is
+   * interpreted here beyond its shape. What a tab is, where a new one is
+   * rooted and how near a neighbourhood reaches are the window's rulings; a
+   * daemon with an opinion about them would be a second place to change when
+   * one moves.
+   */
+  private async handleNavOp(
+    op: NavOp,
+    registration: string,
+    checkout: string,
+    args: unknown[],
+  ): Promise<RpcResponse> {
+    void op;
+    const [id, newTab] = args;
+    if (typeof id !== 'string' || id.length === 0) {
+      return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a node id' } };
+    }
+    // Absent is `false` — the flag arrived after the op did, and an older CLI
+    // asking for a plain zoom should get one rather than a bad request.
+    if (newTab !== undefined && typeof newTab !== 'boolean') {
+      return {
+        ok: false,
+        error: { code: 'ORK_BAD_REQUEST', message: 'zoom takes a boolean new-tab flag' },
+      };
+    }
+    return this.navigate({
+      registration,
+      checkout,
+      id,
+      form: newTab === true ? 'new-tab' : 'plain',
+    });
+  }
+
   private async handleTetherOp(
     op: TetherOp,
     registration: string,
+    checkout: string,
     args: unknown[],
   ): Promise<RpcResponse> {
     if (op === 'untether') {
@@ -1873,7 +1939,7 @@ export class OrkDaemon {
         error: { code: 'ORK_BAD_REQUEST', message: 'tether takes a node id and an atc session id' },
       };
     }
-    return this.tetherOp(registration, node, atcId, retether === true);
+    return this.tetherOp(registration, checkout, node, atcId, retether === true);
   }
 
   /**
@@ -1904,6 +1970,7 @@ export class OrkDaemon {
    */
   private async tetherOp(
     registration: string,
+    checkout: string,
     node: string,
     atcId: string,
     retether: boolean,
@@ -1961,7 +2028,7 @@ export class OrkDaemon {
       // session" asks for. So the tether pins its repository immediately
       // rather than waiting for a snapshot to restate what was just checked.
       const { applied, entry } = await this.tethers.tether(
-        { agentSessionID: session.agentSessionID, registration, node, retether },
+        { agentSessionID: session.agentSessionID, registration, node, retether, checkout },
         true,
       );
       return {
@@ -2149,39 +2216,47 @@ export class OrkDaemon {
   }
 
   /**
-   * A real `SessionAttached` arrived from atc: turn attaches of tethered
-   * sessions into one debounced `follow` broadcast.
+   * A real `SessionAttached` arrived from atc: tell the windows, in one event.
    *
-   * Filter-then-debounce, per the spec's Follow section: an attach of a
-   * session with no tether is discarded HERE, before the window — it neither
-   * opens nor extends the debounce, so flicking past untethered sessions
-   * costs nothing and cannot delay the follow the reader is owed. What
-   * remains coalesces on a trailing, sliding window: the last tethered
-   * session touched is the one whose node goes out.
+   * The daemon's whole job here is *reporting*, and that is the change this
+   * ticket made. It used to filter, debounce and then broadcast a navigation;
+   * the debounce moved to the window at its existing value because the window
+   * owns Follow, and a debounce whose cancel conditions — Follow switched off,
+   * the listener disconnecting — live in another process is one that cannot be
+   * cancelled (specification `01M21RJYQP`, decision 8).
    *
-   * The attach-before-tether case falls out of the filter: the tether table
-   * is consulted at attach time, so a session tethered a moment later simply
-   * follows on its NEXT attach. Nothing is synthesized — not from the
-   * snapshot, not from a tether appearing — because the listener never
-   * synthesizes attaches either (`atc.ts`).
+   * One filter stays here, and it is not a policy: an attach of a session with
+   * no tether names no repository and no node, so there is no attachment event
+   * to carry. Everything a window decides — is Follow on, is this target still
+   * valid, did a burst settle — it decides for itself.
    *
-   * Broadcast to webviews only, like `zoom`: nothing draws on the unix
-   * socket. Zero windows is fine — a follow is fire-and-forget, and unlike
-   * `ork zoom` there is no caller waiting to hear it landed.
+   * Nothing is synthesized. Not from the reconnect snapshot, not from a tether
+   * appearing after the fact, because the listener never synthesizes an attach
+   * either (`atc.ts`). A session tethered a moment after it was attached to
+   * simply follows on its NEXT attach.
+   *
+   * Broadcast to every attached webview, like presence and unlike a navigation
+   * command: this is a fact about the fleet rather than an instruction with a
+   * caller waiting on its answer.
    */
   private onAtcAttach(session: AtcSession): void {
     if (!session.agentSessionID) return;
     const tether = this.tethers.get(session.agentSessionID);
     if (!tether) return;
-    this.followNode = tether.node;
-    if (this.followTimer) clearTimeout(this.followTimer);
-    this.followTimer = setTimeout(() => {
-      this.followTimer = null;
-      const node = this.followNode;
-      this.followNode = null;
-      if (node !== null) this.navigateUi({ type: 'follow', id: node });
-    }, this.followDebounceMs);
-    this.followTimer.unref?.();
+    this.syncPresenceGeneration();
+    this.presenceSequence += 1;
+    this.broadcastUi({
+      type: 'attach',
+      registration: tether.registration,
+      // The registration's last verified checkout, so a window that does not
+      // have this repository open can open it — `repo.open` takes a path. Its
+      // own registration ID stands in for a row whose registration is gone,
+      // which a window will refuse to open, which is the honest outcome.
+      checkout: tether.checkout ?? '',
+      node: tether.node,
+      generation: this.presenceGeneration,
+      sequence: this.presenceSequence,
+    });
   }
 
   // ── websocket pub/sub ───────────────────────────────────────────────
@@ -2325,6 +2400,12 @@ export class OrkDaemon {
       if (typeof frame.id === 'string') stream.unsubscribe(frame.id);
       return;
     }
+    if (frame.type === 'navigation.result') {
+      // Only from a UI stream: a navigation is only ever delivered to one, and
+      // a result off any other socket names an ID it was never sent.
+      if (ui) this.onNavigationResult(frame);
+      return;
+    }
   }
 
   /** A refusal on a socket that has no stream to send it through. */
@@ -2363,22 +2444,132 @@ export class OrkDaemon {
   }
 
   /**
-   * Deliver a navigation — `zoom`, `follow` — to the one window that should
-   * answer it.
+   * Deliver one navigation to the window that should answer it, and wait.
    *
    * "The daemon delivers navigation to the UI session whose event stream
-   * generation attached most recently and is not expired. A stream
-   * invalidated by a newer generation never receives navigation" (decision 4).
-   * A window that reloaded is therefore navigated once, in its new
-   * generation, rather than twice or in the generation it abandoned.
+   * generation attached most recently and is not expired. A stream invalidated
+   * by a newer generation never receives navigation. With no such session,
+   * explicit zoom returns ORK_NO_UI immediately" (specification `01M21RJYQP`,
+   * decision 4) — and never launches one: a window is a thing a person opens.
    *
-   * The navigation ID and the result the UI answers with are the follow
-   * ticket's (`01M21W893A`); what is settled here is who receives it.
+   * Three answers, and each is a different fact:
+   *
+   * - **No window.** `ORK_NO_UI`, before anything is issued. Nothing was sent,
+   *   so there is nothing to be uncertain about.
+   * - **A window that answered.** Its own result, verbatim: navigated, refused
+   *   with a reason, or target invalid. The daemon does not second-guess it —
+   *   what a tab is and whether a node is in a graph are the window's to know.
+   * - **A window that did not.** `ORK_UNKNOWN_DELIVERY` after the deadline, or
+   *   the moment the stream goes away, because a vanished window is never
+   *   going to answer and waiting out five seconds to say so helps nobody.
+   *   Unknown rather than failed: the frame reached a live socket, and the
+   *   navigation may well have happened.
    */
-  private navigateUi(event: ServerEvent): number {
+  private async navigate(input: {
+    registration: string;
+    checkout: string;
+    id: string;
+    form: NavigationForm;
+  }): Promise<RpcResponse> {
     const stream = this.registry.newestUiStream;
-    if (stream === null) return 0;
-    return stream.send(event) ? 1 : 0;
+    if (stream === null) return this.noUi();
+    const navigation = randomUUID();
+    let timer: NodeJS.Timeout | null = null;
+    let untrack: (() => void) | null = null;
+    const settled = new Promise<NavigationSettlement>((resolve) => {
+      this.navigations.set(navigation, resolve);
+      // The window went away without answering. Settled here rather than left
+      // to the deadline, so `ork zoom` against a window that closed mid-command
+      // reports in a moment rather than in five seconds.
+      untrack = stream.onClose(() => resolve({ kind: 'unknown' }));
+      timer = setTimeout(() => resolve({ kind: 'unknown' }), this.navigationTimeoutMs);
+      timer.unref?.();
+    });
+    const done = () => {
+      this.navigations.delete(navigation);
+      if (timer !== null) clearTimeout(timer);
+      untrack?.();
+    };
+    if (
+      !stream.send({
+        type: 'navigate',
+        navigation,
+        registration: input.registration,
+        checkout: input.checkout,
+        id: input.id,
+        form: input.form,
+      })
+    ) {
+      // The stream was invalidated between the lookup and the send. Nothing
+      // left, so this is still "no window", not an uncertain delivery.
+      done();
+      return this.noUi();
+    }
+    try {
+      const answer = await settled;
+      if (answer.kind === 'unknown') {
+        return {
+          ok: false,
+          error: {
+            code: ORK_UNKNOWN_DELIVERY,
+            message:
+              'the ork window was sent this navigation and did not answer within ' +
+              `${Math.round(this.navigationTimeoutMs / 1000)}s. it may well have navigated — ` +
+              'look at the window rather than sending it again',
+          },
+        };
+      }
+      return {
+        ok: true,
+        result: {
+          navigation,
+          outcome: answer.outcome,
+          reason: answer.reason,
+        } satisfies ZoomResult,
+      };
+    } finally {
+      done();
+    }
+  }
+
+  /** Nobody is watching, and a window is a thing a person opens. */
+  private noUi(): RpcResponse {
+    return {
+      ok: false,
+      error: {
+        code: ORK_NO_UI,
+        message:
+          'no ork window is attached to this service — open the app first. nothing was sent, ' +
+          'and nothing was launched',
+      },
+    };
+  }
+
+  /**
+   * A window's answer to a navigation it was sent.
+   *
+   * A result for a navigation nobody is waiting on is dropped in silence: a
+   * duplicate, or one for a command whose caller already gave up on it.
+   */
+  private onNavigationResult(frame: {
+    navigation: unknown;
+    outcome: unknown;
+    reason: unknown;
+  }): void {
+    if (typeof frame.navigation !== 'string') return;
+    const settle = this.navigations.get(frame.navigation);
+    if (settle === undefined) return;
+    const outcome =
+      frame.outcome === 'navigated' || frame.outcome === 'refused' || frame.outcome === 'invalid'
+        ? frame.outcome
+        : null;
+    if (outcome === null) return;
+    this.navigations.delete(frame.navigation);
+    settle({
+      kind: 'answered',
+      outcome,
+      reason: typeof frame.reason === 'string' && frame.reason.length > 0 ? frame.reason : null,
+    });
   }
 
   // ── lifecycle ───────────────────────────────────────────────────────
@@ -2393,7 +2584,6 @@ export class OrkDaemon {
     this.sessionSweep = null;
     if (this.draining?.timer) clearInterval(this.draining.timer);
     this.draining = null;
-    if (this.followTimer) clearTimeout(this.followTimer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     if (this.tetherReconcileTimer) clearTimeout(this.tetherReconcileTimer);
     for (const ws of this.sockets) ws.terminate();
