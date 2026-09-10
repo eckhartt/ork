@@ -326,6 +326,29 @@ export class RepositoryContext {
     }
   }
 
+  /**
+   * Put this context in the state its branch's current stamp calls for.
+   *
+   * Every explicit Open re-reads the stamp, because "the stamp can be raised
+   * under a live context by a pull or another machine's migration" — and the
+   * cutover adds the case that makes this load-bearing rather than tidy: a
+   * live context that was `ready` on a branch somebody has since rolled back,
+   * or converted outside this service, must not go on answering ordinary
+   * operations from a store this build no longer claims to understand.
+   *
+   * `maintenance` is left alone: a conversion running inside this service owns
+   * the state while it runs, and an Open arriving mid-conversion must not lift
+   * the admission it closed.
+   */
+  reclassify(verdict: FormatVerdict): void {
+    if (this.repoState === 'maintenance') return;
+    if (verdict === 'migrate-required') {
+      if (this.repoState !== 'migrate-required') this.enterMigrateRequired();
+      return;
+    }
+    if (this.repoState === 'migrate-required') this.markReady();
+  }
+
   private enterMigrateRequired(): void {
     this.repoState = 'migrate-required';
     this.failure = null;

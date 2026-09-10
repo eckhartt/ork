@@ -790,7 +790,17 @@ export class RepositoryRegistry {
         // a pull or another machine's migration, and a command that ran after
         // that must be refused rather than answered from a graph this build
         // does not claim to understand.
-        await existing.store.revalidateFormat();
+        // `revalidateVerdict`, not `revalidateFormat`: the service needs the
+        // difference between "this build cannot read that" and "that has not
+        // been converted yet". A newer format still throws from in here — it
+        // has no state and no handle worth issuing — and a below-floor one
+        // comes back as a verdict, so a migrate-required repository opened a
+        // second time is answered rather than refused.
+        const verdict = await existing.store.revalidateVerdict();
+        // And the state moves with it. A live `ready` context on a branch that
+        // is no longer format 3 has to stop answering ordinary operations
+        // here, not at whichever read next happens to notice.
+        existing.reclassify(verdict);
         // An explicit Open re-reads the graph, the recency map and the
         // repository configuration. Git stays authoritative for all three
         // (`01M21RJYQP`, Solution), and the watcher — the ordinary path for an
@@ -816,7 +826,15 @@ export class RepositoryRegistry {
         // own completion publishes a newer graph anyway. A `failed` repository
         // reloads either way: the state table has an acquisition retrying the
         // load, and a client with no fresh graph has nothing to work from.
-        if (existing.pendingWrites === 0 || existing.state === 'failed') {
+        //
+        // A repository that has nothing to reload is skipped: migrate-required
+        // has no graph this build will read, and maintenance is a conversion
+        // in flight.
+        if (
+          verdict === 'current' &&
+          existing.state !== 'maintenance' &&
+          (existing.pendingWrites === 0 || existing.state === 'failed')
+        ) {
           await existing.reload();
         }
         const registration = await this.record(resolved, incarnation);

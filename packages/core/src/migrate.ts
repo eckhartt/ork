@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import * as YAML from 'yaml';
 
 import { parseConfig, type OrkConfig } from './config.js';
-import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, TAXONOMY_FORMAT } from './defaults.js';
+import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT, TAXONOMY_FORMAT } from './defaults.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { git, gitOk } from './git.js';
 import {
@@ -520,12 +520,22 @@ export async function planMigration(
     );
   }
   const fromFormat = manifest.format;
-  // Migration only ever goes forward, and *this* migration goes exactly as far
-  // as format 2. A branch already at or past that stamp has had this
-  // conversion; saying so is the whole answer, because the tool that takes it
-  // the rest of the way is a different one (`ork migrate --shared-daemon`) and
-  // stamping 2 over a 3 here would be a downgrade performed by the tool that
-  // reads the stamp.
+  // Migration only ever goes forward. A branch stamped past this build was
+  // written by a newer ork, and rewriting it to an older shape would be the
+  // one thing the format stamp exists to prevent, done by the tool that reads
+  // the stamp.
+  if (typeof fromFormat === 'number' && fromFormat > MANIFEST_FORMAT) {
+    throw new OrkError(
+      `data branch is format ${fromFormat}, newer than this build's ${MANIFEST_FORMAT} — ` +
+        'upgrade ork rather than migrating backwards',
+      'ORK_MIGRATE',
+    );
+  }
+  // And *this* migration goes exactly as far as format 2. A branch already at
+  // or past that stamp has had this conversion; saying so is the whole answer,
+  // because the tool that takes it the rest of the way is a different one
+  // (`ork migrate --shared-daemon`) and stamping 2 over a 3 here would be a
+  // downgrade performed by the tool that reads the stamp.
   if (typeof fromFormat === 'number' && fromFormat >= TAXONOMY_FORMAT) {
     return {
       dataDir,

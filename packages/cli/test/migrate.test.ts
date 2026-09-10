@@ -181,6 +181,18 @@ describe('ork migrate', () => {
     expect(await stampOf(fixture.dataDir)).toBe(2);
     expect(await headSha(fixture.dataDir)).toBe(result.commit);
 
+    // Format 1 goes to 2 and then to 3, in that order and through two tools:
+    // this build serves format 3, so the branch is migrate-required until the
+    // second conversion runs, and the refusal names it (`01M21W89QQ`).
+    const midway = await ork(fixture.repo, ['ls', '--all']);
+    expect(midway.code).toBe(1);
+    expect(midway.stderr).toMatch(/ORK_MIGRATE_REQUIRED|format 2/);
+    expect(midway.stderr).toMatch(/ork migrate --shared-daemon/);
+
+    const converted = await orkJson(fixture.repo, ['migrate', '--shared-daemon']);
+    expect(converted.format).toEqual({ from: 2, to: 3 });
+    expect(await stampOf(fixture.dataDir)).toBe(3);
+
     // The binary reads its own migrated branch, and every dead word is gone.
     const listed = await orkJson(fixture.repo, ['ls', '--all']);
     const byTitle = Object.fromEntries(listed.nodes.map((node: any) => [node.title, node]));
@@ -215,6 +227,7 @@ describe('ork migrate', () => {
     expect(again.code).toBe(0);
     expect(again.stdout).toMatch(/already migrated/);
     expect(await headSha(fixture.dataDir)).toBe(sha);
+    await orkJson(fixture.repo, ['migrate', '--shared-daemon']);
     const listed = await orkJson(fixture.repo, ['ls', '--all']);
     expect(listed.nodes.find((node: any) => node.title === 'glossary').status).toBe('living');
   });
@@ -264,12 +277,17 @@ describe('ork migrate', () => {
 
     const listed = await ork(fixture.repo, ['ls']);
     expect(listed.code).toBe(1);
-    expect(listed.stderr).toMatch(/data branch format is 9, this build expects 2 — migrate first/);
+    // The service's refusal, not the library gate's: a format past this build
+    // has no state and no remedy but a newer ork (`ORK_GRAPH_FORMAT_UNSUPPORTED`).
+    expect(listed.stderr).toMatch(/newer ork wrote it/);
 
     // And the tool declines to "fix" it by rewriting newer data to an older
     // shape, which is exactly what the stamp exists to stop.
     const migrated = await ork(fixture.repo, ['migrate']);
     expect(migrated.code).toBe(1);
-    expect(migrated.stderr).toMatch(/newer than this build's 2 — upgrade ork/);
+    expect(migrated.stderr).toMatch(/newer than this build's 3 — upgrade ork/);
+    const shared = await ork(fixture.repo, ['migrate', '--shared-daemon']);
+    expect(shared.code).toBe(1);
+    expect(shared.stderr).toMatch(/newer ork wrote it/);
   });
 });
