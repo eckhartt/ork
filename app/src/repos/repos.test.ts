@@ -93,6 +93,37 @@ describe('opening', () => {
     expect(entry?.count).toBeNull();
     expect(state.selected).toBe(step.key);
   });
+
+  it('opens a refused entry again, in place, when its path is opened explicitly', () => {
+    // "Create graph" on a checkout that had none: the first open was refused
+    // with ORK_NOT_INITIALIZED, the chassis made the graph and launched the
+    // same path again. That is a retry of an entry holding no handle, not a
+    // request to look at the old refusal.
+    const first = openRepo(NO_REPOS, '/work/new');
+    const refused = refuseRepo(first.state, first.key, 'ORK_NOT_INITIALIZED', 'no graph yet');
+    const again = openRepo(refused, '/work/new');
+    expect(again.opens).toBe(true);
+    expect(again.key).toBe(first.key);
+    expect(keys(again.state)).toEqual([first.key]);
+    const entry = repoAt(again.state, again.key);
+    expect(entry?.state).toBe('opening');
+    expect(entry?.code).toBeNull();
+    expect(entry?.reason).toBeNull();
+    expect(again.state.selected).toBe(first.key);
+  });
+
+  it('selects, and does not open again, an entry that is opening or has a registration', () => {
+    const opening = openRepo(NO_REPOS, '/work/a');
+    expect(opening.opens).toBe(true);
+    expect(openRepo(opening.state, '/work/a').opens).toBe(false);
+    // A registration that stopped serving still holds its handle: the daemon
+    // reports its state over the stream, and a second open would take a
+    // second handle on it.
+    const failed = stateOfRepo(opened(NO_REPOS, '/work/b', 'reg-b'), 'reg-b', 'failed', 'broken');
+    const again = openRepo(failed, '/work/b');
+    expect(again.opens).toBe(false);
+    expect(repoAt(again.state, 'reg-b')?.state).toBe('failed');
+  });
 });
 
 describe('states', () => {

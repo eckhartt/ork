@@ -153,11 +153,32 @@ function replace(state: ReposState, key: string, change: (repo: OpenRepo) => Ope
  * second Open of the same path selects rather than adding. The *registration*
  * duplicate — two checkouts of one repository — is caught by `resolveRepo`,
  * which is where a registration first exists to compare.
+ *
+ * `opens` says whether a `repo.open` should follow. It does for a new entry,
+ * and it does for one whose earlier open was refused: that entry holds no
+ * handle, and an explicit Open of its path — "Create graph" on a checkout that
+ * had none, a retry once the owner elsewhere let go — is the reader asking for
+ * it to be tried again, not asking to look at the old refusal. An entry that
+ * is opening, or that resolved to a registration, is selected and left alone:
+ * opening it again would take a second handle on one registration.
  */
-export function openRepo(state: ReposState, path: string): { state: ReposState; key: string } {
+export function openRepo(
+  state: ReposState,
+  path: string,
+): { state: ReposState; key: string; opens: boolean } {
   const existing = state.open.find((repo) => repo.path === path);
   if (existing !== undefined) {
-    return { state: { ...state, selected: existing.key }, key: existing.key };
+    if (existing.registration !== null || existing.state === 'opening') {
+      return { state: { ...state, selected: existing.key }, key: existing.key, opens: false };
+    }
+    const retried = replace(state, existing.key, (repo) => ({
+      ...repo,
+      state: 'opening',
+      reason: null,
+      code: null,
+      count: null,
+    }));
+    return { state: { ...retried, selected: existing.key }, key: existing.key, opens: true };
   }
   const key = pendingKey(path);
   const entry: OpenRepo = {
@@ -171,7 +192,7 @@ export function openRepo(state: ReposState, path: string): { state: ReposState; 
     count: null,
     closeError: null,
   };
-  return { state: { open: [...state.open, entry], selected: key }, key };
+  return { state: { open: [...state.open, entry], selected: key }, key, opens: true };
 }
 
 /** What the daemon answered an Open with. */

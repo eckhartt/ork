@@ -882,13 +882,12 @@ export function OrkProvider({ children }: { children: ReactNode }) {
 
   const openRepository = useCallback(
     (path: string) => {
-      const before = reposRef.current;
-      const step = openRepo(before, path);
+      const step = openRepo(reposRef.current, path);
       updateRepos(() => step.state);
-      // A duplicate selected the entry that was already there; there is
-      // nothing to open, and opening it again would take a second handle on
-      // one registration.
-      if (repoAt(before, step.key) !== null) return;
+      // A duplicate of a live entry selected it; there is nothing to open, and
+      // opening it again would take a second handle on one registration. A
+      // duplicate of a refused one is a retry, and is opened like a new entry.
+      if (!step.opens) return;
       const session = sessionRef.current;
       // No session yet: the entry is on the list at `opening`, and the attach
       // that comes with the connection opens everything on it.
