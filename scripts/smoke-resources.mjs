@@ -2809,9 +2809,12 @@ try {
         encoding: 'utf8',
         env: env(extra),
       });
+      // The whole of stdout, not its last line: `--json` output here is a
+      // pretty-printed document, so the last line of a successful create is
+      // a closing brace and nothing else.
       let json = null;
       try {
-        json = JSON.parse((res.stdout ?? '').split('\n').filter(Boolean).at(-1));
+        json = JSON.parse(res.stdout ?? '');
       } catch {
         /* the caller reports what it got */
       }
@@ -2838,13 +2841,17 @@ try {
     const nodeB = cli(['--repo', B, 'create', 'feature', 'Beta slice', '--json']).json?.id;
 
     // The service was elected by those commands and is connecting to the fake
-    // atc as they run; a tether before it has is ORK_NO_ATC, which is correct
-    // and not what this scenario is about.
+    // atc as they run; a tether before it has is ORK_NO_ATC or an id atc has
+    // not been asked about yet, neither of which is what this scenario is
+    // about. The wait is a real `await`, not the blocking spin the rest of
+    // this script uses: the fake atc listens *in this process*, so a scenario
+    // that never yields is one whose atc never accepts a connection.
     let first = null;
     for (let attempt = 0; attempt < 40; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
       first = cli(['--repo', A, 'tether', nodeA, '--json'], { ATC_SESSION_ID: 's1' });
-      if (first.status === 0 || first.json?.error?.code !== 'ORK_NO_ATC') break;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+      const code = first.json?.error?.code;
+      if (first.status === 0 || (code !== 'ORK_NO_ATC' && code !== 'ORK_NO_ATC_SESSION')) break;
     }
     check(
       'the packaged CLI tethers a session to repository A, resolved to its durable UUID',
@@ -2881,11 +2888,13 @@ try {
     const listed = cli(['--repo', A, 'tethers', '--json']);
     const rows = listed.json?.tethers ?? [];
     const byAgent = Object.fromEntries(rows.map((row) => [row.agentSessionID, row]));
+    const mine = byAgent['uuid-1'] ?? null;
+    const theirs = byAgent['uuid-2'] ?? null;
     check(
       'both bindings stand, in two repositories, after the refusal',
-      byAgent['uuid-1']?.node === nodeB &&
-        byAgent['uuid-2']?.node === nodeA &&
-        byAgent['uuid-1'].registration !== byAgent['uuid-2'].registration,
+      mine?.node === nodeB &&
+        theirs?.node === nodeA &&
+        mine.registration !== theirs.registration,
       `tethers ${JSON.stringify(rows)}`,
     );
 
