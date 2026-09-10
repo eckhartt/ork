@@ -195,13 +195,36 @@ export function openRepo(
   return { state: { open: [...state.open, entry], selected: key }, key, opens: true };
 }
 
+/**
+ * The states a live repository context reports on the wire.
+ *
+ * Four now, not two. `migrate-required` and `maintenance` arrived with graph
+ * format 3 (`01M21W89QQ`): a repository below the format opens and refuses,
+ * and one this service is converting refuses for as long as that takes. Both
+ * are conditions of a context that *exists*, which is why they are states here
+ * and not merely refusal codes.
+ *
+ * Written out rather than imported so that nothing in the page pulls a value
+ * out of `@ork/core` — the app takes types from it and never code — and held
+ * against the wire by `repos.test.ts`.
+ */
+export type WireRepoState = 'ready' | 'failed' | 'migrate-required' | 'maintenance';
+
+/** The refusal code each wire state carries, or null for the one that serves. */
+const CODE_BY_STATE: Readonly<Record<WireRepoState, string | null>> = {
+  ready: null,
+  failed: 'ORK_REPO_FAILED',
+  'migrate-required': 'ORK_MIGRATE_REQUIRED',
+  maintenance: 'ORK_SERVICE_MAINTENANCE',
+};
+
 /** What the daemon answered an Open with. */
 export interface Resolution {
   registration: string;
   path: string;
   name: string;
-  /** `ready`, or `failed` with its reason — the wire's two. */
-  state: 'ready' | 'failed';
+  /** `ready`, or the reason it is not — the wire's four. */
+  state: WireRepoState;
   reason: string | null;
 }
 
@@ -269,14 +292,17 @@ export function refuseRepo(state: ReposState, key: string, code: string, message
 export function stateOfRepo(
   state: ReposState,
   key: string,
-  next: 'ready' | 'failed',
+  next: WireRepoState,
   reason: string | null,
 ): ReposState {
   return replace(state, key, (repo) => ({
     ...repo,
+    // Every wire state is a display state of the same name, so the switcher
+    // words a repository being converted the same way it words one refused at
+    // open — the reader should not have to know which frame carried the fact.
     state: next,
     reason,
-    code: next === 'failed' ? 'ORK_REPO_FAILED' : null,
+    code: CODE_BY_STATE[next],
     // A repository that stopped serving has no count this window can trust.
     count: next === 'ready' ? repo.count : null,
   }));

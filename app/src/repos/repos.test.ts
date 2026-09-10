@@ -153,6 +153,29 @@ describe('states', () => {
     expect(repoAt(failed, 'reg-a')?.reason).toBe('the graph will not load');
   });
 
+  it('carries the two states the cutover added, with the code each names', () => {
+    const ready = countRepo(opened(NO_REPOS, '/work/a', 'reg-a'), 'reg-a', 4);
+
+    // A repository below graph format 3: it opened, and it refuses
+    // (`01M21W89QQ`). The switcher words it and the count is not trusted.
+    const legacy = stateOfRepo(ready, 'reg-a', 'migrate-required', 'run ork migrate --shared-daemon');
+    expect(repoAt(legacy, 'reg-a')?.state).toBe('migrate-required');
+    expect(repoAt(legacy, 'reg-a')?.code).toBe('ORK_MIGRATE_REQUIRED');
+    expect(repoAt(legacy, 'reg-a')?.count).toBeNull();
+    expect(stateLabel('migrate-required')).toBe('migration required');
+
+    // And one this service is converting right now.
+    const converting = stateOfRepo(ready, 'reg-a', 'maintenance', 'being converted');
+    expect(repoAt(converting, 'reg-a')?.state).toBe('maintenance');
+    expect(repoAt(converting, 'reg-a')?.code).toBe('ORK_SERVICE_MAINTENANCE');
+
+    // Each wire state agrees with the code table an open refusal is read
+    // through, so a repository refused at open and one that moved under an
+    // open subscription reach the same display state.
+    expect(stateForCode('ORK_MIGRATE_REQUIRED')).toBe('migrate-required');
+    expect(stateForCode('ORK_SERVICE_MAINTENANCE')).toBe('maintenance');
+  });
+
   it('serves the graph again when a failed repository reloads', () => {
     const failed = stateOfRepo(opened(NO_REPOS, '/work/a', 'reg-a'), 'reg-a', 'failed', 'boom');
     const back = stateOfRepo(failed, 'reg-a', 'ready', null);
