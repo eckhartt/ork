@@ -175,6 +175,14 @@ describe('the operator commands for a migration that did not finish', () => {
 
       // Resume answers too — and refuses, because the owner it would run
       // inside cannot start. Nothing is attempted and nothing changes.
+      // Absent is not corrupt, and both are answered: with the file gone
+      // entirely, status still reads the manifest and says so.
+      await rm(db, { force: true });
+      const withoutFile = await orkAt(home, alpha.repo, ['migrate', 'status', id, '--json']);
+      expect(withoutFile.code, withoutFile.stderr).toBe(0);
+      expect(JSON.parse(withoutFile.stdout).localStateFile).toBe('absent');
+      await writeFile(db, 'this is not a database\n');
+
       const blocked = await orkAt(home, alpha.repo, ['migrate', 'resume', id]);
       expect(blocked.code).toBe(1);
       expect(blocked.stdout).toMatch(/verdict {5}resumable/);
@@ -207,6 +215,29 @@ describe('the operator commands for a migration that did not finish', () => {
       expect(
         (await execFileP('git', ['rev-parse', 'HEAD'], { cwd: alpha.dataDir })).stdout.trim(),
       ).toBe(headBefore);
+
+      // ── restore is separately explicit, and refuses a live owner ─────
+      const live = await orkAt(home, alpha.repo, ['migrate', 'restore', id, '--repo', alpha.repo]);
+      expect(live.code).toBe(1);
+      expect(live.stderr).toMatch(/is running .* and a restore replaces data it is holding/);
+      expect(
+        (await execFileP('git', ['rev-parse', 'HEAD'], { cwd: alpha.dataDir })).stdout.trim(),
+      ).toBe(headBefore);
+
+      await orkAt(home, alpha.repo, ['daemon', 'stop', '--json']);
+      const restored = await jsonAt(home, alpha.repo, ['migrate', 'restore', id, '--repo', alpha.repo]);
+      expect(restored.previousHead).toBe(headBefore);
+      expect(restored.capturedFiles.length).toBeGreaterThan(0);
+      expect(existsSync(join(restored.captured, 'data-branch.bundle'))).toBe(true);
+      // The branch is the pre-migration one again — format 2, claim and all —
+      // and the capture of what was live a moment ago is on disk beside it.
+      expect(
+        (await execFileP('git', ['rev-parse', 'HEAD'], { cwd: alpha.dataDir })).stdout.trim(),
+      ).toBe(restored.head);
+      expect(restored.head).not.toBe(headBefore);
+      expect(
+        JSON.parse(await readFile(join(alpha.dataDir, 'manifest.json'), 'utf8')).format,
+      ).toBe(2);
 
       // ── prune keeps the last recovery set, whatever it is asked ──────
       const named = await jsonAt(home, alpha.repo, ['migrate', 'prune', id]);
