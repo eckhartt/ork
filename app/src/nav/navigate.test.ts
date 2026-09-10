@@ -151,7 +151,7 @@ describe('the tab half: the anchored-tab rule', () => {
     // The reader moved this tab and widened its neighbourhood. Still the tab
     // anchored at the node, so still the one a follow raises.
     store.goTo({ focus: OTHER, sel: OTHER, mode: null });
-    store.setNeighbourhood({ anchor: NODE, hops: DEFAULT_HOPS + 3 });
+    store.setNeighbourhood({ anchor: NODE, hops: 3 });
     store.openTab();
     applyToTabs(store, NODE, 'new-tab');
     expect(activeTab(store.getState()).id).toBe('tab-2');

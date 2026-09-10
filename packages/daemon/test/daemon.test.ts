@@ -45,6 +45,7 @@ let daemon: OrkDaemon;
 /** The logical session and repository handle every request below carries. */
 let session: string;
 let handle: string;
+let registration: string;
 let dataDir: string;
 
 /** POST a body to /rpc over the unix socket, status code and all. */
@@ -71,7 +72,10 @@ async function postSocket(body: string): Promise<{ status: number; body: any }> 
  * anything but a global op — the repository handle it is addressed to.
  */
 async function rpc(op: string, args: unknown[] = []): Promise<any> {
-  const global = ['zoom', 'tether', 'untether', 'tethers', 'ui.credentials'].includes(op);
+  // `zoom` left this list with the follow ticket: it is handle-requiring now,
+  // because "explicit zoom carries the CLI's repository handle and full
+  // resolved node ID" (specification `01M21RJYQP`, decision 8).
+  const global = ['tethers', 'ui.credentials'].includes(op);
   return (
     await postSocket(
       JSON.stringify({ op, args, session, ...(global ? {} : { handle }) }),
@@ -164,6 +168,7 @@ beforeAll(async () => {
   ).body as { ok: boolean; result: RepoOpenResult; error?: { message: string } };
   if (!opened.ok) throw new Error(opened.error!.message);
   handle = opened.result.handle;
+  registration = opened.result.registration.id;
   dataDir = opened.result.info.dataDir;
 }, 60_000);
 
@@ -346,17 +351,36 @@ describe('OrkDaemon', () => {
 });
 
 /**
- * `ork zoom` — the one op the daemon answers itself, and the one whose whole
- * point is what happens when nobody is listening.
+ * `ork zoom` — the one navigation command, and the exchange behind it.
+ *
+ * It stopped being a broadcast with the follow ticket (`01M21W893A`): it names
+ * a navigation, goes to one window, and waits for that window to say what it
+ * did. What is asserted here is the exchange at the client boundary; who
+ * receives it, and what happens when nobody answers, is `navigation.test.ts`.
  */
 describe('zoom', () => {
   /**
    * A webview, as far as the daemon can tell: a stream attached on the UI
-   * listener. Attached, not merely connected — a socket that has named no
-   * session is not a window, and navigation goes to streams.
+   * listener, answering every navigation it is sent.
+   *
+   * Attached, not merely connected — a socket that has named no session is not
+   * a window, and navigation goes to streams.
    */
-  async function openWebview(): Promise<WebSocket> {
-    return (await attachedUi(daemon)).ws;
+  async function openWebview(
+    answer: 'navigated' | 'refused' | 'invalid' = 'navigated',
+    reason: string | null = null,
+  ): Promise<{ ws: WebSocket; commands: Extract<ServerEvent, { type: 'navigate' }>[] }> {
+    const commands: Extract<ServerEvent, { type: 'navigate' }>[] = [];
+    const box: { ws: WebSocket | null } = { ws: null };
+    const { ws } = await attachedUi(daemon, (event) => {
+      if (event.type !== 'navigate') return;
+      commands.push(event);
+      box.ws?.send(
+        JSON.stringify({ type: 'navigation.result', navigation: event.navigation, outcome: answer, reason }),
+      );
+    });
+    box.ws = ws;
+    return { ws, commands };
   }
 
   const closed = (ws: WebSocket): Promise<void> =>
@@ -365,10 +389,10 @@ describe('zoom', () => {
       ws.close();
     });
 
-  it('refuses with ORK_NO_UI when no webview is connected', async () => {
+  it('refuses with ORK_NO_UI when no webview is attached', async () => {
     // A subscriber on the UNIX socket is not a window. This is the case the
-    // error code exists for: a broadcast to it would be a zoom into a void
-    // that the CLI then reported as a success.
+    // code exists for: a navigation sent to it would be a zoom into a void
+    // that the CLI then reported as a success. Nothing is launched either.
     const worker = new WebSocket(wsSocket(daemon.socketPath));
     await new Promise<void>((resolve) => worker.once('open', resolve));
     const attached = nextEvent(worker, 'session.attached');
@@ -380,56 +404,77 @@ describe('zoom', () => {
     await closed(worker);
   });
 
-  it('broadcasts to the connected webview and reports the count', async () => {
-    const ws = await openWebview();
-    const zoomEvent = nextEvent(ws, 'zoom');
+  it('names a navigation, a registration and a checkout, and answers with the window’s result', async () => {
+    const { ws, commands } = await openWebview();
     const answer = await rpc('zoom', ['01ZOOMTHISONE00000000000', false]);
-    expect(answer.ok).toBe(true);
-    expect(answer.result).toEqual({ delivered: 1 });
-    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
-    expect(event.id).toBe('01ZOOMTHISONE00000000000');
-    expect(event.newTab).toBe(false);
+    expect(answer.ok, JSON.stringify(answer)).toBe(true);
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    expect(command.id).toBe('01ZOOMTHISONE00000000000');
+    expect(command.form).toBe('plain');
+    // The registration comes off the handle: a node ID is not an identity, and
+    // a window told to navigate to a bare one would have to guess the graph.
+    expect(command.registration).toBe(registration);
+    expect(command.checkout).toBe(repo);
+    expect(answer.result).toEqual({
+      navigation: command.navigation,
+      outcome: 'navigated',
+      reason: null,
+    });
     await closed(ws);
   });
 
-  it('forwards --new-tab to the webview, untouched', async () => {
-    // Decision `01m12qxf1r` §6. The daemon knows which windows are connected;
-    // it does not know what a tab or a neighbourhood is. Every argument it
-    // passes through unread is a ruling it cannot fall out of step with.
-    const ws = await openWebview();
-    const zoomEvent = nextEvent(ws, 'zoom');
+  it('forwards --new-tab as the form, untouched', async () => {
+    // Decision `01m12qxf1r` §6, in decision 4's vocabulary. The daemon knows
+    // which window to ask; it does not know what a tab or a neighbourhood is,
+    // and every argument it passes through unread is a ruling it cannot fall
+    // out of step with.
+    const { ws, commands } = await openWebview();
     const answer = await rpc('zoom', ['01ZOOMINATABOFITSOWN0000', true]);
     expect(answer.ok).toBe(true);
-    expect(answer.result).toEqual({ delivered: 1 });
-    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
-    expect(event.id).toBe('01ZOOMINATABOFITSOWN0000');
-    expect(event.newTab).toBe(true);
+    expect(commands[0]!.form).toBe('new-tab');
     await closed(ws);
   });
 
-  it('defaults the flag to false when the caller omits it', async () => {
+  it('defaults the flag to a plain form when the caller omits it', async () => {
     // The op shipped before the flag did, so an older CLI posts one argument.
     // A plain zoom is what it meant, and refusing it would be the daemon
-    // breaking a command that is not wrong. The event still carries the field:
-    // the webview branches on it, and absent would be a third state there.
-    const ws = await openWebview();
-    const zoomEvent = nextEvent(ws, 'zoom');
+    // breaking a command that is not wrong.
+    const { ws, commands } = await openWebview();
     expect((await rpc('zoom', ['01ZOOMWITHNOFLAGATALL000'])).ok).toBe(true);
-    const event = (await zoomEvent) as Extract<ServerEvent, { type: 'zoom' }>;
-    expect(event.newTab).toBe(false);
+    expect(commands[0]!.form).toBe('plain');
+    await closed(ws);
+  });
+
+  it('passes a refusal back rather than reporting a move nobody made', async () => {
+    // The window's three answers are the window's. A refusal reported as a
+    // success is exactly what the delivery count could not tell apart, and
+    // the reason it was replaced.
+    const { ws } = await openWebview('refused', 'that repository is unavailable');
+    const answer = await rpc('zoom', ['01ZOOMINTOAGONEREPO00000']);
+    expect(answer.ok).toBe(true);
+    expect(answer.result.outcome).toBe('refused');
+    expect(answer.result.reason).toBe('that repository is unavailable');
+    await closed(ws);
+  });
+
+  it('passes an invalid target back the same way', async () => {
+    const { ws } = await openWebview('invalid', "that repository's graph does not hold it");
+    const answer = await rpc('zoom', ['01ZOOMATAVANISHEDNODE000']);
+    expect(answer.result.outcome).toBe('invalid');
     await closed(ws);
   });
 
   it('rejects a new-tab flag that is not a boolean', async () => {
-    const ws = await openWebview();
+    const { ws } = await openWebview();
     const bad = await rpc('zoom', ['01ZOOMWITHAJUNKFLAG00000', 'yes']);
     expect(bad.ok).toBe(false);
     expect(bad.error.code).toBe('ORK_BAD_REQUEST');
     await closed(ws);
   });
 
-  it('stops counting a webview that went away', async () => {
-    const ws = await openWebview();
+  it('stops finding a webview that went away', async () => {
+    const { ws } = await openWebview();
     expect((await rpc('zoom', ['01ZOOMSTILLHERE000000000'])).ok).toBe(true);
     await closed(ws);
     // The close has to have reached the server, not just the client.
@@ -439,10 +484,22 @@ describe('zoom', () => {
   });
 
   it('rejects a zoom with no id', async () => {
-    const ws = await openWebview();
+    const { ws } = await openWebview();
     const bad = await rpc('zoom', []);
     expect(bad.ok).toBe(false);
     expect(bad.error.code).toBe('ORK_BAD_REQUEST');
+    await closed(ws);
+  });
+
+  it('refuses a zoom that names no handle — the registration comes off one', async () => {
+    const { ws } = await openWebview();
+    const bare = (
+      await postSocket(
+        JSON.stringify({ op: 'zoom', args: ['01ZOOMWITHNOHANDLE000000'], session }),
+      )
+    ).body as { ok: boolean; error: { code: string } };
+    expect(bare.ok).toBe(false);
+    expect(bare.error.code).toBe('ORK_HANDLE_INVALID');
     await closed(ws);
   });
 });

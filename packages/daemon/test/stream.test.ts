@@ -12,6 +12,7 @@ import {
   ORK_NOT_ATTACHED,
   ORK_SESSION_INVALID,
   ORK_STREAM_SUPERSEDED,
+  ORK_UNKNOWN_DELIVERY,
   OrkStore,
   artifactBuild,
   homeLockPath,
@@ -20,6 +21,7 @@ import {
   type RpcResponse,
   type ServerEvent,
   type SessionOpenResult,
+  type ZoomResult,
 } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
 
@@ -143,12 +145,12 @@ class Client {
   }
 }
 
-async function elect(name: string): Promise<OrkDaemon> {
+async function elect(name: string, opts: { navigationTimeoutMs?: number } = {}): Promise<OrkDaemon> {
   const home = join(box, `${name}-${(n += 1)}`);
   await mkdir(home, { recursive: true, mode: 0o700 });
   const lockFd = openSync(homeLockPath(home), 'a', 0o600);
   held.push(lockFd);
-  const daemon = await OrkDaemon.start({ ui: true, home, homeLockFd: lockFd });
+  const daemon = await OrkDaemon.start({ ui: true, home, homeLockFd: lockFd, ...opts });
   daemons.push(daemon);
   return daemon;
 }
@@ -167,7 +169,7 @@ async function makeRepo(name: string): Promise<string> {
 }
 
 /** An elected service, a repository, a session and a handle: the usual opening. */
-async function ready(name: string): Promise<{
+async function ready(name: string, opts: { navigationTimeoutMs?: number } = {}): Promise<{
   daemon: OrkDaemon;
   socket: string;
   repo: string;
@@ -175,7 +177,7 @@ async function ready(name: string): Promise<{
   handle: string;
   registration: string;
 }> {
-  const daemon = await elect(name);
+  const daemon = await elect(name, opts);
   const socket = homeSocketPath(daemon.home);
   const repo = await makeRepo(name);
   const opened = ok(await rpc(socket, { op: 'session.open', args: [] })) as SessionOpenResult;
@@ -190,6 +192,15 @@ async function ready(name: string): Promise<{
     handle: repoOpen.handle,
     registration: repoOpen.registration.id,
   };
+}
+
+/** Make this client answer every navigation it is sent, the way a window does. */
+function answerWith(client: Client, outcome: 'navigated' | 'refused' | 'invalid'): void {
+  client.ws.on('message', (raw) => {
+    const event = JSON.parse(String(raw)) as ServerEvent;
+    if (event.type !== 'navigate') return;
+    client.send({ type: 'navigation.result', navigation: event.navigation, outcome, reason: null });
+  });
 }
 
 const create = (socket: string, session: string, handle: string, title: string) =>
@@ -396,14 +407,53 @@ describe('one session, one live generation', () => {
     const newer = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
     newer.send({ type: 'session.attach', session: other.session });
     await newer.next('session.attached');
+    answerWith(newer, 'navigated');
 
     const created = createdId(await create(world.socket, world.session, world.handle, 'Zoom me'));
     const zoomed = ok(
-      await rpc(world.socket, { op: 'zoom', args: [created], session: world.session }),
-    ) as { delivered: number };
-    expect(zoomed.delivered).toBe(1);
-    expect((await newer.next('zoom')).id).toBe(created);
-    expect(older.frames.filter((frame) => frame.type === 'zoom')).toHaveLength(0);
+      await rpc(world.socket, {
+        op: 'zoom',
+        args: [created],
+        session: world.session,
+        handle: world.handle,
+      }),
+    ) as ZoomResult;
+    expect(zoomed.outcome).toBe('navigated');
+    expect((await newer.next('navigate')).id).toBe(created);
+    expect(older.frames.filter((frame) => frame.type === 'navigate')).toHaveLength(0);
+  }, 60_000);
+
+  it('never navigates a stream a newer generation invalidated', async () => {
+    // "A stream invalidated by a newer generation never receives navigation"
+    // (specification `01M21RJYQP`, decision 4). One session, two attaches: the
+    // first stream is superseded before the second is anywhere near a command,
+    // and it must not be reachable by one afterwards.
+    const world = await ready('navigation-superseded');
+    const first = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
+    first.send({ type: 'session.attach', session: world.session });
+    await first.next('session.attached');
+    // The superseded stream answers every navigation it is sent. If it ever
+    // received one, the daemon would report `navigated` and this would pass on
+    // the wrong evidence — so the assertion is on the frames it saw.
+    answerWith(first, 'navigated');
+
+    const second = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
+    second.send({ type: 'session.attach', session: world.session });
+    await second.next('session.attached');
+    await first.next('stream.invalid');
+    answerWith(second, 'navigated');
+
+    const created = createdId(await create(world.socket, world.session, world.handle, 'One window'));
+    ok(
+      await rpc(world.socket, {
+        op: 'zoom',
+        args: [created],
+        session: world.session,
+        handle: world.handle,
+      }),
+    );
+    expect((await second.next('navigate')).id).toBe(created);
+    expect(first.frames.filter((frame) => frame.type === 'navigate')).toHaveLength(0);
   }, 60_000);
 
   it('reports no ui when every stream has gone', async () => {
@@ -413,9 +463,84 @@ describe('one session, one live generation', () => {
       op: 'zoom',
       args: [created],
       session: world.session,
+      handle: world.handle,
     });
     expect(response.ok).toBe(false);
     expect((response as { ok: false; error: { code: string } }).error.code).toBe('ORK_NO_UI');
+  }, 60_000);
+
+  it('answers unknown delivery for a window that takes it and says nothing', async () => {
+    // "The daemon waits 5 seconds for the result; after that an explicit zoom
+    // returns unknown delivery." Unknown rather than failed: the frame reached
+    // a live socket and the navigation may well have happened, so the CLI is
+    // told to look at the window rather than to send it again.
+    const world = await ready('navigation-silent', { navigationTimeoutMs: 250 });
+    const silent = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
+    silent.send({ type: 'session.attach', session: world.session });
+    await silent.next('session.attached');
+
+    const created = createdId(await create(world.socket, world.session, world.handle, 'No answer'));
+    const response = await rpc(world.socket, {
+      op: 'zoom',
+      args: [created],
+      session: world.session,
+      handle: world.handle,
+    });
+    expect(response.ok).toBe(false);
+    expect((response as { ok: false; error: { code: string } }).error.code).toBe(
+      ORK_UNKNOWN_DELIVERY,
+    );
+    // It was delivered — the window simply did not answer.
+    expect(silent.frames.filter((frame) => frame.type === 'navigate')).toHaveLength(1);
+  }, 60_000);
+
+  it('does not wait out the deadline for a window that vanished', async () => {
+    // A vanished UI is never going to answer, and spending five seconds to say
+    // so helps nobody. Same code, because the caller can do nothing different
+    // with a second name for it.
+    const world = await ready('navigation-vanished', { navigationTimeoutMs: 30_000 });
+    const going = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
+    going.send({ type: 'session.attach', session: world.session });
+    await going.next('session.attached');
+    going.ws.on('message', (raw) => {
+      const event = JSON.parse(String(raw)) as ServerEvent;
+      if (event.type === 'navigate') going.ws.close();
+    });
+
+    const created = createdId(await create(world.socket, world.session, world.handle, 'Gone'));
+    const started = Date.now();
+    const response = await rpc(world.socket, {
+      op: 'zoom',
+      args: [created],
+      session: world.session,
+      handle: world.handle,
+    });
+    expect((response as { ok: false; error: { code: string } }).error.code).toBe(
+      ORK_UNKNOWN_DELIVERY,
+    );
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 60_000);
+
+  it('ignores a result for a navigation nobody is waiting on', async () => {
+    // A duplicate, or one for a command whose caller already gave up. Dropped
+    // in silence, and the stream stays perfectly usable afterwards.
+    const world = await ready('navigation-stray');
+    const client = await Client.open(world.daemon.uiEndpoint!.port, world.daemon.uiEndpoint!.token);
+    client.send({ type: 'session.attach', session: world.session });
+    await client.next('session.attached');
+    client.send({ type: 'navigation.result', navigation: 'nav-nobody-sent', outcome: 'navigated', reason: null });
+    answerWith(client, 'navigated');
+
+    const created = createdId(await create(world.socket, world.session, world.handle, 'Still fine'));
+    const zoomed = ok(
+      await rpc(world.socket, {
+        op: 'zoom',
+        args: [created],
+        session: world.session,
+        handle: world.handle,
+      }),
+    ) as ZoomResult;
+    expect(zoomed.outcome).toBe('navigated');
   }, 60_000);
 });
 
