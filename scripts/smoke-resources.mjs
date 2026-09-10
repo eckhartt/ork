@@ -1807,7 +1807,7 @@ try {
                 } catch {
                   /* reported below */
                 }
-                resolve({ doc: parsed, status });
+                resolve({ text, doc: parsed, status });
               });
             }),
         ),
@@ -1873,6 +1873,88 @@ try {
           json(saved)?.body === 'the plan, revised' &&
           json(saved)?.title === 'A renamed ticket',
         `before ${JSON.stringify(before)}, saved ${saved.stdout}${saved.stderr}`,
+      );
+
+      // 14n (continued). Draft reconciliation (`01M21W87H9`), against the
+      //      refusals a packaged daemon really answers with. The editor's rule
+      //      is a comparison of canonical representations, and what it needs
+      //      is exactly what the refusal carries: the stored body, the version
+      //      it is at, and the version the save named. So the rule is applied
+      //      here to real payloads — the loser of the race above, and two
+      //      saves contrived to land on the other two outcomes.
+      const canonical = (text) => text.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+      /** The editor's three-way decision, over one refusal. */
+      const reconcile = (draft, base, refusal) =>
+        canonical(draft) === canonical(refusal.body)
+          ? 'saved'
+          : refusal.bodyVersion === base
+            ? 'resume'
+            : 'recovered';
+
+      // The loser of the race: its text is neither what is stored nor what it
+      // was written against, so the editor keeps it as a recovery copy — and
+      // the refusal carried everything that decision needs.
+      const loserText = lost[0]?.text ?? null;
+      const loserSees = lost[0]?.doc ?? {};
+      const loserOutcome =
+        loserText === null ? 'unknown' : reconcile(loserText, read.bodyVersion, loserSees);
+
+      // The same node, saved again from the *stale* base with the text that
+      // actually landed: refused all the same, and the refusal says the stored
+      // text is already this draft — the outcome that resolves as saved.
+      const echoed = cli(
+        bodyRepo,
+        'body',
+        doc.id,
+        '--text',
+        `${landed.body} and mine`,
+        '--expect-body-version',
+        read.bodyVersion,
+        '--json',
+      );
+      const echoedRefusal = json(echoed) ?? {};
+      const echoedOutcome = reconcile(
+        `${landed.body} and mine`,
+        read.bodyVersion,
+        echoedRefusal,
+      );
+      check(
+        'the packaged refusal carries what reconciliation decides on, and the loser keeps its text',
+        loserOutcome === 'recovered' &&
+          // The text that lost is still the text that lost: nothing in the
+          // refusal path rewrote or truncated it, and it is not what landed.
+          loserText !== null &&
+          canonical(loserText) !== canonical(landed.body) &&
+          typeof loserSees.body === 'string' &&
+          /^body-v1:[0-9a-f]{64}$/.test(loserSees.bodyVersion ?? '') &&
+          loserSees.expected === read.bodyVersion &&
+          echoed.status === 1 &&
+          echoedRefusal.error?.code === 'ORK_BODY_CONFLICT' &&
+          echoedOutcome === 'saved',
+        `loser ${JSON.stringify(loserSees)} -> ${loserOutcome}, echoed ${echoed.stdout} -> ${echoedOutcome}`,
+      );
+
+      // And the text that lost is not lost: naming the version the node is at
+      // now is exactly what the reader does after copying it back in, and it
+      // lands.
+      const current = json(cli(bodyRepo, 'body', doc.id, '--json'));
+      const resolvedSave = cli(
+        bodyRepo,
+        'body',
+        doc.id,
+        '--text',
+        `${current.body}\n\n${loserText}`,
+        '--expect-body-version',
+        current.bodyVersion,
+        '--json',
+      );
+      const afterResolve = json(cli(bodyRepo, 'body', doc.id, '--json'));
+      check(
+        'a recovered draft lands once the reader names the version the node is at',
+        resolvedSave.status === 0 &&
+          afterResolve?.body === `${current.body}\n\n${loserText}` &&
+          afterResolve?.body.includes(loserText),
+        `resolved ${resolvedSave.stdout}${resolvedSave.stderr}, after ${JSON.stringify(afterResolve)}`,
       );
       stop(home);
     }
