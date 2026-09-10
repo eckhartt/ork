@@ -34,7 +34,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{IsMenuItem, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent, Wry};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use init::{classify_init, init_args, InitOutcome};
 use install::{Occupant, Outcome, Placement, Plan, Probe, BIN_DIRS};
@@ -45,19 +45,25 @@ use launch::{
 use recents::Recent;
 use single::OpenRequest;
 use terminal::Terminal;
-use window::{precedence, Badge, FlushOp, FlushPurpose, FlushState, LABEL};
+use window::{after_flush, AfterFlush, Badge, FlushOp, FlushReport, FlushState, LABEL};
 
-/// How long the webview gets to finish saving before the window goes anyway.
-/// The saves are local RPC to a daemon on this machine; anything slower than
-/// this is a daemon in trouble, and a daemon in trouble must not block quit.
-const FLUSH_GRACE: Duration = Duration::from_millis(2000);
+/// How long the webview gets to answer a flush ask before the chassis stops
+/// believing an answer is coming.
+///
+/// Not a deadline on the *saves*: the page answers `blocked` when a save fails
+/// or a recovery copy is unresolved, so a slow daemon delays the answer without
+/// ever removing it. Reaching this means the page is not running JavaScript at
+/// all — a wedged or dead webview — and what happens then is a native question,
+/// never an exit (`window::after_flush`).
+const FLUSH_GRACE: Duration = Duration::from_secs(10);
 
 /// How long a child of ours gets to answer before we give up on it. The host's
 /// own startup wait is ten seconds and it prints a report either way, so this
 /// is the outer bound on a child that has wedged rather than answered.
 const CHILD_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Asked when the window is going away.
+/// Asked when the window is going away. Carries the ask's generation, which the
+/// page names again in its report.
 const FLUSH_EVENT: &str = "ork:flush-drafts";
 
 /// Carries the repository this window is to show, and any failure creating one.
@@ -1003,21 +1009,55 @@ fn terminal_cwd(
         .map(str::to_string)
 }
 
-/// The webview reports it has finished saving for `purpose`. A report whose
-/// purpose does not match the ask in flight is from an operation something else
-/// has since superseded: it resolves nothing.
+/// The page reports what became of flush ask `generation`.
+///
+/// A report naming an ask that is not the one in flight is from an operation
+/// something else has since superseded, or from a quit the reader already
+/// cancelled: it resolves nothing.
 #[tauri::command]
-fn drafts_flushed(app: AppHandle, purpose: FlushPurpose, state: State<AppState>) {
-    let generation = {
+fn drafts_flushed(app: AppHandle, generation: u64, report: FlushReport, state: State<AppState>) {
+    {
         let flush = state.flush.lock().unwrap();
         match &flush.current {
-            Some(op) if op.purpose == purpose => op.generation,
+            Some(op) if op.generation == generation => {}
             _ => return,
         }
-    };
-    // Off this thread: quit's exit() is dispatched through the event loop and
-    // must not be issued from a command running on it.
-    std::thread::spawn(move || finish_flush(&app, generation));
+    }
+    // Off this thread: `app.exit` is dispatched through the event loop and must
+    // not be issued from a command running on it, and the native question below
+    // blocks the thread it is shown from.
+    std::thread::spawn(move || finish_flush(&app, generation, Some(report)));
+}
+
+/// The page asks to quit — the Retry on its own blocked-quit banner.
+///
+/// The same path Cmd-Q takes, deliberately: a Retry is not "finish the quit I
+/// refused", it is a fresh ask that flushes again and can be refused again. The
+/// alternative would be a chassis holding a half-finished quit while the reader
+/// copies text out of a recovery row, and an Open refused for as long as they
+/// take over it.
+#[tauri::command]
+fn quit_window(app: AppHandle) {
+    std::thread::spawn(move || {
+        // Refused means an ask is already in flight, which is the answer the
+        // reader wanted anyway. Never an exit: a Retry that quit *without*
+        // flushing would be the discard they did not choose.
+        let _ = request_quit(&app);
+    });
+}
+
+/// The reader chose Quit and discard, at the banner that told them what was
+/// unsaved.
+///
+/// The page has already dropped what it was holding — that is all discard is,
+/// "discard applies to remaining in-memory state only and does not undo
+/// acknowledged graph/SQLite writes" (specification `01M21RJYQP`, decision 7) —
+/// so there is nothing left here but to end the shell and go. Nothing is asked
+/// of the daemon: it, and every CLI operation it has accepted, outlive this
+/// window.
+#[tauri::command]
+fn quit_discarding(app: AppHandle) {
+    std::thread::spawn(move || go(&app));
 }
 
 /// Ask the webview to save what it is holding, and answer whether the caller
@@ -1027,39 +1067,39 @@ fn drafts_flushed(app: AppHandle, purpose: FlushPurpose, state: State<AppState>)
 /// dispatching `beforeunload` or `pagehide`, so the page gets no teardown hook
 /// of its own — unsaved body text would simply go. This is the hook: the ask
 /// goes out, the page saves over ordinary RPC (the window is still alive, so it
-/// can wait for the daemon), and it calls `drafts_flushed` when it is done. The
-/// grace timer means a page that never answers costs two seconds, not a wedged
-/// close.
-fn request_flush(window: &WebviewWindow, purpose: FlushPurpose) -> bool {
+/// can wait for the daemon), and it reports back naming this ask.
+///
+/// One window holds many repositories now, so what the page flushes on this ask
+/// is every one of them plus the window's own pending view state, and the
+/// report says whether all of it landed.
+fn request_flush(window: &WebviewWindow) -> bool {
     let app = window.app_handle().clone();
     let state: State<AppState> = app.state();
-    if *state.quitting.lock().unwrap() && purpose != FlushPurpose::Quit {
-        return false; // a quit is already asking this very window
-    }
     let mut flush = state.flush.lock().unwrap();
-    if let Some(op) = &flush.current {
-        if precedence(op.purpose) >= precedence(purpose) {
-            return false; // already asked — this attempt goes through
-        }
+    if flush.current.is_some() {
+        return false; // already asked — this attempt goes through
     }
     flush.generation += 1;
     let generation = flush.generation;
-    flush.current = Some(FlushOp { purpose, generation });
+    flush.current = Some(FlushOp { generation });
     drop(flush);
-    let asked = emit_to_window(&app, FLUSH_EVENT, purpose);
+    let asked = emit_to_window(&app, FLUSH_EVENT, generation);
     // The timer runs even when the emit failed: a page the ask cannot reach is
-    // a silent page, and silence costs the grace period.
+    // a silent page, and silence is answered by asking the reader.
     std::thread::spawn(move || {
         std::thread::sleep(FLUSH_GRACE);
-        finish_flush(&app, generation);
+        finish_flush(&app, generation, None);
     });
     asked
 }
 
 /// Ask the page to save, and answer whether the caller should hold the exit.
 ///
-/// Nothing is ever cleared: `app.exit` re-enters through `ExitRequested`, and
-/// that re-entry passing straight through is what lets the app actually go.
+/// Nothing is ever cleared on the way out: `app.exit` re-enters through
+/// `ExitRequested`, and that re-entry passing straight through is what lets the
+/// app actually go. A *refused* quit is cleared, though — `finish_flush` puts
+/// the window back the way it was, so the reader can go on working, fix what
+/// could not be saved, and ask again.
 ///
 /// The daemon is not signalled, here or anywhere. "Successful closure ends the
 /// terminal shell and disconnects subscriptions, not the daemon" (specification
@@ -1075,35 +1115,79 @@ fn request_quit(app: &AppHandle) -> bool {
         *quitting = true;
     }
     let Some(window) = app.get_webview_window(LABEL) else { return false };
-    if !request_flush(&window, FlushPurpose::Quit) {
-        return false;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(FLUSH_GRACE);
-        app.exit(0);
-    });
-    true
+    // There is no timer behind this one any more. The old handshake exited when
+    // the grace ran out whatever the page had managed to save; the window now
+    // goes only when something says it may.
+    request_flush(&window)
 }
 
-/// Resolve the flush operation `generation`, if it is still the ask in flight —
-/// the completion report and the grace timer both land here, and whichever
-/// comes second finds the operation gone and stands down.
-fn finish_flush(app: &AppHandle, generation: u64) {
-    let state: State<AppState> = app.state();
-    let flush = state.flush.lock().unwrap();
-    let purpose = match &flush.current {
-        Some(op) if op.generation == generation => op.purpose,
-        _ => return,
-    };
-    match purpose {
-        FlushPurpose::Quit | FlushPurpose::Close => {
-            drop(flush);
-            let terminal: State<Terminal> = app.state();
-            terminal.close(LABEL);
-            app.exit(0);
+/// End the shell and exit. The one way out, from every path that has decided.
+///
+/// `quitting` is raised first and never lowered again: `app.exit` re-enters
+/// through `ExitRequested`, and that re-entry finding a quit already under way
+/// is what lets it pass straight through instead of asking the page to flush a
+/// second time.
+fn go(app: &AppHandle) {
+    {
+        let state: State<AppState> = app.state();
+        *state.quitting.lock().unwrap() = true;
+    }
+    let terminal: State<Terminal> = app.state();
+    terminal.close(LABEL);
+    app.exit(0);
+}
+
+/// Resolve flush ask `generation`, if it is still the ask in flight — the
+/// report and the grace timer both land here, and whichever comes second finds
+/// the operation gone and stands down.
+fn finish_flush(app: &AppHandle, generation: u64, report: Option<FlushReport>) {
+    {
+        let state: State<AppState> = app.state();
+        let mut flush = state.flush.lock().unwrap();
+        match &flush.current {
+            Some(op) if op.generation == generation => {}
+            _ => return,
+        }
+        flush.current = None;
+    }
+    match after_flush(report) {
+        AfterFlush::Go => go(app),
+        AfterFlush::Stay => {
+            // The page is showing the reader what is unsaved, with its own
+            // Retry and Quit-and-discard. Nothing to add here but the window.
+            let state: State<AppState> = app.state();
+            *state.quitting.lock().unwrap() = false;
+        }
+        AfterFlush::Ask => {
+            {
+                let state: State<AppState> = app.state();
+                *state.quitting.lock().unwrap() = false;
+            }
+            if ask_about_a_silent_page(app) {
+                go(app);
+            }
         }
     }
+}
+
+/// The window did not answer. Ask the reader, natively, because the page that
+/// would have drawn the question is the thing that is not answering.
+///
+/// True when they chose to go anyway. `blocking_show` is why this is only ever
+/// called from a spawned thread: it runs a modal loop.
+fn ask_about_a_silent_page(app: &AppHandle) -> bool {
+    app.dialog()
+        .message(
+            "The window has not confirmed that your unsaved text and window arrangement were \
+             saved. Quitting now may lose anything typed since the last save.",
+        )
+        .title("Ork is not answering")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit and discard".to_string(),
+            "Keep the window open".to_string(),
+        ))
+        .blocking_show()
 }
 
 // ── installing the CLI ──────────────────────────────────────────────────
@@ -1369,6 +1453,8 @@ fn main() {
             launch_target,
             open_repo,
             pick_repo,
+            quit_discarding,
+            quit_window,
             recent_repos,
             remove_recent,
             service_marker,
@@ -1432,9 +1518,11 @@ fn main() {
             }
             match event.id().as_ref() {
                 "ork-quit" => {
-                    if !request_quit(app) {
-                        app.exit(0); // already mid-flush or emit failed: just go
-                    }
+                    // A refused ask is one already in flight — the page is
+                    // saving, or it is showing the reader what it could not
+                    // save — and a second Cmd-Q must not walk past either of
+                    // those. It costs a keystroke; the alternative costs text.
+                    let _ = request_quit(app);
                 }
                 // Off the event loop, because the picker blocks on the thread
                 // that would have to run the dialog. A cancel opens nothing.

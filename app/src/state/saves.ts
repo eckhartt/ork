@@ -226,6 +226,23 @@ export function hasPending(keys?: readonly string[]): boolean {
   return keys.some((key) => open.has(key));
 }
 
+/**
+ * Drop every pending payload — the arrangement half of Quit and discard.
+ *
+ * "Discard applies to remaining in-memory state only and does not undo
+ * acknowledged graph/SQLite writes" (specification `01M21RJYQP`, decision 7),
+ * and that is exactly the reach of this: the queue is in-memory by
+ * construction, a payload that was acknowledged left it at the acknowledgement,
+ * and nothing here can reach the daemon at all. A send already in flight is not
+ * cancelled either — it may land, and a landed write is one the reader keeps.
+ */
+export function discardPendingSaves(): void {
+  for (const entry of pending.values()) if (entry.timer != null) clearTimeout(entry.timer);
+  pending.clear();
+  failure = null;
+  publish();
+}
+
 /** Forget everything. Tests only: a module-scope queue outlives a test file. */
 export function resetSaves(): void {
   for (const entry of pending.values()) if (entry.timer != null) clearTimeout(entry.timer);

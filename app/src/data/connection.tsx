@@ -619,7 +619,11 @@ export interface OrkConnection {
    * went through the selected repository would write one repository's text
    * into another's node, because node IDs are not unique across repositories.
    */
-  rpcOn: <T>(registration: string | null, op: ClientOp | ArrangementOp, args?: unknown[]) => Promise<T>;
+  rpcOn: <T>(
+    registration: string | null,
+    op: ClientOp | ArrangementOp | 'session.close',
+    args?: unknown[],
+  ) => Promise<T>;
   /**
    * Fire-and-forget RPC for page teardown in the browser. `beforeunload` and
    * `pagehide` cannot await, so the request goes out with `keepalive` (it
@@ -1165,7 +1169,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
   const rpcOn = useCallback(
     async <T,>(
       registration: string | null,
-      op: ClientOp | ArrangementOp,
+      op: ClientOp | ArrangementOp | 'session.close',
       args: unknown[] = [],
     ): Promise<T> => {
       const endpoint = endpointRef.current;

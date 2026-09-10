@@ -6,7 +6,6 @@ import {
   type NodeSnapshot,
 } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
-import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 import { currentRepo } from '../launch/repoScope.js';
 
 /**
@@ -874,36 +873,6 @@ export function forgetDrafts(at: string): void {
 }
 
 /**
- * Why the chassis is asking for a flush: the app is quitting, or this window is
- * closing. Completion is reported back with the same purpose so the chassis
- * resolves the operation that asked, never the other one.
- *
- * There is no `switch` any more. Opening a repository no longer replaces the
- * one this window is showing — it adds it — so there is nothing to save first,
- * and "navigation switches immediately; pending drafts continue saving through
- * their original registration" (specification `01M21RJYQP`, decision 7) is the
- * rule that replaces the wait. What a *repository close* flushes is that
- * repository's drafts, and that is `repos/close.ts`, not a chassis ask.
- */
-export type FlushPurpose = 'quit' | 'close';
-
-/**
- * One chassis flush ask, one step below the Tauri surface so a test can stand
- * in for `invoke`: save everything, then report done for `purpose`. The report
- * goes out even when a save failed — the text is kept either way (see
- * flushDraft), and withholding the report would only spend the chassis's whole
- * grace period without saving anything more.
- */
-export function flushForChassis(
-  purpose: FlushPurpose,
-  invoke: (cmd: string, args: { purpose: FlushPurpose }) => Promise<unknown>,
-): Promise<void> {
-  return flushAllDrafts().finally(() => {
-    void invoke('drafts_flushed', { purpose }).catch(() => {});
-  });
-}
-
-/**
  * Suspend saving for a node while keeping its text. Used when a node turns
  * read-only mid-edit: pushing the draft would only earn an ORK_FROZEN, so the
  * draft waits, visible, until the user discards it or the node reopens.
@@ -1073,6 +1042,18 @@ export function useDraftMarks(): ReadonlyMap<string, DraftMark> {
 }
 
 /**
+ * Every registration this window is holding a draft for.
+ *
+ * The quit flush's question, and it is asked of the store rather than of the
+ * open list on purpose: a draft outlives the canvas that produced it and is
+ * keyed by the registration it was typed in, so what has to be saved before
+ * the window goes is exactly this set — not whatever the switcher is showing.
+ */
+export function draftScopes(): string[] {
+  return [...new Set([...entries.values()].map((entry) => entry.scope))];
+}
+
+/**
  * Wires the store to the daemon. Called once from the app shell so drafts
  * keep saving (and retrying) no matter which page or panel is mounted.
  *
@@ -1127,7 +1108,7 @@ export function useDraftTransport(): void {
         ),
       );
     // Browser only, and best effort: the desktop shell holds the window open
-    // for a real flush instead (see useDraftFlushOnClose). WKWebView dispatches
+    // for a real flush instead (`state/quit.ts`). WKWebView dispatches
     // neither of these when the window is closed or the app quits.
     window.addEventListener('beforeunload', onUnload);
     window.addEventListener('pagehide', onUnload);
@@ -1136,50 +1117,4 @@ export function useDraftTransport(): void {
       window.removeEventListener('pagehide', onUnload);
     };
   }, [rpcOnUnload]);
-}
-
-/**
- * The desktop path. macOS deallocates the WKWebView on window close and on
- * Cmd-Q without dispatching beforeunload or pagehide, so the chassis holds
- * the close instead: it asks here, we save with ordinary RPC — the window is
- * still alive, so there is no beacon quota and we can wait for the daemon to
- * answer — and then tell it to proceed. The ask carries its purpose (a quit, a
- * repo switch, or this window closing) and the report echoes it back, so the
- * chassis knows which operation the saves have unblocked. The chassis caps the wait, so a slow or
- * dead daemon delays quit rather than preventing it.
- *
- * Mounted above the launch gate rather than beside the transport, because the
- * ask goes out whatever is on screen: the welcome page holds no drafts, and a
- * page that never answers costs every quit from it the chassis's full grace
- * period. What there is to save lives in this module, not in the connection,
- * so answering has never needed one.
- */
-function useDraftFlushOnClose(): void {
-  useEffect(() => {
-    if (!hasChassis()) return;
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
-    void (async () => {
-      const { invoke } = await import('@tauri-apps/api/core');
-      // Scoped to this window: the ask names one workspace, and a page that
-      // answered somebody else's would report saves for a window it is not.
-      const stop = await listenForThisWindow<FlushPurpose>('ork:flush-drafts', (purpose) => {
-        void flushForChassis(purpose, invoke);
-      });
-      if (disposed) stop();
-      else unlisten = stop;
-    })();
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-}
-
-/** `useDraftFlushOnClose`, as something main.tsx can mount. Draws nothing. */
-export function DraftFlush(): null {
-  useDraftFlushOnClose();
-  return null;
 }

@@ -14,45 +14,65 @@
 /// and its name is what every `emit_to` and every scoped listener names.
 pub const LABEL: &str = "main";
 
-/// Why a flush is being asked for.
+/// What the page says when a flush ask comes back.
 ///
-/// The purpose rides the event to the page, comes back on `drafts_flushed`, and
-/// decides what completion does. Both of these end the window; they stay apart
-/// because they are asked from different places and a reader of the event
-/// should be able to tell which happened.
+/// The ask goes out with a generation, this comes back naming the same one, and
+/// between them the page has saved every draft in every open repository and
+/// every pending view snapshot, and waited for the daemon to acknowledge them:
+/// "UI close/quit flushes all drafts and pending UI state and waits for
+/// acknowledgements" (specification `01M21RJYQP`, decision 7).
 ///
-/// There is no `Switch`. An Open used to replace the repository this window was
-/// showing, so the page had to save first; it adds one to the list the page
-/// holds now, and "navigation switches immediately" (specification
-/// `01M21RJYQP`, decision 7). What a repository *close* flushes is that
-/// repository's drafts, and the page orders that itself — the chassis is not
-/// asked and has nothing to wait for.
+/// There is no purpose riding it any more. There used to be one — `Switch`,
+/// `Close`, `Quit` — from when a window showed one repository and an Open
+/// replaced it; an Open adds one now, a repository close is ordered by the page
+/// itself, and what is left is the window going away. What the chassis needs to
+/// know is not *why* it asked but *what happened*, so that is what the report
+/// carries.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FlushPurpose {
-    Quit,
-    Close,
+pub enum FlushReport {
+    /// Everything this window held is on disk. The window may go.
+    Flushed,
+    /// Something is not saved and could not be — a save the daemon refused, or
+    /// a recovery copy nobody has copied or discarded yet. The reader has to
+    /// choose, and the page is showing them the choice.
+    Blocked,
 }
 
-/// Which ask wins when two land at once. Quit beats a close, and an ask that
-/// meets its own kind collapses into it.
-pub fn precedence(purpose: FlushPurpose) -> u8 {
-    match purpose {
-        FlushPurpose::Quit => 2,
-        FlushPurpose::Close => 1,
+/// What the chassis does when a flush ask ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AfterFlush {
+    /// Close the shell and exit. The daemon is not signalled.
+    Go,
+    /// Keep the window. The page is offering Retry and Quit-and-discard.
+    Stay,
+    /// Keep the window and ask the reader here, natively: the page never
+    /// answered, so it cannot be the one offering the choice.
+    Ask,
+}
+
+/// The rule, whole: `None` is the grace period running out in silence.
+///
+/// A page that cannot save answers `Blocked` — it answers either way, which is
+/// what makes silence mean something specific. So the three cases are three
+/// different facts, and only one of them lets the window go.
+pub fn after_flush(report: Option<FlushReport>) -> AfterFlush {
+    match report {
+        Some(FlushReport::Flushed) => AfterFlush::Go,
+        Some(FlushReport::Blocked) => AfterFlush::Stay,
+        None => AfterFlush::Ask,
     }
 }
 
 /// One flush ask in flight.
 ///
-/// It carries no continuation any more. The one operation that had something to
-/// do *after* the saves landed was a repository switch, and a switch no longer
-/// waits for them: both purposes left end the window, so what follows a flush
-/// is always the same thing.
+/// It carries no purpose and no continuation. The one operation that had
+/// something to do *after* the saves landed was a repository switch, and a
+/// switch no longer waits for them; what follows a flush now is the window
+/// going, staying, or asking.
 pub struct FlushOp {
-    pub purpose: FlushPurpose,
-    /// Which ask this is, so a grace timer armed for an ask a quit has since
-    /// superseded stands down instead of resolving the wrong operation.
+    /// Which ask this is, so a report or a grace timer belonging to an ask that
+    /// has since been superseded resolves nothing.
     pub generation: u64,
 }
 
@@ -131,23 +151,46 @@ mod tests {
         assert_eq!(badge_shown(Some(Badge::Offline)), Some(Badge::Offline));
     }
 
+    // — what a finished flush ask means —
+
     #[test]
-    fn quit_beats_a_close() {
-        assert!(precedence(FlushPurpose::Quit) > precedence(FlushPurpose::Close));
+    fn a_window_goes_only_when_the_page_says_everything_landed() {
+        assert_eq!(after_flush(Some(FlushReport::Flushed)), AfterFlush::Go);
     }
 
     #[test]
-    fn a_purpose_is_worded_the_way_the_page_reads_it() {
-        let json = |purpose: FlushPurpose| serde_json::to_string(&purpose).expect("serialize");
-        assert_eq!(json(FlushPurpose::Quit), "\"quit\"");
-        assert_eq!(json(FlushPurpose::Close), "\"close\"");
+    fn a_page_that_could_not_save_keeps_the_window_open() {
+        // "Any failure or unresolved conflicting copy keeps the window open
+        // with Retry or explicit Quit and discard unsaved changes"
+        // (specification `01M21RJYQP`, decision 7). The page is the one
+        // offering that choice, because it is the one that knows what is
+        // unsaved and in which repository.
+        assert_eq!(after_flush(Some(FlushReport::Blocked)), AfterFlush::Stay);
     }
 
     #[test]
-    fn there_is_no_switch_purpose_left_to_ask_for() {
-        // An Open adds a repository rather than replacing one, so a flush
-        // before it would be a wait for nothing.
-        assert!(serde_json::from_str::<FlushPurpose>("\"switch\"").is_err());
+    fn a_page_that_never_answered_is_asked_about_here_and_never_assumed_saved() {
+        // The old handshake exited on this timer. That is exactly the silent
+        // loss the ticket exists to stop: nobody confirmed the text was
+        // written, so the window stays and the reader is asked natively — the
+        // page cannot draw the question if it is not running.
+        assert_eq!(after_flush(None), AfterFlush::Ask);
+    }
+
+    #[test]
+    fn a_report_is_worded_the_way_the_page_writes_it() {
+        let read = |json: &str| serde_json::from_str::<FlushReport>(json).expect("a report");
+        assert_eq!(read("\"flushed\""), FlushReport::Flushed);
+        assert_eq!(read("\"blocked\""), FlushReport::Blocked);
+    }
+
+    #[test]
+    fn there_is_no_purpose_left_to_ask_for() {
+        // An Open adds a repository rather than replacing one, and a
+        // repository close is ordered by the page; the ask that is left is the
+        // window going away, and it needs no name.
+        assert!(serde_json::from_str::<FlushReport>("\"switch\"").is_err());
+        assert!(serde_json::from_str::<FlushReport>("\"quit\"").is_err());
     }
 
     // — a total that is only part of the answer —

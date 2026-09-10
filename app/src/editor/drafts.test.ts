@@ -20,7 +20,6 @@ import {
   flushAllDrafts,
   flushDraft,
   flushDraftsOnUnload,
-  flushForChassis,
   holdDraft,
   noteEdit,
   observeBody,
@@ -300,25 +299,6 @@ describe('draft store', () => {
     ]);
   });
 
-  // The chassis's ask names what it is for — a quit, or this window closing —
-  // and the report must echo that purpose back, so the chassis resolves the
-  // operation that asked instead of exiting under the other one.
-  it('reports flush completion with the purpose of the ask', async () => {
-    const saver = echo();
-    setDraftSaver(saver);
-    const invoke = vi.fn().mockResolvedValue(undefined);
-    seed('r');
-    noteEdit('r', () => 'closing the window');
-    await flushForChassis('close', invoke);
-    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'r', 'closing the window', EMPTY);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'close' });
-    seed('s');
-    noteEdit('s', () => 'now quitting');
-    await flushForChassis('quit', invoke);
-    expect(saver).toHaveBeenNthCalledWith(2, HERE, 's', 'now quitting', EMPTY);
-    expect(invoke).toHaveBeenNthCalledWith(2, 'drafts_flushed', { purpose: 'quit' });
-  });
-
   // ── the body precondition (`01M21W85DD`) ───────────────────────────
 
   it('saves against the version the graph last showed, not against nothing', async () => {
@@ -406,13 +386,16 @@ describe('draft store', () => {
     expect(sent).toEqual([['z', 'about to quit', bodyVersion('on disk')]]);
   });
 
-  it('reports even when a save fails or the report itself is refused', async () => {
+  it('keeps the text when a flush cannot save it', async () => {
+    // The chassis half of this moved to `state/quit.ts` — one window holds many
+    // repositories now, and a quit flushes all of them plus the arrangement.
+    // What stays here is the promise the flush itself makes: a save that failed
+    // never costs the text.
     setDraftSaver(rejecting('ORK_UNREACHABLE', 'daemon down'));
-    const invoke = vi.fn().mockRejectedValue(new Error('webview going away'));
     seed('t');
     noteEdit('t', () => 'kept for the retry');
-    await flushForChassis('quit', invoke);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'quit' });
-    expect(draftText('t')).toBe('kept for the retry'); // the text survives
+    await flushAllDrafts();
+    expect(draftText('t')).toBe('kept for the retry');
+    expect(draftStatus('t').error).toBe('The ork service could not be reached. The text is kept here.');
   });
 });

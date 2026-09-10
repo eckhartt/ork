@@ -3,9 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { RouterProvider } from '@tanstack/react-router';
 import { OrkProvider } from './data/connection.js';
 import { DockBadge } from './data/dockBadge.js';
-import { DraftFlush } from './editor/drafts.js';
 import { LaunchGate } from './launch/LaunchGate.js';
 import { RepoSwitcher } from './repos/RepoSwitcher.js';
+import { QuitFlush } from './state/QuitBanner.js';
 import { router } from './routes.js';
 import './styles.css';
 
@@ -23,12 +23,17 @@ import './styles.css';
 //
 // The dock badge is above the gate too, because the count it draws is the sum
 // across every open repository (specification `01M21RJYQP`, decision 7) and not
-// the selected one's. The flush responder stays outside everything: the chassis
-// asks whatever page is up.
+// the selected one's.
+//
+// The quit responder is inside the connection and above the gate: the chassis
+// asks whatever page is up — the welcome screen included — and what it saves
+// spans every repository this window holds, not the selected one. It needs the
+// connection for the one thing it does *after* everything is stored, which is
+// give the session back.
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <DraftFlush />
     <OrkProvider>
+      <QuitFlush />
       <DockBadge />
       <div className="flex h-full flex-col">
         <RepoSwitcher />
