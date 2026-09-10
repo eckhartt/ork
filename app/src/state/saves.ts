@@ -38,13 +38,30 @@ interface Pending {
   payload: unknown;
   send: Send;
   timer: ReturnType<typeof setTimeout> | null;
-  /** True while its send is in flight, so a flush can wait for it. */
-  inFlight: Promise<void> | null;
 }
 
+/** Payloads waiting to go out, one per key. */
 const pending = new Map<string, Pending>();
+/**
+ * Sends that are out and not yet answered, one per key.
+ *
+ * Kept beside the queue rather than on its entries, because a key's entry
+ * leaves the queue when its send goes out and a newer entry may arrive under
+ * the same key while it is away. Anything that asks "is this key stored?" — a
+ * flush, a close, the banner — has to see the send that is still out, not only
+ * what is waiting behind it: "never report persistence before
+ * acknowledgement". And a send that goes out for a key waits on the one
+ * already out, whichever entry it came from, so two writes of one key never
+ * cross on the wire.
+ */
+const inFlight = new Map<string, Promise<void>>();
 const listeners = new Set<() => void>();
 let failure: string | null = null;
+
+/** The keys that are not yet acknowledged: waiting, out, or both. */
+function unacknowledged(): Set<string> {
+  return new Set([...pending.keys(), ...inFlight.keys()]);
+}
 
 /**
  * A snapshot object, replaced whenever anything changes.
@@ -55,14 +72,14 @@ let failure: string | null = null;
 export interface SaveState {
   /** The error the reader is shown, or null when everything landed. */
   error: string | null;
-  /** How many keys are waiting — what a Retry would send. */
+  /** How many keys are not yet acknowledged — waiting to go, or out. */
   pending: number;
 }
 
 let snapshot: SaveState = { error: null, pending: 0 };
 
 function publish(): void {
-  snapshot = { error: failure, pending: pending.size };
+  snapshot = { error: failure, pending: unacknowledged().size };
   for (const listener of listeners) listener();
 }
 
@@ -92,7 +109,7 @@ export function pendingPayload(key: string): unknown {
 export function queueSave(key: string, payload: unknown, send: Send, debounceMs: number): void {
   const existing = pending.get(key);
   if (existing?.timer != null) clearTimeout(existing.timer);
-  const entry: Pending = { payload, send, timer: null, inFlight: existing?.inFlight ?? null };
+  const entry: Pending = { payload, send, timer: null };
   pending.set(key, entry);
   if (debounceMs <= 0) {
     void run(key);
@@ -104,21 +121,31 @@ export function queueSave(key: string, payload: unknown, send: Send, debounceMs:
   publish();
 }
 
+/**
+ * Send what is waiting under `key`, once whatever is already out for it has
+ * been answered.
+ *
+ * Only one send per key is ever out. A payload queued while one is away waits
+ * for it rather than racing it: two writes of one key crossing on the wire
+ * could land in either order, and the later value must win. The wait is on
+ * the flight in the map and not on anything the entry carries, so it holds
+ * for an entry queued *after* the send went out as much as for one queued
+ * before — and it holds for a caller with nothing queued at all, which is how
+ * a flush waits for a send that is already on its way.
+ */
 async function run(key: string): Promise<void> {
+  const prior = inFlight.get(key);
+  if (prior !== undefined) {
+    await prior;
+    // Whatever is pending *now* is what goes next, which may be the payload
+    // this call was made for, a newer one that replaced it, or nothing.
+    return run(key);
+  }
   const entry = pending.get(key);
   if (entry === undefined) return;
   if (entry.timer != null) {
     clearTimeout(entry.timer);
     entry.timer = null;
-  }
-  // Only one send per key in flight. A newer payload queued while this one is
-  // out waits for it rather than racing it: two writes of one key crossing on
-  // the wire could land in either order, and the later value must win.
-  if (entry.inFlight !== null) {
-    await entry.inFlight;
-    // Whatever is pending *now* is what goes next, which may be this payload
-    // or a newer one that replaced it.
-    return run(key);
   }
 
   const payload = entry.payload;
@@ -126,35 +153,34 @@ async function run(key: string): Promise<void> {
   // Off the queue before the send: a payload queued while this is in flight is
   // a new entry, and putting this one back on failure must not overwrite it.
   pending.delete(key);
-  publish();
 
-  const flight = (async () => {
-    try {
-      await send(payload);
-      // Nothing left waiting anywhere: the reader's arrangement is stored, and
-      // the error goes with it.
-      if (failure !== null && pending.size === 0) {
-        failure = null;
+  // The bookkeeping is inside the flight, not after it, so that everything
+  // awaiting the flight — a flush, a later send of this key — resumes with the
+  // answer already recorded. The send is reached through a resolved promise so
+  // that a `send` which throws synchronously is a failed flight like any other.
+  const flight: Promise<void> = Promise.resolve()
+    .then(() => send(payload))
+    .then(
+      () => {
+        if (inFlight.get(key) === flight) inFlight.delete(key);
+        // Nothing left waiting or out, anywhere: the reader's arrangement is
+        // stored, and the error goes with it.
+        if (failure !== null && pending.size === 0 && inFlight.size === 0) failure = null;
         publish();
-      }
-    } catch (err) {
-      // Put it back, unless something newer took the key — the newer payload
-      // is the state as it is now, and that is what a Retry should send.
-      if (!pending.has(key)) {
-        pending.set(key, { payload, send, timer: null, inFlight: null });
-      }
-      failure = messageOf(err);
-      publish();
-    }
-  })();
-  entry.inFlight = flight;
-  // The entry is off the map, so a caller that re-queued this key while the
-  // send was out has its own entry; give that one the flight to wait on.
-  const successor = pending.get(key);
-  if (successor !== undefined) successor.inFlight = flight;
+      },
+      (err: unknown) => {
+        if (inFlight.get(key) === flight) inFlight.delete(key);
+        // Put it back, unless something newer took the key — the newer
+        // payload is the state as it is now, and that is what a Retry should
+        // send.
+        if (!pending.has(key)) pending.set(key, { payload, send, timer: null });
+        failure = messageOf(err);
+        publish();
+      },
+    );
+  inFlight.set(key, flight);
+  publish();
   await flight;
-  const after = pending.get(key);
-  if (after?.inFlight === flight) after.inFlight = null;
 }
 
 function messageOf(err: unknown): string {
@@ -171,9 +197,15 @@ function messageOf(err: unknown): string {
  * Retry rather than closing over an arrangement nobody stored.
  *
  * `keys` narrows it to one repository's saves for a repository close.
+ *
+ * A send that is already out counts as waiting: the flush resolves when it
+ * has been answered, not when it was started. A quit that returned while a
+ * write was still on the wire would be reporting persistence before
+ * acknowledgement.
  */
 export async function flushSaves(keys?: readonly string[]): Promise<void> {
-  const targets = keys === undefined ? [...pending.keys()] : keys.filter((key) => pending.has(key));
+  const open = unacknowledged();
+  const targets = keys === undefined ? [...open] : keys.filter((key) => open.has(key));
   await Promise.all(targets.map((key) => run(key)));
 }
 
@@ -184,16 +216,23 @@ export async function retrySaves(): Promise<void> {
   await flushSaves();
 }
 
-/** Whether anything under these keys is still waiting — a close's question. */
+/**
+ * Whether anything under these keys is not yet acknowledged — a close's
+ * question. A send that is out and unanswered is a yes.
+ */
 export function hasPending(keys?: readonly string[]): boolean {
-  if (keys === undefined) return pending.size > 0;
-  return keys.some((key) => pending.has(key));
+  const open = unacknowledged();
+  if (keys === undefined) return open.size > 0;
+  return keys.some((key) => open.has(key));
 }
 
 /** Forget everything. Tests only: a module-scope queue outlives a test file. */
 export function resetSaves(): void {
   for (const entry of pending.values()) if (entry.timer != null) clearTimeout(entry.timer);
   pending.clear();
+  // A flight left over from another test settles into a map that no longer
+  // holds it, and does nothing.
+  inFlight.clear();
   failure = null;
   publish();
 }

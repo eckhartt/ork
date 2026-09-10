@@ -176,4 +176,81 @@ describe('a flush sends what is waiting and waits for the answers', () => {
     expect(hasPending(['tabs:a'])).toBe(true);
     expect(saveState().error).toBe('the ork service refused it');
   });
+
+  it('waits for a send that is already out, and counts it as pending until it is answered', async () => {
+    // "Never report persistence before acknowledgement." A write on the wire
+    // is not stored yet: a quit that flushed and returned while it was out
+    // would close over an arrangement nobody has acknowledged.
+    let answer!: () => void;
+    const send = vi.fn(
+      () =>
+        new Promise<unknown>((resolve) => {
+          answer = () => resolve(undefined);
+        }),
+    );
+    queueSave('tabs:a', { tabs: 'a' }, send, IMMEDIATE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(hasPending(['tabs:a'])).toBe(true);
+    expect(hasPending()).toBe(true);
+    expect(saveState().pending).toBe(1);
+
+    let flushed = false;
+    const flush = flushSaves(['tabs:a']).then(() => {
+      flushed = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toBe(false);
+
+    answer();
+    await flush;
+    expect(hasPending(['tabs:a'])).toBe(false);
+    expect(saveState().pending).toBe(0);
+  });
+});
+
+describe('one send per key on the wire', () => {
+  it('holds a value queued while its key is out, so the older write cannot land last', async () => {
+    // Two sends held open, answered in the order the test chooses. Without
+    // the wait, the newer value's send would go out beside the older one and
+    // the two could be applied in either order.
+    const flights: { payload: unknown; ok: () => void }[] = [];
+    const send = vi.fn(
+      (payload: unknown) =>
+        new Promise<unknown>((resolve) => {
+          flights.push({ payload, ok: () => resolve(undefined) });
+        }),
+    );
+    queueSave('tabs:reg', { tabs: 'old' }, send, IMMEDIATE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+
+    // The reader kept working; the newer arrangement is queued without a
+    // wait, and still does not go out while the older is unanswered.
+    queueSave('tabs:reg', { tabs: 'new' }, send, IMMEDIATE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(pendingPayload('tabs:reg')).toEqual({ tabs: 'new' });
+
+    flights[0]!.ok();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(flights[1]!.payload).toEqual({ tabs: 'new' });
+    expect(hasPending(['tabs:reg'])).toBe(true);
+
+    flights[1]!.ok();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hasPending(['tabs:reg'])).toBe(false);
+  });
+
+  it('treats a send that throws synchronously as a failed flight, not a crash', async () => {
+    const send = vi.fn(() => {
+      throw new Error('bad payload');
+    }) as unknown as (payload: unknown) => Promise<unknown>;
+    queueSave('panes', { width: 1 }, send, IMMEDIATE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(saveState().error).toBe('bad payload');
+    expect(hasPending(['panes'])).toBe(true);
+    expect(pendingPayload('panes')).toEqual({ width: 1 });
+  });
 });
