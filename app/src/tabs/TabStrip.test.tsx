@@ -1,10 +1,11 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { OrkProvider } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
 import { storeTabs, TABS_KEY } from './persist.js';
 import { TabStrip, ROOT_TAB_TITLE } from './TabStrip.js';
+import { clearTabStores } from './registry.js';
 import { TabsProvider } from './useTabs.js';
 import { goTo, initialTabs, openTab, type CanvasLocation, type TabsState } from './tabs.js';
 
@@ -33,6 +34,12 @@ function plant(state: TabsState | null) {
     setItem: (key: string, value: string) => void values.set(key, value),
   };
 }
+
+// One tab store per registration, held outside React and outliving every
+// render — which is the whole point of it, and which means a case that plants
+// a different list has to start from an empty registry rather than from
+// whatever the case before it left behind.
+beforeEach(() => clearTabStores());
 
 afterEach(() => {
   delete (globalThis as { sessionStorage?: unknown }).sessionStorage;

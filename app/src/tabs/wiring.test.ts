@@ -433,13 +433,22 @@ describe('the strip is chrome for the window, not for the page', () => {
 });
 
 describe('the tab list is never in the URL', () => {
-  it('lives in `sessionStorage`, under a key that names the repo', () => {
-    // Decision `01m11eymwk` §4, and the multi-repo requirement `01m11dyfc3`:
-    // web storage is per origin and this app is one however many repos are
-    // open in it.
+  it('lives in `sessionStorage`, under a key that names the registration', () => {
+    // Decision `01m11eymwk` §4, and the multi-repository requirement
+    // `01m11dyfc3`: web storage is per origin and this app is one however many
+    // repositories are open in it.
     expect(PERSIST).toContain("repoScopedKey(TABS_KEY, repo)");
-    expect(BINDING).toContain('readTabs(globalThis.sessionStorage, currentRepo(), at)');
+    expect(BINDING).toContain('readTabs(globalThis.sessionStorage, repo, at)');
     expect(BINDING).toContain('writeTabs(globalThis.sessionStorage, repo, state)');
+  });
+
+  it('holds one store per registration, outside React', () => {
+    // A window switches between the repositories it has open without
+    // reloading, so a store created inside the provider would be destroyed by
+    // the very switch it exists to survive (specification `01M21RJYQP`,
+    // decision 7).
+    expect(BINDING).toContain('tabStoreFor(repo ?? \'\'');
+    expect(BINDING).not.toContain('useState(');
   });
 
   it('is not something the strip could put in a URL even by accident', () => {

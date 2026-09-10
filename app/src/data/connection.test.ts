@@ -589,6 +589,134 @@ describe('the event stream', () => {
   });
 });
 
+/**
+ * A window with several repositories open has one session and one stream. A
+ * repository opened *after* the connection came up is subscribed on that
+ * stream — "do not reload the webview on repository switch" (specification
+ * `01M21RJYQP`, decision 7) — and a repository the reader closes gives its
+ * subscription back on the same one.
+ */
+describe('a repository opened after the connection came up', () => {
+  /** Attach, acknowledge, and hand back the live connection. */
+  async function live(handles: string[] = []) {
+    const recorder = socketRecorder();
+    const events: ServerEvent[] = [];
+    const handle = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: (event) => events.push(event),
+      onOffline: () => {},
+      open: recorder.open,
+      attach: async () => ({ session: 'sess-1', handles }),
+    });
+    await settle();
+    const socket = recorder.sockets[0]!;
+    socket.deliver({
+      type: 'session.attached',
+      session: 'sess-1',
+      generation: 3,
+      epoch: 'e1',
+      build: appBuildId,
+      heartbeatMs: 15_000,
+      expiryMs: 60_000,
+    });
+    return { recorder, socket, events, handle };
+  }
+
+  it('subscribes on the stream that is already up, taking no new socket', async () => {
+    const { socket, recorder, handle } = await live(['handle-a']);
+    const before = handle.generation();
+    const id = handle.subscribe('handle-b');
+
+    expect(socket.sent).toEqual([
+      { type: 'session.attach', session: 'sess-1' },
+      { type: 'subscribe', id: 's1', handle: 'handle-a' },
+      { type: 'subscribe', id, handle: 'handle-b' },
+    ]);
+    // The two proofs that nothing was reloaded: one socket for the window's
+    // lifetime, and a connection generation that did not move. A generation
+    // that moved would mean a fresh session, fresh handles and fresh
+    // snapshots — which is what a switch must never cost.
+    expect(recorder.sockets).toHaveLength(1);
+    expect(handle.generation()).toBe(before);
+  });
+
+  it('follows the repository it subscribed to, in its own sequence', async () => {
+    const { socket, events, handle } = await live();
+    const id = handle.subscribe('handle-b');
+    const frame = (type: 'repo.snapshot' | 'repo.event', sequence: number) => ({
+      type,
+      session: 'sess-1',
+      generation: 3,
+      handle: 'handle-b',
+      subscription: id,
+      registration: 'reg-b',
+      sequence,
+      info: {},
+      snapshot: { at: sequence },
+    });
+    socket.deliver(frame('repo.snapshot', 4));
+    socket.deliver(frame('repo.event', 5));
+    expect(events.filter((event) => event.type !== 'session.attached')).toHaveLength(2);
+  });
+
+  it('gives the subscription back on close, and stops applying its frames', async () => {
+    const { socket, events, handle } = await live();
+    const id = handle.subscribe('handle-b');
+    handle.unsubscribe(id);
+    expect(socket.sent.at(-1)).toEqual({ type: 'unsubscribe', id });
+
+    socket.deliver({
+      type: 'repo.event',
+      session: 'sess-1',
+      generation: 3,
+      handle: 'handle-b',
+      subscription: id,
+      registration: 'reg-b',
+      sequence: 9,
+      snapshot: {},
+    });
+    // Nothing from a subscription this window gave back is applied: the entry
+    // is gone from the open list, and there is nothing left to draw it into.
+    expect(events.filter((event) => event.type === 'repo.event')).toHaveLength(0);
+  });
+
+  it('says nothing twice for a subscription it has already given back', async () => {
+    const { socket, handle } = await live();
+    const id = handle.subscribe('handle-b');
+    handle.unsubscribe(id);
+    const sent = socket.sent.length;
+    handle.unsubscribe(id);
+    expect(socket.sent).toHaveLength(sent);
+  });
+
+  it('holds a subscription taken before the acknowledgement until there is one', async () => {
+    const recorder = socketRecorder();
+    const handle = openConnection({
+      discover: async () => ENDPOINT,
+      onEvent: () => {},
+      onOffline: () => {},
+      open: recorder.open,
+      attach: async () => ({ session: 'sess-1', handles: [] }),
+    });
+    await settle();
+    const socket = recorder.sockets[0]!;
+    const id = handle.subscribe('handle-b');
+    // A stream that has not attached names no session, so the daemon has
+    // nothing to check the handle against: the frame waits.
+    expect(socket.sent).toEqual([{ type: 'session.attach', session: 'sess-1' }]);
+    socket.deliver({
+      type: 'session.attached',
+      session: 'sess-1',
+      generation: 1,
+      epoch: 'e1',
+      build: appBuildId,
+      heartbeatMs: 15_000,
+      expiryMs: 60_000,
+    });
+    expect(socket.sent.at(-1)).toEqual({ type: 'subscribe', id, handle: 'handle-b' });
+  });
+});
+
 describe('the retry ladder', () => {
   it('is 250 ms, 1 s, 2 s, then 5 s for every attempt after', () => {
     // "delays of 250 ms, 1 s, 2 s, then 5 s between attempts while open"

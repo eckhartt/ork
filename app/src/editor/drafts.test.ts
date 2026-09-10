@@ -32,7 +32,9 @@ import {
 /** The daemon answers with the body it stored, and the version it is now at. */
 const stored = (body: string) => ({ body, bodyVersion: bodyVersion(body) });
 const echo = () =>
-  vi.fn().mockImplementation((_id: string, body: string) => Promise.resolve(stored(body)));
+  vi.fn().mockImplementation((_at: string, _id: string, body: string) =>
+    Promise.resolve(stored(body)),
+  );
 const rejecting = (code: string, message: string) =>
   vi.fn().mockRejectedValue(Object.assign(new Error(message), { code }));
 
@@ -41,6 +43,16 @@ const rejecting = (code: string, message: string) =>
  * and therefore the precondition every first save below names.
  */
 const EMPTY = bodyVersion('');
+
+/**
+ * The registration these cases type in.
+ *
+ * Nothing is selected in a unit test, so the scope is the empty one — which is
+ * exactly what browser development against a manual daemon gets before a
+ * repository is open, and it is a scope like any other. The registration keying
+ * itself is pinned in `drafts.scope.test.ts`.
+ */
+const HERE = '';
 
 /**
  * What the graph told the draft store this node's body is.
@@ -65,7 +77,7 @@ describe('draft store', () => {
     expect(draftStatus('a').state).toBe('dirty');
     expect(saver).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(900);
-    expect(saver).toHaveBeenCalledExactlyOnceWith('a', 'hello', EMPTY);
+    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'a', 'hello', EMPTY);
     expect(draftStatus('a').state).toBe('saved');
     expect(draftText('a')).toBeNull();
   });
@@ -84,7 +96,9 @@ describe('draft store', () => {
     const saver = vi
       .fn()
       .mockRejectedValueOnce(new Error('fetch failed'))
-      .mockImplementation((_id: string, body: string) => Promise.resolve(stored(body)));
+      .mockImplementation((_at: string, _id: string, body: string) =>
+        Promise.resolve(stored(body)),
+      );
     setDraftSaver(saver);
     seed('c');
     noteEdit('c', () => 'draft text');
@@ -115,7 +129,7 @@ describe('draft store', () => {
     seed('e');
     noteEdit('e', () => 'typed');
     await flushDraft('e');
-    expect(saver).toHaveBeenCalledExactlyOnceWith('e', 'typed', EMPTY);
+    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'e', 'typed', EMPTY);
     await vi.advanceTimersByTimeAsync(900);
     expect(saver).toHaveBeenCalledTimes(1); // the debounce timer was cancelled
   });
@@ -134,7 +148,7 @@ describe('draft store', () => {
     expect(saver).not.toHaveBeenCalled();
     resumeDraft('f');
     await vi.advanceTimersByTimeAsync(900);
-    expect(saver).toHaveBeenCalledExactlyOnceWith('f', 'mid-edit when the freeze landed', EMPTY);
+    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'f', 'mid-edit when the freeze landed', EMPTY);
   });
 
   it('discard is the only path that drops text, and asks for a re-seed', async () => {
@@ -157,7 +171,9 @@ describe('draft store', () => {
       .mockImplementationOnce(
         () => new Promise((resolve) => (release = () => resolve(stored('first')))),
       )
-      .mockImplementation((_id: string, body: string) => Promise.resolve(stored(body)));
+      .mockImplementation((_at: string, _id: string, body: string) =>
+        Promise.resolve(stored(body)),
+      );
     setDraftSaver(saver);
     seed('h');
     noteEdit('h', () => 'first');
@@ -166,7 +182,7 @@ describe('draft store', () => {
     noteEdit('h', () => 'first and second');
     release();
     await vi.advanceTimersByTimeAsync(900);
-    expect(saver).toHaveBeenNthCalledWith(2, 'h', 'first and second', bodyVersion('first'));
+    expect(saver).toHaveBeenNthCalledWith(2, HERE, 'h', 'first and second', bodyVersion('first'));
     expect(draftText('h')).toBeNull();
   });
 
@@ -221,7 +237,7 @@ describe('draft store', () => {
     seed('m');
     noteEdit('m', () => 'about to quit');
     const sent: string[] = [];
-    const send = (accept: boolean) => (id: string, body: string) => {
+    const send = (accept: boolean) => (_at: string, id: string, body: string) => {
       if (id === 'm') sent.push(body);
       return accept;
     };
@@ -237,7 +253,7 @@ describe('draft store', () => {
     noteEdit('n', () => 'frozen text');
     holdDraft('n', 'read-only');
     const sent: string[] = [];
-    flushDraftsOnUnload((id) => {
+    flushDraftsOnUnload((_at, id) => {
       sent.push(id);
       return true;
     });
@@ -261,7 +277,9 @@ describe('draft store', () => {
       .mockImplementationOnce(
         () => new Promise((resolve) => (release = () => resolve(stored('one')))),
       )
-      .mockImplementation((_id: string, body: string) => Promise.resolve(stored(body)));
+      .mockImplementation((_at: string, _id: string, body: string) =>
+        Promise.resolve(stored(body)),
+      );
     setDraftSaver(saver);
     seed('p');
     noteEdit('p', () => 'one');
@@ -274,30 +292,30 @@ describe('draft store', () => {
     await flushAllDrafts();
     expect(draftText('p')).toBeNull();
     expect(draftText('q')).toBeNull();
-    expect(saver.mock.calls.filter(([id]) => id === 'p')).toEqual([
-      ['p', 'one', EMPTY],
+    expect(saver.mock.calls.filter(([, id]) => id === 'p')).toEqual([
+      [HERE, 'p', 'one', EMPTY],
       // The second save names what the first one committed, not what the
       // editor started from: the base advances with every accepted save.
-      ['p', 'one and more', bodyVersion('one')],
+      [HERE, 'p', 'one and more', bodyVersion('one')],
     ]);
   });
 
-  // The chassis's ask names what it is for — quit, or a repo switch — and the
-  // report must echo that purpose back, so the chassis resolves the operation
-  // that asked instead of exiting under a switch.
+  // The chassis's ask names what it is for — a quit, or this window closing —
+  // and the report must echo that purpose back, so the chassis resolves the
+  // operation that asked instead of exiting under the other one.
   it('reports flush completion with the purpose of the ask', async () => {
     const saver = echo();
     setDraftSaver(saver);
     const invoke = vi.fn().mockResolvedValue(undefined);
     seed('r');
-    noteEdit('r', () => 'switching repos');
-    await flushForChassis('switch', invoke);
-    expect(saver).toHaveBeenCalledExactlyOnceWith('r', 'switching repos', EMPTY);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'switch' });
+    noteEdit('r', () => 'closing the window');
+    await flushForChassis('close', invoke);
+    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'r', 'closing the window', EMPTY);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('drafts_flushed', { purpose: 'close' });
     seed('s');
     noteEdit('s', () => 'now quitting');
     await flushForChassis('quit', invoke);
-    expect(saver).toHaveBeenNthCalledWith(2, 's', 'now quitting', EMPTY);
+    expect(saver).toHaveBeenNthCalledWith(2, HERE, 's', 'now quitting', EMPTY);
     expect(invoke).toHaveBeenNthCalledWith(2, 'drafts_flushed', { purpose: 'quit' });
   });
 
@@ -310,6 +328,7 @@ describe('draft store', () => {
     noteEdit('u', () => 'what I typed');
     await vi.advanceTimersByTimeAsync(900);
     expect(saver).toHaveBeenCalledExactlyOnceWith(
+      HERE,
       'u',
       'what I typed',
       bodyVersion('what the graph says'),
@@ -326,7 +345,7 @@ describe('draft store', () => {
     noteEdit('v', () => 'mine');
     expect(observeBody('v', 'theirs', bodyVersion('theirs'))).toBeNull();
     await vi.advanceTimersByTimeAsync(900);
-    expect(saver).toHaveBeenCalledExactlyOnceWith('v', 'mine', bodyVersion('the original'));
+    expect(saver).toHaveBeenCalledExactlyOnceWith(HERE, 'v', 'mine', bodyVersion('the original'));
   });
 
   it('keeps the text and stops retrying when the save conflicts', async () => {
@@ -368,7 +387,7 @@ describe('draft store', () => {
     setDraftSaver(echo());
     noteEdit('y', () => 'about to quit, with no base');
     const sent: string[] = [];
-    flushDraftsOnUnload((id) => {
+    flushDraftsOnUnload((_at, id) => {
       sent.push(id);
       return true;
     });
@@ -380,7 +399,7 @@ describe('draft store', () => {
     seed('z', 'on disk');
     noteEdit('z', () => 'about to quit');
     const sent: unknown[][] = [];
-    flushDraftsOnUnload((id, body, version) => {
+    flushDraftsOnUnload((_at, id, body, version) => {
       if (id === 'z') sent.push([id, body, version]);
       return true;
     });

@@ -16,9 +16,9 @@ import { hasChassis } from '../data/chassis.js';
  *
  * The chassis owns the file. Nothing here writes it: `recent_repos` reads,
  * `remove_recent` edits and answers with what is left, and an open is an
- * ordinary `open_repo` whose outcome arrives back through the launch state
- * like any other — or an `open_repo_in_new_window`, which is the same open in
- * a workspace of its own (decision `01M11DYFC3`, rule 5).
+ * ordinary `open_repo` whose outcome arrives back through the open list like
+ * any other. There is one open verb: every recent opens into the one window
+ * this home has (specification `01M21RJYQP`, decision 7).
  */
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -55,10 +55,9 @@ export interface Recents {
   /** Which row Return acts on. `NO_SELECTION` while the list is empty. */
   selected: number;
   select: (index: number) => void;
-  /** Open the row. There is one window per Ork home, so there is one verb:
-   *  Shift+Return: a workspace of its own rather than this window's repo
-   *  replaced. */
-  open: (index: number, spawn?: boolean) => void;
+  /** Open the row. There is one window per Ork home, so there is one verb —
+   *  and one repository more in it, rather than this one's replaced. */
+  open: (index: number) => void;
   remove: (path: string) => void;
 }
 

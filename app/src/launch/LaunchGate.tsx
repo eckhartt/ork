@@ -1,6 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useOrk } from '../data/connection.js';
-import { setCurrentRepo } from './repoScope.js';
 import {
   advanceView,
   INITIAL_VIEW,
@@ -38,9 +37,10 @@ function useLaunchView(): LaunchView {
   const state = launchStateOf(repo);
 
   useEffect(() => {
-    // Recorded before the render, so a store key read by anything mounting
-    // under the gate already names the repository it belongs to.
-    setCurrentRepo(state.state === 'running' ? state.path : null);
+    // Which repository is selected is not recorded here any more: the
+    // connection writes it the moment the selection moves, synchronously, so
+    // the tab registry and the draft store are already scoped by the time
+    // anything mounts under this gate (`launch/repoScope.ts`).
     setView((current) => advanceView(current, state));
     // The state is derived and takes a fresh identity on every render, so the
     // dependency is its content rather than the object.

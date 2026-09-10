@@ -14,7 +14,6 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
-  useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
@@ -23,6 +22,7 @@ import type { CameraChannel } from '../canvas/camera.js';
 import { currentRepo } from '../launch/repoScope.js';
 import { canvasNavigation } from '../pages/canvasSearch.js';
 import { readTabs, storeTabs, writeTabs } from './persist.js';
+import { tabStoreFor } from './registry.js';
 import {
   activeTab,
   createTabStore,
@@ -54,8 +54,14 @@ const TabsContext = createContext<TabStore | null>(null);
  * about to replace.
  */
 export function TabsProvider({ at, children }: { at: CanvasLocation; children: ReactNode }) {
-  const [store] = useState(() =>
-    createTabStore(readTabs(globalThis.sessionStorage, currentRepo(), at)),
+  // One store per registration, held outside React by `registry.ts`. A window
+  // switches between the repositories it has open without reloading, so the
+  // store of the repository being switched *to* has to be the one its reader
+  // left — and a store created here would be torn down by that switch
+  // (specification `01M21RJYQP`, decision 7).
+  const repo = currentRepo();
+  const store = tabStoreFor(repo ?? '', at, () =>
+    createTabStore(readTabs(globalThis.sessionStorage, repo, at)),
   );
 
   /**
@@ -71,7 +77,6 @@ export function TabsProvider({ at, children }: { at: CanvasLocation; children: R
    * from being a `sessionStorage` write per frame.
    */
   useEffect(() => {
-    const repo = currentRepo();
     let written: string | null = null;
     const save = () => {
       const state = store.getState();
@@ -82,7 +87,7 @@ export function TabsProvider({ at, children }: { at: CanvasLocation; children: R
     };
     save();
     return store.subscribe(save);
-  }, [store]);
+  }, [store, repo]);
 
   return <TabsContext.Provider value={store}>{children}</TabsContext.Provider>;
 }

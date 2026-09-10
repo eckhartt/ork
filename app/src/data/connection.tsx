@@ -22,6 +22,24 @@ import type {
 import { appBuildId } from './buildManifest';
 import { hasChassis, listenForThisWindow, type Unlisten } from './chassis';
 import { readServiceMarker, reconnectService, suppressionNotice } from './serviceMarker';
+import { needsMeCount } from '../canvas/wayfinder.js';
+import type { LaunchSource } from '../launch/launchState.js';
+import { setCurrentRepo } from '../launch/repoScope.js';
+import {
+  NO_REPOS,
+  closeFailed,
+  closedRepo,
+  countRepo,
+  openRepo,
+  refuseRepo,
+  repoAt,
+  repoName,
+  resolveRepo,
+  selectRepo,
+  selectedRepo,
+  stateOfRepo,
+  type ReposState,
+} from '../repos/repos.js';
 
 /**
  * The daemon API is the sole data plane (design decision 15); the webview
@@ -171,6 +189,24 @@ export interface ConnectionHandle {
   /** Explicit Reconnect. The one thing that clears a suppression. */
   reconnect: () => void;
   /**
+   * Subscribe to one more repository on the live stream, answering with the
+   * subscription id to give back later.
+   *
+   * This is what a repository opened *after* the connection came up needs: a
+   * window with three repositories open has one session and one stream, and a
+   * fourth Open must not take a fresh session to be heard (specification
+   * `01M21RJYQP`, decision 7 — "Do not reload the webview on repository
+   * switch"). Subscriptions taken this way are dropped on a reconnect like
+   * every other, because a reconnect reopens each repository and takes new
+   * snapshots; the caller subscribes again with its new handles.
+   *
+   * A call with no attached stream tracks the subscription and sends nothing:
+   * the frame goes out when the acknowledgement arrives, never before it.
+   */
+  subscribe: (handle: string) => string;
+  /** Give one subscription back. Idempotent, and safe after a drop. */
+  unsubscribe: (subscription: string) => void;
+  /**
    * This connection's local generation, which every caller tags its own
    * callbacks with. It advances on every attempt, so a reply that arrives
    * after a reconnect can be recognized as belonging to a session that is
@@ -237,6 +273,20 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
   /** The subscriptions the live connection is following, by subscription id. */
   let tracked = new Map<string, Tracked>();
   let subscriptionSeq = 0;
+  /** The live socket's sender, or null before one is open. */
+  let sendFrame: ((frame: unknown) => void) | null = null;
+  /** Whether the daemon has acknowledged this stream: nothing goes out first. */
+  let attached = false;
+
+  /**
+   * Start following one repository. Tracked immediately and sent when there is
+   * an acknowledged stream to send it on.
+   */
+  const startSubscription = (handle: string, id: string): string => {
+    tracked.set(id, { id, handle, sequence: -1 });
+    if (attached) sendFrame?.({ type: 'subscribe', id, handle });
+    return id;
+  };
 
   /**
    * Schedule the next attempt — unless the service was stopped on purpose, in
@@ -263,6 +313,8 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
     const mine = (generation += 1);
     stream = null;
     tracked = new Map();
+    attached = false;
+    sendFrame = null;
     /** Is this callback still the live connection's? */
     const current = () => !disposed && mine === generation;
     try {
@@ -288,9 +340,9 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
           /* a socket that died mid-frame drops through onclose to the retry */
         }
       };
+      sendFrame = send;
       const subscribe = (handle: string, id: string) => {
-        tracked.set(id, { id, handle, sequence: -1 });
-        send({ type: 'subscribe', id, handle });
+        startSubscription(handle, id);
       };
       const attach = () => {
         if (attachment === null) return;
@@ -307,6 +359,14 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
         const event = JSON.parse(message.data as string) as ServerEvent;
         if (event.type === 'session.attached') {
           stream = event.generation;
+          attached = true;
+          // Anything subscribed before the acknowledgement waited for it: a
+          // stream that has not attached names no session, so the daemon has
+          // nothing to check a handle against. It goes out now, ahead of the
+          // attachment's own handles, in the order it was asked for.
+          for (const waiting of tracked.values()) {
+            send({ type: 'subscribe', id: waiting.id, handle: waiting.handle });
+          }
           // Attached is the definition of "this attempt worked": the ladder
           // starts again from its first rung for whatever happens next.
           failures = 0;
@@ -364,6 +424,8 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
       };
       socket.onclose = () => {
         if (!current()) return;
+        attached = false;
+        sendFrame = null;
         hooks.onOffline(null);
         void again();
       };
@@ -392,6 +454,14 @@ export function openConnection(hooks: ConnectionHooks): ConnectionHandle {
       // is a socket nobody ever closes.
       ws?.close();
       void connect();
+    },
+    subscribe: (handle: string) => {
+      subscriptionSeq += 1;
+      return startSubscription(handle, `s${subscriptionSeq}`);
+    },
+    unsubscribe: (subscription: string) => {
+      if (!tracked.delete(subscription)) return;
+      if (attached) sendFrame?.({ type: 'unsubscribe', id: subscription });
     },
     generation: () => generation,
   };
@@ -458,12 +528,39 @@ export interface LaunchTarget {
   failure: { code: string; message: string } | null;
 }
 
+/**
+ * One open repository's data, as this window holds it.
+ *
+ * The info arrives with the Open and the snapshot with the subscription, so
+ * either half can be missing for a moment — and a `repo.event` carries a
+ * snapshot and no info, which is why the info is kept rather than replaced.
+ */
+export interface RepoGraph {
+  snapshot: GraphSnapshot | null;
+  info: OrkInfo | null;
+}
+
 export interface OrkConnection {
   status: ConnectionStatus;
   error: string | null;
+  /** The selected repository's info, or null while there is none. */
   info: OrkInfo | null;
-  /** The repository this window shows, and how opening it went. */
+  /** The selected repository, as the launch gate reads it. */
   repo: RepoView;
+  /** Every repository this window has open, and which one is selected. */
+  repos: ReposState;
+  /**
+   * The graphs this window is holding, by registration.
+   *
+   * Every open repository is subscribed and every snapshot is kept, because
+   * an unselected repository still has to report what needs the owner — "fetch
+   * attention counts for other open repositories with count-only
+   * subscriptions, which may load daemon graph data but never instantiate
+   * their canvases" (specification `01M21RJYQP`, decision 7). Only the
+   * selected registration's graph is ever drawn: `snapshot` below is that one,
+   * and it is the only thing a canvas can be built from.
+   */
+  graphs: ReadonlyMap<string, RepoGraph>;
   /** The daemon's build, as its attach acknowledgement names it. Null until
    *  one arrives. */
   build: BuildManifest | null;
@@ -483,8 +580,35 @@ export interface OrkConnection {
   stopped: string | null;
   /** Explicit Reconnect: clear the suppression and connect again. */
   reconnect: () => void;
+  /** The selected repository's snapshot, and the only one anything draws. */
   snapshot: GraphSnapshot | null;
+  /** Open a repository, or select the one already open at that path. */
+  openRepository: (path: string) => void;
+  /** Show a repository this window already has open. Never reloads anything. */
+  selectRepository: (key: string) => void;
+  /**
+   * Give a repository back: unsubscribe, release its handle, and take it off
+   * the list, applying the selection rule.
+   *
+   * It does **not** flush anything: what is unsaved is the draft store's, and
+   * ordering the flush before the close is `repos/close.ts`, which is the
+   * caller. Everything here is the part that cannot be undone.
+   */
+  closeRepository: (key: string) => Promise<void>;
+  /** A close that could not finish. The entry stays, with Retry and the why. */
+  noteCloseFailure: (key: string, reason: string) => void;
+  /** An RPC against the selected repository. */
   rpc: <T>(op: ClientOp, args?: unknown[]) => Promise<T>;
+  /**
+   * An RPC against one named registration, whichever repository is selected.
+   *
+   * This is what a draft saves through: "Navigation switches immediately;
+   * pending drafts continue saving through their original registration and
+   * handle acquisition" (specification `01M21RJYQP`, decision 7). A save that
+   * went through the selected repository would write one repository's text
+   * into another's node, because node IDs are not unique across repositories.
+   */
+  rpcOn: <T>(registration: string | null, op: ClientOp, args?: unknown[]) => Promise<T>;
   /**
    * Fire-and-forget RPC for page teardown in the browser. `beforeunload` and
    * `pagehide` cannot await, so the request goes out with `keepalive` (it
@@ -497,7 +621,7 @@ export interface OrkConnection {
    * means unknown, never "certainly not": the result cannot be observed, so
    * callers must treat this as a net under a real save, never as one.
    */
-  rpcOnUnload: (op: ClientOp, args?: unknown[]) => boolean;
+  rpcOnUnload: (op: ClientOp, args?: unknown[], registration?: string | null) => boolean;
   /** Structured session/pty events fan out to subscribers (steps 5–6). */
   subscribe: (listener: (event: ServerEvent) => void) => () => void;
 }
@@ -555,12 +679,12 @@ async function watchLaunchTarget(onTarget: (target: LaunchTarget) => void): Prom
 /**
  * One RPC over the loopback listener, outside the React tree.
  *
- * The provider's own `rpc` needs a session and a handle to send; these two
- * calls are how it gets them, so they cannot go through it.
+ * The provider's own `rpc` needs a session and a handle to send; these calls
+ * are how it gets them, so they cannot go through it.
  */
 async function rpcOver<T>(
   endpoint: Endpoint,
-  request: { op: string; args?: unknown[]; session?: string },
+  request: { op: string; args?: unknown[]; session?: string; handle?: string },
 ): Promise<T> {
   const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
     method: 'POST',
@@ -576,58 +700,263 @@ async function rpcOver<T>(
   return body.result as T;
 }
 
+/** A refusal's code, or the generic one for a failure that carries none. */
+function refusalOf(err: unknown): { code: string; message: string } {
+  const refusal = err as Error & { code?: string };
+  return { code: refusal.code ?? 'ORK_ERROR', message: refusal.message };
+}
+
+/**
+ * The handle an RPC goes out on: the one named registration's, or the
+ * selected repository's when none is named.
+ *
+ * A named registration this session holds no handle for answers with null
+ * rather than falling back to the selection — a draft whose repository has
+ * been closed must fail to save, never save into whatever is on screen.
+ */
+export function handleFor(
+  handles: ReadonlyMap<string, string>,
+  repos: ReposState,
+  registration?: string | null,
+): string | null {
+  if (registration !== undefined && registration !== null) {
+    return handles.get(registration) ?? null;
+  }
+  const selected = selectedRepo(repos);
+  if (selected === null || selected.registration === null) return null;
+  return handles.get(selected.registration) ?? null;
+}
+
+/**
+ * The selected repository, in the shape the launch gate reads.
+ *
+ * The failure is reported only while there is no graph to show. A repository
+ * that opened badly has none, and the welcome page's failure zone is where the
+ * reader answers it; a repository that went `failed` *under* an open canvas
+ * keeps that canvas, and the switcher names the state beside it — taking a
+ * working view away because the next reload will fail is not what "put the
+ * reason in front of the reader" asks for.
+ */
+export function repoViewOf(
+  repos: ReposState,
+  graphs: ReadonlyMap<string, RepoGraph>,
+  source: LaunchSource,
+): RepoView {
+  const selected = selectedRepo(repos);
+  if (selected === null) return { path: null, source, failure: null, opened: false };
+  const graph = selected.registration === null ? undefined : graphs.get(selected.registration);
+  const drawn = graph?.snapshot != null;
+  const settled = selected.state !== 'opening' && selected.state !== 'ready';
+  return {
+    path: selected.path,
+    source,
+    failure:
+      settled && !drawn
+        ? { code: selected.code ?? 'ORK_ERROR', message: selected.reason ?? '' }
+        : null,
+    opened: drawn,
+  };
+}
+
 export function OrkProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
-  const [info, setInfo] = useState<OrkInfo | null>(null);
   const [build, setBuild] = useState<BuildManifest | null>(null);
   const [chassisBuild, setChassisBuild] = useState<string | null>(null);
   const [buildMismatch, setBuildMismatch] = useState<string | null>(null);
   const [stopped, setStopped] = useState<string | null>(null);
-  const [snapshot, setSnapshot] = useState<GraphSnapshot | null>(null);
-  const [repo, setRepo] = useState<RepoView>(() => ({
-    ...initialTarget(),
-    opened: false,
-  }));
+  /** The open repositories. A ref beside the state because every hook below is
+   *  created once and has to read the current list, not the one it closed over. */
+  const [repos, setRepos] = useState<ReposState>(NO_REPOS);
+  const reposRef = useRef<ReposState>(NO_REPOS);
+  const [graphs, setGraphs] = useState<ReadonlyMap<string, RepoGraph>>(new Map());
+  const graphsRef = useRef<ReadonlyMap<string, RepoGraph>>(graphs);
   const endpointRef = useRef<Endpoint | null>(null);
   const listenersRef = useRef(new Set<(event: ServerEvent) => void>());
   const handleRef = useRef<ConnectionHandle | null>(null);
   const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  /** The logical session this connection holds, and the repository handle on
-   *  it. Refs rather than state: every RPC reads them, and neither is drawn. */
+  /** The logical session this connection holds. A ref: every RPC reads it and
+   *  nothing draws it. */
   const sessionRef = useRef<string | null>(null);
-  const repoHandleRef = useRef<string | null>(null);
-  /** The target the next attach will open. Kept in a ref beside the state so
-   *  the attach hook — which is created once — always reads the current one. */
-  const targetRef = useRef<LaunchTarget>(initialTarget());
+  /** The handle and the stream subscription this session holds per
+   *  registration. Both die with the session and are taken again on reconnect. */
+  const handlesRef = useRef(new Map<string, string>());
+  const subsRef = useRef(new Map<string, string>());
+  /** Who asked for the newest open. The welcome page words boot and user
+   *  differently, and that is the whole of what it is for. */
+  const [source, setSource] = useState<LaunchSource>('boot');
+
+  /** Write the open list, eagerly into the ref and then into the render. */
+  const updateRepos = useCallback((change: (state: ReposState) => ReposState) => {
+    const next = change(reposRef.current);
+    if (next === reposRef.current) return;
+    reposRef.current = next;
+    // The draft store and the tab registry key on the registration, and both
+    // are read by lazy initializers that run while a component mounts — so the
+    // scope moves here, synchronously, rather than in an effect that would run
+    // after the first render of whatever the new selection mounted.
+    setCurrentRepo(selectedRepo(next)?.registration ?? null);
+    setRepos(next);
+  }, []);
+
+  /** Hold what arrived for one repository, and re-derive its needs-me count. */
+  const noteGraph = useCallback(
+    (registration: string, snapshot: GraphSnapshot | null, info: OrkInfo | null) => {
+      const previous = graphsRef.current.get(registration);
+      const merged: RepoGraph = {
+        snapshot: snapshot ?? previous?.snapshot ?? null,
+        info: info ?? previous?.info ?? null,
+      };
+      const next = new Map(graphsRef.current);
+      next.set(registration, merged);
+      graphsRef.current = next;
+      setGraphs(next);
+      if (merged.snapshot === null) return;
+      updateRepos((state) =>
+        countRepo(state, registration, needsMeCount(merged.snapshot!, merged.info?.config ?? null)),
+      );
+    },
+    [updateRepos],
+  );
+
+  const forgetGraph = useCallback((registration: string) => {
+    if (!graphsRef.current.has(registration)) return;
+    const next = new Map(graphsRef.current);
+    next.delete(registration);
+    graphsRef.current = next;
+    setGraphs(next);
+  }, []);
+
+  /**
+   * Open one repository on the live session, and follow it where asked.
+   *
+   * `session` is the session the caller was on. Everything after an await is
+   * dropped when that is no longer the live one: a reply from a session this
+   * window has abandoned names a handle that no longer exists, and applying it
+   * would leave an entry pointing at nothing.
+   */
+  const openOnService = useCallback(
+    async (key: string, path: string, session: string, follow: boolean) => {
+      const endpoint = endpointRef.current;
+      if (endpoint === null) return;
+      try {
+        const repository = await rpcOver<RepoOpenResult>(endpoint, {
+          op: 'repo.open',
+          args: [{ checkout: path }],
+          session,
+        });
+        if (sessionRef.current !== session) return;
+        const registration = repository.registration.id;
+        handlesRef.current.set(registration, repository.handle);
+        updateRepos((state) =>
+          resolveRepo(state, key, {
+            registration,
+            path: repository.registration.checkout || path,
+            name: repository.registration.displayName || repoName(path),
+            state: repository.state,
+            reason: repository.reason,
+          }),
+        );
+        noteGraph(registration, null, repository.info);
+        if (follow && !subsRef.current.has(registration)) {
+          const id = handleRef.current?.subscribe(repository.handle);
+          if (id !== undefined) subsRef.current.set(registration, id);
+        }
+      } catch (err) {
+        if (sessionRef.current !== session) return;
+        const refusal = refusalOf(err);
+        updateRepos((state) => refuseRepo(state, key, refusal.code, refusal.message));
+      }
+    },
+    [noteGraph, updateRepos],
+  );
+
+  const openRepository = useCallback(
+    (path: string) => {
+      const before = reposRef.current;
+      const step = openRepo(before, path);
+      updateRepos(() => step.state);
+      // A duplicate selected the entry that was already there; there is
+      // nothing to open, and opening it again would take a second handle on
+      // one registration.
+      if (repoAt(before, step.key) !== null) return;
+      const session = sessionRef.current;
+      // No session yet: the entry is on the list at `opening`, and the attach
+      // that comes with the connection opens everything on it.
+      if (session !== null) void openOnService(step.key, path, session, true);
+    },
+    [openOnService, updateRepos],
+  );
+
+  const selectRepository = useCallback(
+    (key: string) => updateRepos((state) => selectRepo(state, key)),
+    [updateRepos],
+  );
+
+  const noteCloseFailure = useCallback(
+    (key: string, reason: string) => updateRepos((state) => closeFailed(state, key, reason)),
+    [updateRepos],
+  );
+
+  const closeRepository = useCallback(
+    async (key: string) => {
+      const entry = repoAt(reposRef.current, key);
+      const registration = entry?.registration ?? null;
+      if (registration !== null) {
+        const subscription = subsRef.current.get(registration);
+        if (subscription !== undefined) {
+          handleRef.current?.unsubscribe(subscription);
+          subsRef.current.delete(registration);
+        }
+        const handle = handlesRef.current.get(registration);
+        const endpoint = endpointRef.current;
+        const session = sessionRef.current;
+        handlesRef.current.delete(registration);
+        forgetGraph(registration);
+        if (handle !== undefined && endpoint !== null && session !== null) {
+          // Best effort. The handle dies with the session anyway, and a
+          // service that will not take it back must not keep a repository the
+          // reader has finished with on the list.
+          try {
+            await rpcOver(endpoint, { op: 'repo.close', session, handle });
+          } catch {
+            /* nothing to do here: the entry goes either way */
+          }
+        }
+      }
+      updateRepos((state) => closedRepo(state, key));
+    },
+    [forgetGraph, updateRepos],
+  );
 
   // The chassis names the repository, now and whenever it changes: a launch, an
-  // Open, or a second launch forwarding its target into this window.
+  // Open, or a second launch forwarding its target into this window. It is an
+  // Open and never a reload — "do not reload the webview on repository switch"
+  // (specification `01M21RJYQP`, decision 7).
   useEffect(() => {
     if (!hasChassis()) return;
     let disposed = false;
     const apply = (target: LaunchTarget) => {
       if (disposed) return;
-      const changed = target.path !== targetRef.current.path;
-      targetRef.current = target;
-      setRepo((current) => ({ ...target, opened: changed ? false : current.opened }));
-      // A target that changed is a repository this connection has no handle
-      // for: take a fresh session, open the new one, resubscribe. That is the
-      // reconnect decision 4 describes, and there is nothing cheaper that is
-      // also correct.
-      if (changed) {
-        repoHandleRef.current = null;
-        setSnapshot(null);
-        setInfo(null);
-        handleRef.current?.reconnect();
+      setSource(target.source);
+      if (target.path === null) return;
+      const failure = target.failure;
+      if (failure !== null) {
+        // A target the chassis could not make a graph in is still an entry: it
+        // is what the reader asked for, and the welcome page's failure zone is
+        // where they answer it.
+        const step = openRepo(reposRef.current, target.path);
+        updateRepos(() => refuseRepo(step.state, step.key, failure.code, failure.message));
+        return;
       }
+      openRepository(target.path);
     };
     const stop = watchLaunchTarget(apply);
     return () => {
       disposed = true;
       void stop.then((off) => off());
     };
-  }, []);
+  }, [openRepository, updateRepos]);
 
   // A second launch onto a suppressed window counts as Reconnect, and the
   // chassis says so rather than deciding for the page.
@@ -687,42 +1016,34 @@ export function OrkProvider({ children }: { children: ReactNode }) {
             label: opened.build,
           });
           setBuildMismatch(null);
-          const target = targetRef.current;
-          if (target.path === null) {
-            // A window with no repository still holds a live session on a live
-            // service. It has nothing to subscribe to, and that is the welcome
-            // page rather than a failure.
-            repoHandleRef.current = null;
-            return { session: opened.session, handles: [] };
+          // A fresh session holds nothing: "reconnect creates a new session,
+          // reacquires each subscribed repository, and takes new snapshots"
+          // (specification `01M21RJYQP`, decision 4).
+          handlesRef.current = new Map();
+          subsRef.current = new Map();
+          // Every repository this window has open is reacquired, in list
+          // order. One that refuses is recorded and the next is still opened:
+          // a failed repository may not stop the others coming back.
+          for (const entry of reposRef.current.open) {
+            await openOnService(entry.key, entry.path, opened.session, false);
           }
-          try {
-            const repository = await rpcOver<RepoOpenResult>(endpoint, {
-              op: 'repo.open',
-              args: [{ checkout: target.path }],
-              session: opened.session,
-            });
-            repoHandleRef.current = repository.handle;
-            setInfo(repository.info);
-            setRepo((current) => ({ ...current, failure: null }));
-            return { session: opened.session, handles: [repository.handle] };
-          } catch (err) {
-            // A repository the service will not serve is not a transport
-            // failure: the session stays attached, and the reader gets the
-            // refusal — an offer to create the graph, or the reason.
-            const refusal = err as Error & { code?: string };
-            repoHandleRef.current = null;
-            setRepo((current) => ({
-              ...current,
-              opened: false,
-              failure: { code: refusal.code ?? 'ORK_ERROR', message: refusal.message },
-            }));
-            return { session: opened.session, handles: [] };
-          }
+          // The subscriptions go out on the acknowledgement below, never here:
+          // a stream that has not attached names no session.
+          return { session: opened.session, handles: [] };
         },
         onEvent: (event) => {
           if (event.type === 'session.attached') {
             setStatus('online');
             setError(null);
+            // Every repository this session holds a handle for, followed on
+            // the stream it has just acknowledged. An unselected repository is
+            // subscribed exactly like the selected one — that is what keeps
+            // its attention count current — and only the selected one is drawn.
+            for (const [registration, handle] of handlesRef.current) {
+              if (subsRef.current.has(registration)) continue;
+              const id = handleRef.current?.subscribe(handle);
+              if (id !== undefined) subsRef.current.set(registration, id);
+            }
             // "Heartbeat every 15 seconds and expire a session after 60
             // seconds without authenticated RPC or heartbeat" (specification
             // `01M21RJYQP`, decision 4). The cadence is the service's, off the
@@ -731,13 +1052,18 @@ export function OrkProvider({ children }: { children: ReactNode }) {
             // nobody is typing in does not.
             keepAlive(event.session, event.heartbeatMs);
           } else if (event.type === 'repo.snapshot') {
-            setInfo(event.info);
-            setSnapshot(event.snapshot);
-            setRepo((current) => ({ ...current, opened: true, failure: null }));
+            noteGraph(event.registration, event.snapshot, event.info);
             setStatus('online');
             setError(null);
           } else if (event.type === 'repo.event') {
-            setSnapshot(event.snapshot);
+            noteGraph(event.registration, event.snapshot, null);
+          } else if (event.type === 'repo.state') {
+            // A state change is a fact about whether that graph can be served
+            // at all, never about the window: a background repository that
+            // fails leaves the selected one exactly where it was.
+            updateRepos((state) =>
+              stateOfRepo(state, event.registration, event.state, event.reason),
+            );
           } else if (event.type === 'mismatch') {
             // The refusal in place of a hello. The socket is already closing,
             // and the retry underneath will keep getting the same answer — so
@@ -780,7 +1106,7 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       heartbeatRef.current = null;
       handle.dispose();
     };
-  }, [keepAlive]);
+  }, [keepAlive, noteGraph, openOnService, updateRepos]);
 
   // Explicit Reconnect. It clears the chassis's suppression first — that is
   // what "only Reconnect clears their suppression" means — and only then asks
@@ -793,96 +1119,139 @@ export function OrkProvider({ children }: { children: ReactNode }) {
 
   // Stable identity on purpose: unload handlers are registered once and must
   // not be torn down and re-added on every broadcast.
-  const rpcOnUnload = useCallback((op: ClientOp, args: unknown[] = []): boolean => {
-    const endpoint = endpointRef.current;
-    if (!endpoint) return false;
-    const url =
-      `http://127.0.0.1:${endpoint.port}/rpc?token=${encodeURIComponent(endpoint.token)}` +
-      // sendBeacon cannot set a header, so this page names its build the other
-      // way the daemon accepts it.
-      `&${BUILD_PARAM}=${encodeURIComponent(appBuildId)}`;
-    const payload = JSON.stringify({
-      op,
-      args,
-      ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
-      ...(GLOBAL.has(op) || repoHandleRef.current === null
-        ? {}
-        : { handle: repoHandleRef.current }),
-    });
-    try {
-      // sendBeacon is the transport browsers promise to drain after the
-      // document dies, and it reports whether the request was accepted.
-      if (navigator.sendBeacon(url, payload)) return true;
-      // It refused. Both transports draw on the same per-origin keepalive
-      // quota (64 KiB), so a body that was too large for one is too large for
-      // the other — this only recovers refusals that were not about size, and
-      // a body over the quota does not go out on this path at all. Nothing
-      // here can be awaited or observed, so the send stays unconfirmed and
-      // the next unload event is free to try it again.
-      void fetch(url, { method: 'POST', body: payload, keepalive: true }).catch(() => {});
-      return false;
-    } catch {
-      // Nothing left to try, and nothing to report to: the page is going.
-      return false;
-    }
-  }, []);
+  const rpcOnUnload = useCallback(
+    (op: ClientOp, args: unknown[] = [], registration?: string | null): boolean => {
+      const endpoint = endpointRef.current;
+      if (!endpoint) return false;
+      const handle = handleFor(handlesRef.current, reposRef.current, registration);
+      const url =
+        `http://127.0.0.1:${endpoint.port}/rpc?token=${encodeURIComponent(endpoint.token)}` +
+        // sendBeacon cannot set a header, so this page names its build the other
+        // way the daemon accepts it.
+        `&${BUILD_PARAM}=${encodeURIComponent(appBuildId)}`;
+      const payload = JSON.stringify({
+        op,
+        args,
+        ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
+        ...(GLOBAL.has(op) || handle === null ? {} : { handle }),
+      });
+      try {
+        // sendBeacon is the transport browsers promise to drain after the
+        // document dies, and it reports whether the request was accepted.
+        if (navigator.sendBeacon(url, payload)) return true;
+        // It refused. Both transports draw on the same per-origin keepalive
+        // quota (64 KiB), so a body that was too large for one is too large for
+        // the other — this only recovers refusals that were not about size, and
+        // a body over the quota does not go out on this path at all. Nothing
+        // here can be awaited or observed, so the send stays unconfirmed and
+        // the next unload event is free to try it again.
+        void fetch(url, { method: 'POST', body: payload, keepalive: true }).catch(() => {});
+        return false;
+      } catch {
+        // Nothing left to try, and nothing to report to: the page is going.
+        return false;
+      }
+    },
+    [],
+  );
+
+  const rpcOn = useCallback(
+    async <T,>(registration: string | null, op: ClientOp, args: unknown[] = []): Promise<T> => {
+      const endpoint = endpointRef.current;
+      if (!endpoint) throw new Error('not connected');
+      const handle = handleFor(handlesRef.current, reposRef.current, registration);
+      // Tagged with the connection generation it was sent in. A reply that
+      // lands after a reconnect belongs to a session that is gone, and
+      // applying it would write one repository's answer into whatever the
+      // window is showing now — node IDs are not unique across repositories,
+      // so "it looks like ours" is not a check.
+      const sent = handleRef.current?.generation() ?? 0;
+      const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${endpoint.token}`,
+          // Every ordinary request names the build that sent it; the daemon
+          // refuses one that names another, or none.
+          [BUILD_HEADER]: appBuildId,
+        },
+        // The session, and — for anything but a global op — the handle. A
+        // global op that carried one would be *rejected* rather than read as
+        // a selection (specification `01M21RJYQP`, decision 4), so the two
+        // are decided here rather than by the caller.
+        body: JSON.stringify({
+          op,
+          args,
+          ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
+          ...(GLOBAL.has(op) || handle === null ? {} : { handle }),
+        }),
+      });
+      const body = (await res.json()) as RpcResponse;
+      const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
+      if (abandoned !== null) throw abandoned;
+      if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
+      return body.result as T;
+    },
+    [],
+  );
+
+  const selected = selectedRepo(repos);
+  const selectedGraph =
+    selected === null || selected.registration === null
+      ? undefined
+      : graphs.get(selected.registration);
+  const repo = useMemo(() => repoViewOf(repos, graphs, source), [repos, graphs, source]);
+  const rpc = useCallback(
+    <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => rpcOn<T>(null, op, args),
+    [rpcOn],
+  );
 
   const value = useMemo<OrkConnection>(
     () => ({
       status,
       error,
-      info,
+      info: selectedGraph?.info ?? null,
       repo,
+      repos,
+      graphs,
       build,
       chassisBuild,
       buildMismatch,
       stopped,
       reconnect,
-      snapshot,
-      rpc: async <T,>(op: ClientOp, args: unknown[] = []): Promise<T> => {
-        const endpoint = endpointRef.current;
-        if (!endpoint) throw new Error('not connected');
-        // Tagged with the connection generation it was sent in. A reply that
-        // lands after a reconnect belongs to a session that is gone, and
-        // applying it would write one repository's answer into whatever the
-        // window is showing now — node IDs are not unique across
-        // repositories, so "it looks like ours" is not a check.
-        const sent = handleRef.current?.generation() ?? 0;
-        const res = await fetch(`http://127.0.0.1:${endpoint.port}/rpc`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${endpoint.token}`,
-            // Every ordinary request names the build that sent it; the daemon
-            // refuses one that names another, or none.
-            [BUILD_HEADER]: appBuildId,
-          },
-          // The session, and — for anything but a global op — the handle. A
-          // global op that carried one would be *rejected* rather than read as
-          // a selection (specification `01M21RJYQP`, decision 4), so the two
-          // are decided here rather than by the caller.
-          body: JSON.stringify({
-            op,
-            args,
-            ...(sessionRef.current === null ? {} : { session: sessionRef.current }),
-            ...(GLOBAL.has(op) || repoHandleRef.current === null
-              ? {}
-              : { handle: repoHandleRef.current }),
-          }),
-        });
-        const body = (await res.json()) as RpcResponse;
-        const abandoned = abandonedReply(op, sent, handleRef.current?.generation() ?? sent);
-        if (abandoned !== null) throw abandoned;
-        if (!body.ok) throw Object.assign(new Error(body.error.message), { code: body.error.code });
-        return body.result as T;
-      },
+      snapshot: selectedGraph?.snapshot ?? null,
+      openRepository,
+      selectRepository,
+      closeRepository,
+      noteCloseFailure,
+      rpc,
+      rpcOn,
       rpcOnUnload,
       subscribe: (listener) => {
         listenersRef.current.add(listener);
         return () => listenersRef.current.delete(listener);
       },
     }),
-    [status, error, info, repo, build, chassisBuild, buildMismatch, stopped, reconnect, snapshot, rpcOnUnload],
+    [
+      status,
+      error,
+      selectedGraph,
+      repo,
+      repos,
+      graphs,
+      build,
+      chassisBuild,
+      buildMismatch,
+      stopped,
+      reconnect,
+      openRepository,
+      selectRepository,
+      closeRepository,
+      noteCloseFailure,
+      rpc,
+      rpcOn,
+      rpcOnUnload,
+    ],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

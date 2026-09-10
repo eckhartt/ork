@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { canonicalBody, type NodeSnapshot } from '@ork/core/types';
 import { useOrk } from '../data/connection.js';
 import { hasChassis, listenForThisWindow } from '../data/chassis.js';
+import { currentRepo } from '../launch/repoScope.js';
 
 /**
  * Unsaved body text lives here, in module scope, rather than inside the
@@ -68,6 +69,19 @@ export interface DraftStatus {
 
 interface Entry {
   /**
+   * The registration this text belongs to, recorded when the entry is made and
+   * never changed.
+   *
+   * It is what the save goes out on: "pending drafts continue saving through
+   * their original registration and handle acquisition" (specification
+   * `01M21RJYQP`, decision 7). A draft typed in one repository and left unsaved
+   * while the reader switches to another must not be saved into the repository
+   * that happens to be on screen — node IDs are not unique across repositories,
+   * so it would land on a real node, in the wrong graph.
+   */
+  scope: string;
+  nodeId: string;
+  /**
    * The unsaved text, once materialized. Typing swaps `read` — a getter over
    * the immutable EditorState of that keystroke — rather than serializing the
    * whole document per keystroke; the string is produced only where it is
@@ -122,6 +136,7 @@ interface Entry {
  * to protect.
  */
 export type DraftSaver = (
+  registration: string,
   nodeId: string,
   body: string,
   expectBodyVersion: string,
@@ -129,12 +144,42 @@ export type DraftSaver = (
 
 const CLEAN: DraftStatus = { state: 'clean', pending: false, error: null, revision: 0 };
 
+/**
+ * The registration a draft addressed by node alone belongs to: the selected
+ * one.
+ *
+ * Every editor in this window draws the selected repository's canvas, so a
+ * `noteEdit` with no registration is that repository's — but a draft, once
+ * made, saves through the registration it recorded, whatever is selected by
+ * the time the save goes out.
+ */
+function draftScope(): string {
+  return currentRepo() ?? '';
+}
+
+/**
+ * Every draft, keyed by registration and node.
+ *
+ * Both halves are load-bearing. Two independent clones can hold nodes with
+ * identical IDs — `ROOT` is the same string in every graph — so a map keyed by
+ * node alone would hand one repository's unsaved text to another's editor.
+ */
 const entries = new Map<string, Entry>();
+
+/** The key one node's draft lives under. `\u0000` is deliberately not the
+ *  separator: a NUL byte makes a file invisible to `grep`, and this key ends up
+ *  in test output and in error messages. */
+export function draftKey(scope: string, nodeId: string): string {
+  return `${scope}\n${nodeId}`;
+}
 const listeners = new Set<() => void>();
 let saver: DraftSaver | null = null;
 
 /** Drafts needing the user's attention, cached so getSnapshot stays stable. */
 export interface StrandedDraft {
+  /** The registration the text belongs to, so the reader is offered the right
+   *  repository's node and the retry goes back through the right handle. */
+  scope: string;
   nodeId: string;
   state: SaveState;
   error: string | null;
@@ -159,16 +204,23 @@ function materialize(entry: Entry): string | null {
 
 function recomputeStranded(): void {
   const next: StrandedDraft[] = [];
-  for (const [nodeId, entry] of entries) {
+  for (const entry of entries.values()) {
     const { state, error } = entry.status;
     if (state !== 'error' && state !== 'held') continue;
-    next.push({ nodeId, state, error, text: materialize(entry) ?? '' });
+    next.push({
+      scope: entry.scope,
+      nodeId: entry.nodeId,
+      state,
+      error,
+      text: materialize(entry) ?? '',
+    });
   }
   const same =
     next.length === stranded.length &&
     next.every((d, i) => {
       const previous = stranded[i]!;
       return (
+        d.scope === previous.scope &&
         d.nodeId === previous.nodeId &&
         d.state === previous.state &&
         d.error === previous.error &&
@@ -183,10 +235,13 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-function entryFor(nodeId: string): Entry {
-  let entry = entries.get(nodeId);
+function entryFor(nodeId: string, scope: string = draftScope()): Entry {
+  const key = draftKey(scope, nodeId);
+  let entry = entries.get(key);
   if (!entry) {
     entry = {
+      scope,
+      nodeId,
       pending: null,
       read: null,
       inflight: null,
@@ -200,9 +255,14 @@ function entryFor(nodeId: string): Entry {
       observed: null,
       status: CLEAN,
     };
-    entries.set(nodeId, entry);
+    entries.set(key, entry);
   }
   return entry;
+}
+
+/** One node's draft in one repository, or undefined. */
+function entryAt(nodeId: string, scope: string = draftScope()): Entry | undefined {
+  return entries.get(draftKey(scope, nodeId));
 }
 
 function publish(entry: Entry, state: SaveState, error: string | null = null, reseed = false): void {
@@ -227,11 +287,11 @@ function publish(entry: Entry, state: SaveState, error: string | null = null, re
   notify();
 }
 
-function arm(nodeId: string, entry: Entry, ms: number): void {
+function arm(entry: Entry, ms: number): void {
   if (entry.timer) clearTimeout(entry.timer);
   entry.timer = setTimeout(() => {
     entry.timer = null;
-    void flushDraft(nodeId);
+    void flushDraft(entry.nodeId, entry.scope);
   }, ms);
 }
 
@@ -256,7 +316,7 @@ export function noteEdit(nodeId: string, read: () => string): void {
     return;
   }
   publish(entry, 'dirty');
-  arm(nodeId, entry, SAVE_DEBOUNCE_MS);
+  arm(entry, SAVE_DEBOUNCE_MS);
 }
 
 /**
@@ -264,12 +324,12 @@ export function noteEdit(nodeId: string, read: () => string): void {
  * closed panel leaves a plain string behind rather than a retained CodeMirror
  * document.
  */
-export function materializeDraft(nodeId: string): void {
-  const entry = entries.get(nodeId);
+export function materializeDraft(nodeId: string, at?: string): void {
+  const entry = entryAt(nodeId, at);
   if (entry) materialize(entry);
 }
 
-async function runSave(nodeId: string, entry: Entry, text: string): Promise<void> {
+async function runSave(entry: Entry, text: string): Promise<void> {
   // The version this text was written against. Absent means nothing ever told
   // this entry what body it started from, which the editor cannot happen
   // through — observeBody runs before the first keystroke — and which must
@@ -283,7 +343,7 @@ async function runSave(nodeId: string, entry: Entry, text: string): Promise<void
   publish(entry, 'saving');
   try {
     if (!saver) throw new Error('no connection to the daemon');
-    const committed = await saver(nodeId, text, base);
+    const committed = await saver(entry.scope, entry.nodeId, text, base);
     const stored = docText(committed.body);
     if (entry.inflight !== text) return; // discarded or superseded mid-flight
     entry.inflight = null;
@@ -297,7 +357,7 @@ async function runSave(nodeId: string, entry: Entry, text: string): Promise<void
       // Typed again while the save was in flight: the newer text is unsaved.
       if (isHeld(entry)) return;
       publish(entry, 'dirty');
-      arm(nodeId, entry, SAVE_DEBOUNCE_MS);
+      arm(entry, SAVE_DEBOUNCE_MS);
       return;
     }
     // Landed. A hold (see holdDraft) is moot once the text is durable.
@@ -324,7 +384,7 @@ async function runSave(nodeId: string, entry: Entry, text: string): Promise<void
         : (err as Error).message || 'save failed';
     publish(entry, 'error', message);
     if (!code || !PERMANENT.has(code)) {
-      arm(nodeId, entry, Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), RETRY_MAX_MS));
+      arm(entry, Math.min(RETRY_BASE_MS * 2 ** (entry.attempts - 1), RETRY_MAX_MS));
     }
   }
 }
@@ -336,14 +396,14 @@ async function runSave(nodeId: string, entry: Entry, text: string): Promise<void
  * is settled, including when the wait is on a save already in flight, so
  * callers that must not race the process going away can await it.
  */
-export function flushDraft(nodeId: string): Promise<void> {
-  const entry = entries.get(nodeId);
+export function flushDraft(nodeId: string, at?: string): Promise<void> {
+  const entry = entryAt(nodeId, at);
   if (!entry) return Promise.resolve();
   disarm(entry);
   if (entry.settling) return entry.settling;
   const text = materialize(entry);
   if (text === null || isHeld(entry)) return Promise.resolve();
-  const settling = runSave(nodeId, entry, text).finally(() => {
+  const settling = runSave(entry, text).finally(() => {
     entry.settling = null;
   });
   entry.settling = settling;
@@ -356,22 +416,66 @@ export function flushDraft(nodeId: string): Promise<void> {
  * drains any save already in flight, the second catches text typed while that
  * one was running. Bounded on purpose; a wedged daemon must not hold quit.
  */
-export async function flushAllDrafts(): Promise<void> {
+export async function flushAllDrafts(at?: string): Promise<void> {
   for (let pass = 0; pass < 2; pass += 1) {
-    const ids = [...entries]
-      .filter(([, entry]) => hasText(entry) && !isHeld(entry))
-      .map(([nodeId]) => nodeId);
-    if (ids.length === 0) return;
-    await Promise.all(ids.map((nodeId) => flushDraft(nodeId)));
+    const outstanding = [...entries.values()].filter(
+      (entry) =>
+        hasText(entry) && !isHeld(entry) && (at === undefined || entry.scope === at),
+    );
+    if (outstanding.length === 0) return;
+    await Promise.all(outstanding.map((entry) => flushDraft(entry.nodeId, entry.scope)));
   }
 }
 
-/** Why the chassis is asking for a flush: the app is quitting, or the repo is
- *  about to be switched, or this window about to close. Completion is reported
- *  back with the same purpose so the chassis resolves the operation that asked
- *  — exit, the switch's continuation, or letting this one window go — never
- *  one for the other. */
-export type FlushPurpose = 'quit' | 'switch' | 'close';
+/**
+ * What one repository still has unsaved, as the words a close failure is
+ * reported with — or null when it has nothing.
+ *
+ * "Closing a repository first flushes its drafts and pending view state.
+ * Failure keeps it open with Retry and the specific problem" (specification
+ * `01M21RJYQP`, decision 7). This is that specific problem: a draft that is
+ * held or errored, or text that is simply still unsaved after the flush.
+ */
+export function unsavedIn(at: string): string | null {
+  const outstanding = [...entries.values()].filter(
+    (entry) => entry.scope === at && hasText(entry),
+  );
+  if (outstanding.length === 0) return null;
+  const failed = outstanding.find((entry) => entry.status.error !== null);
+  if (failed !== undefined) return failed.status.error;
+  return outstanding.length === 1
+    ? 'one draft is still unsaved'
+    : `${outstanding.length} drafts are still unsaved`;
+}
+
+/**
+ * Forget one repository's drafts, once its close has succeeded. Everything
+ * here is saved by then — a close with anything outstanding does not get this
+ * far — and a draft with no repository to save through would be text nothing
+ * could ever land.
+ */
+export function forgetDrafts(at: string): void {
+  for (const [key, entry] of entries) {
+    if (entry.scope !== at) continue;
+    disarm(entry);
+    entries.delete(key);
+  }
+  notify();
+}
+
+/**
+ * Why the chassis is asking for a flush: the app is quitting, or this window is
+ * closing. Completion is reported back with the same purpose so the chassis
+ * resolves the operation that asked, never the other one.
+ *
+ * There is no `switch` any more. Opening a repository no longer replaces the
+ * one this window is showing — it adds it — so there is nothing to save first,
+ * and "navigation switches immediately; pending drafts continue saving through
+ * their original registration" (specification `01M21RJYQP`, decision 7) is the
+ * rule that replaces the wait. What a *repository close* flushes is that
+ * repository's drafts, and that is `repos/close.ts`, not a chassis ask.
+ */
+export type FlushPurpose = 'quit' | 'close';
 
 /**
  * One chassis flush ask, one step below the Tauri surface so a test can stand
@@ -394,27 +498,27 @@ export function flushForChassis(
  * read-only mid-edit: pushing the draft would only earn an ORK_FROZEN, so the
  * draft waits, visible, until the user discards it or the node reopens.
  */
-export function holdDraft(nodeId: string, reason: string): void {
-  const entry = entries.get(nodeId);
+export function holdDraft(nodeId: string, reason: string, at?: string): void {
+  const entry = entryAt(nodeId, at);
   if (!entry || !hasText(entry)) return;
   disarm(entry);
   publish(entry, 'held', reason);
 }
 
 /** The node is writable again — resume the draft that was held for it. */
-export function resumeDraft(nodeId: string): void {
-  const entry = entries.get(nodeId);
+export function resumeDraft(nodeId: string, at?: string): void {
+  const entry = entryAt(nodeId, at);
   if (!entry || !isHeld(entry) || !hasText(entry)) return;
   publish(entry, 'dirty');
-  arm(nodeId, entry, SAVE_DEBOUNCE_MS);
+  arm(entry, SAVE_DEBOUNCE_MS);
 }
 
 /**
  * The only path that destroys typed text, and it is always a deliberate user
  * action. Bumps the revision so the editor re-seeds from the node's body.
  */
-export function discardDraft(nodeId: string): void {
-  const entry = entries.get(nodeId);
+export function discardDraft(nodeId: string, at?: string): void {
+  const entry = entryAt(nodeId, at);
   if (!entry) return;
   disarm(entry);
   entry.pending = null;
@@ -427,13 +531,13 @@ export function discardDraft(nodeId: string): void {
 }
 
 /** Unsaved text for a node, if any. */
-export function draftText(nodeId: string): string | null {
-  const entry = entries.get(nodeId);
+export function draftText(nodeId: string, at?: string): string | null {
+  const entry = entryAt(nodeId, at);
   return entry ? materialize(entry) : null;
 }
 
-export function hasDraft(nodeId: string): boolean {
-  const entry = entries.get(nodeId);
+export function hasDraft(nodeId: string, at?: string): boolean {
+  const entry = entryAt(nodeId, at);
   return !!entry && hasText(entry);
 }
 
@@ -442,8 +546,8 @@ export function hasDraft(nodeId: string): boolean {
  * the text of a save the graph has not caught up with yet, else the body the
  * app was given.
  */
-export function draftSeed(nodeId: string, body: string): string {
-  const entry = entries.get(nodeId);
+export function draftSeed(nodeId: string, body: string, at?: string): string {
+  const entry = entryAt(nodeId, at);
   if (!entry) return docText(body);
   return materialize(entry) ?? entry.saved ?? docText(body);
 }
@@ -480,8 +584,8 @@ export function observeBody(nodeId: string, body: string, version: string): stri
   return text;
 }
 
-export function draftStatus(nodeId: string): DraftStatus {
-  return entries.get(nodeId)?.status ?? CLEAN;
+export function draftStatus(nodeId: string, at?: string): DraftStatus {
+  return entryAt(nodeId, at)?.status ?? CLEAN;
 }
 
 export function setDraftSaver(next: DraftSaver | null): void {
@@ -497,9 +601,14 @@ export function setDraftSaver(next: DraftSaver | null): void {
  * refused as stale; neither can overwrite somebody else's edit.
  */
 export function flushDraftsOnUnload(
-  send: (nodeId: string, body: string, expectBodyVersion: string) => boolean,
+  send: (
+    registration: string,
+    nodeId: string,
+    body: string,
+    expectBodyVersion: string,
+  ) => boolean,
 ): void {
-  for (const [nodeId, entry] of entries) {
+  for (const entry of entries.values()) {
     const text = materialize(entry);
     if (text === null || isHeld(entry)) continue;
     // No base, no send. The unload path cannot hear a refusal, so an
@@ -507,7 +616,7 @@ export function flushDraftsOnUnload(
     // overwrite a competing edit unseen.
     if (entry.base === null) continue;
     if (entry.unloadSent === text) continue;
-    if (send(nodeId, text, entry.base)) entry.unloadSent = text;
+    if (send(entry.scope, entry.nodeId, text, entry.base)) entry.unloadSent = text;
   }
 }
 
@@ -518,8 +627,8 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-export function useDraftStatus(nodeId: string): DraftStatus {
-  return useSyncExternalStore(subscribe, () => draftStatus(nodeId));
+export function useDraftStatus(nodeId: string, at?: string): DraftStatus {
+  return useSyncExternalStore(subscribe, () => draftStatus(nodeId, at));
 }
 
 /** Drafts the user has to deal with: failed or unsaveable, text included. */
@@ -540,19 +649,30 @@ export function useStrandedDrafts(): StrandedDraft[] {
  * identity being stable; it only ever calls the latest one.
  */
 export function useDraftTransport(): void {
-  const { rpc, rpcOnUnload } = useOrk();
+  const { rpcOn, rpcOnUnload } = useOrk();
 
   useEffect(() => {
-    setDraftSaver(async (nodeId, body, expectBodyVersion) => {
-      const snapshot = await rpc<NodeSnapshot>('setBody', [nodeId, body, expectBodyVersion]);
+    // Through the registration the draft was typed in, never through the
+    // selected one: a save that followed the selection would write one
+    // repository's text onto another repository's node of the same ID.
+    setDraftSaver(async (registration, nodeId, body, expectBodyVersion) => {
+      const snapshot = await rpcOn<NodeSnapshot>(registration === '' ? null : registration, 'setBody', [
+        nodeId,
+        body,
+        expectBodyVersion,
+      ]);
       return { body: snapshot.body, bodyVersion: snapshot.bodyVersion };
     });
-  }, [rpc]);
+  }, [rpcOn]);
 
   useEffect(() => {
     const onUnload = () =>
-      flushDraftsOnUnload((nodeId, body, expectBodyVersion) =>
-        rpcOnUnload('setBody', [nodeId, body, expectBodyVersion]),
+      flushDraftsOnUnload((registration, nodeId, body, expectBodyVersion) =>
+        rpcOnUnload(
+          'setBody',
+          [nodeId, body, expectBodyVersion],
+          registration === '' ? null : registration,
+        ),
       );
     // Browser only, and best effort: the desktop shell holds the window open
     // for a real flush instead (see useDraftFlushOnClose). WKWebView dispatches

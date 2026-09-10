@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest';
+import {
+  closeFailed,
+  closedRepo,
+  countRepo,
+  dockTotal,
+  NO_REPOS,
+  openRepo,
+  pendingKey,
+  refuseRepo,
+  repoAt,
+  resolveRepo,
+  selectRepo,
+  selectedRepo,
+  stateForCode,
+  stateLabel,
+  stateOfRepo,
+  type ReposState,
+} from './repos.js';
+
+/**
+ * The open list without a daemon, a chassis or a DOM. What is pinned here is
+ * the four rules a switcher gets wrong: duplicates by registration rather than
+ * by path, an entry that exists while its open is in flight, the selection
+ * rule on close, and a total that says when it is a floor.
+ */
+
+/** Open `path` and resolve it to `registration`, as the daemon would. */
+function opened(
+  state: ReposState,
+  path: string,
+  registration: string,
+  at: Partial<{ state: 'ready' | 'failed'; reason: string | null; name: string }> = {},
+): ReposState {
+  const step = openRepo(state, path);
+  return resolveRepo(step.state, step.key, {
+    registration,
+    path,
+    name: at.name ?? path.slice(path.lastIndexOf('/') + 1),
+    state: at.state ?? 'ready',
+    reason: at.reason ?? null,
+  });
+}
+
+const keys = (state: ReposState) => state.open.map((repo) => repo.key);
+
+describe('opening', () => {
+  it('adds the repository and selects it', () => {
+    const { state, key } = openRepo(NO_REPOS, '/work/a');
+    expect(keys(state)).toEqual([pendingKey('/work/a')]);
+    expect(state.selected).toBe(key);
+    expect(repoAt(state, key)?.state).toBe('opening');
+  });
+
+  it('adds a second repository and selects it, keeping the first', () => {
+    const first = opened(NO_REPOS, '/work/a', 'reg-a');
+    const second = opened(first, '/work/b', 'reg-b');
+    expect(keys(second)).toEqual(['reg-a', 'reg-b']);
+    expect(second.selected).toBe('reg-b');
+  });
+
+  it('selects the existing entry for a duplicate path rather than adding one', () => {
+    const state = opened(opened(NO_REPOS, '/work/a', 'reg-a'), '/work/b', 'reg-b');
+    const again = openRepo(state, '/work/a');
+    expect(keys(again.state)).toEqual(['reg-a', 'reg-b']);
+    expect(again.state.selected).toBe('reg-a');
+    expect(again.key).toBe('reg-a');
+  });
+
+  it('selects the existing registration when a second checkout resolves onto it', () => {
+    // A linked worktree and its main checkout are two paths and one
+    // registration: the second must select the first, not sit beside it.
+    const first = opened(NO_REPOS, '/work/a', 'reg-a');
+    const step = openRepo(first, '/work/a-worktree');
+    expect(keys(step.state)).toHaveLength(2);
+    const merged = resolveRepo(step.state, step.key, {
+      registration: 'reg-a',
+      path: '/work/a',
+      name: 'a',
+      state: 'ready',
+      reason: null,
+    });
+    expect(keys(merged)).toEqual(['reg-a']);
+    expect(merged.selected).toBe('reg-a');
+  });
+
+  it('keeps the entry, with the state its refusal names, when the open is refused', () => {
+    const step = openRepo(NO_REPOS, '/work/gone');
+    const state = refuseRepo(step.state, step.key, 'ORK_REPO_UNAVAILABLE', 'it moved');
+    const entry = repoAt(state, step.key);
+    expect(entry?.state).toBe('unavailable');
+    expect(entry?.reason).toBe('it moved');
+    expect(entry?.count).toBeNull();
+    expect(state.selected).toBe(step.key);
+  });
+});
+
+describe('states', () => {
+  it('names the refusals decision 2 treats as repository states', () => {
+    expect(stateForCode('ORK_REPO_FAILED')).toBe('failed');
+    expect(stateForCode('ORK_REPO_UNAVAILABLE')).toBe('unavailable');
+    expect(stateForCode('ORK_REPO_OWNED_ELSEWHERE')).toBe('owned-elsewhere');
+    expect(stateForCode('ORK_MIGRATE_REQUIRED')).toBe('migrate-required');
+    expect(stateForCode('ORK_SERVICE_MAINTENANCE')).toBe('maintenance');
+  });
+
+  it('calls a refusal it has no state for an error rather than inventing one', () => {
+    expect(stateForCode('ORK_SOMETHING_NEW')).toBe('error');
+  });
+
+  it('says nothing about a ready repository and names every other state', () => {
+    expect(stateLabel('ready')).toBeNull();
+    expect(stateLabel('failed')).toBe('failed');
+    expect(stateLabel('owned-elsewhere')).toBe('owned elsewhere');
+    expect(stateLabel('migrate-required')).toBe('migration required');
+  });
+
+  it('drops the count when a repository stops being ready', () => {
+    const ready = countRepo(opened(NO_REPOS, '/work/a', 'reg-a'), 'reg-a', 4);
+    const failed = stateOfRepo(ready, 'reg-a', 'failed', 'the graph will not load');
+    expect(repoAt(failed, 'reg-a')?.count).toBeNull();
+    expect(repoAt(failed, 'reg-a')?.reason).toBe('the graph will not load');
+  });
+
+  it('serves the graph again when a failed repository reloads', () => {
+    const failed = stateOfRepo(opened(NO_REPOS, '/work/a', 'reg-a'), 'reg-a', 'failed', 'boom');
+    const back = stateOfRepo(failed, 'reg-a', 'ready', null);
+    expect(repoAt(back, 'reg-a')?.state).toBe('ready');
+    expect(repoAt(back, 'reg-a')?.reason).toBeNull();
+  });
+});
+
+describe('the dock total', () => {
+  it('sums the counts it knows', () => {
+    let state = opened(opened(NO_REPOS, '/work/a', 'reg-a'), '/work/b', 'reg-b');
+    state = countRepo(countRepo(state, 'reg-a', 2), 'reg-b', 3);
+    expect(dockTotal(state)).toEqual({ total: 5, partial: false });
+  });
+
+  it('is partial while a count is unknown', () => {
+    const state = countRepo(
+      opened(opened(NO_REPOS, '/work/a', 'reg-a'), '/work/b', 'reg-b'),
+      'reg-a',
+      2,
+    );
+    expect(dockTotal(state)).toEqual({ total: 2, partial: true });
+  });
+
+  it('is partial when a repository is in a state that has no count', () => {
+    const state = stateOfRepo(
+      countRepo(opened(opened(NO_REPOS, '/a', 'reg-a'), '/b', 'reg-b'), 'reg-a', 2),
+      'reg-b',
+      'failed',
+      'boom',
+    );
+    expect(dockTotal(state)).toEqual({ total: 2, partial: true });
+  });
+
+  it('is complete and empty with nothing open', () => {
+    expect(dockTotal(NO_REPOS)).toEqual({ total: 0, partial: false });
+  });
+});
+
+describe('closing', () => {
+  const three = () =>
+    opened(opened(opened(NO_REPOS, '/a', 'reg-a'), '/b', 'reg-b'), '/c', 'reg-c');
+
+  it('preserves the selection when an inactive repository closes', () => {
+    const state = selectRepo(three(), 'reg-c');
+    const closed = closedRepo(state, 'reg-a');
+    expect(keys(closed)).toEqual(['reg-b', 'reg-c']);
+    expect(closed.selected).toBe('reg-c');
+  });
+
+  it('selects the next entry at the closed one’s index', () => {
+    const closed = closedRepo(selectRepo(three(), 'reg-b'), 'reg-b');
+    expect(closed.selected).toBe('reg-c');
+  });
+
+  it('falls back to the preceding entry when the closed one was last', () => {
+    const closed = closedRepo(selectRepo(three(), 'reg-c'), 'reg-c');
+    expect(closed.selected).toBe('reg-b');
+  });
+
+  it('falls back to welcome when the last repository closes', () => {
+    const one = opened(NO_REPOS, '/a', 'reg-a');
+    const closed = closedRepo(one, 'reg-a');
+    expect(closed.open).toEqual([]);
+    expect(closed.selected).toBeNull();
+    expect(selectedRepo(closed)).toBeNull();
+  });
+
+  it('keeps a repository whose close failed, with the reason and a way to retry', () => {
+    const state = closeFailed(three(), 'reg-b', 'a draft could not be saved');
+    expect(keys(state)).toEqual(['reg-a', 'reg-b', 'reg-c']);
+    expect(repoAt(state, 'reg-b')?.closeError).toBe('a draft could not be saved');
+  });
+
+  it('changes nothing for a key that is not open', () => {
+    const state = three();
+    expect(closedRepo(state, 'reg-z')).toBe(state);
+  });
+});
