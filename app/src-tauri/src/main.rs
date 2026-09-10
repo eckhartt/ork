@@ -45,7 +45,7 @@ use launch::{
 use recents::Recent;
 use single::OpenRequest;
 use terminal::Terminal;
-use window::{precedence, Badge, Continuation, FlushOp, FlushPurpose, FlushState, LABEL};
+use window::{precedence, Badge, FlushOp, FlushPurpose, FlushState, LABEL};
 
 /// How long the webview gets to finish saving before the window goes anyway.
 /// The saves are local RPC to a daemon on this machine; anything slower than
@@ -82,8 +82,18 @@ struct AppState {
     /// belongs to the open file description, so this must never be dropped
     /// early: dropping it gives the window away.
     _window_lock: Mutex<Option<File>>,
-    /// The repository this window shows, and the failure creating one, if any.
+    /// The repository this window was last pointed at, and the failure
+    /// creating one, if any.
     target: Mutex<LaunchTarget>,
+    /// The checkout this window lifetime was *launched* with, recorded once and
+    /// never moved.
+    ///
+    /// Distinct from `target`, which follows every Open. The terminal's working
+    /// directory follows "the valid explicit launch checkout, otherwise the
+    /// selected available checkout, otherwise the user's home" (specification
+    /// `01M21RJYQP`, decision 7), and the first of those is this — not whatever
+    /// repository the reader has opened since.
+    launch_checkout: Option<String>,
     /// The intentional-stop sequence this chassis last adopted, and whether an
     /// automatic restart is currently refused because it changed.
     stop_sequence: Mutex<Option<i64>>,
@@ -740,31 +750,22 @@ fn launch_target(state: State<AppState>) -> LaunchTarget {
     state.target.lock().unwrap().clone()
 }
 
-/// Point the window at `target`, after the page has saved what it is holding.
+/// Point the window at `target`, immediately.
 ///
-/// The flush comes first for the reason it always did: "Closing a repository
-/// first flushes its drafts and pending view state" (specification
-/// `01M21RJYQP`, decision 7). Nothing about the service changes — it is the
-/// same service, and the page reconnects with a fresh session and a handle on
-/// the new repository.
+/// There is no flush before it any more, and that is the switcher's doing: an
+/// Open no longer *replaces* the repository this window is showing, it adds one
+/// to the list the page is holding. Nothing is closed, so there is nothing to
+/// save first — "navigation switches immediately; pending drafts continue
+/// saving through their original registration and handle acquisition"
+/// (specification `01M21RJYQP`, decision 7). What a repository *close* flushes
+/// is that repository's drafts, and the page orders that itself.
 fn switch_to(window: &WebviewWindow, target: LaunchTarget) -> Result<(), String> {
     let app = window.app_handle().clone();
     let state: State<AppState> = app.state();
     if *state.quitting.lock().unwrap() {
         return Err(BUSY.to_string());
     }
-    let showing = state.target.lock().unwrap().path.is_some();
-    let continuation: Continuation = {
-        let app = app.clone();
-        Box::new(move || apply_target(&app, target))
-    };
-    if showing {
-        if !request_flush(window, FlushPurpose::Switch, Some(continuation)) {
-            return Err(BUSY.to_string());
-        }
-    } else {
-        std::thread::spawn(move || continuation());
-    }
+    apply_target(&app, target);
     Ok(())
 }
 
@@ -948,6 +949,10 @@ fn apply_badge(app: &AppHandle) {
     let _ = match shown {
         Some(Badge::Offline) => window.set_badge_label(Some("!".into())),
         Some(Badge::Count(count)) => window.set_badge_count(Some(i64::from(count))),
+        // A total that is only part of the answer is drawn as one: a plain
+        // number would tell the reader it was all of it (specification
+        // `01M21RJYQP`, decision 7).
+        Some(Badge::Partial(count)) => window.set_badge_label(Some(window::partial_label(count))),
         None => window.set_badge_count(None),
     };
 }
@@ -960,11 +965,42 @@ fn apply_badge(app: &AppHandle) {
 /// URL is a secret: it goes to the caller and nowhere else.
 #[tauri::command]
 fn terminal_endpoint(
+    app: AppHandle,
     state: State<AppState>,
     terminal: State<Terminal>,
+    selected: Option<String>,
 ) -> Result<terminal::Endpoint, String> {
-    let cwd = state.target.lock().unwrap().path.clone();
+    let home = app.path().home_dir().ok().map(|home| home.display().to_string());
+    let cwd = terminal_cwd(
+        state.launch_checkout.as_deref(),
+        selected.as_deref(),
+        home.as_deref(),
+        |path| Path::new(path).is_dir(),
+    );
     terminal.endpoint(LABEL, cwd)
+}
+
+/// Where a new window lifetime's login shell opens: "the valid explicit launch
+/// checkout, otherwise the selected available checkout, otherwise the user's
+/// home" (specification `01M21RJYQP`, decision 7).
+///
+/// *Valid* is the word doing the work in the first two: a launch target that is
+/// not a directory any more — a repository that moved, a path typed wrong — is
+/// not somewhere a shell can open, and falling through to the selected
+/// repository is better than a shell that inherits whatever directory the Dock
+/// launched this process in. `exists` is injected so the rule can be pinned
+/// without a filesystem.
+fn terminal_cwd(
+    launch: Option<&str>,
+    selected: Option<&str>,
+    home: Option<&str>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    [launch, selected, home]
+        .into_iter()
+        .flatten()
+        .find(|path| !path.is_empty() && exists(path))
+        .map(str::to_string)
 }
 
 /// The webview reports it has finished saving for `purpose`. A report whose
@@ -994,11 +1030,7 @@ fn drafts_flushed(app: AppHandle, purpose: FlushPurpose, state: State<AppState>)
 /// can wait for the daemon), and it calls `drafts_flushed` when it is done. The
 /// grace timer means a page that never answers costs two seconds, not a wedged
 /// close.
-fn request_flush(
-    window: &WebviewWindow,
-    purpose: FlushPurpose,
-    continuation: Option<Continuation>,
-) -> bool {
+fn request_flush(window: &WebviewWindow, purpose: FlushPurpose) -> bool {
     let app = window.app_handle().clone();
     let state: State<AppState> = app.state();
     if *state.quitting.lock().unwrap() && purpose != FlushPurpose::Quit {
@@ -1012,7 +1044,7 @@ fn request_flush(
     }
     flush.generation += 1;
     let generation = flush.generation;
-    flush.current = Some(FlushOp { purpose, generation, continuation });
+    flush.current = Some(FlushOp { purpose, generation });
     drop(flush);
     let asked = emit_to_window(&app, FLUSH_EVENT, purpose);
     // The timer runs even when the emit failed: a page the ask cannot reach is
@@ -1043,7 +1075,7 @@ fn request_quit(app: &AppHandle) -> bool {
         *quitting = true;
     }
     let Some(window) = app.get_webview_window(LABEL) else { return false };
-    if !request_flush(&window, FlushPurpose::Quit, None) {
+    if !request_flush(&window, FlushPurpose::Quit) {
         return false;
     }
     let app = app.clone();
@@ -1059,7 +1091,7 @@ fn request_quit(app: &AppHandle) -> bool {
 /// comes second finds the operation gone and stands down.
 fn finish_flush(app: &AppHandle, generation: u64) {
     let state: State<AppState> = app.state();
-    let mut flush = state.flush.lock().unwrap();
+    let flush = state.flush.lock().unwrap();
     let purpose = match &flush.current {
         Some(op) if op.generation == generation => op.purpose,
         _ => return,
@@ -1070,13 +1102,6 @@ fn finish_flush(app: &AppHandle, generation: u64) {
             let terminal: State<Terminal> = app.state();
             terminal.close(LABEL);
             app.exit(0);
-        }
-        FlushPurpose::Switch => {
-            let continuation = flush.current.take().and_then(|op| op.continuation);
-            drop(flush);
-            if let Some(run) = continuation {
-                run();
-            }
         }
     }
 }
@@ -1328,7 +1353,8 @@ fn main() {
         .manage(AppState {
             home,
             _window_lock: Mutex::new(held),
-            target: Mutex::new(LaunchTarget::boot(target)),
+            target: Mutex::new(LaunchTarget::boot(target.clone())),
+            launch_checkout: target,
             stop_sequence: Mutex::new(None),
             stop_suppressed: Mutex::new(false),
             flush: Mutex::new(FlushState::default()),
@@ -1462,6 +1488,73 @@ mod tests {
 
     /// The LaunchServices default, near enough: what a Dock launch inherits.
     const DOCK: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    // ── where the window's one shell opens ──────────────────────────────
+
+    /// Every directory named here is there, except `/gone`.
+    fn there(path: &str) -> bool {
+        !path.starts_with("/gone")
+    }
+
+    #[test]
+    fn the_shell_opens_in_the_checkout_the_window_was_launched_with() {
+        assert_eq!(
+            terminal_cwd(Some("/work/ork"), Some("/work/atc"), Some("/home/me"), there),
+            Some("/work/ork".to_string()),
+            "the explicit launch target wins over whatever has been selected since"
+        );
+    }
+
+    #[test]
+    fn a_dock_launch_opens_in_the_selected_checkout() {
+        // No launch target at all: the window came up on the welcome page and
+        // the reader opened something.
+        assert_eq!(
+            terminal_cwd(None, Some("/work/atc"), Some("/home/me"), there),
+            Some("/work/atc".to_string())
+        );
+    }
+
+    #[test]
+    fn a_launch_target_that_is_gone_falls_through_to_the_selection() {
+        // Valid is the word doing the work: a shell cannot open in a directory
+        // that is not there, and inheriting whatever directory the Dock
+        // launched this process in would be worse than the selected repository.
+        assert_eq!(
+            terminal_cwd(Some("/gone/ork"), Some("/work/atc"), Some("/home/me"), there),
+            Some("/work/atc".to_string())
+        );
+    }
+
+    #[test]
+    fn a_window_with_nothing_open_opens_in_the_user_home() {
+        assert_eq!(
+            terminal_cwd(None, None, Some("/home/me"), there),
+            Some("/home/me".to_string())
+        );
+    }
+
+    #[test]
+    fn a_selection_that_is_gone_falls_through_to_home_as_well() {
+        assert_eq!(
+            terminal_cwd(Some("/gone/a"), Some("/gone/b"), Some("/home/me"), there),
+            Some("/home/me".to_string())
+        );
+    }
+
+    #[test]
+    fn nothing_valid_anywhere_names_no_directory_rather_than_a_wrong_one() {
+        assert_eq!(terminal_cwd(Some("/gone/a"), None, Some("/gone/home"), there), None);
+        assert_eq!(terminal_cwd(None, None, None, there), None);
+    }
+
+    #[test]
+    fn an_empty_path_is_not_a_directory_to_open_in() {
+        assert_eq!(
+            terminal_cwd(Some(""), Some("/work/atc"), None, there),
+            Some("/work/atc".to_string())
+        );
+    }
 
     #[test]
     fn the_homebrew_prefixes_come_first() {

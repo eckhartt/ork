@@ -16,43 +16,44 @@ pub const LABEL: &str = "main";
 
 /// Why a flush is being asked for.
 ///
-/// The purpose rides the event to the page, comes back on `drafts_flushed`,
-/// and decides what completion does: a quit exits, a switch runs the
-/// continuation that changes what the window is showing.
+/// The purpose rides the event to the page, comes back on `drafts_flushed`, and
+/// decides what completion does. Both of these end the window; they stay apart
+/// because they are asked from different places and a reader of the event
+/// should be able to tell which happened.
 ///
-/// `Close` and `Quit` are the same event now that there is one window — closing
-/// it is quitting — but they stay apart because they are asked from different
-/// places and a reader of the event should be able to tell which happened.
+/// There is no `Switch`. An Open used to replace the repository this window was
+/// showing, so the page had to save first; it adds one to the list the page
+/// holds now, and "navigation switches immediately" (specification
+/// `01M21RJYQP`, decision 7). What a repository *close* flushes is that
+/// repository's drafts, and the page orders that itself — the chassis is not
+/// asked and has nothing to wait for.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FlushPurpose {
     Quit,
-    Switch,
     Close,
 }
 
-/// Which ask wins when two land at once. Quit beats everything, a close beats
-/// a repository switch — the window is going away, so the switch is moot — and
-/// an ask that meets its own kind collapses into it.
+/// Which ask wins when two land at once. Quit beats a close, and an ask that
+/// meets its own kind collapses into it.
 pub fn precedence(purpose: FlushPurpose) -> u8 {
     match purpose {
         FlushPurpose::Quit => 2,
         FlushPurpose::Close => 1,
-        FlushPurpose::Switch => 0,
     }
 }
 
-/// What a flush resolves into once the page's saves have landed. Owns
-/// everything it needs, so nothing here has to know what a Tauri handle is.
-pub type Continuation = Box<dyn FnOnce() + Send>;
-
 /// One flush ask in flight.
+///
+/// It carries no continuation any more. The one operation that had something to
+/// do *after* the saves landed was a repository switch, and a switch no longer
+/// waits for them: both purposes left end the window, so what follows a flush
+/// is always the same thing.
 pub struct FlushOp {
     pub purpose: FlushPurpose,
     /// Which ask this is, so a grace timer armed for an ask a quit has since
     /// superseded stands down instead of resolving the wrong operation.
     pub generation: u64,
-    pub continuation: Option<Continuation>,
 }
 
 #[derive(Default)]
@@ -61,16 +62,23 @@ pub struct FlushState {
     pub generation: u64,
 }
 
-/// What the Dock badge is being told. A count, or the danger glyph for a
-/// service connection that is down.
+/// What the Dock badge is being told: a count, a count that is only part of the
+/// answer, or the danger glyph for a service connection that is down.
 ///
 /// Deserialized straight off the `set_badge` command: `{"count": 3}` for a
-/// count, the bare string `"offline"` for the glyph — the same two shapes the
-/// page's own `BadgeState` has.
+/// count, `{"partial": 3}` for a partial one, the bare string `"offline"` for
+/// the glyph — the same three shapes the page's own `BadgeState` has.
+///
+/// `Partial` is the multi-repository case. "The Dock total sums known needs-me
+/// counts for open ready repositories … and the UI labels a partial total
+/// rather than presenting it as complete" (specification `01M21RJYQP`, decision
+/// 7): a repository that is failed, unavailable, owned elsewhere or has not
+/// delivered its first snapshot has no count to add.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Badge {
     Count(u32),
+    Partial(u32),
     Offline,
 }
 
@@ -81,15 +89,21 @@ pub enum Badge {
 /// always did — an unknown queue drawn as a number reads as "this is all of
 /// it" — and a zero is a cleared badge rather than a "0".
 ///
-/// A partial total across several open repositories is the switcher's
-/// (`01M21W86J6`); this window shows one repository, so the number it reports
-/// is complete by construction.
+/// A partial total is never cleared, zero included: "some of what needs you is
+/// unknown" is a thing to say, and an empty badge says the opposite.
 pub fn badge_shown(badge: Option<Badge>) -> Option<Badge> {
     match badge {
         Some(Badge::Offline) => Some(Badge::Offline),
         Some(Badge::Count(count)) if count > 0 => Some(Badge::Count(count)),
+        Some(Badge::Partial(count)) => Some(Badge::Partial(count)),
         _ => None,
     }
+}
+
+/// What a partial total is drawn as: the number and a `+`, or a bare `+` when
+/// nothing known needs the owner and something unknown might.
+pub fn partial_label(count: u32) -> String {
+    if count == 0 { "+".to_string() } else { format!("{count}+") }
 }
 
 #[cfg(test)]
@@ -118,16 +132,45 @@ mod tests {
     }
 
     #[test]
-    fn quit_beats_a_close_and_a_close_beats_a_switch() {
+    fn quit_beats_a_close() {
         assert!(precedence(FlushPurpose::Quit) > precedence(FlushPurpose::Close));
-        assert!(precedence(FlushPurpose::Close) > precedence(FlushPurpose::Switch));
     }
 
     #[test]
     fn a_purpose_is_worded_the_way_the_page_reads_it() {
         let json = |purpose: FlushPurpose| serde_json::to_string(&purpose).expect("serialize");
         assert_eq!(json(FlushPurpose::Quit), "\"quit\"");
-        assert_eq!(json(FlushPurpose::Switch), "\"switch\"");
         assert_eq!(json(FlushPurpose::Close), "\"close\"");
+    }
+
+    #[test]
+    fn there_is_no_switch_purpose_left_to_ask_for() {
+        // An Open adds a repository rather than replacing one, so a flush
+        // before it would be a wait for nothing.
+        assert!(serde_json::from_str::<FlushPurpose>("\"switch\"").is_err());
+    }
+
+    // — a total that is only part of the answer —
+
+    #[test]
+    fn a_partial_total_is_drawn_with_the_mark_that_says_so() {
+        assert_eq!(badge_shown(Some(Badge::Partial(3))), Some(Badge::Partial(3)));
+        assert_eq!(partial_label(3), "3+");
+    }
+
+    #[test]
+    fn a_partial_total_of_nothing_known_is_still_drawn() {
+        // A repository that failed contributes no count. An empty badge would
+        // read as "nothing needs you", which is exactly what is not known.
+        assert_eq!(badge_shown(Some(Badge::Partial(0))), Some(Badge::Partial(0)));
+        assert_eq!(partial_label(0), "+");
+    }
+
+    #[test]
+    fn the_page_names_the_three_badge_shapes_the_way_this_reads_them() {
+        let read = |json: &str| serde_json::from_str::<Badge>(json).expect("a badge");
+        assert_eq!(read(r#"{"count":4}"#), Badge::Count(4));
+        assert_eq!(read(r#"{"partial":4}"#), Badge::Partial(4));
+        assert_eq!(read(r#""offline""#), Badge::Offline);
     }
 }

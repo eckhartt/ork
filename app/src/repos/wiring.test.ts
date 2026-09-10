@@ -23,6 +23,7 @@ const SWITCHER = read('./RepoSwitcher.tsx');
 const BADGE = read('../data/dockBadge.ts');
 const OPEN = read('../launch/open.ts');
 const RECENTS = read('../launch/Recents.tsx');
+const TERMINAL = read('../canvas/TerminalPane.tsx');
 
 describe('a repository switch never reloads the webview', () => {
   it('opens a target on the live session instead of reconnecting', () => {
@@ -91,5 +92,22 @@ describe('one Open verb', () => {
 
   it('opens through the chassis picker, which opens into this window', () => {
     expect(SWITCHER).toContain('chooseRepo(chassisInvoke)');
+  });
+});
+
+describe('the terminal belongs to the window, not to a repository', () => {
+  it('names the selected checkout for the chassis’s own first-shell decision', () => {
+    // The chassis decides: the launch checkout, else this, else the user's
+    // home (specification `01M21RJYQP`, decision 7). The page only says which
+    // repository is selected.
+    expect(TERMINAL).toContain("invoke<{ url: string }>('terminal_endpoint', { selected:");
+  });
+
+  it('reads the selection through a ref, so a switch cannot re-ask', () => {
+    // A dependency on the selection would tear the socket down and open it
+    // again on every switch — a re-attach, which is exactly what decision 7
+    // forbids ("no navigation cd's, restarts or re-attaches it").
+    expect(TERMINAL).toContain('selectedRef.current');
+    expect(TERMINAL).not.toContain('repo.path]');
   });
 });
