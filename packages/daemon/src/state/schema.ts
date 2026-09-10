@@ -35,6 +35,22 @@ export interface TableSpec {
   readonly columns: Readonly<Record<string, ColumnSpec>>;
   /** Indexes the ladder creates on this table, by name. */
   readonly indexes: Readonly<Record<string, IndexSpec>>;
+  /**
+   * References into another table, keyed by the column that holds them.
+   *
+   * Declared because the specification declares one — repository views carry a
+   * "foreign key to registration" — and because `pragma foreign_keys` is on,
+   * so a reference this descriptor claims and the ladder did not build would
+   * be a constraint nothing enforces. Absent means the table references
+   * nothing.
+   */
+  readonly foreignKeys?: Readonly<Record<string, ForeignKeySpec>>;
+}
+
+/** One column's reference into another table's column. */
+export interface ForeignKeySpec {
+  readonly table: string;
+  readonly column: string;
 }
 
 export interface IndexSpec {
@@ -63,10 +79,13 @@ export interface IndexSpec {
  * see. Device and inode are text: they are identifiers, they exceed what a
  * double holds on some filesystems, and nothing ever does arithmetic on them.
  *
- * The remaining entities in that table — application state, repository views,
- * tethers, legacy recents, the migration journal — are later tickets'
- * (`01M21W82GR`, `01M21W86W9`, `01M21W88E2`) ladder steps, and they arrive as
- * steps `0002…` beside this one, never as edits to it.
+ * Steps `0002_application_state` and `0003_repository_views` add the
+ * arrangement (`01M21W86W9`): the singleton application-state row, the legacy
+ * recents an open-list entry may point at, and one view row per registration.
+ * They arrive *beside* step `0001`, never as edits to it — a step is frozen
+ * the day it ships.
+ *
+ * Tethers and the migration journal are still later tickets' steps.
  */
 export const SCHEMA = {
   registrations: {
@@ -105,7 +124,107 @@ export const SCHEMA = {
       },
     },
   },
+
+  /**
+   * Application state: "Singleton row; ordered tagged open entries
+   * (registration or unresolved recent); selected entry or null; global
+   * preferences JSON; global-seed-completed flag."
+   *
+   * One row, and the primary key is a constant (`APPLICATION_STATE_ID`) rather
+   * than an integer nobody increments — a singleton whose key is a value the
+   * code names cannot accidentally become two.
+   *
+   * The selection is two nullable columns rather than one JSON blob, because
+   * it is a *tagged pair* and the tag is the thing that has to be checked on
+   * every write. Both are null together or neither is; nothing is selected
+   * when they are null.
+   */
+  application_state: {
+    columns: {
+      id: { type: 'text', primaryKey: true },
+      /** The ordered open list: a JSON array of `{ kind, id }` pairs. */
+      open_entries: { type: 'text' },
+      selected_kind: { type: 'text', nullable: true },
+      selected_id: { type: 'text', nullable: true },
+      /** The four global preferences, as a JSON object. Patched field-wise. */
+      preferences: { type: 'text' },
+      /**
+       * Whether the one-time seeding of shared preferences from the most
+       * recently opened repository has run. Written by the cutover
+       * (`01M21W8A89`) and by nothing else; it is here so that ticket has a
+       * durable place to say "once".
+       */
+      global_seed_completed: { type: 'integer' },
+      updated_at: { type: 'text' },
+    },
+    indexes: {},
+  },
+
+  /**
+   * Legacy recents: "Random legacy-recent ID; originally recorded checkout
+   * path; display name; recorded order/time; quarantined view JSON or null. No
+   * common directory, fingerprint, or availability columns; never referenced
+   * by a handle or a tether."
+   *
+   * The absence is the design. A legacy recent is a path somebody's old
+   * `recent-repos.json` remembered, and nothing has verified that it is a
+   * repository, let alone *which* repository — so it gets no fingerprint, no
+   * common directory and no availability, and the missing columns are what
+   * makes it impossible to hand one a handle by mistake.
+   */
+  legacy_recents: {
+    columns: {
+      id: { type: 'text', primaryKey: true },
+      /** The checkout path as it was recorded. Never resolved, never trusted. */
+      checkout_path: { type: 'text' },
+      display_name: { type: 'text' },
+      /** Position in the legacy list, lowest first. */
+      recorded_order: { type: 'integer' },
+      recorded_at: { type: 'text' },
+      /** Imported view data held aside, never adopted into a registration. */
+      quarantined_view: { type: 'text', nullable: true },
+    },
+    indexes: {
+      legacy_recents_order: {
+        columns: ['recorded_order'],
+        unique: false,
+        partial: false,
+      },
+    },
+  },
+
+  /**
+   * Repository views: "One row per verified registration; versioned tab
+   * snapshot JSON; graph presentation JSON. Foreign key to registration.
+   * Closing does not delete this row."
+   *
+   * The registration is the primary key *and* the foreign key: one view per
+   * registration, and a view that could outlive its registration would be a
+   * tab list nothing could ever put back on screen.
+   *
+   * `tab_snapshot_quarantine` is the "preserved for diagnosis" half of the
+   * unknown-shape rule. A snapshot this build cannot read is refused on the
+   * way out and moved *here* rather than over — the only moment a stored
+   * document is at risk of being erased is the write that replaces it, and
+   * this is where it goes instead.
+   */
+  repository_views: {
+    columns: {
+      registration_id: { type: 'text', primaryKey: true },
+      tab_snapshot: { type: 'text', nullable: true },
+      tab_snapshot_quarantine: { type: 'text', nullable: true },
+      presentation: { type: 'text', nullable: true },
+      updated_at: { type: 'text' },
+    },
+    indexes: {},
+    foreignKeys: {
+      registration_id: { table: 'registrations', column: 'id' },
+    },
+  },
 } as const satisfies Readonly<Record<string, TableSpec>>;
+
+/** The application-state row's key. One row, and its name is a value. */
+export const APPLICATION_STATE_ID = 'singleton';
 
 /** The value `availability` holds. Live registrations are the unique ones. */
 export const AVAILABLE = 'available';

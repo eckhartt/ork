@@ -122,7 +122,37 @@ export type ClientOp = (typeof CLIENT_OPS)[number];
  * So it rides the same `/rpc` envelope and dispatches one branch earlier. The
  * split is the point: this list is "things only a daemon can do".
  */
-export const GLOBAL_OPS = ['zoom', 'tether', 'untether', 'tethers', 'ui.credentials'] as const;
+export const GLOBAL_OPS = [
+  'zoom',
+  'tether',
+  'untether',
+  'tethers',
+  'ui.credentials',
+  // The arrangement: what is open, which repository is selected, and the
+  // window preferences every repository shares. Global, and global here means
+  // something specific — "global preferences and application state use
+  // distinct global operations and **reject** a repository handle instead of
+  // interpreting it as current selection" (specification `01M21RJYQP`,
+  // decision 4). A handle is a capability on one graph; the selection is a
+  // fact about a window, and reading one as the other is how a preference ends
+  // up stored against whichever repository happened to be in front.
+  'state.read',
+  'state.patch',
+] as const;
+
+/**
+ * The per-repository arrangement: one repository's tabs and how its graph is
+ * drawn.
+ *
+ * Daemon ops rather than `ClientOp`s, because there is no store behind them —
+ * a repository view is a local-state row, not graph data, and `DirectClient`
+ * has no SQLite to answer them from. They are the one daemon family that
+ * *requires* a handle: a view belongs to a registration, and the handle is how
+ * a session names one it is entitled to. The registration is taken from the
+ * handle and never from an argument, so a session cannot write another
+ * repository's tabs by naming its ID.
+ */
+export const VIEW_OPS = ['view.read', 'view.write'] as const;
 
 /**
  * The session surface: how a client becomes a client at all.
@@ -157,11 +187,12 @@ export const REPO_OPS = ['repo.open', 'repo.close'] as const;
  * Ops the daemon answers **itself**: the global ones above, plus the session
  * and repository surfaces that make an ordinary graph op addressable at all.
  */
-export const DAEMON_OPS = [...GLOBAL_OPS, ...SESSION_OPS, ...REPO_OPS] as const;
+export const DAEMON_OPS = [...GLOBAL_OPS, ...SESSION_OPS, ...REPO_OPS, ...VIEW_OPS] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 export type GlobalOp = (typeof GLOBAL_OPS)[number];
 export type SessionOp = (typeof SESSION_OPS)[number];
 export type RepoOp = (typeof REPO_OPS)[number];
+export type ViewOp = (typeof VIEW_OPS)[number];
 
 /**
  * Every op name the wire can carry — the two tables above, concatenated.
@@ -302,6 +333,30 @@ export const ORK_LOCAL_STATE_UNAVAILABLE = 'ORK_LOCAL_STATE_UNAVAILABLE';
  * to run the installation that wrote it rather than to recover anything.
  */
 export const ORK_SQLITE_SCHEMA_UNSUPPORTED = 'ORK_SQLITE_SCHEMA_UNSUPPORTED';
+
+/**
+ * An application-state patch whose references do not hold: an open-list entry
+ * naming a registration or legacy recent that is not there, or a selected
+ * entry that is not in the open list.
+ *
+ * "The local-state module validates the reference on every open-list write and
+ * refuses a dangling one" (specification `01M21RJYQP`, decision 6). It is its
+ * own code rather than ORK_BAD_REQUEST because the request was well formed:
+ * what failed is a fact about this home's tables, and the remedy — reopen the
+ * repository, or drop the entry — is different from fixing a typo.
+ */
+export const ORK_STATE_REFERENCE = 'ORK_STATE_REFERENCE';
+
+/**
+ * A tab snapshot in a shape this build cannot read.
+ *
+ * On the way in it means the caller sent one; on the way out it means the row
+ * holds one a later build wrote. Either way the stored document is preserved —
+ * "unknown shapes are preserved for diagnosis and refused rather than silently
+ * erased" — and the refusal carries what was found so the shape can be
+ * diagnosed rather than guessed at.
+ */
+export const ORK_VIEW_UNSUPPORTED = 'ORK_VIEW_UNSUPPORTED';
 
 /**
  * A control version this build does not speak.

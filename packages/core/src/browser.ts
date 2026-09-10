@@ -41,6 +41,7 @@ export * from './status.js';
 export * from './graph.js';
 export * from './snapshot.js';
 export * from './protocol.js';
+export * from './viewState.js';
 export * from './build.js';
 
 /**

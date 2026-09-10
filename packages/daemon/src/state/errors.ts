@@ -1,4 +1,10 @@
-import { ORK_LOCAL_STATE_UNAVAILABLE, ORK_SQLITE_SCHEMA_UNSUPPORTED, OrkError } from '@ork/core';
+import {
+  ORK_LOCAL_STATE_UNAVAILABLE,
+  ORK_SQLITE_SCHEMA_UNSUPPORTED,
+  ORK_STATE_REFERENCE,
+  ORK_VIEW_UNSUPPORTED,
+  OrkError,
+} from '@ork/core';
 import type { RecordKind, RecordPhase } from './record.js';
 
 /**
@@ -73,5 +79,54 @@ export class LocalStateHeldError extends OrkError {
       ORK_LOCAL_STATE_UNAVAILABLE,
     );
     this.name = 'LocalStateHeldError';
+  }
+}
+
+/**
+ * A refusal about the *request*, not about the storage.
+ *
+ * The distinction matters because `LocalState.guard` records a failure and
+ * answers `ORK_LOCAL_STATE_UNAVAILABLE` for anything a query throws — which is
+ * right for a disk, a corrupted page or a closed handle, and wrong for a
+ * caller who named an open-list entry that is not there. One bad patch must
+ * not make this home's local state "unavailable" for everything that comes
+ * after it, so refusals of this family pass through the guard untouched and
+ * leave no failure behind.
+ */
+export abstract class LocalStateRefusalError extends OrkError {}
+
+/**
+ * An open-list entry, or a selection, that does not refer to anything.
+ *
+ * "The local-state module validates the reference on every open-list write and
+ * refuses a dangling one", and "selected must belong to the open list"
+ * (specification `01M21RJYQP`, decision 6). Both are this error: the patch was
+ * well formed, and the tables say no.
+ */
+export class StateReferenceError extends LocalStateRefusalError {
+  constructor(message: string) {
+    super(message, ORK_STATE_REFERENCE);
+    this.name = 'StateReferenceError';
+  }
+}
+
+/**
+ * A tab snapshot this build cannot read — on the way in, or on the way out.
+ *
+ * The stored document is never rewritten to produce this: "unknown shapes are
+ * preserved for diagnosis and refused rather than silently erased".
+ */
+export class ViewShapeError extends LocalStateRefusalError {
+  constructor(message: string) {
+    super(message, ORK_VIEW_UNSUPPORTED);
+    this.name = 'ViewShapeError';
+  }
+}
+
+/** A malformed patch: a field that is not one, or a value of the wrong shape. */
+export class StateRequestError extends LocalStateRefusalError {
+  constructor(message: string) {
+    super(message, 'ORK_BAD_REQUEST');
+    this.name = 'StateRequestError';
   }
 }

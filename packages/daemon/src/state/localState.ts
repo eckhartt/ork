@@ -1,9 +1,19 @@
 import type { Database } from 'bun:sqlite';
-import { ORK_LOCAL_STATE_UNAVAILABLE, OrkError } from '@ork/core';
+import {
+  ORK_LOCAL_STATE_UNAVAILABLE,
+  OrkError,
+  type ApplicationState,
+  type ApplicationStatePatch,
+  type RepositoryView,
+  type RepositoryViewPatch,
+} from '@ork/core';
 import type { Kysely } from 'kysely';
 import type { BunSqliteDriver } from './driver.js';
 import { ladderFromEnv } from './ladder.js';
 import { LocalStateUnavailableError, openLocalState, type OpenOptions } from './open.js';
+import { LocalStateRefusalError } from './errors.js';
+import { patchApplicationState, readApplicationState } from './appState.js';
+import { listLegacyRecents, readRepositoryView, writeRepositoryView } from './views.js';
 import type { LocalStateSchema } from './schema.js';
 
 /**
@@ -83,6 +93,12 @@ export class LocalState {
     try {
       return await run(this.db);
     } catch (err) {
+      // A refusal about the *request* is not a failure of the storage. One bad
+      // patch — a dangling open-list entry, a tab snapshot in a shape this
+      // build does not read — must not mark this home's local state
+      // unavailable for everything after it, so these pass through with their
+      // own code and leave no failure behind.
+      if (err instanceof LocalStateRefusalError) throw err;
       if (err instanceof OrkError && err.code === ORK_LOCAL_STATE_UNAVAILABLE) {
         this.failure = err;
         throw err;
@@ -114,6 +130,41 @@ export class LocalState {
     );
   }
 
+  // ── the arrangement (`01M21W86W9`) ────────────────────────────────────
+
+  /**
+   * What this machine has open, what is selected, and the shared preferences.
+   *
+   * A fresh home reads the specification's defaults without writing a row: the
+   * singleton appears on the first patch, so a window that only ever reads
+   * leaves the database exactly as it found it.
+   */
+  applicationState(): Promise<ApplicationState> {
+    return this.guard('reading the application state', (db) => readApplicationState(db));
+  }
+
+  /** Apply a patch to the application state, atomically. */
+  patchApplicationState(patch: ApplicationStatePatch): Promise<ApplicationState> {
+    return this.guard('patching the application state', (db) => patchApplicationState(db, patch));
+  }
+
+  /** One registration's tabs and graph presentation. */
+  repositoryView(registration: string): Promise<RepositoryView> {
+    return this.guard('reading a repository view', (db) => readRepositoryView(db, registration));
+  }
+
+  /** Write a patch onto one registration's view. */
+  writeRepositoryView(registration: string, patch: RepositoryViewPatch): Promise<RepositoryView> {
+    return this.guard('writing a repository view', (db) =>
+      writeRepositoryView(db, registration, patch),
+    );
+  }
+
+  /** Every unresolved legacy recent, in the order the legacy list recorded them. */
+  legacyRecents(): Promise<LocalStateSchema['legacy_recents'][]> {
+    return this.guard('reading the legacy recents', (db) => listLegacyRecents(db));
+  }
+
   /**
    * Finish what is queued, then let the handle go.
    *
@@ -137,3 +188,9 @@ export {
   SchemaUnsupportedError,
 } from './open.js';
 export type { LocalStateHold, OpenOptions } from './open.js';
+export {
+  LocalStateRefusalError,
+  StateReferenceError,
+  StateRequestError,
+  ViewShapeError,
+} from './errors.js';

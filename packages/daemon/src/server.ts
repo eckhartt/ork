@@ -33,6 +33,8 @@ import {
   SESSION_EXPIRY_MS,
   SESSION_HEARTBEAT_MS,
   GLOBAL_OPS,
+  ORK_LOCAL_STATE_UNAVAILABLE,
+  VIEW_OPS,
   artifactBuild,
   buildMismatchDetails,
   buildMismatchMessage,
@@ -56,6 +58,9 @@ import {
   type ServiceState,
   type StopMarker,
   type UiCredentials,
+  type ApplicationStatePatch,
+  type RepositoryViewPatch,
+  type ViewOp,
 } from '@ork/core';
 import { RepositoryRegistry, type Session } from './repo/registry.js';
 import { supervisionFor, type Supervision } from './repo/runner.js';
@@ -269,6 +274,16 @@ const isDaemonOp = (op: string): op is DaemonOp => (DAEMON_OPS as readonly strin
  * selection (specification `01M21RJYQP`, decision 4).
  */
 const isGlobalOp = (op: string): boolean => (GLOBAL_OPS as readonly string[]).includes(op);
+
+/**
+ * The per-repository arrangement ops, which *require* a handle — the mirror of
+ * the rule above rather than an exception to it. A view is a local-state row
+ * keyed by registration, and the handle is the only way a session may name one.
+ */
+const isViewOp = (op: string): boolean => (VIEW_OPS as readonly string[]).includes(op);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * The client ops that change the graph, and therefore raise an event.
@@ -1459,6 +1474,22 @@ export class OrkDaemon {
         if (op === 'ui.credentials') return answer(this.uiCredentials(ui));
         return answer(await this.accept(() => this.handleDaemonOp(op as DaemonOp, request.args)));
       }
+      if (isViewOp(op)) {
+        // The one daemon family that *requires* a handle. A repository view
+        // belongs to a registration, and the handle is how a session names one
+        // it is entitled to — the registration comes off the handle and never
+        // out of an argument, so a session cannot write another repository's
+        // tabs by naming its ID.
+        //
+        // `requireHandleRecord` rather than `acquireHandle`: this touches
+        // local state and never the store, so there is no context to make live
+        // and no repository lock to reacquire. A view flushed for a repository
+        // whose context has been evicted still lands.
+        const record = this.registry.requireHandleRecord(session, request.handle);
+        return answer(
+          await this.accept(() => this.handleViewOp(op as ViewOp, record.registration, request.args)),
+        );
+      }
       if (!isClientOp(op)) {
         return answer({
           ok: false,
@@ -1602,6 +1633,38 @@ export class OrkDaemon {
         // know which transport asked. Unreachable, and typed so the compiler
         // agrees.
         return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
+      case 'view.read':
+      case 'view.write':
+        // Answered by `handleViewOp`, which has the registration the handle
+        // named. Unreachable here, and typed so the compiler agrees.
+        return { ok: false, error: { code: 'ORK_BAD_REQUEST', message: `'${op}' is answered elsewhere` } };
+      case 'state.read': {
+        const state = this.requireLocalState();
+        return { ok: true, result: await state.applicationState() };
+      }
+      case 'state.patch': {
+        const [input] = args;
+        if (!isRecord(input)) {
+          return {
+            ok: false,
+            error: { code: 'ORK_BAD_REQUEST', message: 'state.patch takes a patch object' },
+          };
+        }
+        for (const key of Object.keys(input)) {
+          if (key !== 'open' && key !== 'selected' && key !== 'preferences') {
+            return {
+              ok: false,
+              error: { code: 'ORK_BAD_REQUEST', message: `'${key}' is not an application-state field` },
+            };
+          }
+        }
+        const state = this.requireLocalState();
+        // Acknowledgement follows commit: this awaits the transaction and the
+        // reply carries the state that was actually stored. "Never report
+        // persistence before acknowledgement" is the await, and it is the
+        // whole of it (specification `01M21RJYQP`, decision 6).
+        return { ok: true, result: await state.patchApplicationState(input as ApplicationStatePatch) };
+      }
       case 'tether': {
         const [node, atcId, retether] = args;
         if (typeof node !== 'string' || node.length === 0 || typeof atcId !== 'string' || atcId.length === 0) {
@@ -1673,6 +1736,67 @@ export class OrkDaemon {
         return { ok: true, result: { delivered } };
       }
     }
+  }
+
+  /**
+   * Local state, or the refusal that says why not.
+   *
+   * "A local-state failure after ready does not change the service state:
+   * local-state operations fail with ORK_LOCAL_STATE_UNAVAILABLE, operations
+   * on already-open repository contexts continue" (specification
+   * `01M21RJYQP`, decision 2). So this is a per-operation refusal and never a
+   * state change: the window keeps its graph and is told its arrangement could
+   * not be saved, which is what makes the visible error and its Retry
+   * meaningful rather than a second way of saying "offline".
+   */
+  private requireLocalState(): LocalState {
+    const state = this.localState;
+    if (state === null) {
+      throw new OrkError(
+        `the ork service for ${this.home} has no local state open, so it cannot read or write ` +
+          'the arrangement',
+        ORK_LOCAL_STATE_UNAVAILABLE,
+      );
+    }
+    return state;
+  }
+
+  /**
+   * One repository's view, addressed by the handle the session already holds.
+   *
+   * The registration is the caller's *only* through this argument, which the
+   * dispatcher took off the handle. Nothing here reads a registration ID out
+   * of `args`, and that is the whole of the isolation: two clones hold nodes
+   * with identical IDs, and a view op that trusted an argument would be a way
+   * to write one repository's tabs into the other's row.
+   */
+  private async handleViewOp(
+    op: ViewOp,
+    registration: string,
+    args: unknown[],
+  ): Promise<RpcResponse> {
+    const state = this.requireLocalState();
+    if (op === 'view.read') {
+      return { ok: true, result: await state.repositoryView(registration) };
+    }
+    const [input] = args;
+    if (!isRecord(input)) {
+      return {
+        ok: false,
+        error: { code: 'ORK_BAD_REQUEST', message: 'view.write takes a patch object' },
+      };
+    }
+    for (const key of Object.keys(input)) {
+      if (key !== 'tabs' && key !== 'presentation') {
+        return {
+          ok: false,
+          error: { code: 'ORK_BAD_REQUEST', message: `'${key}' is not a repository-view field` },
+        };
+      }
+    }
+    // Awaited: the reply is the acknowledgement, and it carries the row as it
+    // was committed. Nothing is reported saved before the transaction ends.
+    return { ok: true, result: await state.writeRepositoryView(registration, input as RepositoryViewPatch) };
   }
 
   /**

@@ -89,6 +89,81 @@ const BASE_STEPS: Record<string, Migration> = {
         .execute();
     },
   },
+
+  /**
+   * The arrangement's own two tables: the singleton application-state row, and
+   * the legacy recents an open-list entry may be tagged at.
+   *
+   * They arrive in one step because they arrive as one rule. An open-list
+   * entry is a tagged pair over exactly these two ID spaces (registrations and
+   * legacy recents), and the validation that refuses a dangling one needs both
+   * tables to exist before it can mean anything.
+   *
+   * The singleton row is *not* inserted here. A ladder step runs once, on the
+   * database as it is; the row is written by the first read or patch that
+   * needs it, which is also what makes a home upgraded from step `0001` and a
+   * fresh one indistinguishable afterwards.
+   */
+  '0002_application_state': {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        .createTable('application_state')
+        .addColumn('id', 'text', (c) => c.primaryKey().notNull())
+        .addColumn('open_entries', 'text', (c) => c.notNull())
+        .addColumn('selected_kind', 'text')
+        .addColumn('selected_id', 'text')
+        .addColumn('preferences', 'text', (c) => c.notNull())
+        .addColumn('global_seed_completed', 'integer', (c) => c.notNull())
+        .addColumn('updated_at', 'text', (c) => c.notNull())
+        .execute();
+
+      await db.schema
+        .createTable('legacy_recents')
+        .addColumn('id', 'text', (c) => c.primaryKey().notNull())
+        .addColumn('checkout_path', 'text', (c) => c.notNull())
+        .addColumn('display_name', 'text', (c) => c.notNull())
+        .addColumn('recorded_order', 'integer', (c) => c.notNull())
+        .addColumn('recorded_at', 'text', (c) => c.notNull())
+        .addColumn('quarantined_view', 'text')
+        .execute();
+
+      await db.schema
+        .createIndex('legacy_recents_order')
+        .on('legacy_recents')
+        .column('recorded_order')
+        .execute();
+    },
+  },
+
+  /**
+   * One view row per verified registration: its tabs and how its graph is
+   * drawn.
+   *
+   * The registration is the primary key and the foreign key at once. One view
+   * per registration is the rule; the reference is what keeps a view from
+   * outliving the repository it describes, and `on delete cascade` is
+   * deliberate even though nothing deletes a registration today — "historical
+   * unavailable registrations remain distinct", so the cascade is a statement
+   * about what would have to be true if one ever did go.
+   *
+   * "Closing does not delete this row": nothing in the close path touches this
+   * table, which is what makes reopening a repository bring back the tabs its
+   * reader left.
+   */
+  '0003_repository_views': {
+    async up(db: Kysely<LocalStateSchema>): Promise<void> {
+      await db.schema
+        .createTable('repository_views')
+        .addColumn('registration_id', 'text', (c) =>
+          c.primaryKey().notNull().references('registrations.id').onDelete('cascade'),
+        )
+        .addColumn('tab_snapshot', 'text')
+        .addColumn('tab_snapshot_quarantine', 'text')
+        .addColumn('presentation', 'text')
+        .addColumn('updated_at', 'text', (c) => c.notNull())
+        .execute();
+    },
+  },
 };
 
 /**
