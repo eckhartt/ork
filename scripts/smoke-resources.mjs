@@ -3527,7 +3527,7 @@ try {
     check(
       'explicit recovery stages the retained backups elsewhere and changes nothing live',
       staged.status === 0 &&
-        String(staged.json?.dir ?? '').startsWith(join(home, 'recovery')) &&
+        String(staged.json?.dir ?? '').startsWith(join(realpathSync(home), 'recovery')) &&
         (staged.json?.repositories ?? []).length > 0 &&
         (staged.json?.repositories ?? []).every((entry) => existsSync(entry.clone)) &&
         headAfter === headBefore,
