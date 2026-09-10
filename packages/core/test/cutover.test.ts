@@ -373,20 +373,35 @@ describe('the cutover record is what an interrupted cutover is found by', () => 
     expect(readCutoverRecord(dir)).toBe(null);
   });
 
-  it('finds the one that is still in play, and neither of the ones that are history', async () => {
+  it('finds the one that is still in play, and `ready` is the only one that is history', async () => {
     const root = await scratch('records');
     for (const [name, state] of [
       ['20260901T000000-aaaa', 'ready'],
       ['20260902T000000-bbbb', 'staged'],
+    ] as const) {
+      await mkdir(join(root, name), { recursive: true });
+      writeCutoverRecord(join(root, name), record({ migration: name, state }));
+    }
+    const found = findCutovers(root, ['20260901T000000-aaaa', '20260902T000000-bbbb']);
+    expect(found).toHaveLength(2);
+    expect(unfinishedCutover(found)?.record.migration).toBe('20260902T000000-bbbb');
+  });
+
+  it('keeps a cutover that stopped for explicit recovery in play (`01M21W8AJ4`)', async () => {
+    const root = await scratch('records-failed');
+    for (const [name, state] of [
+      ['20260901T000000-aaaa', 'ready'],
       ['20260903T000000-cccc', 'failed'],
     ] as const) {
       await mkdir(join(root, name), { recursive: true });
       writeCutoverRecord(join(root, name), record({ migration: name, state }));
     }
-    const found = findCutovers(root, ['20260901T000000-aaaa', '20260902T000000-bbbb', '20260903T000000-cccc']);
-    expect(found).toHaveLength(3);
-    // `ready` is finished and `failed` is stopped; both are history. Only a
-    // cutover that entered maintenance and did not leave it is unfinished.
-    expect(unfinishedCutover(found)?.record.migration).toBe('20260902T000000-bbbb');
+    const found = findCutovers(root, ['20260901T000000-aaaa', '20260903T000000-cccc']);
+    // A `failed` record was history in the first draft of this file, and the
+    // consequence was a home that came back *ready* with every repository
+    // still fenced, its imports unpublished, and no command able to finish or
+    // undo any of it. Decision 2's table: "maintenance fails or is interrupted
+    // → maintenance, across restarts, until explicit recovery".
+    expect(unfinishedCutover(found)?.record.migration).toBe('20260903T000000-cccc');
   });
 });
