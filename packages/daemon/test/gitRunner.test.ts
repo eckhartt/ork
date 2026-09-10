@@ -591,3 +591,30 @@ function alive(pid: number): boolean {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
+
+describe('a spawn failure that is not the host', () => {
+  it('reports a missing working directory as this git call failing, not as host loss', async () => {
+    // The failure mode this guards: a checkout deleted under a live context
+    // makes the spawn fail with ENOENT, and reading that as host loss drains
+    // and exits the service — so any client could stop the shared daemon by
+    // naming a path that is not there.
+    const home = await makeHome('missing-cwd');
+    const lock = openSync(join(home, 'service.lock'), 'a');
+    const lost: string[] = [];
+    const supervision = supervisionFor({
+      homeLockFd: lock,
+      onHostLost: (reason) => lost.push(reason),
+    });
+    expect(supervision, 'the packaged host must be built for this suite').not.toBeNull();
+    const runner = supervisedRunner(supervision!, null);
+    const gone = join(home, 'not-there');
+
+    const result = await runner.spawn({ args: ['rev-parse', 'HEAD'], cwd: gone });
+
+    expect(result.code, 'the call fails').not.toBe(0);
+    expect(result.stderr).toContain(gone);
+    expect(lost, 'and the service is not told its host is gone').toEqual([]);
+    await runner.settle();
+    closeSync(lock);
+  }, 60_000);
+});

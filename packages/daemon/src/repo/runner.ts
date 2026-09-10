@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   HOME_LOCK_FLAG,
   HOME_LOCK_SLOT,
@@ -254,6 +255,15 @@ function runOne(
         );
       }
       const code = exit === null || exit.signal !== null ? null : exit.code;
+      // The host answers "unavailable" both when it cannot run at all and when
+      // it cannot enter the working directory it was given. Only the first is
+      // host loss; a checkout deleted under a live context is this repository's
+      // problem, and draining the whole service over it would let any client
+      // stop the daemon by naming a path that is not there.
+      if (code === RUN_GIT_UNAVAILABLE && !existsSync(cwd)) {
+        resolve({ stdout, stderr: `${stderr}the working directory ${cwd} is not there`, code });
+        return;
+      }
       if (code === RUN_GIT_UNAVAILABLE) {
         onHostLost(
           `the native service host ${supervision.host} could not run a git child: ` +
@@ -310,10 +320,19 @@ function runOne(
     child.stdout?.on('end', ended);
     child.stderr?.on('end', ended);
     child.on('error', (err) => {
-      // The host could not be executed at all: not there, not executable, not
-      // this platform's binary. There is no fenced way to run Git from here.
-      onHostLost(`the native service host ${supervision.host} could not be run: ${err.message}`);
-      stderr += err.message;
+      // A spawn failure is not automatically host loss. Its commonest cause is
+      // a working directory that is not there — a checkout deleted under a live
+      // context — and reading that as "the host is gone" drains and exits the
+      // service, which would let any client stop it by naming a path that does
+      // not exist. Host loss is the host itself being unrunnable: not there,
+      // not executable, not this platform's binary. Anything else is this git
+      // invocation's own failure, reported to its caller like a non-zero exit.
+      if (existsSync(supervision.host) && !existsSync(cwd)) {
+        stderr += `the working directory ${cwd} is not there: ${err.message}`;
+      } else {
+        onHostLost(`the native service host ${supervision.host} could not be run: ${err.message}`);
+        stderr += err.message;
+      }
       exit = { code: RUN_GIT_UNAVAILABLE, signal: null };
       finish();
     });
