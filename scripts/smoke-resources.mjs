@@ -16,7 +16,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
-import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3380,6 +3380,169 @@ try {
         JSON.parse(arrangement?.preferences ?? '{}').panelWidth === 512,
       `later ${JSON.stringify(later.json)} arrangement ${JSON.stringify(arrangement)}`,
     );
+  }
+
+  // 20. Migration status, resume and explicit recovery, through the packaged
+  //     CLI, on a home whose local-state database has been corrupted
+  //     (`01M21W8AJ4`).
+  //
+  //     The state these commands exist for is the one where nothing else
+  //     works: a cutover stopped between checkpoints, so the home is in
+  //     whole-home maintenance and refuses every ordinary request, and then
+  //     `state.sqlite3` will not open, so there is no service to refuse them
+  //     with. Status answers from the retained manifest throughout. Resume
+  //     answers too — and refuses, because the owner it would run inside
+  //     cannot start — and finishes the job once the database is back.
+  {
+    const home = join(scratch, 'recovery-home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = () => ({ ...process.env, ORK_HOME: home, ORK_BUN: BUN });
+    const cli = (args) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(),
+      });
+      let json = null;
+      try {
+        json = JSON.parse(res.stdout ?? '');
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+    const stop = () =>
+      spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+        encoding: 'utf8',
+        env: env(),
+      });
+
+    const legacyRepo = (name, width) => {
+      const repo = join(realpathSync(scratch), name);
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const dataDir = cli(['--repo', repo, 'init', '--json']).json?.dataDir;
+      const node = cli(['--repo', repo, 'create', 'feature', `${name} slice`, '--json']).json?.id;
+      cli(['--repo', repo, 'claim', node, '--owner', 'an-old-worker', '--json']);
+      stop();
+      mkdirSync(join(dataDir, 'layout'), { recursive: true });
+      writeFileSync(
+        join(dataDir, 'layout', 'main.json'),
+        JSON.stringify({ split: { width } }, null, 2) + '\n',
+      );
+      writeFileSync(join(dataDir, 'manifest.json'), JSON.stringify({ format: 2 }) + '\n');
+      execFileSync('git', ['-C', dataDir, 'add', '-A']);
+      execFileSync('git', ['-C', dataDir, 'commit', '--quiet', '-m', 'chore: before the cutover']);
+      return { repo, dataDir, node };
+    };
+
+    const delta = legacyRepo('rec-delta', 640);
+    const epsilon = legacyRepo('rec-epsilon', 100);
+    const recents = join(scratch, 'recovery-recents.json');
+    writeFileSync(
+      recents,
+      JSON.stringify(
+        {
+          version: 1,
+          repos: [
+            { path: delta.repo, name: 'rec-delta', lastOpened: '2026-09-05T12:00:00.000Z' },
+            { path: epsilon.repo, name: 'rec-epsilon', lastOpened: '2026-09-01T12:00:00.000Z' },
+          ],
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+
+    // Epsilon's worktree is dirty, so the cutover stages both, converts delta
+    // and stops. The home stays in maintenance.
+    writeFileSync(join(epsilon.dataDir, 'nodes', 'a-stray-file.md'), 'somebody was editing\n');
+    const stopped = cli(['migrate', '--shared-daemon', '--initial', '--recents', recents, '--json']);
+    const refused = cli(['ls', '--json']);
+    check(
+      'a packaged cutover that stops leaves the home in maintenance, naming the resume command',
+      stopped.status === 1 &&
+        refused.status === 1 &&
+        String(refused.json?.error?.code ?? '') === 'ORK_SERVICE_MAINTENANCE' &&
+        String(refused.json?.error?.message ?? '').includes('ork migrate resume'),
+      `stopped ${JSON.stringify(stopped.json)} refused ${JSON.stringify(refused.json)}`,
+    );
+
+    const listed = cli(['migrate', 'status', '--json']);
+    const cutoverRecord = (listed.json?.migrations ?? []).find((entry) => entry.kind === 'cutover');
+    check(
+      'migration status answers while the home admits nothing, and names the unfinished cutover',
+      listed.status === 0 && cutoverRecord !== undefined && cutoverRecord.finished === false,
+      `listed ${JSON.stringify(listed.json)} ${listed.stderr ?? ''}`,
+    );
+
+    // The database is corrupted and no service can start. The manifest is what
+    // is left, and it is enough to answer both questions.
+    stop();
+    const db = join(home, 'state.sqlite3');
+    const good = join(scratch, 'recovery-state.good');
+    copyFileSync(db, good);
+    rmSync(`${db}-wal`, { force: true });
+    rmSync(`${db}-shm`, { force: true });
+    writeFileSync(db, 'this is not a database\n');
+    rmSync(join(epsilon.dataDir, 'nodes', 'a-stray-file.md'), { force: true });
+
+    const blind = cli(['migrate', 'status', cutoverRecord?.id ?? 'none', '--json']);
+    check(
+      'status answers with state.sqlite3 corrupt and no service running',
+      blind.status === 0 &&
+        blind.json?.verdict === 'resumable' &&
+        readFileSync(db, 'utf8') === 'this is not a database\n',
+      `blind ${JSON.stringify(blind.json)} ${blind.stderr ?? ''}`,
+    );
+
+    const blocked = cli(['migrate', 'resume', cutoverRecord?.id ?? 'none', '--json']);
+    check(
+      'resume answers, refuses, and changes nothing while the database will not open',
+      blocked.status === 1 &&
+        String(blocked.json?.error?.message ?? '').includes('nothing was attempted') &&
+        readFileSync(db, 'utf8') === 'this is not a database\n',
+      `blocked ${JSON.stringify(blocked.json)} ${blocked.stderr ?? ''}`,
+    );
+
+    // The database back, the resume finishes the batch it left staged.
+    copyFileSync(good, db);
+    const resumed = cli(['migrate', 'resume', cutoverRecord?.id ?? 'none', '--json']);
+    check(
+      'the resume publishes the imports the stopped run staged',
+      resumed.status === 0 &&
+        resumed.json?.state === 'ready' &&
+        JSON.parse(readFileSync(join(epsilon.dataDir, 'manifest.json'), 'utf8')).format === 3,
+      `resumed ${JSON.stringify(resumed.json)} ${resumed.stderr ?? ''}`,
+    );
+
+    const headBefore = execFileSync('git', ['-C', delta.dataDir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim();
+    const staged = cli(['migrate', 'recover', cutoverRecord?.id ?? 'none', '--json']);
+    const headAfter = execFileSync('git', ['-C', delta.dataDir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim();
+    check(
+      'explicit recovery stages the retained backups elsewhere and changes nothing live',
+      staged.status === 0 &&
+        String(staged.json?.dir ?? '').startsWith(join(home, 'recovery')) &&
+        (staged.json?.repositories ?? []).length > 0 &&
+        (staged.json?.repositories ?? []).every((entry) => existsSync(entry.clone)) &&
+        headAfter === headBefore,
+      `staged ${JSON.stringify(staged.json)} ${staged.stderr ?? ''}`,
+    );
+
+    const swept = cli(['migrate', 'prune', '--keep', '0', '--json']);
+    check(
+      'prune asked to take everything still leaves the last recovery set standing',
+      swept.status === 0 &&
+        (swept.json?.kept ?? []).length > 0 &&
+        (swept.json?.kept ?? []).some((entry) => existsSync(entry.dir)),
+      `swept ${JSON.stringify(swept.json)} ${swept.stderr ?? ''}`,
+    );
+    stop();
   }
 } finally {
   // Every service this run elected lives under scratch, and any it did not
