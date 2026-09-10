@@ -58,6 +58,36 @@ const check = (name, ok, detail) => {
 const run = (script, ...args) =>
   spawnSync(BUN, [join(resources, script), ...args], { encoding: 'utf8' });
 
+/**
+ * Create the graph in `repo`, the way the chassis does it: the packaged CLI,
+ * through the service for `home`, which the CLI elects if none is running.
+ *
+ * There is no one-shot initializer any more. "Init, format migration,
+ * configuration changes, sync, and session close-out all enter the service
+ * coordinator. No production init helper or repair command independently opens
+ * a store" (specification `01M21RJYQP`, decision 1) — so a graph is created
+ * under the repository lock, by a process that holds the home lock, with its
+ * Git children fenced, exactly like every other write.
+ */
+const initRepo = (repo, home) => {
+  const env = { ...process.env, ORK_HOME: home ?? process.env.ORK_HOME, ORK_BUN: BUN };
+  const res = spawnSync(
+    BUN,
+    [join(resources, 'cli/ork.mjs'), '--repo', repo, 'init', '--json'],
+    { encoding: 'utf8', env },
+  );
+  // And stop the service that init elected. It holds the repository lock for
+  // thirty seconds after its last pin, and a scenario that opens the same
+  // repository from another home inside that window is refused
+  // ORK_REPO_OWNED_ELSEWHERE — correctly, and for a reason that has nothing to
+  // do with what it was testing.
+  spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+    encoding: 'utf8',
+    env,
+  });
+  return res;
+};
+
 /** The one JSON line a daemon prints once it is listening — or null. */
 function firstLine(child, ms = 15_000) {
   return new Promise((resolve) => {
@@ -94,30 +124,39 @@ const scratch = mkdtempSync(join(tmpdir(), 'ork-smoke-'));
 process.env.ORK_HOME = join(scratch, 'default-home');
 process.env.ORK_ATC_EVENTS_SOCKET = join(scratch, 'default-no-atc.sock');
 try {
-  // 1. Daemon on a directory that is not a git repo: one JSON line naming
-  //    ORK_NO_REPO on stdout, exit 1.
+  // 1. The daemon refuses to serve a home it was handed no lock on: one JSON
+  //    line naming ORK_NO_HOME_LOCK on stdout, exit 1. There is one shape of
+  //    daemon, and a process that has won nothing cannot serve a graph.
   {
     const res = run('daemon/main.mjs', '--repo', scratch, '--no-ui');
     const lines = res.stdout.split('\n').filter(Boolean);
-    const hello = lines.length === 1 ? JSON.parse(lines[0]) : {};
+    const line = lines.length === 1 ? JSON.parse(lines[0]) : {};
     check(
-      'daemon main.mjs refuses a non-repo with ORK_NO_REPO',
-      res.status === 1 && lines.length === 1 && hello.error?.code === 'ORK_NO_REPO',
+      'daemon main.mjs refuses to serve a home it holds no lock on',
+      res.status === 1 && lines.length === 1 && line.error?.code === 'ORK_NO_HOME_LOCK',
       `exit ${res.status}, stdout ${JSON.stringify(res.stdout)}`,
     );
   }
 
-  // 2. Init on a fresh repo: {"ork":"init","ok":true}, exit 0.
+  // 2. Init on a fresh repo, through the packaged CLI and the service it
+  //    elects — the path the chassis's "create the graph" offer now takes.
   {
-    const repo = join(scratch, 'repo');
+    const repo = join(realpathSync(scratch), 'repo');
     execFileSync('git', ['init', '--quiet', repo]);
-    const res = run('daemon/init.mjs', '--repo', repo);
-    const lines = res.stdout.split('\n').filter(Boolean);
-    const report = lines.length === 1 ? JSON.parse(lines[0]) : {};
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    const res = initRepo(repo, join(scratch, 'init-home'));
+    let report = {};
+    try {
+      report = JSON.parse(res.stdout);
+    } catch {
+      /* reported by the check below */
+    }
     check(
-      'init.mjs initializes a fresh repo',
-      res.status === 0 && report.ork === 'init' && report.ok === true,
-      `exit ${res.status}, stdout ${JSON.stringify(res.stdout)}`,
+      'the packaged CLI initializes a fresh repo through the service',
+      res.status === 0 && report.branch === 'orchestrator' && report.repoRoot === repo,
+      `exit ${res.status}, stdout ${JSON.stringify((res.stdout ?? '').slice(0, 300))}, stderr ${JSON.stringify((res.stderr ?? '').slice(0, 300))}`,
     );
   }
 
@@ -187,7 +226,7 @@ try {
         manifest.revision !== '',
       `manifest ${JSON.stringify(manifest).slice(0, 300)}`,
     );
-    for (const artifact of ['daemon/main.mjs', 'daemon/init.mjs', 'cli/ork.mjs']) {
+    for (const artifact of ['daemon/main.mjs', 'cli/ork.mjs']) {
       check(
         `${artifact} carries the injected manifest`,
         readFileSync(join(resources, artifact), 'utf8').includes(manifest.id),
@@ -242,7 +281,7 @@ try {
     execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
     execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
     execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
-    spawnSync(BUN, [join(resources, 'daemon/init.mjs'), '--repo', repo], { encoding: 'utf8' });
+    initRepo(repo, join(scratch, 'mismatch-init-home'));
 
     // Elected, not per-repository: the CLI opens a session and a repository on
     // the service it talks to (`01M21W82GR`), and only the elected owner of an
@@ -469,10 +508,7 @@ try {
   //     it actually ships: the guidance must be printed, and the store inside
   //     the bundle must never have run — proven by the absence of the
   //     ORK_NO_REPO line the daemon and init produce the moment they reach it.
-  for (const [name, entry, shape] of [
-    ['daemon/main.mjs', 'daemon/main.mjs', 'daemon'],
-    ['daemon/init.mjs', 'daemon/init.mjs', 'init'],
-  ]) {
+  for (const [name, entry, shape] of [['daemon/main.mjs', 'daemon/main.mjs', 'daemon']]) {
     const res = spawnSync(
       BUN,
       [WRONG_RUNTIME, join(resources, entry), 'none', '--repo', scratch, '--no-ui'],
@@ -550,7 +586,7 @@ try {
     execFileSync('git', ['-C', svcRepo, 'config', 'user.email', 't@t']);
     execFileSync('git', ['-C', svcRepo, 'config', 'user.name', 't']);
     execFileSync('git', ['-C', svcRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
-    spawnSync(BUN, [join(resources, 'daemon/init.mjs'), '--repo', svcRepo], { encoding: 'utf8' });
+    initRepo(svcRepo, join(scratch, 'svc-init-home'));
 
     /** Run the packaged host against `home`, and read its one JSON line. */
     const host = (home, ...args) => {
@@ -2068,6 +2104,169 @@ try {
         `status ${JSON.stringify(observed.line)}`,
       );
     }
+  }
+
+  // 15. The chassis's own exchange, on the packaged artifacts: joining this
+  //     home's service and getting the UI's loopback credentials out of the
+  //     CLI's credentials mode.
+  //
+  //     "Run packaged UI credential discovery against an already-running daemon
+  //     at a home whose socket path exceeds 104 bytes, including a second
+  //     launch of the application, so the exchange is proven for the chassis and
+  //     not only for Bun-to-Bun traffic" (testing gate 1). The chassis has no
+  //     socket client of its own and cannot grow one; these two commands — the
+  //     host, then the CLI — are the whole of what a launch does.
+  {
+    const HOST = join(resources, 'host/ork-service-host');
+    const deep = join(
+      realpathSync(scratch),
+      'a-home-whose-socket-path-is-comfortably-past-the-hundred-and-four-byte-sun-path-field',
+      'nested-another-level-so-there-is-no-doubt-at-all-about-it',
+    );
+    mkdirSync(deep, { recursive: true, mode: 0o700 });
+    check(
+      'the long home really is past sun_path',
+      join(deep, 'daemon.sock').length > 104,
+      `${join(deep, 'daemon.sock').length} bytes`,
+    );
+    const longRepo = join(realpathSync(scratch), 'long-repo');
+    execFileSync('git', ['init', '--quiet', longRepo]);
+    execFileSync('git', ['-C', longRepo, 'config', 'user.email', 't@t']);
+    execFileSync('git', ['-C', longRepo, 'config', 'user.name', 't']);
+    execFileSync('git', ['-C', longRepo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    initRepo(longRepo, deep);
+
+    const inHome = (extra = {}) => ({
+      ...process.env,
+      ORK_HOME: deep,
+      ORK_BUN: BUN,
+      ORK_ATC_EVENTS_SOCKET: join(scratch, 'no-atc.sock'),
+      ...extra,
+    });
+    /** One launch of the chassis, in two children and nothing else. */
+    const launch = (stopSequence) => {
+      const elect = spawnSync(
+        HOST,
+        [
+          'start',
+          '--repo',
+          longRepo,
+          '--bun',
+          BUN,
+          ...(stopSequence === undefined ? [] : ['--stop-sequence', String(stopSequence)]),
+        ],
+        { encoding: 'utf8', env: inHome() },
+      );
+      let report = null;
+      try {
+        report = JSON.parse((elect.stdout ?? '').split('\n')[0]);
+      } catch {
+        /* reported by the caller */
+      }
+      if (report?.state !== 'ready') return { report, credentials: null };
+      const asked = spawnSync(
+        BUN,
+        [join(resources, 'cli/ork.mjs'), '--repo', longRepo, 'ui-credentials'],
+        { encoding: 'utf8', env: inHome() },
+      );
+      let credentials = null;
+      try {
+        credentials = JSON.parse((asked.stdout ?? '').split('\n').filter(Boolean).at(-1));
+      } catch {
+        /* reported by the caller */
+      }
+      return { report, credentials, stderr: asked.stderr ?? '' };
+    };
+
+    const first = launch();
+    check(
+      'a first launch elects the service and gets its loopback credentials',
+      first.credentials?.ui?.port > 0 &&
+        typeof first.credentials?.ui?.token === 'string' &&
+        first.credentials.ui.token.length > 0 &&
+        first.credentials.home === deep,
+      `report ${JSON.stringify(first.report)}, credentials ${JSON.stringify(first.credentials)}`,
+    );
+    // The credentials are usable, which is the only thing that makes them
+    // credentials: the loopback listener they name accepts that bearer.
+    const answered = spawnSync(
+      'curl',
+      [
+        '-s',
+        '-o',
+        '/dev/null',
+        '-w',
+        '%{http_code}',
+        '-H',
+        `authorization: Bearer ${first.credentials?.ui?.token}`,
+        `http://127.0.0.1:${first.credentials?.ui?.port}/health`,
+      ],
+      { encoding: 'utf8' },
+    );
+    check(
+      'the bearer they name authenticates on the loopback listener they name',
+      answered.stdout === '200',
+      `http ${answered.stdout}`,
+    );
+
+    /**
+     * How many daemons are serving `home` right now.
+     *
+     * Counted in this process rather than in a shell pipeline: a `sh -c` whose
+     * own command line names both the entry and the home shows up in `ps` and
+     * counts itself, which is a false positive that would make "no second
+     * daemon" pass for the wrong reason.
+     */
+    const daemonsFor = (home) =>
+      (spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' }).stdout ?? '')
+        .split('\n')
+        .filter((row) => row.includes('daemon/main.mjs') && row.includes(`--home ${home}`))
+        .length;
+
+    const second = launch();
+    check(
+      'a second launch joins the service that is already running, and starts none',
+      second.credentials?.ui?.port === first.credentials?.ui?.port &&
+        second.report?.elected === false &&
+        daemonsFor(deep) === 1,
+      `first ${JSON.stringify(first.credentials?.ui)}, second ${JSON.stringify(second.credentials?.ui)}, ` +
+        `elected ${second.report?.elected}, daemons ${daemonsFor(deep)}`,
+    );
+
+    // Now the intentional stop, and the comparison the host makes again under
+    // the home lock. `ork daemon stop` records the sequence durably; a launch
+    // that still remembers the sequence from *before* it must not bring the
+    // service back, however its notification fared.
+    const stopped = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+      encoding: 'utf8',
+      env: inHome(),
+    });
+    const marker = JSON.parse(readFileSync(join(deep, 'service.json'), 'utf8')).stop;
+    check(
+      'ork daemon stop drains the service and records the sequence durably',
+      stopped.status === 0 && marker?.sequence >= 1 && marker?.kind === 'graceful',
+      `exit ${stopped.status}, marker ${JSON.stringify(marker)}`,
+    );
+
+    const refused = launch(marker.sequence - 1);
+    check(
+      'an automatic restart across that stop is refused under the home lock, and starts nothing',
+      refused.report?.error?.code === 'ORK_INTENTIONAL_STOP' &&
+        refused.credentials === null &&
+        daemonsFor(deep) === 0,
+      `report ${JSON.stringify(refused.report)}, daemons ${daemonsFor(deep)}`,
+    );
+
+    // And Reconnect — which adopts the sequence it can now see — starts
+    // normally, at the same long path, which is the second half of gate 1.
+    const reconnected = launch(marker.sequence);
+    check(
+      'Reconnect adopts the recorded sequence and elects again, at the long path',
+      reconnected.report?.state === 'ready' &&
+        reconnected.credentials?.ui?.port > 0 &&
+        daemonsFor(deep) === 1,
+      `report ${JSON.stringify(reconnected.report)}, credentials ${JSON.stringify(reconnected.credentials)}`,
+    );
   }
 } finally {
   // Every service this run elected lives under scratch, and any it did not

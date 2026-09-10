@@ -340,7 +340,7 @@ fn start(
                     .map(|stop| stop.kind.clone())
                     .filter(|kind| !kind.is_empty())
                     .unwrap_or_else(|| "stop".into());
-                return Report::refused(
+                let mut report = Report::refused(
                     home,
                     &seen,
                     ORK_INTENTIONAL_STOP,
@@ -350,6 +350,12 @@ fn start(
                         home.display()
                     ),
                 );
+                // The observation was taken while *we* hold the lock, so the
+                // verdict would read `starting` — an owner coming up. Nobody is
+                // coming up: we are about to let go and spawn nothing, and
+                // `stopped` is what this home is the moment we exit.
+                report.state = "stopped".into();
+                return report;
             }
         }
         // A leftover `service.json` from a killed owner would otherwise be read

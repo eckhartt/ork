@@ -120,9 +120,42 @@ describe('no production CLI code opens a store directly', () => {
       /home_socket\(|DAEMON_SOCKET/,
     );
     // And the credentials mode is a real command of this CLI, which is what
-    // the chassis runs instead.
+    // the chassis runs instead — named in the chassis, and answered here.
     const cli = await readFile(join(SRC, 'cli.ts'), 'utf8');
     expect(cli).toContain("command('ui-credentials')");
     expect(cli).toContain('uiCredentials()');
+    expect(app, 'the chassis names the credentials mode it runs').toContain('ui-credentials');
+    expect(app, 'and the entry it runs it from').toContain('cli/ork.mjs');
+  });
+
+  it('leaves the chassis no way to end the service', async () => {
+    // "Closing the window leaves the service and agents running" and "a CLI
+    // sync in flight completes" (specification `01M21RJYQP`, decision 7). The
+    // chassis used to hold its daemon's stdin and SIGTERM it on the way out;
+    // what makes the new rule checkable rather than hoped for is that no signal
+    // is sent from the app binary at all, and there is no child of it to send
+    // one to.
+    //
+    // The host is exempt and is the only exemption: `force-stop` is a named
+    // operator action, reachable from `ork daemon force-stop` and from nowhere
+    // in the window.
+    const chassis = join(SRC, '..', '..', '..', 'app', 'src-tauri', 'src');
+    const app = (await readdir(chassis, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.rs'))
+      .map((entry) => join(entry.parentPath, entry.name))
+      // The native host is the exemption, in both of its halves: the bin and
+      // the module it shares with the app's own tests.
+      .filter((file) => !file.includes('service_host') && !file.includes('ork-service-host'));
+    expect(app.length, 'the chassis sources were not found').toBeGreaterThan(4);
+    for (const file of app) {
+      const text = (await readFile(file, 'utf8'))
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('//'))
+        .join('\n');
+      // The terminal owns a PTY of its own and reaps it; nothing else in the
+      // chassis signals anything.
+      if (file.includes('terminal')) continue;
+      expect(text, `${file} signals a process`).not.toMatch(/SIGTERM|SIGKILL|libc::kill/);
+    }
   });
 });
