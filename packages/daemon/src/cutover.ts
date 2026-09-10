@@ -4,7 +4,10 @@ import { basename, dirname, join } from 'node:path';
 import {
   LEGACY_LAYOUT_DOCUMENT,
   MANIFEST_FORMAT,
+  ORK_GRAPH_FORMAT_UNSUPPORTED,
   ORK_MIGRATION_INCOMPLETE,
+  ORK_REPO_IDENTITY_UNSUPPORTED,
+  ORK_REPO_OWNED_ELSEWHERE,
   OrkError,
   bindUpgradeResponder,
   checkpointCutover,
@@ -205,6 +208,26 @@ function recoveryStop(home: string, why: string): OrkError {
     ORK_MIGRATION_INCOMPLETE,
   );
 }
+
+/**
+ * A declared repository that is *there* and cannot be taken blocks the batch.
+ *
+ * The difference this list draws is the one decision 9 draws: an **unavailable**
+ * recent is a path that is gone, and it becomes an unresolved record. A
+ * repository whose lock another home holds, whose fence another home wrote,
+ * whose platform cannot supply an identity, or whose branch is stamped past
+ * this build is none of those things — it is a declared target with a live
+ * obstruction, and "a declared available repository with invalid data blocks
+ * the batch". Quietly demoting one to a legacy recent would import nothing
+ * from it and then mark the one-time seed complete, which is a cutover that
+ * silently skipped a repository and can never be run again.
+ */
+const BLOCKING_CODES: readonly string[] = [
+  ORK_REPO_OWNED_ELSEWHERE,
+  ORK_MIGRATION_INCOMPLETE,
+  ORK_REPO_IDENTITY_UNSUPPORTED,
+  ORK_GRAPH_FORMAT_UNSUPPORTED,
+];
 
 /** The refusal that means: an old writer is still there, and it is not ours to end. */
 function blockedByQuiescence(home: string, blockers: readonly InventoryItem[]): OrkError {
@@ -603,6 +626,7 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
     // eviction clock would otherwise find its repositories gone.
     const opened = registry.openSession();
     session = opened;
+    const contested: InventoryItem[] = [];
     for (const repository of repositories) {
       // A path that is not there is not opened at all. Two reasons, and the
       // second is the load-bearing one: an unavailable recent needs no Git —
@@ -638,6 +662,18 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
           );
         }
       } catch (err) {
+        const code = (err as { code?: string }).code ?? '';
+        if (BLOCKING_CODES.includes(code)) {
+          // There, and not ours to take. This is an obstruction to remove, not
+          // a repository to write off — see `BLOCKING_CODES`.
+          contested.push({
+            kind: 'data-worktree',
+            identity: `${repository.declared} (${code})`,
+            quiesced: false,
+            remediation: (err as Error).message,
+          });
+          continue;
+        }
         // A path that does not resolve to a repository is not an error here:
         // it is an unavailable recent, and decision 9 says what becomes of
         // one — an unresolved legacy-recent record, and never a registration.
@@ -660,7 +696,7 @@ export async function runInitialCutover(input: CutoverInput): Promise<CutoverRes
 
     // Quiescence. Nothing is fenced yet and nothing has been written into any
     // repository, so a blocker here leaves the world exactly as it was found.
-    const inventory = await inventoryLegacyWorld({ home, repositories, env });
+    const inventory = [...contested, ...(await inventoryLegacyWorld({ home, repositories, env }))];
     const blockers = inventory.filter((item) => !item.quiesced);
     if (blockers.length > 0) throw blockedByQuiescence(home, blockers);
 

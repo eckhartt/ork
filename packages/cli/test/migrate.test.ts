@@ -50,6 +50,20 @@ async function ork(cwd: string, args: string[]): Promise<RunResult> {
   });
 }
 
+/** The same, in an Ork home of this test's own. */
+async function orkAt(home: string, cwd: string, args: string[]): Promise<RunResult> {
+  return new Promise((resolvePromise) => {
+    execFile(
+      process.execPath,
+      [CLI, ...args],
+      { cwd, env: { ...process.env, ORK_HOME: home } },
+      (err, stdout, stderr) => {
+        resolvePromise({ stdout, stderr, code: err ? ((err as { code?: number }).code ?? 1) : 0 });
+      },
+    );
+  });
+}
+
 async function orkJson(cwd: string, args: string[]): Promise<any> {
   const result = await ork(cwd, [...args, '--json']);
   expect(result.code, result.stdout + result.stderr).toBe(0);
@@ -115,7 +129,7 @@ async function dataCommit(dataDir: string, subject: string): Promise<void> {
   );
 }
 
-async function legacyRepo(): Promise<Fixture> {
+async function legacyRepo(home: string | null = null): Promise<Fixture> {
   const repo = await mkdtemp(join(tmpdir(), 'ork-migrate-cli-'));
   scratch.push(repo);
   await execFileP('git', ['init', '-b', 'main'], { cwd: repo });
@@ -124,7 +138,10 @@ async function legacyRepo(): Promise<Fixture> {
     ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'init'],
     { cwd: repo },
   );
-  const init = await orkJson(repo, ['init']);
+  const init =
+    home === null
+      ? await orkJson(repo, ['init'])
+      : JSON.parse((await orkAt(home, repo, ['init', '--json'])).stdout);
   const dataDir: string = init.dataDir;
 
   await writeFile(join(dataDir, 'manifest.json'), JSON.stringify({ format: 1 }) + '\n');
@@ -149,6 +166,11 @@ async function legacyRepo(): Promise<Fixture> {
     }
   }
   return { repo, dataDir, ids };
+}
+
+/** The same fixture, built entirely inside one Ork home. */
+async function legacyRepoAt(home: string): Promise<Fixture> {
+  return legacyRepo(home);
 }
 
 async function writeOverrides(fixture: Fixture): Promise<string> {
@@ -270,6 +292,79 @@ describe('ork migrate', () => {
    * refuse an unmigrated branch until this tool runs is pinned in core, where
    * the bounds can be passed as arguments instead of shipped.
    */
+  it('--recents and --tab-export are the whole-home cutover’s, and say so without it', async () => {
+    const fixture = await legacyRepo();
+    const misused = await ork(fixture.repo, [
+      'migrate',
+      '--shared-daemon',
+      '--recents',
+      '/does/not/matter.json',
+    ]);
+    expect(misused.code).toBe(1);
+    expect(misused.stderr).toMatch(/whole-home cutover/);
+    expect(misused.stderr).toMatch(/add --initial/);
+    // And nothing ran: the branch is where it was.
+    expect(await stampOf(fixture.dataDir)).toBe(1);
+  });
+
+  it('--initial cuts the whole home over and prints what the agents must do', async () => {
+    // Its own Ork home, because a cutover is a thing that happens to a home
+    // exactly once and the ambient throwaway home is shared by every case in
+    // this file.
+    const home = await mkdtemp(join(tmpdir(), 'ork-cutover-home-'));
+    scratch.push(home);
+    // The whole fixture is built inside that home, never the ambient one: a
+    // repository the ambient service has opened has its lock held elsewhere,
+    // and a declared repository whose lock is held elsewhere *blocks* the
+    // cutover rather than becoming an unresolved recent — which is what the
+    // case below asserts on purpose.
+    const fixture = await legacyRepoAt(home);
+    // Format 1 → 2 through the taxonomy conversion first: "format 1 goes to 2
+    // and then to 3, in that order", and the cutover is the second half.
+    await orkAt(home, fixture.repo, ['migrate', '--overrides', await writeOverrides(fixture)]);
+    expect(await stampOf(fixture.dataDir)).toBe(2);
+
+    const recents = join(home, 'recent-repos.json');
+    await writeFile(
+      recents,
+      JSON.stringify({
+        version: 1,
+        repos: [{ path: fixture.repo, name: 'fixture', lastOpened: '2026-09-05T12:00:00.000Z' }],
+      }),
+    );
+
+    try {
+      const cutover = await orkAt(home, fixture.repo, [
+        'migrate',
+        '--shared-daemon',
+        '--initial',
+        '--recents',
+        recents,
+      ]);
+      expect(cutover.code, cutover.stdout + cutover.stderr).toBe(0);
+      expect(cutover.stdout).toMatch(/^cutover: .* is ready/m);
+      expect(cutover.stdout).toMatch(/imported +/);
+      expect(cutover.stdout).toMatch(/seeded from/);
+      expect(cutover.stdout).toMatch(/active agents must, before resuming:/);
+      expect(cutover.stdout).toMatch(/acquire a new claim token/);
+      expect(cutover.stdout).toMatch(/tether again/);
+      expect(await stampOf(fixture.dataDir)).toBe(3);
+
+      // And the home will not do it twice: the seed happens once.
+      const again = await orkAt(home, fixture.repo, [
+        'migrate',
+        '--shared-daemon',
+        '--initial',
+        '--recents',
+        recents,
+      ]);
+      expect(again.code).toBe(1);
+      expect(again.stderr).toMatch(/seed happens once/);
+    } finally {
+      await orkAt(home, fixture.repo, ['daemon', 'stop', '--json']);
+    }
+  }, 180_000);
+
   it('is the command the format error names, and it will not run backwards', async () => {
     const fixture = await legacyRepo();
     await writeFile(join(fixture.dataDir, 'manifest.json'), JSON.stringify({ format: 9 }) + '\n');

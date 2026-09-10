@@ -430,6 +430,44 @@ describe('quiescence blocks, and nothing busy is killed', () => {
     expect(after.format).toBe(MANIFEST_FORMAT);
   }, 240_000);
 
+  it('blocks on a declared repository another home is holding, rather than writing it off', async () => {
+    const other = await elect('other-home');
+    const daemon = await elect('contested');
+    const socket = homeSocketPath(daemon.home);
+    const alpha = await makeLegacyRepo('contested-repo', { rail: { mode: 'auto' } });
+    const recents = await writeRecents([
+      { path: alpha.repo, name: 'contested-repo', lastOpened: '2026-09-05T12:00:00.000Z' },
+    ]);
+
+    // Another home opens it, and holds its repository lock for as long as its
+    // context lives.
+    const otherId = await session(homeSocketPath(other.home));
+    ok(
+      await rpc(homeSocketPath(other.home), {
+        op: 'repo.open',
+        args: [{ checkout: alpha.repo }],
+        session: otherId,
+      }),
+    );
+
+    // A declared repository that is *there* and cannot be taken is an
+    // obstruction to remove, not a recent to write off. Demoting it to an
+    // unresolved legacy recent would import nothing from it and then mark the
+    // one-time seed complete — a cutover that silently skipped a repository
+    // and can never be run again.
+    const id = await session(socket);
+    const error = refusal(await rpc(socket, { op: 'cutover.start', args: [{ recents }], session: id }));
+    expect(error.code).toBe('ORK_CUTOVER_BLOCKED');
+    expect(error.message).toContain('ORK_REPO_OWNED_ELSEWHERE');
+    expect(error.message).toContain('one home at a time opens a repository');
+    // Nothing was staged and nothing was seeded: the refusal is before any of
+    // that, so the home can still be cut over once the other service lets go.
+    const held = JSON.parse(await gitIn(alpha.dataDir, 'show', 'orchestrator:manifest.json')) as {
+      format: number;
+    };
+    expect(held.format).toBe(2);
+  }, 240_000);
+
   it('blocks on an open application window, which holds the single-instance lock', async () => {
     const daemon = await elect('window-up');
     const socket = homeSocketPath(daemon.home);

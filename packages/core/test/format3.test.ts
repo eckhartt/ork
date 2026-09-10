@@ -417,6 +417,30 @@ describe('recognizing a conversion that already happened', () => {
     expect(again.noop).toBe(true);
     expect(again.commit).toBe(null);
   }, 60_000);
+
+  it('leaves a claim taken after the conversion alone — the clearing is the upgrade, not a policy', async () => {
+    const fixture = await legacyRepository();
+    await convertToFormat3(fixture.dataDir, fixture.branch, { migrationId: 'once' });
+
+    // Work that happened *after* the cutover converted this branch. Its claim
+    // is a format-3 claim with a real token, and it belongs to whoever holds
+    // it now.
+    const store = await OrkStore.open(fixture.repo);
+    const fresh = await store.createNode({ type: 'feature', title: 'work since the cutover' });
+    await store.acquireClaim(fresh.fm.id, 'a-new-worker');
+
+    // A second conversion — a resume finishing a batch, or an operator running
+    // the command twice — must not touch it. "Do not repeat claim clearing on
+    // subsequently created work" (specification `01M21RJYQP`, decision 9): the
+    // splice is part of moving a branch from format 2 to 3, and this branch is
+    // already at 3.
+    const again = await convertToFormat3(fixture.dataDir, fixture.branch, { migrationId: 'twice' });
+    expect(again.noop).toBe(true);
+    expect(again.nodes).toEqual([]);
+
+    const reread = await OrkStore.open(fixture.repo);
+    expect((await reread.getNode(fresh.fm.id)).fm.meta?.claimed).toBe('a-new-worker');
+  }, 60_000);
 });
 
 describe('the splice itself', () => {
