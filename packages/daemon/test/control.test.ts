@@ -352,6 +352,64 @@ describe.skipIf(!READY)('control-v1 health', () => {
       await daemon.stop();
     }
   }, 60000);
+
+  it('keeps a stop accepted during whole-home maintenance when the maintenance is left', async () => {
+    // A stop is irreversible. One accepted while the cutover holds the home
+    // moves the live state to `draining`; the cutover finishing must not put
+    // it back to `ready` and reopen ordinary admission under a drain.
+    const { OrkDaemon } = await import('../src/server.js');
+    const home = join(box, `stop-in-maintenance-${Date.now()}`);
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    const lockFd = openSync(homeLockPath(home), 'a', 0o600);
+    const daemon = await OrkDaemon.start({
+      repoRoot: repo,
+      ui: false,
+      home,
+      homeLockFd: lockFd,
+      socketPath: join(box, 'stop-in-maintenance.sock'),
+    });
+    // One accepted operation, held open, so the drain has something to wait
+    // for and the state stays at `draining` for the whole of this.
+    let release!: () => void;
+    const held = (
+      daemon as unknown as { accept: (work: () => Promise<unknown>) => Promise<unknown> }
+    ).accept(
+      () =>
+        new Promise((done) => {
+          release = () => done({ ok: true, result: null });
+        }),
+    );
+    try {
+      const leave = daemon.enterWholeHomeMaintenance();
+      const health = await control<ControlHealth>({
+        socketPath: daemon.socketPath,
+        path: controlRoute('health'),
+      });
+      expect(health?.body.state).toBe('maintenance');
+      const stop = await control<{ ok: boolean; accepted: boolean; state: string }>({
+        socketPath: daemon.socketPath,
+        path: controlRoute('stop'),
+        method: 'POST',
+        body: { epoch: health?.body.epoch, by: 'the suite' },
+      });
+      expect(stop?.body.accepted).toBe(true);
+      expect(stop?.body.state).toBe('draining');
+
+      leave();
+      const after = await control<ControlHealth>({
+        socketPath: daemon.socketPath,
+        path: controlRoute('health'),
+      });
+      expect(after?.body.state).toBe('draining');
+      const refused = await rpcAsThisBuild(daemon.socketPath, 'info');
+      expect(refused?.body.error?.code).toBe('ORK_DRAINING');
+    } finally {
+      release();
+      await held.catch(() => undefined);
+      closeSync(lockFd);
+      await daemon.stop();
+    }
+  }, 60000);
 });
 
 describe.skipIf(!READY)('graceful stop', () => {

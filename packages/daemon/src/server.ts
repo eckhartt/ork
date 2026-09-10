@@ -2082,7 +2082,6 @@ export class OrkDaemon {
    * maintenance, across restarts, until explicit recovery".
    */
   enterWholeHomeMaintenance(): () => void {
-    const previous = this.state;
     this.state = 'maintenance';
     this.writeDiagnostics();
     let left = false;
@@ -2091,11 +2090,14 @@ export class OrkDaemon {
       left = true;
       // Never back into `draining` or `stopped`: a stop accepted while the
       // cutover ran has already closed admission, and the cutover finishing is
-      // not a reason to reopen it. Everything else becomes ready — including
+      // not a reason to reopen it. That is read off the state *now*, not the
+      // one captured on entry — a stop that arrived during the cutover moved
+      // the live state to `draining` under this closure, and the entry state
+      // would still say `ready`. Everything else becomes ready — including
       // `maintenance`, which is what this service started in when it found an
       // interrupted cutover, and leaving it there after the resume finished
       // would be a home that could never come back.
-      this.state = previous === 'draining' || previous === 'stopped' ? previous : 'ready';
+      if (this.state !== 'draining' && this.state !== 'stopped') this.state = 'ready';
       this.cutoverHold = null;
       this.writeDiagnostics();
     };
