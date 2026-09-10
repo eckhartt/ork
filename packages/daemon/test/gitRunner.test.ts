@@ -361,6 +361,67 @@ describe.skipIf(HOST === null)('the runner outlives an ordinary termination sign
   }, 60_000);
 });
 
+describe.skipIf(HOST === null)('a host killed under a live git child is waited for, not answered', () => {
+  it('keeps the child counted as live until it exits, and never calls it host loss', async () => {
+    const gate = join(box, `gate-${(n += 1)}`);
+    const bin = await blockingGit('killed-host', gate);
+    const gitPidFile = join(box, `killed-git-${n}`);
+    const hostPidFile = join(box, `killed-host-${n}`);
+    const home = await makeHome('killed-host');
+    const homeLockFd = openSync(homeLockPath(home), 'a', 0o600);
+    const losses: string[] = [];
+    const runner = supervisedRunner({ host: HOST!, homeLockFd, onHostLost: (r) => losses.push(r) }, null);
+    let settled = false;
+    try {
+      const flight = runner
+        .spawn({
+          cwd: box,
+          args: ['status'],
+          env: {
+            ...gitChildEnv(),
+            PATH: `${bin}:${process.env.PATH ?? ''}`,
+            ORK_TEST_BLOCK: 'status',
+            ORK_TEST_GIT_PID: gitPidFile,
+            ORK_TEST_HOST_PID: hostPidFile,
+          },
+        })
+        .finally(() => {
+          settled = true;
+        });
+      expect(await until(() => existsSync(gitPidFile) && existsSync(hostPidFile))).toBe(true);
+      const gitPid = Number(await readTrimmed(gitPidFile));
+      const hostPid = Number(await readTrimmed(hostPidFile));
+
+      // The host dies abnormally, with its child mid-write. The child holds
+      // the host's pipes and the lock descriptors; it is still a writer of
+      // this repository, and the runner must go on saying so — past the grace
+      // an ordinary exit's leftover pipes would get.
+      process.kill(hostPid, 'SIGKILL');
+      expect(await until(() => !alive(hostPid))).toBe(true);
+      await new Promise((done) => setTimeout(done, 600));
+      expect(alive(gitPid)).toBe(true);
+      expect(settled, 'the runner answered while its git child was still running').toBe(false);
+      expect(runner.live).toBe(1);
+      // A killed host is not an unrunnable one: the next child can be fenced
+      // the same way, so this drains nothing.
+      expect(losses).toEqual([]);
+
+      // The answer comes when the writer is gone, and says what happened.
+      writeFileSync(gate, 'go');
+      const result = await flight;
+      expect(result.code).toBeNull();
+      expect(runner.live).toBe(0);
+      expect(runner.survivors).toHaveLength(1);
+      expect(runner.survivors[0]).toMatch(/^ork-run-git: survivors=unreported/);
+      expect(losses).toEqual([]);
+      await runner.settle();
+    } finally {
+      writeFileSync(gate, 'go');
+      closeSync(homeLockFd);
+    }
+  }, 60_000);
+});
+
 describe('a host that cannot be run is host loss, not a git failure', () => {
   it('reports the loss once and answers with the runner-unavailable status', async () => {
     const home = await makeHome('hostloss');

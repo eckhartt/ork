@@ -234,6 +234,8 @@ function runOne(
     let exit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
     let grace: NodeJS.Timeout | null = null;
     let answered = false;
+    /** The host was killed while something below it still held its pipes. */
+    let outlived: NodeJS.Signals | null = null;
 
     const finish = (): void => {
       if (answered) return;
@@ -241,6 +243,15 @@ function runOne(
       if (grace !== null) clearTimeout(grace);
       for (const line of stderr.split('\n')) {
         if (line.startsWith(RUN_GIT_SURVIVORS)) onSurvivors(line.trim());
+      }
+      if (outlived !== null) {
+        // The host reports its survivors on the way out, and a host that was
+        // killed never got to. What is known is that something it started held
+        // the repository past its death, and this is the record of that.
+        onSurvivors(
+          `${RUN_GIT_SURVIVORS}unreported (the host was killed by ${outlived} while a child of ` +
+            'its was still running; the answer waited for that child to exit)',
+        );
       }
       const code = exit === null || exit.signal !== null ? null : exit.code;
       if (code === RUN_GIT_UNAVAILABLE) {
@@ -266,6 +277,20 @@ function runOne(
       // time, and is exactly the case the survivor line is about. Waiting for
       // them would mean never answering, so the exit is what this waits on and
       // the pipes get a short grace to deliver what is already in flight.
+      //
+      // That grace is only for a host that exited on its own. The host exits
+      // after its children settle, so pipes still open past an ordinary exit
+      // belong to a descendant it already reported. A host killed by a signal
+      // settled nothing: its Git child is most likely the thing holding the
+      // pipes, still writing under the lock descriptors it inherited. To answer
+      // now would hand this repository's lane to the next write while that one
+      // runs, and `live` would say there is no work — so a signalled host is
+      // waited for through its pipes, and the answer comes when the last
+      // process holding them is gone.
+      if (exit.signal !== null) {
+        outlived = exit.signal;
+        return;
+      }
       if (grace === null) grace = setTimeout(finish, PIPE_GRACE_MS);
     };
 
