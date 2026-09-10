@@ -109,6 +109,21 @@ describe('navigation left the page, and what it left behind', () => {
     expect(NAV).not.toMatch(/hops:\s*\d/);
   });
 
+  it('touches the terminal in no way at all', () => {
+    // "One shared terminal PTY belongs to the application window; graph
+    // navigation never cd's, restarts it, or changes its ATC attachment"
+    // (specification `01M21RJYQP`, decision 7), and decision 8 repeats it for
+    // navigation commands. The window's shell is the chassis's, reached only
+    // by an IPC invoke — so a navigation module that names none cannot move
+    // one, and the chassis's own side is pinned in `terminal/mod.rs`.
+    for (const module of ['../nav/driver.tsx', '../nav/navigate.ts', '../nav/attach.ts', '../nav/follow.ts']) {
+      const source = read(module);
+      expect(source, module).not.toMatch(/\binvoke\b/);
+      expect(source, module).not.toMatch(/\bpty\b/i);
+      expect(source, module).not.toMatch(/@tauri-apps/);
+    }
+  });
+
   it('holds the follow toggle application-wide and in memory, not per repository', () => {
     // It used to be a per-repository sessionStorage key, which made "follow
     // atc" mean something different depending on which canvas was in front —
