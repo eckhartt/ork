@@ -59,6 +59,16 @@ const bundles = [
   ['packages/cli/dist/main.js', 'app/src-tauri/resources/cli/ork.mjs'],
 ];
 
+// Cleared before they are written, for the same reason `packages/daemon/dist`
+// is: an entry that stops being bundled leaves its last artifact behind, and a
+// bundle carrying an executable nothing produces any more is one somebody will
+// eventually run. `daemon/init.mjs` was exactly that — the one-shot `ork-init`
+// the chassis used to spawn, retired with the per-repository daemon
+// (`01M21W8639`).
+for (const dir of new Set(bundles.map(([, out]) => dirname(join(root, out))))) {
+  rmSync(dir, { recursive: true, force: true });
+}
+
 for (const [entry, outfile] of bundles) {
   await build({
     entryPoints: [join(root, entry)],

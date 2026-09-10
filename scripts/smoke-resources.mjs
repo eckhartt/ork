@@ -2282,12 +2282,14 @@ try {
       return false;
     }
   };
-  for (const entry of readdirSync(scratch, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const doc = join(scratch, entry.name, 'service.json');
+  // Recursive, because a home is wherever a scenario put one: the long-path
+  // scenario nests two directories deep on purpose, and a sweep that only
+  // looked one level down left six services idling on a machine after a run.
+  for (const entry of readdirSync(scratch, { withFileTypes: true, recursive: true })) {
+    if (entry.name !== 'service.json' || !entry.isFile()) continue;
     let pid = null;
     try {
-      pid = JSON.parse(readFileSync(doc, 'utf8')).pid;
+      pid = JSON.parse(readFileSync(join(entry.parentPath, entry.name), 'utf8')).pid;
     } catch {
       continue;
     }

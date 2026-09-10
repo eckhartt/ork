@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 
 const execFileP = promisify(execFile);
 const CLI = join(import.meta.dirname, '..', 'dist', 'main.js');
@@ -19,6 +19,21 @@ let scratch: string[] = [];
 afterEach(async () => {
   for (const dir of scratch) await rm(dir, { recursive: true, force: true });
   scratch = [];
+});
+
+/**
+ * Stop the service these commands elected.
+ *
+ * Every `ork` here runs with the ambient `ORK_HOME` — `scripts/test-home.mjs`'s
+ * throwaway one — and since the CLI stopped opening stores directly, the first
+ * command in a home *elects a service* there and leaves it running. Three of
+ * them were found idling after a full run. A stopped home is not a broken one:
+ * the next command elects again.
+ */
+afterAll(async () => {
+  await new Promise<void>((done) => {
+    execFile(process.execPath, [CLI, 'daemon', 'stop', '--json'], () => done());
+  });
 });
 
 interface RunResult {
