@@ -15,6 +15,7 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -2747,6 +2748,161 @@ try {
         daemonsFor(deep) === 1,
       `report ${JSON.stringify(reconnected.report)}, credentials ${JSON.stringify(reconnected.credentials)}`,
     );
+  }
+
+  // 16. Tethers through the packaged CLI, in two repositories, against a fake
+  //     atc — the packaged half of testing gate 9's "race tether acquisition /
+  //     retether across repositories. Destination conflict must preserve both
+  //     bindings."
+  //
+  //     A tether is repository-qualified now (`01M21W88E2`), so the scenario
+  //     that matters is the one a single-repository suite cannot run: one
+  //     agent session, two repositories, and both first-wins refusals crossing
+  //     the boundary. The atc here is a socket this script owns; nothing in
+  //     this file ever addresses the user's real one.
+  {
+    const home = join(scratch, 'tether-home');
+    const atcPath = join(scratch, 'fake-atc.sock');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+
+    const descriptor = (id, agentSessionID) => ({
+      id,
+      name: `s-${id}`,
+      cwd: '/tmp',
+      state: 'running',
+      unread: false,
+      lastMsg: 'working',
+      agent: 'claude',
+      pinned: false,
+      lastAttachedAt: 0,
+      repoRoot: '/tmp',
+      namedBy: 'auto',
+      createdAt: 0,
+      kind: 'pty',
+      alive: true,
+      canEject: false,
+      agentSessionID,
+    });
+    const snapshot = [
+      JSON.stringify({ v: 3, ev: 'SessionAdded', session: descriptor('s1', 'uuid-1') }) + '\n',
+      JSON.stringify({ v: 3, ev: 'SessionAdded', session: descriptor('s2', 'uuid-2') }) + '\n',
+    ];
+    const atc = net.createServer((conn) => {
+      conn.on('error', () => {});
+      for (const line of snapshot) conn.write(line);
+    });
+    await new Promise((resolve, reject) => {
+      atc.once('error', reject);
+      atc.listen(atcPath, resolve);
+    });
+
+    const env = (extra = {}) => ({
+      ...process.env,
+      ORK_HOME: home,
+      ORK_BUN: BUN,
+      ORK_ATC_EVENTS_SOCKET: atcPath,
+      ATC_SESSION_ID: '',
+      ...extra,
+    });
+    const cli = (args, extra = {}) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(extra),
+      });
+      let json = null;
+      try {
+        json = JSON.parse((res.stdout ?? '').split('\n').filter(Boolean).at(-1));
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+
+    const repos = ['tether-a', 'tether-b'].map((name) => {
+      const repo = join(realpathSync(scratch), name);
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+      const made = cli(['--repo', repo, 'init', '--json']);
+      return { repo, ok: made.status === 0 };
+    });
+    check(
+      'two repositories, initialized through the packaged CLI on one home',
+      repos.every((r) => r.ok),
+      'init failed',
+    );
+    const [A, B] = repos.map((r) => r.repo);
+
+    const nodeA = cli(['--repo', A, 'create', 'feature', 'Alpha slice', '--json']).json?.id;
+    const nodeB = cli(['--repo', B, 'create', 'feature', 'Beta slice', '--json']).json?.id;
+
+    // The service was elected by those commands and is connecting to the fake
+    // atc as they run; a tether before it has is ORK_NO_ATC, which is correct
+    // and not what this scenario is about.
+    let first = null;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      first = cli(['--repo', A, 'tether', nodeA, '--json'], { ATC_SESSION_ID: 's1' });
+      if (first.status === 0 || first.json?.error?.code !== 'ORK_NO_ATC') break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+    check(
+      'the packaged CLI tethers a session to repository A, resolved to its durable UUID',
+      first?.status === 0 && first.json?.agentSessionID === 'uuid-1' && first.json?.verified === true,
+      `tether ${JSON.stringify(first?.json)} ${first?.stderr ?? ''}`,
+    );
+
+    const crossed = cli(['--repo', B, 'tether', nodeB, '--json'], { ATC_SESSION_ID: 's1' });
+    check(
+      'the same session in the other repository is refused ORK_TETHERED',
+      crossed.status === 1 && crossed.json?.error?.code === 'ORK_TETHERED',
+      `refusal ${JSON.stringify(crossed.json)}`,
+    );
+
+    const moved = cli(['--repo', B, 'tether', nodeB, '--retether', '--json'], {
+      ATC_SESSION_ID: 's1',
+    });
+    check(
+      '--retether moves that binding across the repository boundary',
+      moved.status === 0 && moved.json?.moved === true && moved.json?.node === nodeB,
+      `retether ${JSON.stringify(moved.json)}`,
+    );
+
+    const second = cli(['--repo', A, 'tether', nodeA, '--json'], { ATC_SESSION_ID: 's2' });
+    const held = cli(['--repo', B, 'tether', nodeB, '--retether', '--json'], {
+      ATC_SESSION_ID: 's2',
+    });
+    check(
+      'a retether onto a node another session holds is refused ORK_TETHER_HELD',
+      second.status === 0 && held.status === 1 && held.json?.error?.code === 'ORK_TETHER_HELD',
+      `second ${JSON.stringify(second.json)}, held ${JSON.stringify(held.json)}`,
+    );
+
+    const listed = cli(['--repo', A, 'tethers', '--json']);
+    const rows = listed.json?.tethers ?? [];
+    const byAgent = Object.fromEntries(rows.map((row) => [row.agentSessionID, row]));
+    check(
+      'both bindings stand, in two repositories, after the refusal',
+      byAgent['uuid-1']?.node === nodeB &&
+        byAgent['uuid-2']?.node === nodeA &&
+        byAgent['uuid-1'].registration !== byAgent['uuid-2'].registration,
+      `tethers ${JSON.stringify(rows)}`,
+    );
+
+    // An identical binding, again: a no-op success, so a restarted worker can
+    // run its tether step twice.
+    const again = cli(['--repo', B, 'tether', nodeB, '--json'], { ATC_SESSION_ID: 's1' });
+    check(
+      'repeating the identical binding is a no-op success',
+      again.status === 0 && again.json?.noop === true,
+      `again ${JSON.stringify(again.json)}`,
+    );
+
+    spawnSync(BUN, [join(resources, 'cli/ork.mjs'), 'daemon', 'stop', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+    });
+    await new Promise((resolve) => atc.close(resolve));
   }
 } finally {
   // Every service this run elected lives under scratch, and any it did not

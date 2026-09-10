@@ -41,6 +41,20 @@ export async function electDaemon(
   return OrkDaemon.start({ ui: false, ...opts, home, homeLockFd: fd });
 }
 
+/**
+ * Register `checkout` with this daemon and answer with its registration ID.
+ *
+ * A tether is repository-qualified (`01M21W88E2`), so a suite that wants one
+ * needs a registration before it can ask for it — and a registration is what
+ * an Open produces. The session is the registry's own: nothing here needs a
+ * handle, only the identity the daemon gave the repository.
+ */
+export async function registrationFor(daemon: OrkDaemon, checkout: string): Promise<string> {
+  const session = daemon.registry.openSession();
+  const opened = await daemon.registry.open(session, { checkout });
+  return opened.registration.id;
+}
+
 /** A session on this daemon's loopback listener, opened over HTTP. */
 export async function openSession(daemon: OrkDaemon): Promise<string> {
   const { port, token } = daemon.uiEndpoint!;

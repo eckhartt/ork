@@ -9,7 +9,7 @@ import { WebSocket } from 'ws';
 import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
-import { attachedUi, electDaemon, releaseHomes } from './fixtures/elected.js';
+import { attachedUi, electDaemon, releaseHomes, registrationFor } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -114,6 +114,8 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
   const NODE_D = '01FOLLOWNODEDDDDDDDDDDDDDD';
 
   const feed = (l: string) => atc.conns[0]!.write(l);
+  /** The repository every tether here is qualified by, filled in at setup. */
+  let registration: string;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'ork-follow-'));
@@ -144,9 +146,15 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
     }
     await until('atc snapshot', () => daemon.atc.sessions.size === 5);
 
-    await daemon.tethers.tether('uuid-1', NODE_A);
-    await daemon.tethers.tether('uuid-2', NODE_B);
-    await daemon.tethers.tether('uuid-3', NODE_C);
+    // Tethers name a repository now, so the fixture registers one first.
+    registration = await registrationFor(daemon, repo);
+    for (const [agentSessionID, node] of [
+      ['uuid-1', NODE_A],
+      ['uuid-2', NODE_B],
+      ['uuid-3', NODE_C],
+    ] as const) {
+      await daemon.tethers.tether({ agentSessionID, registration, node, retether: false }, true);
+    }
 
     // Attached, not merely connected: a follow goes to the newest attached UI
     // stream, and a socket that has named no session is not one.
@@ -212,7 +220,10 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
 
     // The tether lands. Nothing is synthesized from it: no attach, no follow.
     await until('a4 known', () => daemon.atc.agentSessions.has('uuid-4'));
-    await daemon.tethers.tether('uuid-4', NODE_D);
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-4', registration, node: NODE_D, retether: false },
+      true,
+    );
     await sleep(SETTLED);
     expect(follows.length).toBe(before);
 

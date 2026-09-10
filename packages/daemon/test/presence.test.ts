@@ -9,7 +9,7 @@ import { WebSocket } from 'ws';
 import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
-import { attachedUi, electDaemon, releaseHomes } from './fixtures/elected.js';
+import { attachedUi, electDaemon, registrationFor, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -131,6 +131,8 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
 
   const NODE_A = '01PRESENCENODEAAAAAAAAAAAA';
   const NODE_B = '01PRESENCENODEBBBBBBBBBBBB';
+  /** The repository both tethers are qualified by, filled in at setup. */
+  let registration: string;
 
   const feed = (l: string) => atc.conns[0]!.write(l);
   const last = () => events[events.length - 1]!;
@@ -154,8 +156,17 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     }
     await until('atc snapshot', () => daemon.atc.sessions.size === 2);
 
-    await daemon.tethers.tether('uuid-1', NODE_A);
-    await daemon.tethers.tether('uuid-2', NODE_B);
+    // Tethers name a repository now, so the fixture registers one first and
+    // binds through it — the same shape `ork tether` reaches the daemon in.
+    registration = await registrationFor(daemon, repo);
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-1', registration, node: NODE_A, retether: false },
+      true,
+    );
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-2', registration, node: NODE_B, retether: false },
+      true,
+    );
 
     // Attached, not merely connected: the service addresses streams, and a
     // socket that has named no session has nowhere for a broadcast to go.
@@ -176,13 +187,17 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     await until('the presence snapshot', () => events.length >= 1);
     const snapshot = events[0]!;
     expect(snapshot.atc).toBe('connected');
+    // Every row names the repository it is a row about: a node ID is not an
+    // identity, and the window matches this against its own selection.
     expect(rowFor(snapshot, NODE_A)).toEqual({
       node: NODE_A,
+      registration,
       state: 'running',
       lastMsg: 'building',
     });
     expect(rowFor(snapshot, NODE_B)).toEqual({
       node: NODE_B,
+      registration,
       state: 'needs_you',
       lastMsg: 'permission?',
     });

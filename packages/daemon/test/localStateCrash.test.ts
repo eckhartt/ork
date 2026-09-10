@@ -228,13 +228,16 @@ describe.skipIf(HOST === null)('a SIGKILL inside fresh initialization is reconci
 /**
  * The same discipline for the schema-only upgrade.
  *
- * A home at a *shorter* ledger is what this needs, and this build ships one
- * ladder step — so the home is built by a daemon with the real ladder and then
- * met by one that knows a second step, through `ORK_LOCAL_STATE_TEST_STEPS`.
+ * A home at a *shorter* ledger is what this needs — so the home is built by a
+ * daemon with the real ladder and then met by one that knows one step more,
+ * through `ORK_LOCAL_STATE_TEST_STEPS`. The probe's number sits past every
+ * shipped step, because a synthetic step that sorted into the middle of the
+ * ladder would make the home's own ledger read as out of order rather than as
+ * a prefix.
  * Both are real spawned daemons on the real host; the seam adds a step, not a
  * different code path.
  */
-const PROBE_STEP = '0004_probe';
+const PROBE_STEP = '0005_probe';
 const WITH_PROBE = { ORK_LOCAL_STATE_TEST_STEPS: PROBE_STEP };
 
 /** The phase each upgrade interruption point must leave the record in. */

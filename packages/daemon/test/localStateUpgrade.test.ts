@@ -52,7 +52,7 @@ import { backupPath, hashFile } from '../src/state/upgrade.js';
  * Every home is an isolated temp directory. Nothing here touches `~/.ork`.
  */
 
-const STEP_TWO = '0004_probe';
+const STEP_TWO = '0005_probe';
 const FULL: Ladder = ladderWith([STEP_TWO]);
 const OLD: Ladder = ladderUpTo(FULL, 1);
 
