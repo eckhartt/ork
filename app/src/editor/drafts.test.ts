@@ -396,6 +396,6 @@ describe('draft store', () => {
     noteEdit('t', () => 'kept for the retry');
     await flushAllDrafts();
     expect(draftText('t')).toBe('kept for the retry');
-    expect(draftStatus('t').error).toBe('The ork service could not be reached. The text is kept here.');
+    expect(draftStatus('t').error).toBe('daemon down');
   });
 });
