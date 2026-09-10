@@ -125,6 +125,10 @@ function renderAssessment(assessment: MigrationAssessment): void {
       `${assessment.service?.stopReason ? ` — ${assessment.service.stopReason}` : ''}\n`,
   );
   stream.write(`  local state ${assessment.localStateFile}\n`);
+  // Said once, at the top, because it changes how every line under it reads:
+  // without git the heads, conversions, bundles and worktrees are unknown, not
+  // absent (`MigrationAssessment.git`).
+  if (assessment.git === 'absent') stream.write('  git         NOT ON THIS PATH\n');
   for (const entry of assessment.repositories) renderRepository(entry);
   stream.write(`  verdict     ${assessment.verdict}\n`);
   for (const reason of assessment.reasons) stream.write(`    ${reason}\n`);

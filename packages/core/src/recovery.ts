@@ -589,6 +589,21 @@ export interface MigrationAssessment {
   service: { state: string; pid: number | null; alive: boolean; stopReason: string | null } | null;
   /** Whether `state.sqlite3` is there at all. Never opened here. */
   localStateFile: 'present' | 'absent';
+  /**
+   * Whether Git could be run at all, probed once per assessment.
+   *
+   * "Diagnostics remain available without importing SQLite or opening Git"
+   * (specification `01M21RJYQP`, decision 2) — and *available* has to mean
+   * more than "returns something". Every Git question this assessment asks is
+   * wrapped in a catch, so on a machine with no Git on PATH each one answered
+   * with its failure value: the conversion commit read as *missing*, the
+   * bundle read as *not verifying*, and a finished migration reported
+   * `verdict stop` — telling an operator whose PATH is broken that their
+   * conversion is unrecoverable. Absent Git is an absence of evidence, so it
+   * is recorded here and every Git-derived field reads `null`/`unknown`
+   * instead of `false`.
+   */
+  git: 'present' | 'absent';
   repositories: RepositoryAssessment[];
   verdict: 'resumable' | 'complete' | 'stop' | 'owned-elsewhere';
   reasons: string[];
@@ -671,9 +686,14 @@ export async function assessMigration(input: {
           stopReason: diagnostics.stop?.reason ?? null,
         };
 
+  // One probe, before any repository question is asked. `git --version` needs
+  // no repository and touches nothing; what it separates is "Git said no" from
+  // "Git never ran", which every catch below would otherwise conflate.
+  const git = (await seam.gitOk(home, '--version')) ? 'present' : 'absent';
+
   const repositories: RepositoryAssessment[] = [];
   for (const view of migration.repositories) {
-    repositories.push(await assessRepository({ home, migration, view, seam }));
+    repositories.push(await assessRepository({ home, migration, view, seam, git }));
   }
 
   const reasons: string[] = [];
@@ -708,9 +728,16 @@ export async function assessMigration(input: {
     ownedHere,
     service,
     localStateFile: existsSync(localStatePath(home)) ? 'present' : 'absent',
+    git,
     repositories,
     verdict,
-    reasons,
+    reasons: git === 'present'
+      ? reasons
+      : [
+          ...reasons,
+          'git is not on this PATH: the heads, the conversion commits, the bundles and the ' +
+            'worktrees below are unknown rather than absent, and no verdict here rests on them',
+        ],
   };
 }
 
@@ -719,8 +746,11 @@ async function assessRepository(input: {
   migration: MigrationSummary;
   view: MigrationRepositoryView;
   seam: GitSeam;
+  /** Whether Git can be run at all; see `MigrationAssessment.git`. */
+  git: 'present' | 'absent';
 }): Promise<RepositoryAssessment> {
   const { home, migration, view, seam } = input;
+  const hasGit = input.git === 'present';
   const commonDir = view.commonDir;
   const fence = readFenceView(commonDir, home);
   const backupDir = repositoryBackupDir(view.dir, view.registration);
@@ -736,7 +766,9 @@ async function assessRepository(input: {
   const recordedHead = view.sourceHead !== '' ? view.sourceHead : (fence.fence?.head ?? null);
   const gone = !existsSync(commonDir);
   const currentHead =
-    gone || branch === '' ? null : await seam.git(gitDir, 'rev-parse', branch).catch(() => null);
+    gone || branch === '' || !hasGit
+      ? null
+      : await seam.git(gitDir, 'rev-parse', branch).catch(() => null);
 
   // The recovery set, and whether it is still the one that was recorded.
   const bundle = inventory?.items.find((item) => item.kind === 'bundle')?.stored ?? null;
@@ -746,8 +778,11 @@ async function assessRepository(input: {
     inventoryText === null || expectedHash === null || expectedHash === ''
       ? null
       : createHash('sha256').update(inventoryText, 'utf8').digest('hex') === expectedHash;
+  // `null` where Git could not run: a bundle nothing verified is not a bundle
+  // that failed to verify, and rendering it as failure is how an absent Git
+  // used to read as a corrupt recovery set.
   const bundleVerifies =
-    bundle === null || !existsSync(bundle) || gone
+    bundle === null || !existsSync(bundle) || gone || !hasGit
       ? null
       : await seam.gitOk(gitDir, 'bundle', 'verify', bundle);
 
@@ -766,7 +801,7 @@ async function assessRepository(input: {
   let worktree: RepositoryAssessment['worktree'] = 'unknown';
   const dataDir = inventory?.repository.dataDir ?? join(commonDir, 'ork', 'worktree');
   if (!existsSync(dataDir)) worktree = 'absent';
-  else {
+  else if (hasGit) {
     const status = await seam.git(dataDir, 'status', '--porcelain').catch(() => null);
     worktree = status === null ? 'unknown' : status.trim() === '' ? 'clean' : 'dirty';
   }
@@ -776,7 +811,7 @@ async function assessRepository(input: {
   // claims a second time over work created since.
   let conversion: RepositoryAssessment['conversion'] = 'unknown';
   let foundCommit: string | null = null;
-  if (inventory !== null && !gone) {
+  if (inventory !== null && !gone && hasGit) {
     const completed = await findCompletedConversion(planFromInventory(dataDir, branch, inventory), {
       seam,
     }).catch(() => null);
@@ -795,7 +830,7 @@ async function assessRepository(input: {
   // post-migration work".
   const postMigration: PostMigrationCommit[] = [];
   const above = foundCommit ?? view.resultHead;
-  if (above !== null && currentHead !== null && above !== currentHead) {
+  if (hasGit && above !== null && currentHead !== null && above !== currentHead) {
     const log = await seam
       .git(gitDir, 'log', '--format=%H%x1f%s', `${above}..${currentHead}`)
       .catch(() => '');
@@ -849,6 +884,11 @@ async function assessRepository(input: {
     stop('its data worktree has uncommitted changes: the conversion will not commit work it did not plan');
   } else if (view.phase === null && !fence.present) {
     reasons.push('this migration declared it and no conversion of it has begun');
+  } else if (!hasGit) {
+    reasons.push(
+      `it stopped at '${view.phase ?? fence.phase ?? 'prepared'}'; where its branch stands now ` +
+        'cannot be read without git',
+    );
   } else {
     reasons.push(
       `it stopped at '${view.phase ?? fence.phase ?? 'prepared'}' and the branch is where the manifest left it`,
