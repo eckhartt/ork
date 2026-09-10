@@ -12,14 +12,18 @@ import {
   migrationDirPath,
   migrationsRoot,
 } from '@ork/core';
+import { Kysely } from 'kysely';
 import {
   BASE_LADDER,
   LADDER,
   LEDGER_TABLE,
+  applyLadder,
   type Ladder,
   ladderUpTo,
   ladderWith,
 } from '../src/state/ladder.js';
+import { BunSqliteDialect, BunSqliteDriver } from '../src/state/driver.js';
+import { SCHEMA_TABLES, type LocalStateSchema } from '../src/state/schema.js';
 import { LocalStateHeldError } from '../src/state/errors.js';
 import { openLocalState, type OpenedLocalState } from '../src/state/open.js';
 import { readRecords, writeRecord, type LocalStateRecord } from '../src/state/record.js';
@@ -48,7 +52,7 @@ import { backupPath, hashFile } from '../src/state/upgrade.js';
  * Every home is an isolated temp directory. Nothing here touches `~/.ork`.
  */
 
-const STEP_TWO = '0002_probe';
+const STEP_TWO = '0004_probe';
 const FULL: Ladder = ladderWith([STEP_TWO]);
 const OLD: Ladder = ladderUpTo(FULL, 1);
 
@@ -203,16 +207,24 @@ function interrupt(
  * record it in the ledger. This is how the state a crash *after* a step leaves
  * is reproduced without running the upgrade that would also finish it.
  */
-function applyStepByHand(home: string, name: string): void {
-  const db = new Database(localStatePath(home), { readwrite: true, create: false });
+/**
+ * Every step the ladder is still missing, applied and recorded — the state a
+ * process that died *after* its last step committed leaves behind.
+ *
+ * Through the real migrator rather than by hand-writing a ledger row, so the
+ * tables are the ones the steps actually build: the point of the fixture is
+ * that the ladder is genuinely finished and only the record is behind.
+ */
+async function applyRestByHand(home: string, ladder: Ladder): Promise<void> {
+  const handle = new Database(localStatePath(home), { readwrite: true, create: false });
+  const db = new Kysely<LocalStateSchema>({
+    dialect: new BunSqliteDialect(new BunSqliteDriver(handle)),
+  });
   try {
-    db.exec(`create table "${name}" (id text primary key not null)`);
-    db.query(`insert into ${LEDGER_TABLE} (name, timestamp) values (?, ?)`).run(
-      name,
-      new Date().toISOString(),
-    );
+    await applyLadder(db, ladder);
   } finally {
-    db.close();
+    await db.destroy();
+    handle.close();
   }
 }
 
@@ -388,7 +400,7 @@ describe('a database at a shorter ledger is upgraded, behind a verified backup',
     // ladder's, plus the one this test put there, and no more.
     const after = contents(home);
     expect(Object.keys(after).sort()).toEqual(
-      ['ballast', 'keepsakes', 'registrations', STEP_TWO].sort(),
+      [...SCHEMA_TABLES, 'ballast', 'keepsakes', STEP_TWO].sort(),
     );
     expect(after.keepsakes).toEqual(keepsakesBefore);
     expect(after[STEP_TWO], 'the new step seeds nothing').toEqual([]);
@@ -442,7 +454,7 @@ describe('an interrupted upgrade resumes at the phase its record records', () =>
         withBackup: true,
       });
       // ...and then the last step had already committed when the process died.
-      applyStepByHand(home, STEP_TWO);
+      await applyRestByHand(home, FULL);
       expect(ledgerOf(home)).toEqual([...FULL.names]);
 
       // Re-running that step would fail on its own table, so reaching the
@@ -469,8 +481,8 @@ describe('an interrupted upgrade resumes at the phase its record records', () =>
 
     const upgrades = upgradeRecords(home);
     expect(upgrades, 'one record per upgrade, never one record for two').toHaveLength(2);
-    const first = upgrades.find((r) => r.target.length === 1)!;
-    const second = upgrades.find((r) => r.target.length === 2)!;
+    const first = upgrades.find((r) => r.target.length === OLD.names.length)!;
+    const second = upgrades.find((r) => r.target.length === FULL.names.length)!;
     expect(first.source).toEqual([]);
     expect(first.target).toEqual([...OLD.names]);
     expect(first.completedAt).not.toBeNull();

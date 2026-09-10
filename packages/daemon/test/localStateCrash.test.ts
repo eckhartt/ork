@@ -234,7 +234,7 @@ describe.skipIf(HOST === null)('a SIGKILL inside fresh initialization is reconci
  * Both are real spawned daemons on the real host; the seam adds a step, not a
  * different code path.
  */
-const PROBE_STEP = '0002_probe';
+const PROBE_STEP = '0004_probe';
 const WITH_PROBE = { ORK_LOCAL_STATE_TEST_STEPS: PROBE_STEP };
 
 /** The phase each upgrade interruption point must leave the record in. */

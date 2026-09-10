@@ -87,6 +87,12 @@ describe('the @ork/core/types entry', () => {
       'snapshot.ts',
       'status.ts',
       'types.ts',
+      // The arrangement's persistence boundary: the page produces the
+      // documents and the daemon validates them, and one validator on two
+      // sides is what makes a shape the page writes and a shape the daemon
+      // stores the same shape. Pure functions of their argument — no
+      // filesystem, no SQLite, no React (`01M21W86W9`).
+      'viewState.ts',
     ]);
   });
 

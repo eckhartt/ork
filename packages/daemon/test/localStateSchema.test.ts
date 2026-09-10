@@ -105,6 +105,26 @@ describe('the ladder builds exactly the schema the descriptor declares', () => {
             .map((c) => c.name);
           expect(columns, `${name}'s columns`).toEqual([...index.columns]);
         }
+
+        // The references the descriptor claims, and only those. `pragma
+        // foreign_keys` is on, so a reference declared here and not built by
+        // the ladder would be a constraint nothing enforces — and one built
+        // and not declared would be a rule the descriptor does not know it has.
+        const references = handle
+          .query<{ table: string; from: string; to: string }, []>(
+            `pragma foreign_key_list("${table}")`,
+          )
+          .all();
+        const declared = spec.foreignKeys ?? {};
+        expect(
+          references.map((r) => r.from).sort(),
+          `${table}'s foreign keys`,
+        ).toEqual(Object.keys(declared).sort());
+        for (const [column, key] of Object.entries(declared)) {
+          const found = references.find((r) => r.from === column)!;
+          expect(found.table, `${table}.${column} references`).toBe(key.table);
+          expect(found.to, `${table}.${column} references`).toBe(key.column);
+        }
       }
     } finally {
       await db.destroy();
@@ -197,6 +217,58 @@ describe('the ladder builds exactly the schema the descriptor declares', () => {
         .execute();
       const all = await db.selectFrom('registrations').select('id').execute();
       expect(all.map((r) => r.id).sort()).toEqual(['reg-1', 'reg-3']);
+
+      // The arrangement's own tables, compiled against the same derived
+      // interface — and the reference that keeps a view from outliving the
+      // repository it describes.
+      await db
+        .insertInto('repository_views')
+        .values({
+          registration_id: 'reg-1',
+          tab_snapshot: null,
+          tab_snapshot_quarantine: null,
+          presentation: null,
+          updated_at: '2026-09-09T04:00:00.000Z',
+        })
+        .execute();
+      await expect(
+        db
+          .insertInto('repository_views')
+          .values({
+            registration_id: 'no-such-registration',
+            tab_snapshot: null,
+            tab_snapshot_quarantine: null,
+            presentation: null,
+            updated_at: '2026-09-09T04:00:00.000Z',
+          })
+          .execute(),
+      ).rejects.toThrow(/FOREIGN KEY/i);
+
+      await db
+        .insertInto('application_state')
+        .values({
+          id: 'singleton',
+          open_entries: '[]',
+          selected_kind: null,
+          selected_id: null,
+          preferences: '{}',
+          global_seed_completed: 0,
+          updated_at: '2026-09-09T04:00:00.000Z',
+        })
+        .execute();
+      await db
+        .insertInto('legacy_recents')
+        .values({
+          id: 'legacy-1',
+          checkout_path: '/somewhere/old',
+          display_name: 'old',
+          recorded_order: 0,
+          recorded_at: '2026-09-09T04:00:00.000Z',
+          quarantined_view: null,
+        })
+        .execute();
+      const recents = await db.selectFrom('legacy_recents').select('id').execute();
+      expect(recents.map((r) => r.id)).toEqual(['legacy-1']);
     } finally {
       await db.destroy();
       handle.close();
