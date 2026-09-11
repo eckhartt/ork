@@ -3544,6 +3544,240 @@ try {
     );
     stop();
   }
+
+  // 21. The release rehearsal: testing gate 12, run as one journey rather
+  //     than as facets scattered through the scenarios above.
+  //
+  //     "Packaged CLI, daemon, native host, and UI must share exact build IDs
+  //     and pass cold start, two-repository edit, reopen, stop, and upgrade
+  //     smoke scenarios on the target desktop platform with Bun 1.4.2 or
+  //     later. A missing or older Bun produces the pre-import install
+  //     guidance." Each of those five words names a scenario, and they are run
+  //     here in that order, on one home, because the gate is about the
+  //     sequence: a reopen only means something after a stop, and an upgrade
+  //     only means something after a repository has state in it worth keeping.
+  //
+  //     The pieces each of these leans on are proved in isolation above —
+  //     election in 14, credentials in 15, the mismatch verdict in 7. What is
+  //     new here is that they are one continuous packaged run, and that the
+  //     native host is included in the build-identity check: it is the one
+  //     artifact of a build that carries no manifest to read, and its identity
+  //     is where it sits, one directory down from the `ork-build.json` its
+  //     caller resolved it through.
+  {
+    const home = join(scratch, 'release-home');
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    const env = (extra = {}) => ({ ...process.env, ORK_HOME: home, ORK_BUN: BUN, ...extra });
+    const cli = (args, extra = {}) => {
+      const res = spawnSync(BUN, [join(resources, 'cli/ork.mjs'), ...args], {
+        encoding: 'utf8',
+        env: env(extra),
+        cwd: scratch,
+      });
+      let json = null;
+      try {
+        json = JSON.parse(res.stdout ?? '');
+      } catch {
+        /* the caller reports what it got */
+      }
+      return { ...res, json };
+    };
+
+    // ── one build, four artifacts ────────────────────────────────────────
+    const manifest = JSON.parse(readFileSync(join(resources, 'ork-build.json'), 'utf8'));
+    const host = join(resources, 'host/ork-service-host');
+    check(
+      'the artifact set is one manifest and four artifacts beside it',
+      existsSync(join(resources, 'ork-build.json')) &&
+        existsSync(join(resources, 'cli/ork.mjs')) &&
+        existsSync(join(resources, 'daemon/main.mjs')) &&
+        existsSync(host) &&
+        (statSync(host).mode & 0o111) !== 0,
+      `resources ${readdirSync(resources).join(', ')}`,
+    );
+    check(
+      'the native host is inside the set its caller resolves through the manifest',
+      realpathSync(dirname(dirname(host))) === realpathSync(resources),
+      `${host} is not one directory down from ${resources}`,
+    );
+    // The UI's share of the identity is this same document: the chassis reads
+    // `resources/ork-build.json` for the build it is running, and the vite
+    // build substitutes the repo-root copy the bundler wrote at the same
+    // moment. Two files, one write (`scripts/bundle-resources.mjs`).
+    check(
+      "the chassis's manifest and the frontend's are the same document",
+      readFileSync(join(resources, 'ork-build.json'), 'utf8') ===
+        readFileSync(join(root, 'ork-build.json'), 'utf8'),
+      'resources/ork-build.json and ork-build.json differ',
+    );
+
+    // ── cold start ───────────────────────────────────────────────────────
+    const repoA = join(realpathSync(scratch), 'rel-alpha');
+    const repoB = join(realpathSync(scratch), 'rel-beta');
+    for (const repo of [repoA, repoB]) {
+      execFileSync('git', ['init', '--quiet', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', repo, 'commit', '--quiet', '--allow-empty', '-m', 'init']);
+    }
+    const cold = cli(['--repo', repoA, 'init', '--json']);
+    const health = cli(['daemon', 'status', '--json']);
+    check(
+      'cold start: the first command on an empty home elects a service and initializes a repo',
+      cold.status === 0 && health.status === 0 && health.json?.health?.state === 'ready',
+      `init ${cold.status} ${cold.stderr ?? ''}; status ${JSON.stringify(health.json).slice(0, 300)}`,
+    );
+    check(
+      'and the CLI, the daemon and the host it elected all name the build the manifest names',
+      health.json?.health?.build === manifest.id &&
+        cli(['version', '--json']).json?.cli?.build === manifest.id,
+      `daemon ${JSON.stringify(health.json?.health?.build)} manifest ${manifest.id}`,
+    );
+
+    // ── two-repository edit ──────────────────────────────────────────────
+    cli(['--repo', repoB, 'init', '--json']);
+    const madeA = cli(['--repo', repoA, 'create', 'feature', 'alpha slice', '--json']);
+    const madeB = cli(['--repo', repoB, 'create', 'feature', 'beta slice', '--json']);
+    const readA = cli(['--repo', repoA, 'ls', '--all', '--json']);
+    const readB = cli(['--repo', repoB, 'ls', '--all', '--json']);
+    check(
+      'two-repository edit: one service, two repositories, and each write lands in its own graph',
+      madeA.status === 0 &&
+        madeB.status === 0 &&
+        (readA.json?.nodes ?? []).map((node) => node.title).join() === 'alpha slice' &&
+        (readB.json?.nodes ?? []).map((node) => node.title).join() === 'beta slice',
+      `A ${JSON.stringify((readA.json?.nodes ?? []).map((n) => n.title))} B ${JSON.stringify((readB.json?.nodes ?? []).map((n) => n.title))}`,
+    );
+
+    // ── stop ─────────────────────────────────────────────────────────────
+    const stopped = cli(['daemon', 'stop', '--json']);
+    const afterStop = cli(['daemon', 'status', '--json']);
+    // The marker is read off the disk rather than out of the reply: "never
+    // report a successful intentional stop without its durable marker", and
+    // the file is where an already-open UI reads it from too.
+    let marker = null;
+    try {
+      marker = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8')).stop ?? null;
+    } catch {
+      /* reported by the check */
+    }
+    check(
+      'stop: the service drains what it accepted, exits, and records the intentional stop',
+      stopped.status === 0 &&
+        stopped.json?.stopped === true &&
+        (stopped.json?.pending?.operations ?? 1) === 0 &&
+        afterStop.json?.state === 'stopped' &&
+        (marker?.sequence ?? 0) >= 1 &&
+        marker?.kind === 'graceful',
+      `stop ${JSON.stringify(stopped.json)} marker ${JSON.stringify(marker)} state ${afterStop.json?.state}`,
+    );
+
+    // ── reopen ───────────────────────────────────────────────────────────
+    const reopened = cli(['--repo', repoA, 'ls', '--all', '--json']);
+    const reopenedB = cli(['--repo', repoB, 'ls', '--all', '--json']);
+    const health2 = cli(['daemon', 'status', '--json']);
+    check(
+      'reopen: a fresh command starts a new epoch and both graphs come back unchanged',
+      reopened.status === 0 &&
+        (reopened.json?.nodes ?? []).map((node) => node.title).join() === 'alpha slice' &&
+        (reopenedB.json?.nodes ?? []).map((node) => node.title).join() === 'beta slice' &&
+        health2.json?.health?.epoch !== health.json?.health?.epoch,
+      `epoch ${health2.json?.health?.epoch} was ${health.json?.health?.epoch}`,
+    );
+
+    // ── upgrade ──────────────────────────────────────────────────────────
+    //
+    // A client of another build, against the running one. The artifact is a
+    // real second build — the CLI bundle with a different manifest
+    // substituted into it — because the refusal is about two artifacts that
+    // genuinely disagree, not about a flag.
+    //
+    // A whole artifact set, not one file: a CLI whose manifest names a build
+    // that ships no host cannot elect anything, and half the upgrade is that
+    // the new build *does* come up. So the set is copied, its manifest
+    // rewritten, and the same ID substituted into the two bundles that carry
+    // it as a literal — which is what `bundle-resources` does at the end of a
+    // build, by hand.
+    const otherDir = join(scratch, 'release-other');
+    cpSync(resources, otherDir, { recursive: true });
+    const otherManifest = { ...manifest, id: 'ffffffff-0000-4000-8000-ffffffffffff' };
+    writeFileSync(join(otherDir, 'ork-build.json'), JSON.stringify(otherManifest, null, 2) + '\n');
+    for (const bundle of ['cli/ork.mjs', 'daemon/main.mjs']) {
+      const at = join(otherDir, bundle);
+      writeFileSync(at, readFileSync(at, 'utf8').split(manifest.id).join(otherManifest.id));
+    }
+    const otherCli = join(otherDir, 'cli/ork.mjs');
+    const stale = spawnSync(BUN, [otherCli, '--repo', repoA, 'ls', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+      cwd: scratch,
+    });
+    let staleJson = null;
+    try {
+      staleJson = JSON.parse(stale.stdout ?? '');
+    } catch {
+      /* reported below */
+    }
+    check(
+      'upgrade: a client of another build is refused by the running service, with both IDs',
+      stale.status !== 0 &&
+        staleJson?.error?.code === 'ORK_BUILD_MISMATCH' &&
+        JSON.stringify(staleJson).includes(manifest.id) &&
+        JSON.stringify(staleJson).includes(otherManifest.id),
+      `exit ${stale.status} ${JSON.stringify(staleJson ?? (stale.stdout ?? '').slice(0, 300))}`,
+    );
+    check(
+      'and it says what to do: stop, wait for the drain, start from the intended installation',
+      /stop/i.test(JSON.stringify(staleJson)) && /start/i.test(JSON.stringify(staleJson)),
+      JSON.stringify(staleJson?.error?.message ?? '').slice(0, 300),
+    );
+    // The upgrade itself: drain the old owner, then the new build serves the
+    // same home and the same graphs.
+    const drained = cli(['daemon', 'stop', '--json']);
+    const upgraded = spawnSync(BUN, [otherCli, '--repo', repoA, 'ls', '--all', '--json'], {
+      encoding: 'utf8',
+      env: env(),
+      cwd: scratch,
+    });
+    let upgradedJson = null;
+    try {
+      upgradedJson = JSON.parse(upgraded.stdout ?? '');
+    } catch {
+      /* reported below */
+    }
+    check(
+      'and after the drain the other build elects its own service and reads the same graph',
+      drained.status === 0 &&
+        upgraded.status === 0 &&
+        (upgradedJson?.nodes ?? []).map((node) => node.title).join() === 'alpha slice',
+      `drain ${drained.status}; other ${upgraded.status} ${JSON.stringify((upgraded.stdout ?? '').slice(0, 300))}`,
+    );
+    spawnSync(BUN, [otherCli, 'daemon', 'stop', '--json'], { encoding: 'utf8', env: env() });
+
+    // ── a missing Bun, from the Dock as well as from the shim ────────────
+    //
+    // Scenario 9 proves the shim's half. This is the other launch a user has:
+    // double-clicking the app, which never touches the shim at all. The
+    // chassis carries its own copy of the guidance for exactly that case, and
+    // the two must say the same thing — one prerequisite, one message.
+    const launchRs = readFileSync(join(root, 'app/src-tauri/src/launch.rs'), 'utf8');
+    const dockGuidance = launchRs.match(/pub fn no_bun_message[\s\S]*?\n}/)?.[0] ?? '';
+    const minBun = launchRs.match(/pub const MIN_BUN: &str = "([^"]+)"/)?.[1] ?? null;
+    const shimRs = readFileSync(join(root, 'app/src-tauri/src/home.rs'), 'utf8');
+    check(
+      'a Dock launch with no Bun has guidance of its own, naming the version and where to get it',
+      minBun === '1.4.2' &&
+        /\{MIN_BUN\}/.test(dockGuidance) &&
+        /bun\.(sh|com)/.test(dockGuidance) &&
+        /probed/.test(dockGuidance),
+      `MIN_BUN ${minBun}; no_bun_message: ${dockGuidance.slice(0, 300)}`,
+    );
+    check(
+      'and the shim says the same thing, so one prerequisite has one message',
+      /1\.4\.2/.test(shimRs) && /bun\.(sh|com)/.test(shimRs),
+      'the shim in home.rs names no Bun version or install location',
+    );
+  }
 } finally {
   // Every service this run elected lives under scratch, and any it did not
   // stop itself would outlive the script and keep running against a home

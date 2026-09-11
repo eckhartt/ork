@@ -1,0 +1,68 @@
+{
+  "gate": 11,
+  "at": "2026-09-10T11:12:25.144Z",
+  "revision": "main",
+  "runtime": {
+    "legacy": "/Users/me/.nvm/versions/node/v20.20.2/bin/node",
+    "current": "/Users/me/.bun/bin/bun",
+    "bun": "1.4.2"
+  },
+  "artifacts": {
+    "cli": {
+      "path": "/private/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T/ork-legacy-WXx6y5/legacy-src/app/src-tauri/resources/cli/ork.mjs",
+      "sha256": "e0cc20c1f703933c7b40436f72d220ea9946f4e83916642210ad513f790e3a1c",
+      "bytes": 612924
+    },
+    "daemon": {
+      "path": "/private/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T/ork-legacy-WXx6y5/legacy-src/app/src-tauri/resources/daemon/main.mjs",
+      "sha256": "921668b4b60e8efff231c2ffdbc87d471ba10eddbd672dfecde702ab9e6a4f6f",
+      "bytes": 561504
+    },
+    "init": {
+      "path": "/private/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T/ork-legacy-WXx6y5/legacy-src/app/src-tauri/resources/daemon/init.mjs",
+      "sha256": "f9820331d5ba6059232caf7ad8bc9ea8d2894fa4cfb70dc8a6bae687d35a65eb",
+      "bytes": 344346
+    }
+  },
+  "legacyStamp": "nogit@2026-09-10T11:12:24Z",
+  "probes": {
+    "preparationBlocked": {
+      "endpoint": "/private/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T/ork-legacy-WXx6y5/open-repo/.git/ork/ork.sock",
+      "code": "ORK_CUTOVER_BLOCKED",
+      "headUnchanged": true
+    },
+    "retiredEntryPoints": {
+      "shim": "/private/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T/ork-legacy-WXx6y5/home-retired/bin/ork",
+      "exit": 69,
+      "recoverySetHasOriginal": true
+    },
+    "postConversion": {
+      "head": "bd296b996800ec1d7149a17238e5f224a73af67a",
+      "format": 3,
+      "refusals": {
+        "the retired CLI reading the graph": {
+          "exit": 1,
+          "said": "ork: data branch format is 3, this build expects 2 — migrate first"
+        },
+        "the retired CLI writing a node": {
+          "exit": 1,
+          "said": "ork: data branch format is 3, this build expects 2 — migrate first"
+        },
+        "the retired migration command": {
+          "exit": 1,
+          "said": "ork: data branch is format 3, newer than this build's 2 — upgrade ork rather than migrating backwards"
+        },
+        "the retired per-repository daemon": {
+          "exit": 1,
+          "said": "{\"ork\":\"daemon\",\"error\":{\"code\":\"ORK_FORMAT\",\"message\":\"data branch format is 3, this build expects 2 — migrate first\"}}"
+        },
+        "the retired one-shot initializer": {
+          "exit": 1,
+          "said": "{\"ork\":\"init\",\"ok\":false,\"error\":{\"code\":\"ORK_FORMAT\",\"message\":\"data branch format is 3, this build expects 2 — migrate first\"}}"
+        }
+      },
+      "headUnchanged": true
+    }
+  },
+  "failures": 0
+}

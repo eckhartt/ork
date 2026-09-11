@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { newUlid } from '../src/ids.js';
-import { git } from '../src/git.js';
+import { git, type GitSeam } from '../src/git.js';
 import { OrkStore } from '../src/store.js';
 import {
   MIGRATION_PHASES,
@@ -647,5 +647,88 @@ describe('prune is explicit, and never takes the last recovery set', () => {
     const report = await pruneRecoverySets({ home: fixture.home, keep: 0 });
     expect(report.removed).toEqual([]);
     expect(report.kept.find((entry) => entry.id === fenced.id)?.why).toMatch(/maintenance fence/);
+  });
+});
+
+// ── diagnostics with no Git to run ──────────────────────────────────────
+
+/**
+ * A seam standing in for a machine with no Git on PATH: every invocation fails
+ * the way `spawn` fails when the executable is not there.
+ *
+ * The point of driving it through the seam rather than emptying PATH in a
+ * child is that this is the *classification* under test, not the spawn. What
+ * broke was that every Git question here is wrapped in a catch, so a failure
+ * to run and an answer of "no" arrived as the same value.
+ */
+function noGitSeam(): GitSeam {
+  const enoent = (): never => {
+    const error = new Error('spawn git ENOENT') as Error & { code: string };
+    error.code = 'ENOENT';
+    throw error;
+  };
+  return {
+    git: async () => enoent(),
+    gitOk: async () => false,
+    lastActivityByNode: async () => enoent(),
+  };
+}
+
+describe('diagnostics answer with Git absent, and never mistake that for damage', () => {
+  it('reports a finished migration as complete, with the git-derived facts unknown', async () => {
+    const fixture = await legacyRepository();
+    const { id } = await migrationStoppedAt(fixture, 'complete');
+    const migration = findMigration(fixture.home, id);
+
+    // With Git, this is the baseline: complete, and every fact established.
+    const withGit = await assessMigration({ home: fixture.home, migration });
+    expect(withGit.git).toBe('present');
+    expect(withGit.verdict).toBe('complete');
+    expect(withGit.repositories[0]?.conversion).toBe('committed');
+    expect(withGit.repositories[0]?.backup.bundleVerifies).toBe(true);
+    expect(withGit.repositories[0]?.worktree).toBe('clean');
+
+    // Without it, the same migration is still complete. Before this was
+    // classified, the conversion commit read `missing` and the bundle read
+    // "does not verify", and the operator was told a finished cutover was
+    // unrecoverable — on a machine whose only fault was its PATH.
+    const withoutGit = await assessMigration({
+      home: fixture.home,
+      migration,
+      seam: noGitSeam(),
+    });
+    expect(withoutGit.git).toBe('absent');
+    expect(withoutGit.verdict).toBe('complete');
+    expect(withoutGit.reasons.join('\n')).toMatch(/git is not on this PATH/);
+
+    const entry = withoutGit.repositories[0];
+    expect(entry?.verdict).toBe('complete');
+    expect(entry?.conversion).not.toBe('missing');
+    expect(entry?.conversion).toBe('unknown');
+    expect(entry?.currentHead).toBeNull();
+    expect(entry?.backup.bundleVerifies).toBeNull();
+    expect(entry?.worktree).toBe('unknown');
+    // The facts that need no Git are still answered: the retained manifest,
+    // the fence, the inventory hash and the identity fingerprint.
+    expect(entry?.backup.hashMatches).toBe(true);
+    expect(entry?.backup.items).toBeGreaterThan(0);
+    expect(entry?.fence.present).toBe(false);
+  });
+
+  it('still answers for a stopped migration, and rests no verdict on a branch it cannot read', async () => {
+    const fixture = await legacyRepository();
+    const { id } = await migrationStoppedAt(fixture, 'backed-up');
+    const migration = findMigration(fixture.home, id);
+
+    const withoutGit = await assessMigration({
+      home: fixture.home,
+      migration,
+      seam: noGitSeam(),
+    });
+    expect(withoutGit.git).toBe('absent');
+    expect(withoutGit.verdict).toBe('resumable');
+    expect(withoutGit.repositories[0]?.reasons.join('\n')).toMatch(/cannot be read without git/);
+    // And nothing was written while it looked: diagnostics read, only.
+    expect(existsSync(join(fixture.home, 'state.sqlite3'))).toBe(false);
   });
 });
