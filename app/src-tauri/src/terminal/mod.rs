@@ -604,39 +604,63 @@ fn start(cwd: Option<String>) -> Result<(Endpoint, Arc<Session>), String> {
     Ok((Endpoint { url: format!("ws://127.0.0.1:{port}/pty?token={token}") }, session))
 }
 
-/// One workspace's terminal: its endpoint and the session behind it.
-struct Open {
+/// One window's terminal: its endpoint, where its shell was started, and the
+/// session behind it.
+///
+/// Generic in the session so the memoization — which is the whole of the "one
+/// PTY per window" promise — can be exercised without opening a real PTY,
+/// spawning a real login shell and binding a real socket.
+struct Open<S> {
     endpoint: Endpoint,
-    session: Arc<Session>,
+    /// Where the shell was started. Recorded rather than derived, because the
+    /// question a later ask asks is exactly "did this move?" — which is what
+    /// the tests below read it for, and nothing in the running app needs to
+    /// know.
+    #[cfg_attr(not(test), allow(dead_code))]
+    cwd: Option<String>,
+    session: S,
+}
+
+/// The endpoint for `window`, starting its shell on the first ask and on no
+/// other.
+///
+/// This is where "one shared terminal PTY belongs to the application window"
+/// lives (specification `01M21RJYQP`, decision 7). A later ask carrying a
+/// different working directory — the reader switched repositories and opened
+/// the pane again — gets the endpoint that already exists, and the shell is
+/// neither restarted nor moved: where it is, is its owner's business, and
+/// graph navigation "never cd's, restarts it, or changes its ATC attachment".
+fn attach_or_start<S>(
+    sessions: &Mutex<HashMap<String, Open<S>>>,
+    window: &str,
+    cwd: Option<String>,
+    start: impl FnOnce(Option<String>) -> Result<(Endpoint, S), String>,
+) -> Result<Endpoint, String> {
+    let mut sessions = sessions.lock().unwrap();
+    if let Some(open) = sessions.get(window) {
+        return Ok(open.endpoint.clone());
+    }
+    let (endpoint, session) = start(cwd.clone())?;
+    sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), cwd, session });
+    Ok(endpoint)
 }
 
 /// The chassis's terminals: nothing until a page asks, one session per window
 /// after that.
 #[derive(Default)]
 pub struct Terminal {
-    sessions: Mutex<HashMap<String, Open>>,
+    sessions: Mutex<HashMap<String, Open<Arc<Session>>>>,
 }
 
 impl Terminal {
     /// The ws URL for `window`'s page, starting that window's shell on the
     /// first ask.
     ///
-    /// `cwd` is where the shell opens — the repo that window has up, or the
-    /// user's home when there is none. Resolved once, at the first ask, and
-    /// then never again: a later repo switch must not move a shell somebody
-    /// may be standing in, and where this shell is, is its owner's business.
-    ///
-    /// Keyed by window, so two workspaces are two shells in two repos. Sharing
-    /// one would put both pages on the same screen and let the second attach
-    /// take it from the first.
+    /// `cwd` is where the shell opens — the launch checkout, the selected one,
+    /// or the user's home, decided by the caller. Resolved once, at the first
+    /// ask, and then never again.
     pub fn endpoint(&self, window: &str, cwd: Option<String>) -> Result<Endpoint, String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(open) = sessions.get(window) {
-            return Ok(open.endpoint.clone());
-        }
-        let (endpoint, session) = start(cwd)?;
-        sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), session });
-        Ok(endpoint)
+        attach_or_start(&self.sessions, window, cwd, start)
     }
 
     /// The window is going: end its shell.
@@ -657,6 +681,70 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that opens nothing: it records what it was asked for and hands
+    /// back an endpoint naming the call it was.
+    fn recorder() -> (Arc<Mutex<Vec<Option<String>>>>, impl Fn(Option<String>) -> Result<(Endpoint, ()), String>)
+    {
+        let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recording = Arc::clone(&seen);
+        (seen, move |cwd: Option<String>| {
+            let mut seen = recording.lock().unwrap();
+            seen.push(cwd);
+            Ok((Endpoint { url: format!("ws://127.0.0.1:1/pty?token=t{}", seen.len()) }, ()))
+        })
+    }
+
+    // — one PTY for the window's lifetime —
+
+    #[test]
+    fn a_second_ask_starts_no_second_shell() {
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        let (seen, start) = recorder();
+        let first =
+            attach_or_start(&sessions, "main", Some("/work/a".into()), &start).expect("started");
+        let again =
+            attach_or_start(&sessions, "main", Some("/work/b".into()), &start).expect("attached");
+        assert_eq!(first.url, again.url, "the same endpoint, so the same PTY");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the shell was started exactly once");
+        assert_eq!(sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_repository_switch_never_moves_the_shell() {
+        // The reader opens the pane in one repository, switches to another and
+        // opens it again. The shell stays where its owner left it: "no
+        // navigation cd's, restarts or re-attaches it" (specification
+        // `01M21RJYQP`, decision 7).
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        let (seen, start) = recorder();
+        attach_or_start(&sessions, "main", Some("/work/a".into()), &start).expect("started");
+        attach_or_start(&sessions, "main", Some("/work/b".into()), &start).expect("attached");
+        assert_eq!(*seen.lock().unwrap(), vec![Some("/work/a".to_string())]);
+        assert_eq!(
+            sessions.lock().unwrap()["main"].cwd,
+            Some("/work/a".to_string()),
+            "the recorded directory is the one it was started in"
+        );
+    }
+
+    #[test]
+    fn a_window_with_no_repository_still_gets_a_shell() {
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        let (seen, start) = recorder();
+        attach_or_start(&sessions, "main", None, &start).expect("started");
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn a_failed_start_leaves_nothing_behind_to_attach_to() {
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        // `Endpoint` has no `Debug` on purpose — it carries a token — so the
+        // refusal is read rather than compared.
+        let refused = attach_or_start(&sessions, "main", None, |_| Err("no pty".to_string()));
+        assert_eq!(refused.err(), Some("no pty".to_string()));
+        assert!(sessions.lock().unwrap().is_empty(), "the next ask may still try");
+    }
 
     #[test]
     fn a_token_matches_only_itself() {

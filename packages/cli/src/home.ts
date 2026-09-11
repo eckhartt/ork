@@ -1,7 +1,7 @@
 /**
  * What the machine ork is installed on looks like from the CLI's side: the
  * home directory the shim resolves through, and the two prerequisites ork
- * deliberately does not ship.
+ * deliberately does not ship, Bun and git.
  *
  * The app owns `~/.ork` — it copies each build into `versions/<build>/` and
  * points `current` at the one that launched last (decision `01M1WGV04P`). The
@@ -18,17 +18,17 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-
-/** The stamp file the app writes beside each version's artifacts. */
-const BUILD_FILE = 'BUILD';
+import { BUILD_MANIFEST_FILE, parseBuildManifest, type BuildManifest } from '@ork/core';
 
 export interface HomeReport {
   /** The home directory itself, whether or not anything is installed in it. */
   path: string;
   /** What `current` resolves to, or null when nothing is installed yet. */
   current: string | null;
-  /** The `ORK_BUILD` of that version, or null when it carries no stamp. */
+  /** The build ID of that version, or null when it carries no manifest. */
   build: string | null;
+  /** That version's whole manifest, for the revision and the label. */
+  manifest: BuildManifest | null;
 }
 
 export interface ToolReport {
@@ -52,24 +52,31 @@ export function readHome(path: string): HomeReport {
   } catch {
     current = null;
   }
-  let build: string | null = null;
+  let manifest: BuildManifest | null = null;
   if (current !== null) {
     try {
-      build = readFileSync(join(current, BUILD_FILE), 'utf8').trim() || null;
+      manifest = parseBuildManifest(readFileSync(join(current, BUILD_MANIFEST_FILE), 'utf8'));
     } catch {
-      build = null;
+      manifest = null;
     }
   }
-  return { path, current, build };
+  return { path, current, build: manifest?.id ?? null, manifest };
 }
 
 /**
- * The node running this process. No probing and no subprocess: the shim runs
- * the CLI with `${ORK_NODE:-node}`, so the interpreter executing this code is
+ * The Bun running this process. No probing and no subprocess: the shim runs
+ * the CLI with the Bun it resolved, so the interpreter executing this code is
  * by definition the one the shim found.
+ *
+ * `process.versions.bun`, never `process.version` — under Bun that reports a
+ * Node release Bun has never run (26.3.0 at the time of writing), which is
+ * exactly the trap the runtime preflight exists for, and `ork version` must
+ * not print it as though it were the runtime. Null there means this CLI is
+ * being run on something that is not Bun at all, which the preflight in
+ * `main.ts` refuses before the CLI ever loads.
  */
-export function probeNode(): ToolReport {
-  return { path: process.execPath, version: process.version };
+export function probeBun(): ToolReport {
+  return { path: process.execPath, version: process.versions.bun ?? null };
 }
 
 /** The git on this PATH, if there is one. */

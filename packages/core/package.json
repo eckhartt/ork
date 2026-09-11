@@ -1,6 +1,6 @@
 {
   "name": "@ork/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -13,18 +13,25 @@
     "./types": {
       "types": "./dist/browser.d.ts",
       "default": "./dist/browser.js"
+    },
+    "./preflight": {
+      "types": "./dist/preflight.d.ts",
+      "default": "./dist/preflight.js"
     }
+  },
+  "engines": {
+    "bun": ">=1.4.2"
   },
   "scripts": {
     "build": "tsc -b",
-    "test": "vitest run"
+    "test": "bun --bun vitest run"
   },
   "dependencies": {
     "ulid": "^3.0.0",
     "yaml": "^2.6.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/bun": "^1.4.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"
   }

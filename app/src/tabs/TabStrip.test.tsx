@@ -1,10 +1,14 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { OrkProvider } from '../data/connection.js';
 import { ROOT } from '../data/graph.js';
-import { storeTabs, TABS_KEY } from './persist.js';
+import { DEFAULT_PRESENTATION } from '@ork/core/types';
+import { toSnapshot } from './persist.js';
+import { noteRestoredView, resetArrangement } from '../state/arrangement.js';
+import { setCurrentRepo } from '../launch/repoScope.js';
 import { TabStrip, ROOT_TAB_TITLE } from './TabStrip.js';
+import { clearTabStores } from './registry.js';
 import { TabsProvider } from './useTabs.js';
 import { goTo, initialTabs, openTab, type CanvasLocation, type TabsState } from './tabs.js';
 
@@ -18,24 +22,38 @@ import { goTo, initialTabs, openTab, type CanvasLocation, type TabsState } from 
  * effects run, so nothing here can click anything. These are claims about what
  * comes out of the first paint.
  *
- * The tab list is planted in `sessionStorage` rather than pushed into the
- * store, because that is the only door into a provider that seeds itself — and
- * it makes this a test of the restore path too.
+ * The tab list is planted as this registration's RESTORED view rather than
+ * pushed into the store, because that is the only door into a provider that
+ * seeds itself — and it makes this a test of the restore path too.
  */
 
 const at = (focus: string): CanvasLocation => ({ focus, sel: null, mode: null });
 
-/** A `sessionStorage` for a process that has none. */
+/** The registration this window's one repository is scoped to. */
+const REGISTRATION = 'reg-strip';
+
+/** What the connection would have read out of local state before mounting. */
 function plant(state: TabsState | null) {
-  const values = new Map(state ? [[TABS_KEY, storeTabs(state)]] : []);
-  (globalThis as { sessionStorage?: unknown }).sessionStorage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => void values.set(key, value),
-  };
+  resetArrangement();
+  setCurrentRepo(REGISTRATION);
+  if (state === null) return;
+  noteRestoredView({
+    registration: REGISTRATION,
+    tabs: toSnapshot(state),
+    presentation: DEFAULT_PRESENTATION,
+    refusal: null,
+  });
 }
 
+// One tab store per registration, held outside React and outliving every
+// render — which is the whole point of it, and which means a case that plants
+// a different list has to start from an empty registry rather than from
+// whatever the case before it left behind.
+beforeEach(() => clearTabStores());
+
 afterEach(() => {
-  delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+  setCurrentRepo(null);
+  resetArrangement();
 });
 
 const strip = (seed: CanvasLocation = at(ROOT)) =>

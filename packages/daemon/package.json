@@ -1,13 +1,12 @@
 {
   "name": "@ork/daemon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
   "bin": {
-    "ork-daemon": "./dist/main.js",
-    "ork-init": "./dist/init.js"
+    "ork-daemon": "./dist/main.js"
   },
   "exports": {
     ".": {
@@ -15,17 +14,21 @@
       "default": "./dist/server.js"
     }
   },
+  "engines": {
+    "bun": ">=1.4.2"
+  },
   "scripts": {
     "build": "tsc -b",
-    "test": "tsc -b && vitest run"
+    "test": "tsc -b && bun --bun vitest run"
   },
   "dependencies": {
     "@ork/core": "*",
     "chokidar": "^4.0.0",
+    "kysely": "^0.29.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "@types/node": "^22.10.0",
+    "@types/bun": "^1.4.0",
     "@types/ws": "^8.5.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"

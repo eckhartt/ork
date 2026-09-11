@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { needsMeCount } from '../canvas/wayfinder.js';
+import { dockTotal } from '../repos/repos.js';
 import { hasChassis } from './chassis.js';
 import { useOrk } from './connection.js';
 
@@ -23,9 +23,25 @@ import { useOrk } from './connection.js';
  * exists.
  */
 
-/** What the badge can be asked to show: a needs-me count, or the danger glyph
- *  for a daemon connection that is down. */
-export type BadgeState = number | 'offline';
+/**
+ * What the badge can be asked to show: a needs-me count, a needs-me count that
+ * is only part of the answer, or the danger glyph for a service connection
+ * that is down.
+ *
+ * The partial one is the multi-repository case. "The Dock total sums known
+ * needs-me counts for open ready repositories … and the UI labels a partial
+ * total rather than presenting it as complete" (specification `01M21RJYQP`,
+ * decision 7): a repository that is failed, unavailable, owned elsewhere or
+ * simply has not delivered its first snapshot has no count to add, and a sum
+ * drawn as a plain number would tell the reader it was all of it.
+ */
+export type BadgeState = number | 'offline' | { partial: number };
+
+/** Whether two orders say the same thing. Objects need more than `===`. */
+export function sameBadge(a: BadgeState | null, b: BadgeState): boolean {
+  if (typeof a === 'object' && a !== null && typeof b === 'object') return a.partial === b.partial;
+  return a === b;
+}
 
 /** The report the chassis receives, one step lower — so a test can stand in
  *  for it. The state goes over whole, zero included: what a zero means for the
@@ -48,17 +64,16 @@ export function createBadgeApplier(set: SetBadge): (state: BadgeState) => void {
   let asked: BadgeState | null = null;
   let chain: Promise<void> = Promise.resolve();
   return (state) => {
-    if (state === asked) return;
+    if (sameBadge(asked, state)) return;
     asked = state;
     chain = chain.then(() => set(state)).catch(() => {});
   };
 }
 
 /**
- * What this workspace contributes once no graph is mounted: nothing. A count
- * belongs to the repo it was derived from, and the gate takes the graph away
- * the moment a switch fails — leaving the previous repo's queue in the sum
- * behind a welcome page that knows nothing about it.
+ * What this window contributes once nothing is mounted: nothing. A count
+ * belongs to the repositories it was derived from, and a window that has gone
+ * away has none.
  */
 const NO_GRAPH: BadgeState = 0;
 
@@ -84,8 +99,16 @@ export function releaseDockBadge(apply: (state: BadgeState) => void): () => void
  */
 const applyToDock = createBadgeApplier(async (state) => {
   const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('set_badge', { badge: state === 'offline' ? 'offline' : { count: state } });
+  await invoke('set_badge', { badge: badgeOrder(state) });
 });
+
+/** The three shapes the chassis's `Badge` reads: an object for a count, another
+ *  for a partial one, the bare string for the danger glyph. */
+export function badgeOrder(state: BadgeState): unknown {
+  if (state === 'offline') return 'offline';
+  if (typeof state === 'object') return { partial: state.partial };
+  return { count: state };
+}
 
 /**
  * Keeps the dock badge at the graph's needs-me count. Mounted beside the
@@ -100,15 +123,25 @@ const applyToDock = createBadgeApplier(async (state) => {
  * stale count that would read as "nothing needs you" while nothing is known.
  */
 export function useDockBadge(): void {
-  const { snapshot, info, status } = useOrk();
-  const count = snapshot ? needsMeCount(snapshot, info?.config ?? null) : 0;
-  const state: BadgeState = status === 'offline' ? 'offline' : count;
+  const { repos, status } = useOrk();
+  // The sum across every open repository, not the selected one's: "the Dock
+  // total sums known needs-me counts" (specification `01M21RJYQP`, decision 7).
+  // An unselected repository has no canvas and still has a count, because its
+  // subscription is what keeps one.
+  const { total, partial } = dockTotal(repos);
+  const state: BadgeState =
+    status === 'offline' ? 'offline' : partial ? { partial: total } : total;
+  // A primitive to depend on: the partial state is an object, rebuilt on every
+  // render, and depending on it would report the same badge on every broadcast.
+  const key = typeof state === 'object' ? `partial:${state.partial}` : String(state);
   useEffect(() => {
     // Browser dev mode has no dock. Not an error, not a log line — the same
     // silence as every other Tauri call outside the chassis.
     if (!hasChassis()) return;
     applyToDock(state);
-  }, [state]);
+    // `state` is rebuilt every render; `key` is what actually moved.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
   // Its own effect, on the mount rather than on the state: folded into the one
   // above, the release would run between every two counts and flicker the
   // badge through cleared on every broadcast.

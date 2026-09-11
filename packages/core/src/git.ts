@@ -25,39 +25,124 @@ export class GitError extends Error {
  */
 const HOOK_ENV_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'] as const;
 
-/** Shell out to system git. The library never links a git implementation. */
-export async function git(cwd: string, ...args: string[]): Promise<string> {
+/** One Git invocation, as the seam hands it to whoever actually spawns it. */
+export interface GitInvocation {
+  cwd: string;
+  args: readonly string[];
+  /** The environment the child must run with. Already scrubbed of hook vars. */
+  env: NodeJS.ProcessEnv;
+}
+
+/** What a spawner has to answer with. `code` is null for a signal death. */
+export interface GitResult {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+}
+
+/**
+ * **The seam.** Every Git process this codebase starts is started by one of
+ * these, and there is exactly one call to a spawn API behind the default.
+ *
+ * It exists so the daemon can put its Git children somewhere the library
+ * cannot: under the native host's `run-git`, with the home and repository lock
+ * descriptors inherited, so that a child still writing when the daemon is
+ * SIGKILLed keeps both locks held until it exits (specification `01M21RJYQP`,
+ * decision 2). Library and test code keeps the direct spawner, which is what
+ * `git()` below uses and what a store built with no spawner gets.
+ */
+export type GitSpawn = (invocation: GitInvocation) => Promise<GitResult>;
+
+/** The environment a Git child runs in, hook vars removed. */
+export function gitChildEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
     GIT_OPTIONAL_LOCKS: '0',
   };
   for (const name of HOOK_ENV_VARS) delete env[name];
+  return env;
+}
+
+/**
+ * Spawn `git` directly, as a child of this process.
+ *
+ * The one call to a process API in the library half. Nothing about it is
+ * wrong — it is simply unfenced: a lock this process holds is released the
+ * moment this process dies, whatever the child is in the middle of writing.
+ * That is fine for a CLI, a test and a migration, and it is exactly what the
+ * daemon may not do.
+ */
+export const spawnGitDirectly: GitSpawn = async ({ cwd, args, env }) => {
   try {
-    const { stdout } = await execFileP('git', args, {
+    const { stdout, stderr } = await execFileP('git', [...args], {
       cwd,
       maxBuffer: 64 * 1024 * 1024,
       env,
     });
-    return stdout.replace(/\n$/, '');
+    return { stdout, stderr, code: 0 };
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: unknown };
-    throw new GitError(
-      args,
-      typeof e.code === 'number' ? e.code : null,
-      e.stdout ?? '',
-      e.stderr ?? String(err),
-    );
+    return {
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? String(err),
+      code: typeof e.code === 'number' ? e.code : null,
+    };
   }
+};
+
+/**
+ * The three Git-shaped calls the store makes, bound to one spawner.
+ *
+ * A store carries one of these for its whole life, so every Git child a
+ * repository produces goes through the same fence. `directGit` below is the
+ * one for everything that is not a daemon.
+ */
+export interface GitSeam {
+  git(cwd: string, ...args: string[]): Promise<string>;
+  gitOk(cwd: string, ...args: string[]): Promise<boolean>;
+  lastActivityByNode(cwd: string): Promise<Map<string, string>>;
+}
+
+/** Bind the seam to a spawner. */
+export function gitSeam(spawn: GitSpawn = spawnGitDirectly): GitSeam {
+  const run = async (cwd: string, ...args: string[]): Promise<string> => {
+    const { stdout, stderr, code } = await spawn({ cwd, args, env: gitChildEnv() });
+    if (code !== 0) throw new GitError(args, code, stdout, stderr);
+    return stdout.replace(/\n$/, '');
+  };
+  const seam: GitSeam = {
+    git: run,
+    async gitOk(cwd, ...args) {
+      try {
+        await run(cwd, ...args);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async lastActivityByNode(cwd) {
+      return parseRecency(
+        await run(cwd, 'log', `--format=${RECENCY_FORMAT}`, '--name-only', '--no-renames'),
+      );
+    },
+  };
+  return seam;
+}
+
+/**
+ * The seam every non-daemon caller gets: Git as a direct child of this
+ * process. Library and test code, `ork migrate`, the one-shot initializer.
+ */
+export const directGit: GitSeam = gitSeam(spawnGitDirectly);
+
+/** Shell out to system git. The library never links a git implementation. */
+export async function git(cwd: string, ...args: string[]): Promise<string> {
+  return directGit.git(cwd, ...args);
 }
 
 export async function gitOk(cwd: string, ...args: string[]): Promise<boolean> {
-  try {
-    await git(cwd, ...args);
-    return true;
-  } catch {
-    return false;
-  }
+  return directGit.gitOk(cwd, ...args);
 }
 
 /** `git log` format for node history. parseNodeHistory below is its inverse. */
@@ -162,7 +247,5 @@ export function parseRecency(text: string): Map<string, string> {
  * is work git does not need to do.
  */
 export async function lastActivityByNode(cwd: string): Promise<Map<string, string>> {
-  return parseRecency(
-    await git(cwd, 'log', `--format=${RECENCY_FORMAT}`, '--name-only', '--no-renames'),
-  );
+  return directGit.lastActivityByNode(cwd);
 }

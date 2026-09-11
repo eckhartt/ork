@@ -1,0 +1,262 @@
+/**
+ * The window's durable arrangement, held outside React.
+ *
+ * Three jobs, and they are all about *timing* rather than about content:
+ *
+ * 1. **The restored state has to be here before anything draws.** A tab store
+ *    is seeded in a lazy initializer and a preference hook has to open on the
+ *    stored value rather than on the default — "never overwrite restored
+ *    settings with defaults before their read completes" (specification
+ *    `01M21RJYQP`, decision 6). Both of those run while a component mounts, so
+ *    what they read has to be a module value the connection filled in
+ *    synchronously, exactly as `launch/repoScope.ts` is.
+ * 2. **The transport is not always there.** The socket comes up after the page
+ *    does, goes away on a reconnect and comes back with a new session. A save
+ *    made while it is down stays pending rather than being lost, which is
+ *    `saves.ts`'s job; this module is what hands it something to send with.
+ * 3. **A preference patch names fields.** Two edits to different fields must
+ *    not replace each other's stale whole object, so what goes out is the
+ *    fields that moved — and a patch coalesced with one still waiting merges
+ *    field-wise rather than replacing it.
+ */
+
+import {
+  DEFAULT_PREFERENCES,
+  DEFAULT_PRESENTATION,
+  type ApplicationState,
+  type GlobalPreferences,
+  type GraphPresentation,
+  type OpenEntry,
+  type PreferencePatch,
+  type PresentationPatch,
+  type RepositoryView,
+  type TabSnapshot,
+} from '@ork/core/types';
+import {
+  IMMEDIATE,
+  SAVE_DEBOUNCE_MS,
+  flushSaves,
+  hasPending,
+  pendingPayload,
+  queueSave,
+} from './saves.js';
+
+/** How the arrangement reaches the daemon: the connection's own RPC, narrowed. */
+export type ArrangementRpc = <T>(
+  registration: string | null,
+  op: 'state.read' | 'state.patch' | 'view.read' | 'view.write',
+  args?: unknown[],
+) => Promise<T>;
+
+let transport: ArrangementRpc | null = null;
+
+/**
+ * Point the arrangement at the live connection, or at nothing.
+ *
+ * Written synchronously by the provider, never in an effect: the first tab
+ * store is seeded during a mount, and an effect would be a render too late.
+ */
+export function setArrangementTransport(rpc: ArrangementRpc | null): void {
+  transport = rpc;
+}
+
+function send<T>(
+  registration: string | null,
+  op: 'state.read' | 'state.patch' | 'view.read' | 'view.write',
+  args: unknown[] = [],
+): Promise<T> {
+  if (transport === null) {
+    // A save made while the socket is down. It stays pending and the reader is
+    // told; the error is the same one a refusal produces, which is right —
+    // from the arrangement's side "not connected" and "the service said no"
+    // are one fact: it is not stored yet.
+    return Promise.reject(new Error('the ork service is not connected, so nothing was saved'));
+  }
+  return transport<T>(registration, op, args);
+}
+
+// ── what was restored ───────────────────────────────────────────────────
+
+let restored: ApplicationState | null = null;
+const views = new Map<string, RepositoryView>();
+
+/** The application state this window started from, once it has been read. */
+export function restoredState(): ApplicationState | null {
+  return restored;
+}
+
+/**
+ * The global preferences to open on: the stored ones, or the defaults.
+ *
+ * A window that has not finished reading gets the defaults *and* is told so by
+ * `restoredState() === null`, which is what the preference hook waits on
+ * before it is allowed to write anything.
+ */
+export function restoredPreferences(): GlobalPreferences {
+  return restored?.preferences ?? { ...DEFAULT_PREFERENCES };
+}
+
+export function noteRestoredState(state: ApplicationState): void {
+  restored = state;
+}
+
+/** One repository's stored view, once its Open has read it. */
+export function restoredView(registration: string): RepositoryView | null {
+  return views.get(registration) ?? null;
+}
+
+export function restoredPresentation(registration: string): GraphPresentation {
+  return views.get(registration)?.presentation ?? { ...DEFAULT_PRESENTATION };
+}
+
+export function noteRestoredView(view: RepositoryView): void {
+  views.set(view.registration, view);
+}
+
+/** Read one repository's view, and remember it. Awaited before a canvas mounts. */
+export async function readView(registration: string): Promise<RepositoryView | null> {
+  try {
+    const view = await send<RepositoryView>(registration, 'view.read');
+    noteRestoredView(view);
+    return view;
+  } catch {
+    // A view that could not be read is not a repository that cannot be opened.
+    // The window shows one fresh tab and the defaults, and the row is left
+    // exactly as it is — nothing here writes over what it could not read.
+    return null;
+  }
+}
+
+/** Read the application state, and remember it. Awaited before the list restores. */
+export async function readState(): Promise<ApplicationState | null> {
+  try {
+    const state = await send<ApplicationState>(null, 'state.read');
+    noteRestoredState(state);
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+// ── the save keys ───────────────────────────────────────────────────────
+
+const PREFERENCES = 'preferences';
+const OPEN_LIST = 'open';
+const tabsKey = (registration: string): string => `tabs:${registration}`;
+const presentationKey = (registration: string): string => `presentation:${registration}`;
+
+/** Every key one repository owns, so a close can flush exactly those. */
+export function repositoryKeys(registration: string): string[] {
+  return [tabsKey(registration), presentationKey(registration)];
+}
+
+// ── the saves ───────────────────────────────────────────────────────────
+
+/**
+ * Patch named global preferences.
+ *
+ * `continuous` is the divider drag: 300 ms, because a gesture that raises a
+ * value per frame should be one write of where it stopped. A toggle passes
+ * false and commits at once — "checkbox/toggle and open/close/select
+ * operations commit without debounce".
+ *
+ * A patch waiting under this key is **merged into**, not replaced: a terminal
+ * drag that has not gone out yet plus a rail toggle is one write carrying
+ * both, and neither field is lost.
+ */
+export function savePreferences(patch: PreferencePatch, continuous: boolean): void {
+  const waiting = (pendingPayload(PREFERENCES) ?? {}) as PreferencePatch;
+  const merged: PreferencePatch = { ...waiting, ...patch };
+  // The cache follows the write. A hook remounted after a repository switch
+  // opens on `restoredPreferences()`, and a cache that still held what the
+  // daemon said at startup would put the furniture back where it was before
+  // the reader moved it.
+  if (restored !== null) restored = { ...restored, preferences: { ...restored.preferences, ...patch } };
+  queueSave(
+    PREFERENCES,
+    merged,
+    (payload) => send(null, 'state.patch', [{ preferences: payload }]),
+    continuous ? SAVE_DEBOUNCE_MS : IMMEDIATE,
+  );
+}
+
+/**
+ * Write the open list and the selection, together and at once.
+ *
+ * Never debounced. An open, a close and a select are deliberate, they are
+ * rare, and a window killed 300 ms after one would come back having forgotten
+ * it. They also have to travel together: "open and selected updates commit
+ * atomically", and the daemon refuses a selection outside the list, so a patch
+ * that sent one without the other could be refused for saying something true.
+ */
+export function saveOpenList(open: OpenEntry[], selected: OpenEntry | null): void {
+  queueSave(
+    OPEN_LIST,
+    { open, selected },
+    (payload) => send(null, 'state.patch', [payload]),
+    IMMEDIATE,
+  );
+}
+
+/** One repository's tabs. Debounced: a view snapshot is a continuous thing. */
+export function saveTabs(registration: string, snapshot: TabSnapshot): void {
+  queueSave(
+    tabsKey(registration),
+    snapshot,
+    (payload) => send(registration, 'view.write', [{ tabs: payload }]),
+    SAVE_DEBOUNCE_MS,
+  );
+}
+
+/** One repository's graph presentation, patched field by field. */
+export function savePresentation(
+  registration: string,
+  patch: PresentationPatch,
+  continuous = false,
+): void {
+  const key = presentationKey(registration);
+  const waiting = (pendingPayload(key) ?? {}) as PresentationPatch;
+  const merged: PresentationPatch = { ...waiting, ...patch };
+  // Same reason as the preferences above: this is what a canvas remounted by a
+  // repository switch reads, so it has to be what the reader last chose.
+  const held = views.get(registration);
+  views.set(registration, {
+    registration,
+    tabs: held?.tabs ?? null,
+    refusal: held?.refusal ?? null,
+    presentation: { ...(held?.presentation ?? DEFAULT_PRESENTATION), ...patch },
+  });
+  queueSave(
+    key,
+    merged,
+    (payload) => send(registration, 'view.write', [{ presentation: payload }]),
+    continuous ? SAVE_DEBOUNCE_MS : IMMEDIATE,
+  );
+}
+
+/**
+ * Everything this repository has waiting, sent now.
+ *
+ * "Closing a repository first flushes its drafts and pending view state"
+ * (decision 7). A rejection here is what keeps the repository open with a
+ * Retry: `flushSaves` resolves either way, so the caller asks `hasPending`
+ * afterwards rather than catching.
+ */
+export async function flushRepository(registration: string): Promise<boolean> {
+  const keys = repositoryKeys(registration);
+  await flushSaves(keys);
+  return !hasPending(keys);
+}
+
+/** Everything this window has waiting, sent now: the UI close's flush. */
+export async function flushArrangement(): Promise<boolean> {
+  await flushSaves();
+  return !hasPending();
+}
+
+/** Forget the restored state and the transport. Tests only. */
+export function resetArrangement(): void {
+  transport = null;
+  restored = null;
+  views.clear();
+}

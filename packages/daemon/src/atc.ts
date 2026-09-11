@@ -112,6 +112,8 @@ export class AtcListener extends EventEmitter {
   private timer: NodeJS.Timeout | null = null;
   private stopped = false;
   private state: AtcConnectionState = 'never';
+  /** Connections made, ever: the presence generation. */
+  private connects = 0;
   private warnedVersions = new Set<string>();
 
   constructor(opts: AtcListenerOptions) {
@@ -125,6 +127,19 @@ export class AtcListener extends EventEmitter {
 
   get connection(): AtcConnectionState {
     return this.state;
+  }
+
+  /**
+   * How many times this listener has connected to atc.
+   *
+   * Presence events carry it (specification `01M21RJYQP`, decision 4): a
+   * reader that sees the generation change knows atc went away and came back
+   * and that the fleet it is looking at is a fresh snapshot, which is a
+   * different thing from having missed an event inside one connection. Zero
+   * until the first connect, and never reused.
+   */
+  get generation(): number {
+    return this.connects;
   }
 
   /** All sessions atc has reported, keyed on atc's own session id. */
@@ -171,6 +186,7 @@ export class AtcListener extends EventEmitter {
       this.buffer = '';
       this.byId.clear();
       this.byAgent.clear();
+      this.connects += 1;
       this.setState('connected', `atc: connected (${this.socketPath})`);
       this.emit('change');
     });

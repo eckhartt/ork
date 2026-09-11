@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { chooseRepo, openRepo, openRepoInNewWindow } from './open.js';
+import { chooseRepo, openRepo } from './open.js';
 
 /**
  * The two opens the page asks for, without a chassis. What matters is the pair
  * of commands a Choose… makes — the picker, then the open of what it answered
  * — and that every way of not choosing opens nothing at all.
+ *
+ * There is one open verb. `open_repo_in_new_window` went with the multi-window
+ * model (specification `01M21RJYQP`, decision 7): one window per canonical Ork
+ * home, and every open goes into it.
  */
 
 describe('chooseRepo', () => {
@@ -58,25 +62,17 @@ describe('openRepo', () => {
   });
 });
 
-describe('openRepoInNewWindow', () => {
-  it('asks the chassis for a workspace of its own', async () => {
-    // A different command, not a flag: replacing this window's repo and
-    // spawning a window are two verbs (decision `01M11DYFC3`, rule 1), and
-    // which one a click means is decided before it reaches the chassis.
-    const invoke = vi.fn().mockResolvedValue(undefined);
-
-    await openRepoInNewWindow('/work/ork', invoke);
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('open_repo_in_new_window', {
-      path: '/work/ork',
-    });
-  });
-
-  it('drops a refusal rather than throwing it at the page', async () => {
-    // A repo another window already has open brings that window forward and
-    // opens nothing here; the user watches it happen, and there is nowhere on
-    // the welcome page to put a sentence about it.
-    const invoke = vi.fn().mockRejectedValue('no');
-
-    await expect(openRepoInNewWindow('/work/ork', invoke)).resolves.toBeUndefined();
+describe('there is one open verb', () => {
+  it('never asks for a window of its own', async () => {
+    // The chassis has no such command any more, and a page that asked for one
+    // would fail silently rather than opening anything.
+    const invoke = vi.fn(async (command: string) =>
+      command === 'pick_repo' ? '/work/ork' : undefined,
+    );
+    await chooseRepo(invoke);
+    await openRepo('/work/other', invoke);
+    for (const [command] of invoke.mock.calls) {
+      expect(command).not.toBe('open_repo_in_new_window');
+    }
   });
 });

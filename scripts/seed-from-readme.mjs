@@ -1,11 +1,15 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Bootstrap (design doc §Build sequence): the doc's contents become the seed
  * nodes of the project's own orchestrator branch. Idempotent-ish: refuses to
  * run if the branch already has nodes.
  *
- * Run from the repo root after `npm run build`:
- *   node scripts/seed-from-readme.mjs
+ * The node bodies below quote the original design doc, Node daemon and all;
+ * they are a record of what was decided then, not a live prerequisite, and the
+ * runtime ruling `01M21P31YA` is what supersedes them on the graph.
+ *
+ * Run from the repo root after `bun run build`:
+ *   bun scripts/seed-from-readme.mjs
  */
 import { OrkStore } from '../packages/core/dist/index.js';
 

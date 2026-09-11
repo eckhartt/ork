@@ -1,6 +1,12 @@
 import { OrkStore, type AddTypesResult, type CreateNodeInput, type SyncResult } from './store.js';
 import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
-import type { ActivityCommit, OrkInfo } from './protocol.js';
+import type {
+  ActivityCommit,
+  ClaimInfoResult,
+  ClaimResult,
+  OrkInfo,
+  ReleaseResult,
+} from './protocol.js';
 import type { EdgeSpec, NodeStatus } from './types.js';
 
 /**
@@ -26,7 +32,24 @@ export interface OrkClient {
   removeEdge(id: string, edge: EdgeSpec): Promise<NodeSnapshot>;
   setBindings(id: string, patch: Record<string, number | string | null>): Promise<NodeSnapshot>;
   setMeta(id: string, patch: Record<string, unknown>): Promise<NodeSnapshot>;
-  setBody(id: string, body: string): Promise<NodeSnapshot>;
+  /**
+   * Replace the body, naming the version it replaces (`01M21W85DD`).
+   *
+   * `expectBodyVersion` is required, not optional: a save that names none is
+   * refused with `ORK_PRECONDITION_REQUIRED`, and one that names a version the
+   * node has moved past is refused with `ORK_BODY_CONFLICT` carrying the
+   * current body and version. The reply's `bodyVersion` is what the next save
+   * from the same caller must expect.
+   */
+  setBody(id: string, body: string, expectBodyVersion: string): Promise<NodeSnapshot>;
+  /** Take the claim, or fail with ORK_CLAIM_CONFLICT naming who holds it. */
+  claim(id: string, owner: string): Promise<ClaimResult>;
+  /** Read the claim: the recovery path after an acquisition whose reply was lost. */
+  claimInfo(id: string): Promise<ClaimInfoResult>;
+  /** Give the claim back, naming its token. */
+  release(id: string, token: string): Promise<ReleaseResult>;
+  /** Break the claim without its token. Explicit, and separately named. */
+  forceRelease(id: string): Promise<ReleaseResult>;
   archive(id: string): Promise<NodeSnapshot>;
   restore(id: string): Promise<NodeSnapshot>;
   readLayout(canvasId: string): Promise<unknown | null>;
@@ -118,8 +141,28 @@ export class DirectClient implements OrkClient {
     return this.view((await this.store.setMeta(id, patch)).fm.id);
   }
 
-  async setBody(id: string, body: string): Promise<NodeSnapshot> {
-    return this.view((await this.store.setBody(id, body)).fm.id);
+  async setBody(id: string, body: string, expectBodyVersion: string): Promise<NodeSnapshot> {
+    return this.view((await this.store.setBody(id, body, expectBodyVersion)).fm.id);
+  }
+
+  async claim(id: string, owner: string): Promise<ClaimResult> {
+    const held = await this.store.acquireClaim(id, owner);
+    return { node: await this.view(held.node.fm.id), owner: held.owner, token: held.token };
+  }
+
+  async claimInfo(id: string): Promise<ClaimInfoResult> {
+    const read = await this.store.readClaim(id);
+    return { node: await this.view(read.node.fm.id), owner: read.owner, token: read.token };
+  }
+
+  async release(id: string, token: string): Promise<ReleaseResult> {
+    const given = await this.store.releaseClaim(id, token);
+    return { node: await this.view(given.node.fm.id), owner: given.owner, forced: given.forced };
+  }
+
+  async forceRelease(id: string): Promise<ReleaseResult> {
+    const broken = await this.store.forceReleaseClaim(id);
+    return { node: await this.view(broken.node.fm.id), owner: broken.owner, forced: broken.forced };
   }
 
   async archive(id: string): Promise<NodeSnapshot> {

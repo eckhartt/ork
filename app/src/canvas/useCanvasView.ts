@@ -1,189 +1,205 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useOrk } from '../data/connection.js';
+import type { GraphPresentation, PresentationPatch } from '@ork/core/types';
+import { currentRepo } from '../launch/repoScope.js';
 import {
-  CANVAS_ID,
-  DEFAULT_VIEW,
-  readView,
-  sameView,
-  writeView,
-  type CanvasView,
-} from './viewMode.js';
-import {
-  NO_DEVIATIONS,
-  readVisibility,
-  sameVisibility,
-  writeVisibility,
-  type VisibilityDeviations,
-} from './visibility.js';
-import { DEFAULT_PANEL_WIDTH, readPanelWidth, writePanelWidth } from './splitPane.js';
-import { DEFAULT_ACTIVITY_OPEN, readActivityOpen, writeActivityOpen } from './activityPrefs.js';
-import { DEFAULT_RAIL_MODE, readRailMode, writeRailMode, type RailMode } from './railPrefs.js';
-import {
-  DEFAULT_TERMINAL_WIDTH,
-  readTerminalWidth,
-  writeTerminalWidth,
-} from './terminalSplit.js';
+  restoredPreferences,
+  restoredPresentation,
+  restoredState,
+  savePreferences,
+  savePresentation,
+} from '../state/arrangement.js';
+import { DEFAULT_VIEW, type CanvasView } from './viewMode.js';
+import { NO_DEVIATIONS, sameVisibility, type VisibilityDeviations } from './visibility.js';
+import { DEFAULT_PANEL_WIDTH } from './splitPane.js';
+import { DEFAULT_ACTIVITY_OPEN } from './activityPrefs.js';
+import { DEFAULT_RAIL_MODE, type RailMode } from './railPrefs.js';
+import { DEFAULT_TERMINAL_WIDTH } from './terminalSplit.js';
 
 /**
- * A toggle is deliberate and rare, and every save here is a commit on the data
- * branch — so this is short enough to feel immediate and long enough that
- * clicking twice to compare the two modes costs one commit rather than two.
+ * The canvas's persisted preferences, from local state rather than from a
+ * `layout/` document on the data branch.
+ *
+ * Two stores, not one, because they are two different facts (specification
+ * `01M21RJYQP`, decision 6):
+ *
+ * - **Global preferences** — terminal width, node-panel width, rail mode and
+ *   activity-drawer visibility — belong to the *window*, and switching
+ *   repository must not move the furniture.
+ * - **Graph presentation** — view mode, tree direction and the visibility
+ *   overrides — belongs to the *repository*, because how a graph is best drawn
+ *   is a fact about that graph.
+ *
+ * Both are patched **field by field**. The old writer carried the whole layout
+ * document and rewrote every key on every save, which meant two writers took
+ * turns restoring each other's stale values; here what goes out is the field
+ * that moved, and the daemon merges it into the row as it is now.
+ *
+ * And no save is a commit any more. "Presentation changes produce no Git
+ * commits" (decision 7) — dragging a divider used to write a file on the data
+ * branch, and the graph's history is for work.
+ *
+ * Reading does not happen here at all. The connection reads the application
+ * state and each repository's view *before* the canvas can mount, and this
+ * hook opens on those values: "never overwrite restored settings with defaults
+ * before their read completes" is not a race to be won here, it is an ordering
+ * the connection guarantees. `settled` is the belt to that braces — nothing is
+ * written until the read this window started from has landed.
  */
-const SAVE_DEBOUNCE_MS = 600;
 
+/** How long a continuous pane gesture waits before it is stored. */
 export interface CanvasPrefs {
-  /** How this canvas is drawn. */
+  /** How this canvas is drawn. Per repository. */
   view: CanvasView;
   setView: (next: CanvasView) => void;
   /**
-   * How this canvas deviates from default visibility. `NO_DEVIATIONS` until
-   * the stored layout has been read — which is also what an untouched canvas
-   * stores, so the moments before the read land on the config's defaults.
+   * How this canvas deviates from default visibility. Per repository.
+   * `NO_DEVIATIONS` — the config-computed default — until a stored value says
+   * otherwise, which is also what an untouched canvas stores.
    */
   visibility: VisibilityDeviations;
   setVisibility: (next: VisibilityDeviations) => void;
-  /** Where the canvas/panel divider sits — the panel's width in px. */
+  /** Where the canvas/panel divider sits — the panel's width in px. Global. */
   panelWidth: number;
   setPanelWidth: (next: number) => void;
-  /** Whether the activity drawer is open along the bottom of the canvas region. */
+  /** Whether the activity drawer is open along the bottom. Global. */
   activityOpen: boolean;
   setActivityOpen: (next: boolean) => void;
   /**
    * Whether the filter rail's shape is the region's width to decide (`auto`)
-   * or pinned to the icon strip (`collapsed`). Persisted for the same reason
-   * the view mode is: it is a fact about how someone likes to look at the
-   * graph, and a pin that came undone on every reload would not be a pin.
+   * or pinned to the icon strip (`collapsed`). Global, and persisted for the
+   * same reason the view mode is: it is a fact about how someone likes to look
+   * at the graph, and a pin that came undone on every restart would not be a
+   * pin.
    */
   railMode: RailMode;
   setRailMode: (next: RailMode) => void;
   /**
    * Where the canvas/terminal divider sits — the terminal pane's width in px.
-   * Remembered even while the pane is shut, so reopening it puts the shell
-   * back exactly where it was rather than at a default nobody chose.
+   * Global, and remembered even while the pane is shut, so reopening it puts
+   * the shell back exactly where it was rather than at a default nobody chose.
    */
   terminalWidth: number;
   setTerminalWidth: (next: number) => void;
 }
 
-/**
- * The canvas's persisted preferences — view mode, visibility deviations and
- * the split-pane divider — read from and written back to one `layout/`
- * document.
- *
- * One hook rather than one per key, because the write path is the whole
- * document: two writers each carrying their own copy of "the rest of the file"
- * would take turns restoring the other's stale key, one save at a time and
- * with a commit each. Here there is a single stored ref, and every save writes
- * both keys out of it.
- *
- * Reading waits for the daemon rather than firing on mount: `rpc` throws until
- * the socket is up, and the canvas mounts first. Writing waits for the read,
- * which is the part that matters — a save that went out before the stored
- * value had arrived would write the default over whatever was in the file, and
- * the setting would be quietly impossible to keep.
- */
+function viewOf(presentation: GraphPresentation): CanvasView {
+  return { mode: presentation.viewMode, direction: presentation.direction };
+}
+
+function visibilityOf(presentation: GraphPresentation): VisibilityDeviations {
+  return { reveal: new Set(presentation.reveal), showArchived: presentation.showArchived };
+}
+
 export function useCanvasPrefs(): CanvasPrefs {
-  const { rpc, status } = useOrk();
-  const [view, setView] = useState<CanvasView>(DEFAULT_VIEW);
-  const [visibility, setVisibility] = useState<VisibilityDeviations>(NO_DEVIATIONS);
-  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
-  const [activityOpen, setActivityOpen] = useState(DEFAULT_ACTIVITY_OPEN);
-  const [terminalWidth, setTerminalWidth] = useState(DEFAULT_TERMINAL_WIDTH);
-  const [railMode, setRailMode] = useState<RailMode>(DEFAULT_RAIL_MODE);
-  /** The whole layout document as last read or written. */
-  const stored = useRef<unknown>(null);
-  const loaded = useRef(false);
+  // Read once, in a lazy initializer, so the first render is the reader's own
+  // arrangement. A repository with nothing stored gets the specification's
+  // defaults, which is what the constants below are.
+  const registration = currentRepo();
+  const [settled] = useState(() => restoredState() !== null);
+  const [preferences] = useState(() => restoredPreferences());
+  const [presentation] = useState(() => restoredPresentation(registration ?? ''));
+
+  const [view, setViewState] = useState<CanvasView>(() =>
+    settled ? viewOf(presentation) : DEFAULT_VIEW,
+  );
+  const [visibility, setVisibilityState] = useState<VisibilityDeviations>(() =>
+    settled ? visibilityOf(presentation) : NO_DEVIATIONS,
+  );
+  const [panelWidth, setPanelWidthState] = useState(() =>
+    settled ? preferences.panelWidth : DEFAULT_PANEL_WIDTH,
+  );
+  const [activityOpen, setActivityOpenState] = useState(() =>
+    settled ? preferences.activityOpen : DEFAULT_ACTIVITY_OPEN,
+  );
+  const [terminalWidth, setTerminalWidthState] = useState(() =>
+    settled ? preferences.terminalWidth : DEFAULT_TERMINAL_WIDTH,
+  );
+  const [railMode, setRailModeState] = useState<RailMode>(() =>
+    settled ? preferences.railMode : DEFAULT_RAIL_MODE,
+  );
+
   /**
-   * `rpc` takes a new identity on every broadcast, and neither effect below
-   * wants to re-run on one: the read would repeat on every graph change, and
-   * the save would restart its own debounce each time.
+   * Whether this hook may write.
+   *
+   * A window whose read has not landed holds the defaults, and writing one of
+   * them would store a default over whatever was there. The ref rather than
+   * the state so the callbacks below stay stable in identity: every one of
+   * them is passed to a control that would otherwise re-render on each change.
    */
-  const rpcRef = useRef(rpc);
+  const writable = useRef(settled);
   useEffect(() => {
-    rpcRef.current = rpc;
+    if (!writable.current && restoredState() !== null) writable.current = true;
   });
+  const repoRef = useRef(registration);
+  repoRef.current = registration;
 
-  useEffect(() => {
-    if (status !== 'online' || loaded.current) return;
-    let cancelled = false;
-    void rpcRef.current<unknown>('readLayout', [CANVAS_ID])
-      .then((data) => {
-        if (cancelled) return;
-        stored.current = data;
-        loaded.current = true;
-        setView(readView(data));
-        setVisibility(readVisibility(data));
-        setPanelWidth(readPanelWidth(data));
-        setActivityOpen(readActivityOpen(data));
-        setTerminalWidth(readTerminalWidth(data));
-        setRailMode(readRailMode(data));
-      })
-      .catch((err: unknown) => {
-        // A canvas that cannot read its own preferences still opens, in the
-        // state that is right when nothing is known: the defaults.
-        console.warn('ork: could not read the canvas layout', err);
-        if (!cancelled) loaded.current = true;
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [status]);
+  /**
+   * The presentation follows a repository switch, in the render that switches.
+   *
+   * The canvas page is not remounted by a switch — "do not reload the webview
+   * on repository switch" (decision 7) — so the lazy initializers above do not
+   * run again, and without this the second repository would be drawn with the
+   * first's view mode. A render-phase adjustment rather than an effect: an
+   * effect would paint one frame of the wrong mode before correcting it.
+   */
+  const drawn = useRef(registration);
+  if (drawn.current !== registration) {
+    drawn.current = registration;
+    const next = restoredPresentation(registration ?? '');
+    setViewState(viewOf(next));
+    setVisibilityState(visibilityOf(next));
+  }
 
-  useEffect(() => {
-    if (
-      !loaded.current ||
-      (sameView(view, readView(stored.current)) &&
-        sameVisibility(visibility, readVisibility(stored.current)) &&
-        panelWidth === readPanelWidth(stored.current) &&
-        activityOpen === readActivityOpen(stored.current) &&
-        terminalWidth === readTerminalWidth(stored.current) &&
-        railMode === readRailMode(stored.current))
-    ) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      const next = writeRailMode(
-        writeTerminalWidth(
-          writeActivityOpen(
-            writePanelWidth(
-              writeVisibility(writeView(stored.current, view), visibility),
-              panelWidth,
-            ),
-            activityOpen,
-          ),
-          terminalWidth,
-        ),
-        railMode,
-      );
-      stored.current = next;
-      void rpcRef.current('writeLayout', [CANVAS_ID, next]).catch((err: unknown) => {
-        // Not on the error banner: that is for writes a gesture asked for and
-        // the daemon refused, and losing a preference is not that.
-        console.warn('ork: could not save the canvas layout', err);
-      });
-    }, SAVE_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
-  }, [view, visibility, panelWidth, activityOpen, terminalWidth, railMode]);
+  const patchPresentation = useCallback((patch: PresentationPatch) => {
+    const repo = repoRef.current;
+    if (!writable.current || repo === null) return;
+    savePresentation(repo, patch);
+  }, []);
 
   return {
     view,
-    setView: useCallback((next: CanvasView) => setView(next), []),
+    setView: useCallback(
+      (next: CanvasView) => {
+        setViewState(next);
+        // A toggle: deliberate, rare, and committed without debounce.
+        patchPresentation({ viewMode: next.mode, direction: next.direction });
+      },
+      [patchPresentation],
+    ),
     visibility,
     // Identity is preserved when the value has not moved: the canvas re-derives
     // its deviations on every bar change, most of which touch neither axis, and
     // a fresh-but-equal object would re-run everything hanging off the filter.
     setVisibility: useCallback(
-      (next: VisibilityDeviations) =>
-        setVisibility((previous) => (sameVisibility(previous, next) ? previous : next)),
-      [],
+      (next: VisibilityDeviations) => {
+        setVisibilityState((previous) => {
+          if (sameVisibility(previous, next)) return previous;
+          patchPresentation({ reveal: [...next.reveal], showArchived: next.showArchived });
+          return next;
+        });
+      },
+      [patchPresentation],
     ),
     panelWidth,
-    setPanelWidth: useCallback((next: number) => setPanelWidth(next), []),
+    setPanelWidth: useCallback((next: number) => {
+      setPanelWidthState(next);
+      // A divider drag raises a value per frame: one write, of where it stopped.
+      if (writable.current) savePreferences({ panelWidth: next }, true);
+    }, []),
     activityOpen,
-    setActivityOpen: useCallback((next: boolean) => setActivityOpen(next), []),
+    setActivityOpen: useCallback((next: boolean) => {
+      setActivityOpenState(next);
+      if (writable.current) savePreferences({ activityOpen: next }, false);
+    }, []),
     terminalWidth,
-    setTerminalWidth: useCallback((next: number) => setTerminalWidth(next), []),
+    setTerminalWidth: useCallback((next: number) => {
+      setTerminalWidthState(next);
+      if (writable.current) savePreferences({ terminalWidth: next }, true);
+    }, []),
     railMode,
-    setRailMode: useCallback((next: RailMode) => setRailMode(next), []),
+    setRailMode: useCallback((next: RailMode) => {
+      setRailModeState(next);
+      if (writable.current) savePreferences({ railMode: next }, false);
+    }, []),
   };
 }

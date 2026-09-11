@@ -228,9 +228,13 @@ Often the map's last ticket is "assemble the spec". Claim it before you start,
 so a concurrent session does not do it too:
 
 ```sh
-ork meta <ticket> claimed=<your name>   # the key is the claim
+ork claim <ticket> --owner <your name>   # keep the token it prints
 ork status <ticket> deciding
 ```
+
+An already-claimed ticket answers `ORK_CLAIM_CONFLICT` naming its owner, so a
+concurrent session cannot take it from you and you cannot take it from one.
+Release it with `ork release <ticket> --token <token>` if you stop short.
 
 Its resolution — written into the body **before** `ork status <ticket> ruled`,
 which freezes it irreversibly — is a short pointer: the spec exists, here is its
@@ -254,11 +258,19 @@ enough to act on cold — and pipe it to `ork session close --node <spec> --stdi
 
 - A ref is a full ULID, a unique id prefix, or a slug fragment. Every command
   takes `--json`; failures exit 1.
-- `ork body <ref> --stdin` **replaces** the body. Read it first.
+- `ork body <ref> --stdin --expect-body-version <version>` **replaces** the
+  body, and only the body you read: `ork body <ref> --json` answers with
+  `body` and `bodyVersion` together, and the write names that version.
+  Without it: `ORK_PRECONDITION_REQUIRED`. Against a version somebody has
+  moved past: `ORK_BODY_CONFLICT`, carrying their text, nothing written.
 - Bodies render as markdown in the app's panel. Write documents — headings,
   lists, blank lines — never terminal-compressed one-liners. The record is the
   product here more than anywhere else: the spec *is* the deliverable.
-- `ork meta <ref> <key>=` with an empty value deletes the key. That is how a
-  claim is released, and clearing the key is the whole of releasing it.
+- `ork meta <ref> <key>=` with an empty value deletes the key — every key but
+  the two a claim is made of. `claimed` and `claimToken` are protected, and
+  `ork meta` refuses them outright rather than appearing to work.
+- `ork claim <ref> --owner <label>` takes a claim and prints its token,
+  `ork claim <ref> --json` reads the claim that is there, `ork release <ref>
+  --token <token>` gives it back, `ork release <ref> --force` breaks it.
 - There is no delete. `ork archive <ref>` is the only removal, and
   `ork restore <ref>` reverses it.

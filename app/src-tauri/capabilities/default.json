@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Every workspace window: core defaults. `main` is the window tauri.conf.json declares; `workspace-*` is every window spawned for a second repo (see workspace.rs) — a window matched by nothing here gets no core permissions at all, which costs it the chassis's pushed events. Tauri IPC is shell chrome; the data plane is the daemon's loopback API. The dock badge is not here: it is per app, so the chassis sums the workspaces' counts and draws it itself.",
-  "windows": ["main", "workspace-*"],
+  "description": "The one application window: core defaults. `main` is the window tauri.conf.json declares, and there is one per canonical Ork home (specification 01M21RJYQP, decision 7) — a window matched by nothing here gets no core permissions at all, which costs it the chassis's pushed events. Tauri IPC is shell chrome; the data plane is the shared daemon's loopback API. The dock badge is not here: it is per app, so the chassis draws it itself.",
+  "windows": ["main"],
   "permissions": ["core:default"]
 }

@@ -6,19 +6,30 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { OrkStore } from '@ork/core';
+import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
+import { attachedUi, electDaemon, releaseHomes, registrationFor } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
 /**
- * The follow half of the atc integration, tested at the listener seam the
- * spec rules: a REAL daemon whose atc listener is pointed at a fake atc
- * socket (ORK_ATC_EVENTS_SOCKET), a real webview WebSocket on the loopback
- * UI listener, and assertions only on what leaves the daemon — which
- * `follow` broadcasts arrive, and when. Never on debounce internals; timing
- * is asserted only as "a burst yields one follow".
+ * The attachment half of the atc integration, tested at the listener seam the
+ * spec rules: a REAL daemon whose atc listener is pointed at a fake atc socket
+ * (ORK_ATC_EVENTS_SOCKET), a real webview WebSocket on the loopback UI
+ * listener, and assertions only on what leaves the daemon.
+ *
+ * What leaves it *changed* with the follow ticket (`01M21W893A`). The daemon
+ * used to filter, debounce and then broadcast a navigation; it now reports the
+ * attachment and nothing else. "The UI debounces eligible attachments for 300
+ * ms, the existing daemon-side value relocated to the UI because the UI now
+ * owns Follow state" (specification `01M21RJYQP`, decision 8) — so a burst of
+ * three attaches is three events here, and the coalescing is asserted in the
+ * window, where it now happens (`app/src/nav/attach.test.ts`).
+ *
+ * One filter stays, and it is not a policy: an attach of a session with no
+ * tether names no repository and no node, so there is no attachment event to
+ * carry.
  */
 
 /** A line as atc 2.0.0 writes it (protocol v3, full descriptor). */
@@ -95,17 +106,16 @@ async function until(what: string, ready: () => boolean, ms = 4000): Promise<voi
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Short in tests; the production window is FOLLOW_DEBOUNCE_MS (~300ms). */
-const DEBOUNCE = 60;
-/** Long enough that "nothing arrived" means the window closed empty. */
-const SETTLED = DEBOUNCE * 4;
+/** Long enough that "nothing arrived" means nothing is coming. */
+const SETTLED = 250;
 
-describe('follow: debounced attaches of tethered sessions reach the windows', () => {
+describe('attach: a real atc attachment on a tethered session reaches the windows', () => {
   let dir: string;
   let atc: FakeAtc;
   let daemon: OrkDaemon;
   let ws: WebSocket;
-  const follows: string[] = [];
+  const attaches: Extract<ServerEvent, { type: 'attach' }>[] = [];
+  const nodes = () => attaches.map((event) => event.node);
 
   const NODE_A = '01FOLLOWNODEAAAAAAAAAAAAAA';
   const NODE_B = '01FOLLOWNODEBBBBBBBBBBBBBB';
@@ -113,10 +123,13 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
   const NODE_D = '01FOLLOWNODEDDDDDDDDDDDDDD';
 
   const feed = (l: string) => atc.conns[0]!.write(l);
+  /** The repository every tether here is qualified by, filled in at setup. */
+  let registration: string;
+  let repo: string;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'ork-follow-'));
-    const repo = join(dir, 'repo');
+    repo = join(dir, 'repo');
     await execFileP('git', ['init', '-b', 'main', repo]);
     await execFileP(
       'git',
@@ -136,91 +149,113 @@ describe('follow: debounced attaches of tethered sessions reach the windows', ()
     const before = process.env.ORK_ATC_EVENTS_SOCKET;
     process.env.ORK_ATC_EVENTS_SOCKET = atc.path;
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true, followDebounceMs: DEBOUNCE });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
     }
     await until('atc snapshot', () => daemon.atc.sessions.size === 5);
 
-    await daemon.tethers.tether('uuid-1', NODE_A);
-    await daemon.tethers.tether('uuid-2', NODE_B);
-    await daemon.tethers.tether('uuid-3', NODE_C);
+    // Tethers name a repository now, so the fixture registers one first.
+    registration = await registrationFor(daemon, repo);
+    for (const [agentSessionID, node] of [
+      ['uuid-1', NODE_A],
+      ['uuid-2', NODE_B],
+      ['uuid-3', NODE_C],
+    ] as const) {
+      await daemon.tethers.tether(
+        { agentSessionID, registration, node, retether: false, checkout: repo },
+        true,
+      );
+    }
 
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
-    ws.on('message', (data: Buffer) => {
-      const event = JSON.parse(data.toString()) as ServerEvent;
-      if (event.type === 'follow') follows.push(event.id);
-    });
-    await new Promise<void>((resolve) => ws.once('open', resolve));
-    // The hello proves the subscription is live before anything attaches.
-    await until('hello', () => ws.readyState === WebSocket.OPEN);
+    // Attached, not merely connected: a socket that has named no session is
+    // not a window, and these events go to attached streams.
+    ({ ws } = await attachedUi(daemon, (event) => {
+      if (event.type === 'attach') attaches.push(event);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await atc.close();
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('an attach of a tethered session lands as one follow, naming the node', async () => {
+  it('reports the node, the repository, and the checkout to open it from', async () => {
     feed(attached('a1', { agentSessionID: 'uuid-1' }));
-    await until('the follow', () => follows.length === 1);
-    expect(follows).toEqual([NODE_A]);
+    await until('the attachment', () => attaches.length === 1);
+    const event = attaches[0]!;
+    expect(event.node).toBe(NODE_A);
+    // The registration, because a node ID is not an identity: two clones hold
+    // matching IDs and a window drawing every event it is sent would follow
+    // into the wrong graph. The checkout, because a window with that
+    // repository closed has to be able to open it and `repo.open` takes a path.
+    expect(event.registration).toBe(registration);
+    expect(event.checkout).toBe(repo);
   });
 
-  it('a repeat attach follows again — atc is the driver, every time', async () => {
-    // atc emits SessionAttached for overlay dismissals and re-subscribes as
-    // well as real switches, and ork does not distinguish: re-raising the tab
-    // the reader navigated away from is the contract, and the toggle is the
-    // off switch (which lives in the window, not here).
+  it('carries the listener generation and a sequence that keeps climbing', async () => {
+    // "Presence and attachment events carry the ATC listener connection
+    // generation and a per-generation strictly increasing sequence"
+    // (decision 4). One counter for both families, which is what lets a reader
+    // detect a lost attachment rather than only a lost presence broadcast.
+    const before = attaches.length;
     feed(attached('a1', { agentSessionID: 'uuid-1' }));
-    await until('the second follow', () => follows.length === 2);
-    expect(follows[1]).toBe(NODE_A);
+    await until('the second attachment', () => attaches.length === before + 1);
+    const [first, second] = [attaches[before - 1]!, attaches[before]!];
+    expect(second.generation).toBe(first.generation);
+    expect(second.sequence).toBeGreaterThan(first.sequence);
   });
 
-  it('a burst coalesces to ONE follow, on the last tethered session touched', async () => {
-    const before = follows.length;
+  it('reports every attach in a burst — the coalescing is the window’s now', async () => {
+    // The debounce moved to the UI with Follow. A daemon that still swallowed
+    // four attaches into one would have taken the window's decision away from
+    // it, and there is nowhere else the cancel conditions could be checked.
+    const before = attaches.length;
     feed(attached('a1', { agentSessionID: 'uuid-1' }));
     feed(attached('a2', { agentSessionID: 'uuid-2' }));
-    // An untethered attach inside the burst is filtered BEFORE the window: it
-    // neither becomes the winner nor extends the wait.
+    // An untethered attach names no node, so there is no attachment event to
+    // carry — the one filter the daemon still applies.
     feed(attached('u1', { agentSessionID: 'uuid-untethered' }));
     feed(attached('a3', { agentSessionID: 'uuid-3' }));
-    await until('the coalesced follow', () => follows.length === before + 1);
-    expect(follows[before]).toBe(NODE_C);
-    // And exactly one: nothing more trails out of the window.
+    await until('all three attachments', () => attaches.length === before + 3);
+    expect(nodes().slice(before)).toEqual([NODE_A, NODE_B, NODE_C]);
     await sleep(SETTLED);
-    expect(follows.length).toBe(before + 1);
+    expect(attaches.length).toBe(before + 3);
   });
 
   it('untethered attaches do nothing at all', async () => {
-    const before = follows.length;
+    const before = attaches.length;
     feed(attached('u1', { agentSessionID: 'uuid-untethered' }));
     feed(attached('h1')); // no agentSessionID: cannot even be looked up
     await sleep(SETTLED);
-    expect(follows.length).toBe(before);
+    expect(attaches.length).toBe(before);
   });
 
-  it('an attach before the tether exists is dropped — the NEXT attach follows', async () => {
-    const before = follows.length;
+  it('an attach before the tether exists is dropped — the NEXT attach reports', async () => {
+    const before = attaches.length;
     // The worker was spawned and the user peeked before its `ork tether` ran.
     feed(added('a4', { agentSessionID: 'uuid-4' }));
     feed(attached('a4', { agentSessionID: 'uuid-4' }));
     await sleep(SETTLED);
-    expect(follows.length).toBe(before);
+    expect(attaches.length).toBe(before);
 
-    // The tether lands. Nothing is synthesized from it: no attach, no follow.
+    // The tether lands. Nothing is synthesized from it: no attach event, and
+    // therefore no follow — the listener never synthesizes an attach either.
     await until('a4 known', () => daemon.atc.agentSessions.has('uuid-4'));
-    await daemon.tethers.tether('uuid-4', NODE_D);
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-4', registration, node: NODE_D, retether: false, checkout: repo },
+      true,
+    );
     await sleep(SETTLED);
-    expect(follows.length).toBe(before);
+    expect(attaches.length).toBe(before);
 
-    // The next real attach is the one that follows.
+    // The next real attach is the one that reports.
     feed(attached('a4', { agentSessionID: 'uuid-4' }));
-    await until('the follow after tethering', () => follows.length === before + 1);
-    expect(follows[before]).toBe(NODE_D);
+    await until('the attachment after tethering', () => attaches.length === before + 1);
+    expect(attaches[before]!.node).toBe(NODE_D);
   });
 });

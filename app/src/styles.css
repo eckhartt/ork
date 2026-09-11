@@ -52,6 +52,14 @@
 
   --color-danger: oklch(0.65 0.2 25);
 
+  /* One step short of danger: work that is merely outstanding rather than
+     wrong. The unsaved-draft marker in the repository switcher is drawn in it,
+     beside a failed one drawn in `--color-danger` — two markers, because text
+     on its way to the daemon is not the same news as text that cannot get
+     there (`01M21W87H9`). It was referenced by `text-warning` before it was
+     ever declared, which drew nothing at all. */
+  --color-warning: oklch(0.8 0.15 75);
+
   /* Derived planning states. They are facts about the *graph* rather than about
      any one node's type or status, so they get hues of their own instead of
      borrowing one and colliding with it at a glance. */

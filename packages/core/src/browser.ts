@@ -18,6 +18,12 @@
  * purpose — it is a property a test can state in one line and nobody can
  * weaken by accident.
  *
+ * `body.ts` is here because the webview needs canonical body text and body
+ * versions for the same reason the daemon does — the editor's precondition and
+ * its comparisons (`01M21W85DD`) — and it costs nothing to bring: it imports
+ * nothing at all, which is why its SHA-256 is written out longhand rather than
+ * taken from `node:crypto`.
+ *
  * Which is why `ids.ts`, `fm.ts`, `validate.ts` and `defaults.ts` are absent
  * despite being browser-safe: they pull in `ulid` and `yaml`, and no client
  * has needed them yet. Adding one later is a line here plus whatever the
@@ -30,10 +36,13 @@
  */
 
 export * from './types.js';
+export * from './body.js';
 export * from './status.js';
 export * from './graph.js';
 export * from './snapshot.js';
 export * from './protocol.js';
+export * from './viewState.js';
+export * from './build.js';
 
 /**
  * Type-only: `config.ts` parses YAML, and clients read the config rather than

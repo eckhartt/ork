@@ -6,28 +6,44 @@
 /**
  * The data format this build writes, and the newest it can read.
  *
- * Format 2 is the taxonomy rework: per-type status vocabularies, and `archived`
- * as its own frontmatter key rather than a status. The bump exists for one
- * direction. A format-1 binary opening format-2 data finds no `archived` status
- * anywhere and every decision holding a status word it has never heard of —
- * frozen decisions would come quietly unfrozen. Its own equality check refuses
- * the branch instead, with the migrate-first message.
+ * Format 2 was the taxonomy rework: per-type status vocabularies, and
+ * `archived` as its own frontmatter key rather than a status.
+ *
+ * Format 3 is the shared-daemon cutover (`01M21RJYQP`, decision 9). It reserves
+ * `claimToken` in node metadata, carries no legacy `claimed` label, and holds
+ * no migrated presentation keys in `layout/` — the window's arrangement is
+ * machine-local state now, not graph data. The bump exists for one direction,
+ * as every bump before it did: a format-2 binary opening format-3 data would
+ * read `claimToken` as an ordinary metadata key and hand a generic `ork meta`
+ * the power to clear somebody's claim.
  */
-export const MANIFEST_FORMAT = 2;
+export const MANIFEST_FORMAT = 3;
 
 /**
  * The oldest format this build can still open.
  *
- * TRANSITIONAL at 1: ork's own data branch is unmigrated until the cutover, and
- * a binary that refused it would take the graph away from everyone the day this
- * lands. The floor rises to 2 with the migration, and format-1 data is then
- * refused exactly as format-2 data is refused by a format-1 binary.
+ * Equal to `MANIFEST_FORMAT`, and that equality is the cutover: a repository
+ * below the floor is not refused outright any more, it opens
+ * **migrate-required** and is told the command that converts it (specification
+ * decision 2's repository-state table). A format above the ceiling is refused
+ * with `ORK_GRAPH_FORMAT_UNSUPPORTED`, which has no remedy but a newer build.
  *
- * The stamp is never rewritten by an ordinary write — only the migration
- * restamps it — so a format-1 branch stays openable by an old binary until it
- * is actually migrated.
+ * The stamp is never rewritten by an ordinary write — only a conversion
+ * restamps it — so a branch stays where it is until somebody migrates it.
  */
-export const MIN_MANIFEST_FORMAT = 2;
+export const MIN_MANIFEST_FORMAT = 3;
+
+/**
+ * The taxonomy conversion's target, pinned forever at 2.
+ *
+ * "The existing format-1 to format-2 conversion remains an ordered earlier
+ * conversion, never a reinterpretation of format 1 as 3" (decision 9). `ork
+ * migrate` is that conversion and it stamps *this*, not `MANIFEST_FORMAT`: a
+ * format-1 branch goes 1 → 2 → 3 through two tools, in that order, and a
+ * constant that tracked the current format would silently make the first tool
+ * claim to have done the second one's work.
+ */
+export const TAXONOMY_FORMAT = 2;
 
 export const DEFAULT_CONFIG_YML = `# ork taxonomy v0 — behavioral contracts per node type.
 #

@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { OrkStore } from '@ork/core';
+import { OrkStore, artifactBuild } from '@ork/core';
 import type { ServerEvent } from '@ork/core';
 import { OrkDaemon } from '../src/server.js';
+import { attachedUi, electDaemon, registrationFor, releaseHomes } from './fixtures/elected.js';
 
 const execFileP = promisify(execFile);
 
@@ -130,6 +131,8 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
 
   const NODE_A = '01PRESENCENODEAAAAAAAAAAAA';
   const NODE_B = '01PRESENCENODEBBBBBBBBBBBB';
+  /** The repository both tethers are qualified by, filled in at setup. */
+  let registration: string;
 
   const feed = (l: string) => atc.conns[0]!.write(l);
   const last = () => events[events.length - 1]!;
@@ -146,40 +149,55 @@ describe('presence: the fleet picture reaches the windows, throttled', () => {
     const before = process.env.ORK_ATC_EVENTS_SOCKET;
     process.env.ORK_ATC_EVENTS_SOCKET = atc.path;
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true, presenceThrottleMs: THROTTLE });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true, presenceThrottleMs: THROTTLE });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
     }
     await until('atc snapshot', () => daemon.atc.sessions.size === 2);
 
-    await daemon.tethers.tether('uuid-1', NODE_A);
-    await daemon.tethers.tether('uuid-2', NODE_B);
+    // Tethers name a repository now, so the fixture registers one first and
+    // binds through it — the same shape `ork tether` reaches the daemon in.
+    registration = await registrationFor(daemon, repo);
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-1', registration, node: NODE_A, retether: false },
+      true,
+    );
+    await daemon.tethers.tether(
+      { agentSessionID: 'uuid-2', registration, node: NODE_B, retether: false },
+      true,
+    );
 
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
-    collectPresence(ws, events);
-    await new Promise<void>((resolve) => ws.once('open', resolve));
+    // Attached, not merely connected: the service addresses streams, and a
+    // socket that has named no session has nowhere for a broadcast to go.
+    ({ ws } = await attachedUi(daemon, (event) => {
+      if (event.type === 'presence') events.push(event);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await atc.close();
     await rm(dir, { recursive: true, force: true });
   });
 
-  it('a window connecting mid-flight starts current: the snapshot rides behind hello', async () => {
+  it('a window attaching mid-flight starts current: the snapshot rides behind the attach', async () => {
     await until('the presence snapshot', () => events.length >= 1);
     const snapshot = events[0]!;
     expect(snapshot.atc).toBe('connected');
+    // Every row names the repository it is a row about: a node ID is not an
+    // identity, and the window matches this against its own selection.
     expect(rowFor(snapshot, NODE_A)).toEqual({
       node: NODE_A,
+      registration,
       state: 'running',
       lastMsg: 'building',
     });
     expect(rowFor(snapshot, NODE_B)).toEqual({
       node: NODE_B,
+      registration,
       state: 'needs_you',
       lastMsg: 'permission?',
     });
@@ -241,25 +259,33 @@ describe('presence: a daemon that has never seen atc', () => {
     // that does not run atc looks like.
     process.env.ORK_ATC_EVENTS_SOCKET = join(dir, 'no-atc-here.sock');
     try {
-      daemon = await OrkDaemon.start({ repoRoot: repo, ui: true });
+      daemon = await electDaemon(join(dir, 'home'), { ui: true });
     } finally {
       if (before === undefined) delete process.env.ORK_ATC_EVENTS_SOCKET;
       else process.env.ORK_ATC_EVENTS_SOCKET = before;
     }
-    const { port, token } = daemon.uiEndpoint!;
-    ws = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`);
-    collectPresence(ws, events);
-    await new Promise<void>((resolve) => ws.once('open', resolve));
+    ({ ws } = await attachedUi(daemon, (event) => {
+      if (event.type === 'presence') events.push(event);
+    }));
   }, 20_000);
 
   afterAll(async () => {
     ws.close();
     await daemon.stop();
+    releaseHomes();
     await rm(dir, { recursive: true, force: true });
   });
 
   it('still sends the snapshot, saying never — the window renders no warning from it', async () => {
     await until('the never snapshot', () => events.length >= 1);
-    expect(events[0]).toEqual({ type: 'presence', atc: 'never', tethers: [] });
+    // Generation zero: this listener has never connected, so there has been
+    // no atc connection to number and no picture to sequence inside one.
+    expect(events[0]).toEqual({
+      type: 'presence',
+      atc: 'never',
+      tethers: [],
+      generation: 0,
+      sequence: 0,
+    });
   });
 });

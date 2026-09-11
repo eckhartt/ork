@@ -1,0 +1,742 @@
+{
+  "gate": 7,
+  "runs": 100,
+  "writesPerRun": 200,
+  "rpcsPerRun": 20,
+  "machine": {
+    "os": "Darwin 24.1.0",
+    "model": "Mac15,3",
+    "cpu": "Apple M3",
+    "cores": 8,
+    "memoryGiB": 16,
+    "bun": "1.4.2",
+    "storage": "/var/folders/8y/tsb7dw5d22s06q9k01rdyczc0000gn/T",
+    "at": "2026-09-10T11:21:06.331Z"
+  },
+  "settings": {
+    "wal_autocheckpoint": 0,
+    "journal_mode": "wal",
+    "synchronous": 2,
+    "page_size": 4096
+  },
+  "budget": {
+    "addedDispatchDelay": {
+      "medianOfPerRunP99Ms": 0.1456144999983735,
+      "budgetMs": 5,
+      "within": true
+    },
+    "synchronousTransaction": {
+      "medianOfPerRunP99Ms": 1.1879170000011072,
+      "budgetMs": 2,
+      "within": true
+    }
+  },
+  "reportedSeparately": {
+    "enqueueToAcknowledgementMedianOfPerRunP99Ms": 327.97439599999916,
+    "sendToHandlerMedianOfPerRunP99Ms": 1.475292000000536,
+    "checkpointTruncateMedianMs": 7.533145999999306,
+    "checkpointTruncateP99Ms": 12.94433299999946
+  },
+  "perRun": [
+    {
+      "dispatchP99Ms": 0.11999950000001292,
+      "transactionP99Ms": 0.4445429999999817,
+      "ackP99Ms": 277.347083,
+      "checkpointMs": 5.453708000000006,
+      "baselineMedianMs": 0.038000500000002546
+    },
+    {
+      "dispatchP99Ms": 0.1808115000000612,
+      "transactionP99Ms": 1.507374000000027,
+      "ackP99Ms": 311.464083,
+      "checkpointMs": 5.452833000000055,
+      "baselineMedianMs": 0.014729499999987183
+    },
+    {
+      "dispatchP99Ms": 0.14872950000005858,
+      "transactionP99Ms": 2.188833000000045,
+      "ackP99Ms": 347.7548750000001,
+      "checkpointMs": 6.6751660000002175,
+      "baselineMedianMs": 0.012145499999974163
+    },
+    {
+      "dispatchP99Ms": 1.0385409999997819,
+      "transactionP99Ms": 1.4010420000001886,
+      "ackP99Ms": 361.41712499999994,
+      "checkpointMs": 7.568709000000126,
+      "baselineMedianMs": 0.010292000000049484
+    },
+    {
+      "dispatchP99Ms": 0.18127049999986866,
+      "transactionP99Ms": 0.9512919999999667,
+      "ackP99Ms": 329.1265410000001,
+      "checkpointMs": 7.599207999999862,
+      "baselineMedianMs": 0.010520500000097854
+    },
+    {
+      "dispatchP99Ms": 0.145895999999766,
+      "transactionP99Ms": 1.3544160000001284,
+      "ackP99Ms": 311.5585420000002,
+      "checkpointMs": 8.764458000000104,
+      "baselineMedianMs": 0.011146000000053391
+    },
+    {
+      "dispatchP99Ms": 0.1988535000000411,
+      "transactionP99Ms": 0.9449169999998048,
+      "ackP99Ms": 349.56666700000005,
+      "checkpointMs": 9.402624999999716,
+      "baselineMedianMs": 0.009354499999972177
+    },
+    {
+      "dispatchP99Ms": 0.013249499999801628,
+      "transactionP99Ms": 0.18262400000048729,
+      "ackP99Ms": 269.9730830000003,
+      "checkpointMs": 4.527916000000005,
+      "baselineMedianMs": 0.040041499999915686
+    },
+    {
+      "dispatchP99Ms": 0.2496040000000903,
+      "transactionP99Ms": 0.9539999999997235,
+      "ackP99Ms": 335.41233299999976,
+      "checkpointMs": 11.601834000000053,
+      "baselineMedianMs": 0.010895999999775086
+    },
+    {
+      "dispatchP99Ms": 0.27029199999947195,
+      "transactionP99Ms": 1.7866250000001855,
+      "ackP99Ms": 359.97749999999996,
+      "checkpointMs": 6.851999999999862,
+      "baselineMedianMs": 0.026750000000220098
+    },
+    {
+      "dispatchP99Ms": 0.20552100000008977,
+      "transactionP99Ms": 0.786916000000474,
+      "ackP99Ms": 318.48875000000044,
+      "checkpointMs": 8.36974999999984,
+      "baselineMedianMs": 0.017104000000244923
+    },
+    {
+      "dispatchP99Ms": 0.16631249999909414,
+      "transactionP99Ms": 1.4436659999992116,
+      "ackP99Ms": 311.8012920000001,
+      "checkpointMs": 4.9082500000004075,
+      "baselineMedianMs": 0.01893750000044747
+    },
+    {
+      "dispatchP99Ms": 0.1085824999995566,
+      "transactionP99Ms": 0.5255839999999807,
+      "ackP99Ms": 295.6848339999997,
+      "checkpointMs": 8.64562500000011,
+      "baselineMedianMs": 0.00945850000016435
+    },
+    {
+      "dispatchP99Ms": 0.9946460000001025,
+      "transactionP99Ms": 1.0617079999992711,
+      "ackP99Ms": 384.93133299999954,
+      "checkpointMs": 8.256792000000132,
+      "baselineMedianMs": 0.00960399999985384
+    },
+    {
+      "dispatchP99Ms": 0.14872950000017227,
+      "transactionP99Ms": 2.443167000000358,
+      "ackP99Ms": 363.1639160000004,
+      "checkpointMs": 5.228917000000365,
+      "baselineMedianMs": 0.018062499999814463
+    },
+    {
+      "dispatchP99Ms": 0.1759159999996882,
+      "transactionP99Ms": 1.579625000001215,
+      "ackP99Ms": 328.4112500000001,
+      "checkpointMs": 7.498916999999892,
+      "baselineMedianMs": 0.008999999999559805
+    },
+    {
+      "dispatchP99Ms": 0.13210399999934452,
+      "transactionP99Ms": 0.7247929999994085,
+      "ackP99Ms": 320.026167,
+      "checkpointMs": 8.217125000000124,
+      "baselineMedianMs": 0.009270999999898777
+    },
+    {
+      "dispatchP99Ms": 0.1498129999995399,
+      "transactionP99Ms": 0.9356250000000728,
+      "ackP99Ms": 321.90887499999917,
+      "checkpointMs": 5.680166999999528,
+      "baselineMedianMs": 0.01022899999998117
+    },
+    {
+      "dispatchP99Ms": 0.194437999999991,
+      "transactionP99Ms": 1.2562499999994543,
+      "ackP99Ms": 334.8559579999992,
+      "checkpointMs": 8.586749999999483,
+      "baselineMedianMs": 0.00985400000035952
+    },
+    {
+      "dispatchP99Ms": 0.19666649999999208,
+      "transactionP99Ms": 0.6744580000004134,
+      "ackP99Ms": 298.40762500000073,
+      "checkpointMs": 4.768958999999995,
+      "baselineMedianMs": 0.01733349999994971
+    },
+    {
+      "dispatchP99Ms": 2.1077920000011545,
+      "transactionP99Ms": 0.8059159999993426,
+      "ackP99Ms": 319.0284590000001,
+      "checkpointMs": 8.052499999999782,
+      "baselineMedianMs": 0.009499999999661668
+    },
+    {
+      "dispatchP99Ms": 0.1997710000000552,
+      "transactionP99Ms": 1.5496670000002268,
+      "ackP99Ms": 300.5236250000007,
+      "checkpointMs": 6.377790999998979,
+      "baselineMedianMs": 0.016479000000344968
+    },
+    {
+      "dispatchP99Ms": 0.14245800000026065,
+      "transactionP99Ms": 0.7134170000008453,
+      "ackP99Ms": 302.0223330000008,
+      "checkpointMs": 5.831958999999188,
+      "baselineMedianMs": 0.016999999999825377
+    },
+    {
+      "dispatchP99Ms": 0.1782920000005106,
+      "transactionP99Ms": 1.6499579999999696,
+      "ackP99Ms": 319.09295799999927,
+      "checkpointMs": 7.037540999999692,
+      "baselineMedianMs": 0.009374999999636202
+    },
+    {
+      "dispatchP99Ms": 0.11962399999902118,
+      "transactionP99Ms": 0.9805820000019594,
+      "ackP99Ms": 329.1735829999998,
+      "checkpointMs": 5.181542000000263,
+      "baselineMedianMs": 0.009292000000641565
+    },
+    {
+      "dispatchP99Ms": 0.13647950000085984,
+      "transactionP99Ms": 0.7808329999988928,
+      "ackP99Ms": 319.92004199999974,
+      "checkpointMs": 8.810625000000073,
+      "baselineMedianMs": 0.009895499999402091
+    },
+    {
+      "dispatchP99Ms": 0.12843799999882322,
+      "transactionP99Ms": 1.2717920000013692,
+      "ackP99Ms": 314.8916250000002,
+      "checkpointMs": 6.82879099999991,
+      "baselineMedianMs": 0.008770999999796913
+    },
+    {
+      "dispatchP99Ms": 0.13812499999949068,
+      "transactionP99Ms": 0.9260830000002898,
+      "ackP99Ms": 321.9964169999985,
+      "checkpointMs": 7.567374999998719,
+      "baselineMedianMs": 0.01466699999946286
+    },
+    {
+      "dispatchP99Ms": 0.21639549999872543,
+      "transactionP99Ms": 0.8689599999997881,
+      "ackP99Ms": 309.70866699999897,
+      "checkpointMs": 7.196042000001398,
+      "baselineMedianMs": 0.013270500000544416
+    },
+    {
+      "dispatchP99Ms": 0.14314649999960238,
+      "transactionP99Ms": 0.6461250000011205,
+      "ackP99Ms": 298.5686249999999,
+      "checkpointMs": 6.153082999999242,
+      "baselineMedianMs": 0.017437499999687134
+    },
+    {
+      "dispatchP99Ms": 0.16604050000023562,
+      "transactionP99Ms": 1.0858750000006694,
+      "ackP99Ms": 335.88587499999994,
+      "checkpointMs": 6.470208000000639,
+      "baselineMedianMs": 0.008375499999601743
+    },
+    {
+      "dispatchP99Ms": 0.13962499999888678,
+      "transactionP99Ms": 1.5412520000008954,
+      "ackP99Ms": 338.1805000000004,
+      "checkpointMs": 9.48162499999853,
+      "baselineMedianMs": 0.00874999999996362
+    },
+    {
+      "dispatchP99Ms": 0.4778539999988425,
+      "transactionP99Ms": 1.4272079999991547,
+      "ackP99Ms": 361.1327079999992,
+      "checkpointMs": 8.103708999999071,
+      "baselineMedianMs": 0.009479000000283122
+    },
+    {
+      "dispatchP99Ms": 0.26089649999994435,
+      "transactionP99Ms": 2.7407079999975394,
+      "ackP99Ms": 383.4718749999993,
+      "checkpointMs": 7.778833000000304,
+      "baselineMedianMs": 0.018812500000422006
+    },
+    {
+      "dispatchP99Ms": 0.11362499999995634,
+      "transactionP99Ms": 0.6016249999993306,
+      "ackP99Ms": 313.6319999999996,
+      "checkpointMs": 7.655125000001135,
+      "baselineMedianMs": 0.009041999999681138
+    },
+    {
+      "dispatchP99Ms": 0.09122999999817694,
+      "transactionP99Ms": 0.9784589999981108,
+      "ackP99Ms": 316.6529580000006,
+      "checkpointMs": 6.948374999999942,
+      "baselineMedianMs": 0.01385400000071968
+    },
+    {
+      "dispatchP99Ms": 0.13041700000030687,
+      "transactionP99Ms": 1.0841240000008838,
+      "ackP99Ms": 337.16399999999885,
+      "checkpointMs": 6.911957999998776,
+      "baselineMedianMs": 0.009749999999257852
+    },
+    {
+      "dispatchP99Ms": 0.1993334999997387,
+      "transactionP99Ms": 0.6240000000016153,
+      "ackP99Ms": 325.8468329999996,
+      "checkpointMs": 7.114208000000872,
+      "baselineMedianMs": 0.019916500000363158
+    },
+    {
+      "dispatchP99Ms": 0.15047899999990477,
+      "transactionP99Ms": 0.9836660000000848,
+      "ackP99Ms": 340.0825420000001,
+      "checkpointMs": 7.77087500000016,
+      "baselineMedianMs": 0.008396000001084758
+    },
+    {
+      "dispatchP99Ms": 0.39812500000152795,
+      "transactionP99Ms": 1.387416999999914,
+      "ackP99Ms": 324.9283340000002,
+      "checkpointMs": 6.210583000000042,
+      "baselineMedianMs": 0.009000000000014552
+    },
+    {
+      "dispatchP99Ms": 0.2608544999993683,
+      "transactionP99Ms": 1.5635830000010174,
+      "ackP99Ms": 318.8909170000006,
+      "checkpointMs": 7.793292000000292,
+      "baselineMedianMs": 0.017062500000065484
+    },
+    {
+      "dispatchP99Ms": 1.1072084999987055,
+      "transactionP99Ms": 1.633708999999726,
+      "ackP99Ms": 343.8631669999995,
+      "checkpointMs": 8.922249999999622,
+      "baselineMedianMs": 0.01533350000045175
+    },
+    {
+      "dispatchP99Ms": 0.2551450000000841,
+      "transactionP99Ms": 1.4486670000005688,
+      "ackP99Ms": 315.4048330000005,
+      "checkpointMs": 6.037207999999737,
+      "baselineMedianMs": 0.01639599999998609
+    },
+    {
+      "dispatchP99Ms": 0.4629159999994954,
+      "transactionP99Ms": 1.249667000003683,
+      "ackP99Ms": 329.6643749999985,
+      "checkpointMs": 9.764375000000655,
+      "baselineMedianMs": 0.009042000000590633
+    },
+    {
+      "dispatchP99Ms": 0.14291749999938475,
+      "transactionP99Ms": 1.0352080000011483,
+      "ackP99Ms": 334.34608300000036,
+      "checkpointMs": 5.84375,
+      "baselineMedianMs": 0.02112450000095123
+    },
+    {
+      "dispatchP99Ms": 0.1392920000016602,
+      "transactionP99Ms": 0.7084579999973357,
+      "ackP99Ms": 335.583125000001,
+      "checkpointMs": 5.129291999997804,
+      "baselineMedianMs": 0.009791999998924439
+    },
+    {
+      "dispatchP99Ms": 0.8189380000021629,
+      "transactionP99Ms": 2.137625000003027,
+      "ackP99Ms": 345.8865829999995,
+      "checkpointMs": 16.5926670000008,
+      "baselineMedianMs": 0.00881199999821547
+    },
+    {
+      "dispatchP99Ms": 0.2072920000009617,
+      "transactionP99Ms": 0.7710829999996349,
+      "ackP99Ms": 302.78912499999933,
+      "checkpointMs": 7.390250000000378,
+      "baselineMedianMs": 0.01958299999932933
+    },
+    {
+      "dispatchP99Ms": 0.13927050000165764,
+      "transactionP99Ms": 2.0793760000015027,
+      "ackP99Ms": 343.6889169999995,
+      "checkpointMs": 9.495208000000275,
+      "baselineMedianMs": 0.013562499998442945
+    },
+    {
+      "dispatchP99Ms": 0.08968749999985448,
+      "transactionP99Ms": 1.5037499999998545,
+      "ackP99Ms": 335.98820799999885,
+      "checkpointMs": 4.450541999998677,
+      "baselineMedianMs": 0.009020500001497567
+    },
+    {
+      "dispatchP99Ms": 0.9960409999985131,
+      "transactionP99Ms": 0.6327500000043074,
+      "ackP99Ms": 306.63500000000204,
+      "checkpointMs": 7.6866249999984575,
+      "baselineMedianMs": 0.008375000001251465
+    },
+    {
+      "dispatchP99Ms": 0.14976999999998952,
+      "transactionP99Ms": 1.92687400000068,
+      "ackP99Ms": 349.27716699999655,
+      "checkpointMs": 7.0370419999999285,
+      "baselineMedianMs": 0.008146000000124332
+    },
+    {
+      "dispatchP99Ms": 0.20322999999916647,
+      "transactionP99Ms": 2.0207080000000133,
+      "ackP99Ms": 359.7350839999999,
+      "checkpointMs": 7.66570800000045,
+      "baselineMedianMs": 0.020354000000224914
+    },
+    {
+      "dispatchP99Ms": 0.1389165000000503,
+      "transactionP99Ms": 1.1579579999997804,
+      "ackP99Ms": 311.6292500000018,
+      "checkpointMs": 7.395166000002064,
+      "baselineMedianMs": 0.015208500000881031
+    },
+    {
+      "dispatchP99Ms": 2.9982505000007222,
+      "transactionP99Ms": 1.1656259999981557,
+      "ackP99Ms": 321.89829100000134,
+      "checkpointMs": 5.755624999997963,
+      "baselineMedianMs": 0.014291499999671942
+    },
+    {
+      "dispatchP99Ms": 0.12233349999951315,
+      "transactionP99Ms": 1.4065840000002936,
+      "ackP99Ms": 326.75737500000105,
+      "checkpointMs": 7.424707999998645,
+      "baselineMedianMs": 0.008416500000748783
+    },
+    {
+      "dispatchP99Ms": 0.10320899999896938,
+      "transactionP99Ms": 0.8468739999989339,
+      "ackP99Ms": 311.80995899999834,
+      "checkpointMs": 6.49395899999945,
+      "baselineMedianMs": 0.009250000000974978
+    },
+    {
+      "dispatchP99Ms": 0.09660349999830942,
+      "transactionP99Ms": 1.7489999999997963,
+      "ackP99Ms": 332.37033299999894,
+      "checkpointMs": 5.778792000000976,
+      "baselineMedianMs": 0.00910450000083074
+    },
+    {
+      "dispatchP99Ms": 0.09204150000005029,
+      "transactionP99Ms": 1.011543000000529,
+      "ackP99Ms": 325.31587500000023,
+      "checkpointMs": 4.983374999999796,
+      "baselineMedianMs": 0.009250499999325257
+    },
+    {
+      "dispatchP99Ms": 0.15910450000410492,
+      "transactionP99Ms": 1.4365420000031008,
+      "ackP99Ms": 356.60733400000026,
+      "checkpointMs": 9.887957999999344,
+      "baselineMedianMs": 0.010187499998210114
+    },
+    {
+      "dispatchP99Ms": 0.26564549999784504,
+      "transactionP99Ms": 1.677998999999545,
+      "ackP99Ms": 312.35699999999997,
+      "checkpointMs": 7.236042000000452,
+      "baselineMedianMs": 0.02156250000007276
+    },
+    {
+      "dispatchP99Ms": 0.239165499999217,
+      "transactionP99Ms": 1.8995409999952244,
+      "ackP99Ms": 341.54620799999975,
+      "checkpointMs": 8.879166000002442,
+      "baselineMedianMs": 0.013250500000140164
+    },
+    {
+      "dispatchP99Ms": 0.09414599999945494,
+      "transactionP99Ms": 0.860833000002458,
+      "ackP99Ms": 335.15987499999756,
+      "checkpointMs": 12.94433299999946,
+      "baselineMedianMs": 0.007895999999163905
+    },
+    {
+      "dispatchP99Ms": 0.12856250000186265,
+      "transactionP99Ms": 1.5114580000008573,
+      "ackP99Ms": 343.0187500000029,
+      "checkpointMs": 9.544499999999971,
+      "baselineMedianMs": 0.00818749999962165
+    },
+    {
+      "dispatchP99Ms": 0.13070900000093388,
+      "transactionP99Ms": 1.582791000004363,
+      "ackP99Ms": 339.7929170000025,
+      "checkpointMs": 7.2132910000000265,
+      "baselineMedianMs": 0.009333000001788605
+    },
+    {
+      "dispatchP99Ms": 0.10597899999811489,
+      "transactionP99Ms": 0.8618739999983518,
+      "ackP99Ms": 327.5375419999982,
+      "checkpointMs": 7.858166999998502,
+      "baselineMedianMs": 0.008479000001898385
+    },
+    {
+      "dispatchP99Ms": 0.14568700000199897,
+      "transactionP99Ms": 2.0029169999979786,
+      "ackP99Ms": 334.8193339999998,
+      "checkpointMs": 8.428415999998833,
+      "baselineMedianMs": 0.016771000000517233
+    },
+    {
+      "dispatchP99Ms": 0.13181249999979627,
+      "transactionP99Ms": 1.2399580000019341,
+      "ackP99Ms": 327.2267920000013,
+      "checkpointMs": 9.058207999998558,
+      "baselineMedianMs": 0.008687500001542503
+    },
+    {
+      "dispatchP99Ms": 0.15585450000071432,
+      "transactionP99Ms": 2.345540999998775,
+      "ackP99Ms": 352.91212500000256,
+      "checkpointMs": 4.576415999999881,
+      "baselineMedianMs": 0.01802049999969313
+    },
+    {
+      "dispatchP99Ms": 0.1469165000016801,
+      "transactionP99Ms": 1.2081250000010186,
+      "ackP99Ms": 322.4340830000001,
+      "checkpointMs": 7.289249999997992,
+      "baselineMedianMs": 0.00808350000079372
+    },
+    {
+      "dispatchP99Ms": 0.08989550000114832,
+      "transactionP99Ms": 0.9447919999984151,
+      "ackP99Ms": 333.97308300000077,
+      "checkpointMs": 7.57654100000218,
+      "baselineMedianMs": 0.007854499999666587
+    },
+    {
+      "dispatchP99Ms": 0.2605004999986704,
+      "transactionP99Ms": 1.6354170000013255,
+      "ackP99Ms": 349.11812499999724,
+      "checkpointMs": 6.3463750000009895,
+      "baselineMedianMs": 0.008541500001228997
+    },
+    {
+      "dispatchP99Ms": 0.13531249999505235,
+      "transactionP99Ms": 1.1733340000027965,
+      "ackP99Ms": 313.06624999999985,
+      "checkpointMs": 8.108250000001135,
+      "baselineMedianMs": 0.010020500001701294
+    },
+    {
+      "dispatchP99Ms": 0.13556149999931222,
+      "transactionP99Ms": 1.1897090000020398,
+      "ackP99Ms": 360.6489999999976,
+      "checkpointMs": 9.247957999999926,
+      "baselineMedianMs": 0.015396499999042135
+    },
+    {
+      "dispatchP99Ms": 0.09022949999962293,
+      "transactionP99Ms": 0.8112909999981639,
+      "ackP99Ms": 299.8469170000026,
+      "checkpointMs": 8.789166999998997,
+      "baselineMedianMs": 0.01743750000059663
+    },
+    {
+      "dispatchP99Ms": 0.1114789999974164,
+      "transactionP99Ms": 0.6670829999966372,
+      "ackP99Ms": 335.6001249999972,
+      "checkpointMs": 8.374250000000757,
+      "baselineMedianMs": 0.008229000000937958
+    },
+    {
+      "dispatchP99Ms": 0.14847899999949732,
+      "transactionP99Ms": 1.4310420000001614,
+      "ackP99Ms": 340.9040419999983,
+      "checkpointMs": 4.285832999998092,
+      "baselineMedianMs": 0.008146000000124332
+    },
+    {
+      "dispatchP99Ms": 0.1084999999984575,
+      "transactionP99Ms": 2.870458999994298,
+      "ackP99Ms": 305.8332500000033,
+      "checkpointMs": 8.469124999999622,
+      "baselineMedianMs": 0.007792000000335975
+    },
+    {
+      "dispatchP99Ms": 0.10977099999945494,
+      "transactionP99Ms": 0.9627499999987776,
+      "ackP99Ms": 300.4469170000011,
+      "checkpointMs": 8.744999999998981,
+      "baselineMedianMs": 0.015271000000211643
+    },
+    {
+      "dispatchP99Ms": 0.1374164999997447,
+      "transactionP99Ms": 1.1861250000001746,
+      "ackP99Ms": 354.1579579999998,
+      "checkpointMs": 6.460707999998704,
+      "baselineMedianMs": 0.020583499999702326
+    },
+    {
+      "dispatchP99Ms": 0.09393749999799184,
+      "transactionP99Ms": 0.6888749999998254,
+      "ackP99Ms": 297.8190829999985,
+      "checkpointMs": 6.233416999999463,
+      "baselineMedianMs": 0.015562500000669388
+    },
+    {
+      "dispatchP99Ms": 0.12552050000340387,
+      "transactionP99Ms": 1.185749999996915,
+      "ackP99Ms": 322.43704100000105,
+      "checkpointMs": 7.2210830000003625,
+      "baselineMedianMs": 0.014937499998268322
+    },
+    {
+      "dispatchP99Ms": 0.09425050000027113,
+      "transactionP99Ms": 1.5737910000025295,
+      "ackP99Ms": 338.1811669999988,
+      "checkpointMs": 6.594708000000537,
+      "baselineMedianMs": 0.008374499999263207
+    },
+    {
+      "dispatchP99Ms": 0.12737449999804085,
+      "transactionP99Ms": 0.826959000001807,
+      "ackP99Ms": 335.93091699999786,
+      "checkpointMs": 9.127709000000323,
+      "baselineMedianMs": 0.00862550000056217
+    },
+    {
+      "dispatchP99Ms": 0.09954149999794026,
+      "transactionP99Ms": 1.8654160000041884,
+      "ackP99Ms": 349.4777499999982,
+      "checkpointMs": 8.39704200000051,
+      "baselineMedianMs": 0.018041500001345412
+    },
+    {
+      "dispatchP99Ms": 0.09672849999697064,
+      "transactionP99Ms": 0.938624999998865,
+      "ackP99Ms": 321.52595799999835,
+      "checkpointMs": 9.017958000000363,
+      "baselineMedianMs": 0.008104500000627013
+    },
+    {
+      "dispatchP99Ms": 0.16193749999729334,
+      "transactionP99Ms": 1.9923330000019632,
+      "ackP99Ms": 373.4783329999991,
+      "checkpointMs": 10.008624999998574,
+      "baselineMedianMs": 0.008062500000960426
+    },
+    {
+      "dispatchP99Ms": 0.129624999997759,
+      "transactionP99Ms": 1.5580419999969308,
+      "ackP99Ms": 315.31929200000377,
+      "checkpointMs": 7.156124999994063,
+      "baselineMedianMs": 0.01466699999946286
+    },
+    {
+      "dispatchP99Ms": 0.12102049999884912,
+      "transactionP99Ms": 0.9170410000006086,
+      "ackP99Ms": 309.0687079999989,
+      "checkpointMs": 11.165208000005805,
+      "baselineMedianMs": 0.012770500001352048
+    },
+    {
+      "dispatchP99Ms": 0.26785400000517257,
+      "transactionP99Ms": 2.575874999994994,
+      "ackP99Ms": 350.5480000000025,
+      "checkpointMs": 7.235791999999492,
+      "baselineMedianMs": 0.015395999995234888
+    },
+    {
+      "dispatchP99Ms": 0.14895800000158488,
+      "transactionP99Ms": 0.9372920000023441,
+      "ackP99Ms": 300.1842919999981,
+      "checkpointMs": 8.2904170000038,
+      "baselineMedianMs": 0.009167000000161352
+    },
+    {
+      "dispatchP99Ms": 0.11325049999868497,
+      "transactionP99Ms": 0.8286670000088634,
+      "ackP99Ms": 351.2530410000036,
+      "checkpointMs": 5.954499999999825,
+      "baselineMedianMs": 0.020124499998928513
+    },
+    {
+      "dispatchP99Ms": 0.2792909999989206,
+      "transactionP99Ms": 1.2483329999959096,
+      "ackP99Ms": 332.06854100000055,
+      "checkpointMs": 3.2808340000046883,
+      "baselineMedianMs": 0.017249999997147825
+    },
+    {
+      "dispatchP99Ms": 0.14554199999474804,
+      "transactionP99Ms": 0.653082999997423,
+      "ackP99Ms": 319.4579999999987,
+      "checkpointMs": 7.206332999994629,
+      "baselineMedianMs": 0.0075000000033469405
+    },
+    {
+      "dispatchP99Ms": 0.10856249999778811,
+      "transactionP99Ms": 1.6014999999970314,
+      "ackP99Ms": 326.3892909999995,
+      "checkpointMs": 6.73516699999891,
+      "baselineMedianMs": 0.007854499999666587
+    },
+    {
+      "dispatchP99Ms": 0.13222899999891524,
+      "transactionP99Ms": 1.9287499999991269,
+      "ackP99Ms": 341.6118750000023,
+      "checkpointMs": 9.569000000003143,
+      "baselineMedianMs": 0.007688000001508044
+    },
+    {
+      "dispatchP99Ms": 0.11860349999187747,
+      "transactionP99Ms": 1.5360829999990528,
+      "ackP99Ms": 325.638291999996,
+      "checkpointMs": 8.32041699999536,
+      "baselineMedianMs": 0.007562500002677552
+    },
+    {
+      "dispatchP99Ms": 0.16106249999938882,
+      "transactionP99Ms": 2.335834999998042,
+      "ackP99Ms": 366.57500000000437,
+      "checkpointMs": 7.761291999995592,
+      "baselineMedianMs": 0.00743750000037835
+    },
+    {
+      "dispatchP99Ms": 0.10131300000284682,
+      "transactionP99Ms": 0.8491240000003017,
+      "ackP99Ms": 297.30745800000295,
+      "checkpointMs": 10.998208999997587,
+      "baselineMedianMs": 0.014853999997285428
+    },
+    {
+      "dispatchP99Ms": 0.1460824999921897,
+      "transactionP99Ms": 0.996791999998095,
+      "ackP99Ms": 332.8052500000049,
+      "checkpointMs": 7.618957999999111,
+      "baselineMedianMs": 0.014000500003021443
+    }
+  ]
+}

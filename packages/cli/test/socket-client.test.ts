@@ -3,11 +3,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { ALL_OPS, CLIENT_OPS } from '@ork/core';
+import { ALL_OPS, CLIENT_OPS, artifactBuild } from '@ork/core';
 import {
+  BUILD_HEADER,
+  BuildMismatchError,
   DEFAULT_TIMEOUT_MS,
   SocketClient,
-  StaleDaemonError,
   post,
   timeoutFor,
 } from '../src/socket-client.js';
@@ -76,15 +77,20 @@ describe('rpc deadlines', () => {
 });
 
 /**
- * The version handshake, from the CLI's side.
+ * The build handshake, from the CLI's side.
  *
  * Every case here is a fake daemon: a real one always agrees with the CLI it
  * was built beside, and the whole feature exists for the machine where it does
- * not. `hits` is what proves the *pre-send* refusal is pre-send — a check that
- * still posted would be a slower way of getting the same bad answer.
+ * not. `hits` is what proves the refusal is *pre-send* — a check that still
+ * posted would be a slower way of getting the same bad answer.
  */
-describe('stale-daemon handshake', () => {
+describe('the build handshake', () => {
   let fakes: http.Server[] = [];
+
+  /** The build this CLI actually is, read off its own artifact manifest. */
+  const MINE = artifactBuild().id;
+  const THEIRS = '11111111-2222-4333-8444-555555555555';
+  const DAEMON_SCRIPT = '/Applications/ork.app/Contents/Resources/resources/daemon/main.mjs';
 
   afterEach(async () => {
     for (const fake of fakes) {
@@ -98,9 +104,10 @@ describe('stale-daemon handshake', () => {
   async function fakeDaemon(
     name: string,
     health: Record<string, unknown>,
-    reply: (op: string) => unknown,
-  ): Promise<{ socketPath: string; hits: string[] }> {
+    reply: (op: string) => unknown = () => ({ ok: true, result: null }),
+  ): Promise<{ socketPath: string; hits: string[]; builds: (string | undefined)[] }> {
     const hits: string[] = [];
+    const builds: (string | undefined)[] = [];
     const server = http.createServer((req, res) => {
       if (req.url === '/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -112,6 +119,7 @@ describe('stale-daemon handshake', () => {
       req.on('end', () => {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { op: string };
         hits.push(body.op);
+        builds.push(req.headers[BUILD_HEADER] as string | undefined);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(reply(body.op)));
       });
@@ -119,105 +127,115 @@ describe('stale-daemon handshake', () => {
     fakes.push(server);
     const path = join(dir, `${name}.sock`);
     await new Promise<void>((resolve) => server.listen(path, resolve));
-    return { socketPath: path, hits };
+    return { socketPath: path, hits, builds };
   }
 
-  const unknownOp = (op: string) => ({
-    ok: false,
-    error: { code: 'ORK_BAD_REQUEST', message: `unknown op '${op}'` },
+  const healthy = (over: Record<string, unknown>) => ({
+    ok: true,
+    pid: 42,
+    branch: 'orchestrator',
+    script: DAEMON_SCRIPT,
+    ops: [...ALL_OPS],
+    ...over,
   });
 
-  it("translates a pre-handshake daemon's 'unknown op' into ORK_STALE_DAEMON", async () => {
-    // Exactly the daemon from the incident: /health answers, and says nothing
-    // about builds or ops, because it was built before this feature existed.
+  it('refuses a daemon of another build at connect, before any op is composed', async () => {
     const { socketPath: path, hits } = await fakeDaemon(
-      'old',
-      { ok: true, pid: 50771, branch: 'orchestrator' },
-      unknownOp,
+      'other-build',
+      healthy({ build: THEIRS, manifest: { id: THEIRS, label: 'ffffff0@2027-01-01T00:00:00Z' } }),
+    );
+    const err = await SocketClient.connect(path).then(
+      () => null,
+      (e: unknown) => e as BuildMismatchError,
+    );
+    // Nothing was sent: the verdict is reached from /health alone, which the
+    // CLI already reads on every connect.
+    expect(hits).toEqual([]);
+    expect(err).toBeInstanceOf(BuildMismatchError);
+    expect(err!.code).toBe('ORK_BUILD_MISMATCH');
+    expect(err!.message).toContain('different builds');
+    expect(err!.message).toContain(THEIRS);
+    expect(err!.message).toContain(MINE);
+    // The running installation, and the three steps out of it.
+    expect(err!.message).toContain(DAEMON_SCRIPT);
+    expect(err!.message).toContain('ork daemon stop');
+    expect(err!.message).toContain('wait for the daemon to finish draining');
+    expect(err!.message).toContain('ork daemon start');
+  });
+
+  it('carries both IDs, the installation and the recovery into --json', async () => {
+    const { socketPath: path } = await fakeDaemon(
+      'json',
+      healthy({ build: THEIRS, pid: 50771 }),
+    );
+    const err = (await SocketClient.connect(path).catch((e: unknown) => e)) as BuildMismatchError;
+    const json = err.toJSON();
+    expect(json.code).toBe('ORK_BUILD_MISMATCH');
+    expect(json.daemon).toEqual({ build: THEIRS, script: DAEMON_SCRIPT, pid: 50771 });
+    expect((json.cli as { build: string }).build).toBe(MINE);
+    expect(json.installation).toBe(DAEMON_SCRIPT);
+    expect(json.recovery).toHaveLength(3);
+    expect((json.recovery as string[])[0]).toBe('ork daemon stop');
+  });
+
+  it('refuses a daemon that names no build — a pre-handshake one included', async () => {
+    // Exactly the daemon from the incident: /health answers, and says nothing
+    // about builds or ops, because it was built before any of this existed.
+    const { socketPath: path, hits } = await fakeDaemon('old', {
+      ok: true,
+      pid: 50771,
+      branch: 'orchestrator',
+    });
+    const err = await SocketClient.connect(path).then(
+      () => null,
+      (e: unknown) => e as BuildMismatchError,
+    );
+    expect(hits).toEqual([]);
+    expect(err).toBeInstanceOf(BuildMismatchError);
+    expect(err!.message).toContain('names no build');
+    expect(err!.message).toContain('pid 50771');
+    expect(err!.toJSON().daemon).toEqual({ build: null, script: null, pid: 50771 });
+  });
+
+  it.each(['dev', 'unknown'])('refuses the literal %s as a build ID', async (literal) => {
+    const { socketPath: path } = await fakeDaemon(`literal-${literal}`, healthy({ build: literal }));
+    const err = await SocketClient.connect(path).then(
+      () => null,
+      (e: unknown) => e as BuildMismatchError,
+    );
+    expect(err).toBeInstanceOf(BuildMismatchError);
+    expect(err!.code).toBe('ORK_BUILD_MISMATCH');
+  });
+
+  it('works with a daemon of its own build, and names that build on every op', async () => {
+    const { socketPath: path, hits, builds } = await fakeDaemon(
+      'same',
+      healthy({ build: MINE, manifest: artifactBuild() }),
     );
     const client = await SocketClient.connect(path);
     expect(client).not.toBeNull();
-    expect(client!.daemon.ops).toBeUndefined();
-
-    const err = await client!.send('tether', ['x']).then(
-      () => null,
-      (e: unknown) => e as StaleDaemonError,
-    );
-    // It had to be sent: an old daemon's refusal is the only evidence there is.
-    expect(hits).toEqual(['tether']);
-    expect(err).toBeInstanceOf(StaleDaemonError);
-    expect(err!.code).toBe('ORK_STALE_DAEMON');
-    expect(err!.message).toContain("does not know 'tether'");
-    expect(err!.message).toContain('unknown (pre-handshake build)');
-    expect(err!.message).toContain('pid 50771');
-    // Both sides named, which is the entire point of the error.
-    expect(err!.toJSON().daemon).toEqual({ build: null, script: null, pid: 50771 });
-    expect((err!.toJSON().cli as { build: string }).build).toBe('dev');
-  });
-
-  it('refuses before posting when the daemon advertised ops without this one', async () => {
-    const { socketPath: path, hits } = await fakeDaemon(
-      'partial',
-      {
-        ok: true,
-        pid: 42,
-        branch: 'orchestrator',
-        build: '9ab12cd@2026-08-27T12:47:00Z',
-        script: '/Applications/ork.app/Contents/Resources/resources/daemon/main.mjs',
-        ops: ALL_OPS.filter((op) => op !== 'tether'),
-      },
-      unknownOp,
-    );
-    const client = await SocketClient.connect(path);
-    const err = await client!.send('tether', ['x']).then(
-      () => null,
-      (e: unknown) => e as StaleDaemonError,
-    );
-    expect(hits).toEqual([]);
-    expect(err).toBeInstanceOf(StaleDaemonError);
-    expect(err!.message).toContain('9ab12cd@2026-08-27T12:47:00Z');
-    expect(err!.message).toContain('/Applications/ork.app');
-    // A known op on the same daemon is untouched by the guard.
-    await expect(client!.send('snapshot', [])).resolves.toMatchObject({ ok: false });
-    expect(hits).toEqual(['snapshot']);
-  });
-
-  it('posts every known op to a daemon that speaks more than this CLI', async () => {
-    // The reverse mismatch is not an error: an older CLI on a newer daemon
-    // works for every op it can name.
-    const { socketPath: path, hits } = await fakeDaemon(
-      'newer',
-      {
-        ok: true,
-        pid: 7,
-        branch: 'orchestrator',
-        build: 'ffffff0@2027-01-01T00:00:00Z',
-        script: '/Applications/ork.app/Contents/Resources/resources/daemon/main.mjs',
-        ops: [...ALL_OPS, 'teleport'],
-      },
-      () => ({ ok: true, result: null }),
-    );
-    const client = await SocketClient.connect(path);
-    expect(client!.daemon.build).toBe('ffffff0@2027-01-01T00:00:00Z');
+    expect(client!.matchesBuild()).toBe(true);
+    expect(client!.daemon.manifest?.id).toBe(MINE);
     for (const op of ALL_OPS) {
-      expect(client!.speaks(op), op).toBe(true);
       await expect(client!.send(op, [])).resolves.toEqual({ ok: true, result: null });
     }
     expect(hits).toEqual([...ALL_OPS]);
+    // Every ordinary request names the build that sent it — the daemon's own
+    // guard is what that is for, and it can only work if the CLI sends it.
+    expect(new Set(builds)).toEqual(new Set([MINE]));
   });
 
-  it('leaves a genuine bad request alone when the daemon advertised its ops', async () => {
-    // 'unknown op' from a daemon that listed `tether` is not a stale daemon —
-    // translating it would hide a real protocol bug behind a wrong diagnosis.
-    const { socketPath: path } = await fakeDaemon(
-      'liar',
-      { ok: true, pid: 9, branch: 'orchestrator', build: 'x@y', script: '/s', ops: [...ALL_OPS] },
-      unknownOp,
-    );
-    const client = await SocketClient.connect(path);
-    await expect(client!.send('tether', [])).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'ORK_BAD_REQUEST' },
-    });
+  it('describes a mismatch rather than refusing it when asked to probe', async () => {
+    // `ork version` exists to report exactly this, so connecting for it must
+    // not throw the error it is trying to print.
+    const { socketPath: path } = await fakeDaemon('probe', healthy({ build: THEIRS }));
+    const client = await SocketClient.connect(path, { probe: true });
+    expect(client).not.toBeNull();
+    expect(client!.matchesBuild()).toBe(false);
+    expect(client!.daemon.build).toBe(THEIRS);
+  });
+
+  it('still returns null when nothing is listening at all', async () => {
+    expect(await SocketClient.connect(join(dir, 'nobody-home.sock'))).toBeNull();
   });
 });

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import * as YAML from 'yaml';
 
 import { parseConfig, type OrkConfig } from './config.js';
-import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT } from './defaults.js';
+import { DEFAULT_CONFIG_YML, DEFAULT_PROMPTS, MANIFEST_FORMAT, TAXONOMY_FORMAT } from './defaults.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { git, gitOk } from './git.js';
 import {
@@ -39,7 +39,7 @@ import { validateFrontmatter } from './validate.js';
  */
 
 /** Where the migration writes down what it could not decide mechanically. */
-export const MIGRATION_RECORD_FILE = `migrations/format-${MANIFEST_FORMAT}-taxonomy.yml`;
+export const MIGRATION_RECORD_FILE = `migrations/format-${TAXONOMY_FORMAT}-taxonomy.yml`;
 
 /**
  * The vocabulary a type gets when the seed taxonomy has never heard of it — a
@@ -531,6 +531,26 @@ export async function planMigration(
       'ORK_MIGRATE',
     );
   }
+  // And *this* migration goes exactly as far as format 2. A branch already at
+  // or past that stamp has had this conversion; saying so is the whole answer,
+  // because the tool that takes it the rest of the way is a different one
+  // (`ork migrate --shared-daemon`) and stamping 2 over a 3 here would be a
+  // downgrade performed by the tool that reads the stamp.
+  if (typeof fromFormat === 'number' && fromFormat >= TAXONOMY_FORMAT) {
+    return {
+      dataDir,
+      branch,
+      format: { from: fromFormat, to: fromFormat },
+      changes: [],
+      untouched: [],
+      addedPrompts: [],
+      overrides: {},
+      writes: [],
+      configChanged: false,
+      warnings: [],
+      noop: true,
+    };
+  }
 
   const configPath = join(dataDir, 'config.yml');
   const repoConfigText = await readFile(configPath, 'utf8').catch(() => {
@@ -696,12 +716,12 @@ export async function planMigration(
   if (configChanged) writes.push({ file: 'config.yml', content: merged.text });
 
   // Every key the manifest carries is somebody's; only the stamp is ours.
-  const manifestText = JSON.stringify({ ...manifest, format: MANIFEST_FORMAT }) + '\n';
+  const manifestText = JSON.stringify({ ...manifest, format: TAXONOMY_FORMAT }) + '\n';
   if (manifestText !== manifestBefore) {
     writes.push({ file: 'manifest.json', content: manifestText });
   }
 
-  const format = { from: fromFormat, to: MANIFEST_FORMAT };
+  const format = { from: fromFormat, to: TAXONOMY_FORMAT };
   // The record is the migration's own account of itself, so it exists only
   // where there is a migration: written on a second run, it would turn the
   // no-op into a commit.

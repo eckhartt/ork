@@ -1,12 +1,15 @@
 import { OrkError } from '@ork/core';
 
 /**
- * Conventions shared by this package's executable entries (main.ts, init.ts).
- * The chassis parses both of their outputs the same way, so "same as the
- * daemon" is kept structural here rather than copied between them.
+ * Conventions shared by this package's executable body (serve.ts, behind the
+ * runtime gate in main.ts).
  */
 
-/** Repo root the way every entry takes it: --repo flag, else ORK_REPO, else cwd. */
+/**
+ * The checkout an invocation names: `--repo`, else `ORK_REPO`, else the working
+ * directory. The same order the CLI uses (specification `01M21RJYQP`, decision
+ * 3); for the daemon it is only ever a hint recorded in the diagnostics.
+ */
 export function repoRootFrom(args: string[]): string {
   const at = args.indexOf('--repo');
   return (at !== -1 ? args[at + 1] : undefined) ?? process.env.ORK_REPO ?? process.cwd();

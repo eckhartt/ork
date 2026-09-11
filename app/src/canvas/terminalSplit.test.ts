@@ -4,8 +4,6 @@ import {
   DEFAULT_TERMINAL_WIDTH,
   MIN_TERMINAL_WIDTH,
   clampTerminalWidth,
-  readTerminalWidth,
-  writeTerminalWidth,
 } from './terminalSplit.js';
 
 /**
@@ -17,50 +15,12 @@ import {
  * total is too small for anyone to be happy.
  */
 
-describe('the stored width', () => {
-  it('answers with the default for every shape a layout file can be wrong in', () => {
-    expect(readTerminalWidth(null)).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth(undefined)).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth('600')).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth([])).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth({})).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth({ terminal: 700 })).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth({ terminal: { width: 'wide' } })).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth({ terminal: { width: Number.NaN } })).toBe(DEFAULT_TERMINAL_WIDTH);
-    expect(readTerminalWidth({ terminal: { width: Number.POSITIVE_INFINITY } })).toBe(
-      DEFAULT_TERMINAL_WIDTH,
-    );
-  });
-
-  it('reads back what was written', () => {
-    expect(readTerminalWidth(writeTerminalWidth({}, 742))).toBe(742);
-    expect(readTerminalWidth(writeTerminalWidth({}, 742.6))).toBe(743);
-  });
-
-  it('opens a stored sliver at the minimum rather than at a pane nobody can grab', () => {
-    expect(readTerminalWidth({ terminal: { width: 12 } })).toBe(MIN_TERMINAL_WIDTH);
-    expect(readTerminalWidth({ terminal: { width: -400 } })).toBe(MIN_TERMINAL_WIDTH);
-  });
-
-  it('is a different key from the panel, so the two widths cannot shadow each other', () => {
-    const stored = writeTerminalWidth({ split: { width: 500 } }, 640);
-    expect(stored.split).toEqual({ width: 500 });
-    expect(stored.terminal).toEqual({ width: 640 });
-  });
-
-  it('carries the rest of the layout file across untouched', () => {
-    const stored = writeTerminalWidth(
-      { view: { mode: 'tree' }, activity: { open: true } },
-      DEFAULT_TERMINAL_WIDTH,
-    );
-    expect(stored.view).toEqual({ mode: 'tree' });
-    expect(stored.activity).toEqual({ open: true });
-  });
-
-  it('makes an object out of a file that was not one, rather than throwing', () => {
-    expect(writeTerminalWidth('rubbish', 600)).toEqual({ terminal: { width: 600 } });
+describe('the terminal width', () => {
+  it('defaults to the width the specification names', () => {
+    expect(DEFAULT_TERMINAL_WIDTH).toBe(600);
   });
 });
+
 
 describe('where a drag may put the divider', () => {
   const WIDE = 1600;

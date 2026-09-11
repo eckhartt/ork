@@ -18,7 +18,8 @@ file in the repo. Write the document to a temp file, then:
 
 ```sh
 ork create diagram "Title" --parent <ref> --body-file <path>   # new diagram
-ork body <ref> --file <path>                                   # revise one
+ork body <ref> --json                                          # read: body + version
+ork body <ref> --file <path> --expect-body-version <version>   # revise one
 ```
 
 The app renders the body in a **sandboxed iframe with scripts blocked**, so the
