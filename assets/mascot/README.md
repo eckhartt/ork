@@ -22,7 +22,9 @@ Both `FilterRail` layouts now mount `RailOrc` above their bottom filter controls
 The expanded dancer has a 118 px canvas height; the collapsed one has a 40 px
 canvas height. The slot shrinks with available space and hides below 24 px.
 Clicking the mascot pauses or resumes it; that state survives rail shape changes
-for the current mounted sidebar and resets on a new mount.
+for the current mounted sidebar and resets on a new mount. With reduced motion
+enabled, it starts still and its tooltip explains why. Clicking explicitly opts
+into dancing without changing the system setting.
 
 ```tsx
 import { RaveOrc } from './mascot/RaveOrc';
@@ -31,13 +33,15 @@ import { RaveOrc } from './mascot/RaveOrc';
 ```
 
 The component is decorative and silent. Supply an accessible toggle outside it
-using the `playing` prop. It respects `prefers-reduced-motion`, stops scheduling
+using the `playing` prop. It respects `prefers-reduced-motion` by default; set
+`respectReducedMotion={false}` after an explicit user request to animate, as the
+rail does. It stops scheduling
 frames when hidden or offscreen, and does not use application state, transport,
 audio, or persistent storage. Its pointer events are disabled so it cannot block
 canvas interaction. Only the SVG rig and runtime need to ship; the PNG sprite
 sheets and preview are optional design assets.
 
-Props: `mode` (`auto` or an ID below), `playing`, `bpm` (clamped to 60–180),
+Props: `mode` (`auto` or an ID below), `playing`, `respectReducedMotion`, `bpm` (clamped to 60–180),
 `energy` (0–1.25), `palette` (0–3), `size` (pixel width or CSS width string), `lights`,
 `className`, and `onMoveChange`. The SVG canvas is 410 × 460 units. Choose
 placement and whether it celebrates particular work events when integrating it.
