@@ -38,11 +38,19 @@ const SNAPSHOT = graph(
 describe('rows', () => {
   const out = html('01ARZ3NDEKTSV4RRFFQ69G5FAV', SNAPSHOT);
 
-  it('name the other node by title, with its short id beside it', () => {
+  it('name the other node by title alone — no id column', () => {
     expect(out).toContain('Put away');
-    expect(out).toContain('01bx5zzk');
+    expect(out).not.toContain('01bx5zzk');
     // Never the whole ULID as a label.
     expect(out).not.toContain('>01BX5ZZKBKACTAV9WEVGEMMVRZ<');
+  });
+
+  it('tag each row with the target’s type, and the title in neutral ink', () => {
+    expect(out).toMatch(/var\(--color-type-bug\)">bug<\/span>/);
+    expect(out).toMatch(/var\(--color-type-spike\)">spike<\/span>/);
+    // The unknown target: a `?` tag in the no-answer colour, title muted too.
+    expect(out).toMatch(/var\(--color-ink-600\)">\?<\/span>/);
+    expect(out).toContain('text-ink-200">Put away');
   });
 
   it('carry the target’s type colour, not the panel’s one link colour', () => {

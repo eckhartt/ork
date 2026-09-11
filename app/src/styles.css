@@ -18,6 +18,19 @@
   --color-ink-600: oklch(0.47 0.019 260);
   --color-ink-400: oklch(0.62 0.02 260);
   --color-ink-200: oklch(0.82 0.015 260);
+  /* Body text in the reader, and nowhere else. One step under ink-200 and a
+     shade warm: a page read for hours wants less contrast against the ink than
+     a label glanced at, and cool-white on blue-black halates. Headings stay on
+     the ink scale, so the gap between heading and body widens. */
+  --color-ink-read: oklch(0.79 0.008 80);
+
+  /* The reading face. Charter ships with macOS, was drawn for low-resolution
+     output so its strokes hold on a dark ground, and gives the reader an
+     editorial voice the chrome around it does not have. Iowan Old Style is
+     the other macOS face of that cut; Georgia is Windows; serif is the floor.
+     Chips and code keep the chrome's sans and mono — they are interface, not
+     prose. */
+  --font-read: Charter, 'Iowan Old Style', Georgia, serif;
   --color-ink-50: oklch(0.95 0.005 260);
 
   --color-type-feature: oklch(0.72 0.16 250);
