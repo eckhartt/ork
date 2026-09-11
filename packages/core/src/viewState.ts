@@ -73,11 +73,22 @@ export type RailMode = 'auto' | 'collapsed';
  * clamp belongs to the control that draws the divider, and a clamped value is
  * never written back over the stored one.
  */
+/**
+ * What the terminal pane's shell is: the login shell on its own, or the login
+ * shell running `tmux new -A -s ork` — one tmux session, always named `ork`,
+ * created the first time and attached to every time after. One window per
+ * Ork home means one name is enough; the session outlives the app, so a
+ * relaunch reattaches to whatever was running.
+ */
+export type TerminalShell = 'plain' | 'tmux';
+export const TERMINAL_SHELLS: readonly TerminalShell[] = ['plain', 'tmux'];
+
 export interface GlobalPreferences {
   terminalWidth: number;
   panelWidth: number;
   railMode: RailMode;
   activityOpen: boolean;
+  terminalShell: TerminalShell;
 }
 
 export const DEFAULT_PREFERENCES: GlobalPreferences = {
@@ -85,6 +96,7 @@ export const DEFAULT_PREFERENCES: GlobalPreferences = {
   panelWidth: 416,
   railMode: 'auto',
   activityOpen: false,
+  terminalShell: 'plain',
 };
 
 export const PREFERENCE_FIELDS: readonly (keyof GlobalPreferences)[] = [
@@ -92,6 +104,7 @@ export const PREFERENCE_FIELDS: readonly (keyof GlobalPreferences)[] = [
   'panelWidth',
   'railMode',
   'activityOpen',
+  'terminalShell',
 ];
 
 // ── graph presentation ──────────────────────────────────────────────────
@@ -446,6 +459,13 @@ export function readPreferencePatch(value: unknown): PatchResult<PreferencePatch
       return { ok: false, reason: 'the activity-drawer visibility is not a boolean' };
     }
     patch.activityOpen = value.activityOpen;
+  }
+  if (value.terminalShell !== undefined) {
+    const shell = TERMINAL_SHELLS.find((candidate) => candidate === value.terminalShell);
+    if (shell === undefined) {
+      return { ok: false, reason: 'the terminal shell is neither plain nor tmux' };
+    }
+    patch.terminalShell = shell;
   }
   return { ok: true, patch };
 }

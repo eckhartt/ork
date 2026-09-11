@@ -266,6 +266,7 @@ describe('preferences are patched field by field', () => {
       panelWidth: 500,
       railMode: 'auto',
       activityOpen: false,
+      terminalShell: 'plain',
     });
   }, 60_000);
 
@@ -653,6 +654,7 @@ describe('the arrangement survives a real daemon restart', () => {
       panelWidth: 505,
       railMode: 'collapsed',
       activityOpen: true,
+      terminalShell: 'plain',
     });
 
     const again = await opened(socket2, one);

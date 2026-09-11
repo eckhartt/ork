@@ -849,6 +849,8 @@ export function CanvasPage({
                     maximized={maximized}
                     onToggleMaximize={() => toggleMaximized('terminal')}
                     focusRef={terminalFocus}
+                    shell={prefs.terminalShell}
+                    onSetShell={prefs.setTerminalShell}
                   />
                 </div>
                 {/* No divider while anything is maximized: there is no split for

@@ -162,6 +162,7 @@ describe('a preference patch names fields, not documents', () => {
       { terminalWidth: 700 },
       { panelWidth: 400 },
       { railMode: 'collapsed' },
+      { terminalShell: 'tmux' },
       { activityOpen: true },
     ]) {
       const read = readPreferencePatch(patch);
@@ -184,6 +185,7 @@ describe('a preference patch names fields, not documents', () => {
     { terminalWidth: 0 },
     { panelWidth: Number.NaN },
     { railMode: 'pinned' },
+    { terminalShell: 'zellij' },
     { activityOpen: 'yes' },
   ])('refuses %s', (patch) => {
     expect(readPreferencePatch(patch).ok).toBe(false);
@@ -196,6 +198,7 @@ describe('a preference patch names fields, not documents', () => {
       terminalWidth: 600,
       panelWidth: 416,
       railMode: 'auto',
+      terminalShell: 'plain',
       activityOpen: false,
     });
     expect(readPreferences({ panelWidth: 500 })).toEqual({ ...DEFAULT_PREFERENCES, panelWidth: 500 });

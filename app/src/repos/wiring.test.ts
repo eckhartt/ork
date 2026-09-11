@@ -100,7 +100,10 @@ describe('the terminal belongs to the window, not to a repository', () => {
     // The chassis decides: the launch checkout, else this, else the user's
     // home (specification `01M21RJYQP`, decision 7). The page only says which
     // repository is selected.
-    expect(TERMINAL).toContain("invoke<{ url: string }>('terminal_endpoint', { selected:");
+    expect(TERMINAL).toMatch(/invoke<[^>]*>\('terminal_endpoint', \{\s*selected: selectedRef\.current,/);
+    // And what kind of shell to start, from the stored preference — decided
+    // once, at the ask, for the same reason as the selection.
+    expect(TERMINAL).toMatch(/shell: shellRef\.current,/);
   });
 
   it('reads the selection through a ref, so a switch cannot re-ask', () => {

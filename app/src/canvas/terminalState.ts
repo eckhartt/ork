@@ -10,6 +10,7 @@
  */
 
 import { repoScopedKey } from '../launch/repoScope.js';
+import { readTerminalShell, type TerminalShell } from './terminalShell.js';
 
 /**
  * Unacknowledged bytes past which the page's acknowledgement goes out without
@@ -94,8 +95,13 @@ export function terminalShortcut(chord: TerminalChord, pane: TerminalFocus): Ter
 export type TerminalFrame =
   /** The shell is gone, and this is what it said on the way out. */
   | { kind: 'exit'; note: string }
-  /** A fresh shell is in the same slot: reset the screen and carry on. */
-  | { kind: 'respawned' }
+  /**
+   * A fresh shell is in the same slot: reset the screen and carry on. `shell`
+   * is what it is — the chassis's answer, `plain` when tmux was asked for and
+   * not found — and `note` the one line saying so, or null when the shell is
+   * what was asked. Both null from a chassis that predates the distinction.
+   */
+  | { kind: 'respawned'; shell: TerminalShell | null; note: string | null }
   /** Something a later chassis says and this page does not know about. */
   | { kind: 'unknown' };
 
@@ -125,7 +131,16 @@ export function readTerminalFrame(text: string): TerminalFrame {
     const note = frame.exit.note;
     return { kind: 'exit', note: typeof note === 'string' && note !== '' ? note : GONE };
   }
-  if (frame.respawned !== undefined && frame.respawned !== null) return { kind: 'respawned' };
+  if (frame.respawned !== undefined && frame.respawned !== null) {
+    const body =
+      typeof frame.respawned === 'object' ? (frame.respawned as { shell?: unknown; note?: unknown }) : {};
+    const note = body.note;
+    return {
+      kind: 'respawned',
+      shell: readTerminalShell(body.shell),
+      note: typeof note === 'string' && note !== '' ? note : null,
+    };
+  }
   return { kind: 'unknown' };
 }
 
