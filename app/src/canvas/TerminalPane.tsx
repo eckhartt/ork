@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { useOrk } from '../data/connection.js';
 import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
+import { terminalOptions } from './terminalTheme.js';
 import { MaximizeButton } from './MaximizeButton.js';
 import type { Maximized } from './maximize.js';
 
@@ -32,16 +34,17 @@ import type { Maximized } from './maximize.js';
  */
 
 /**
- * Chrome-matching only. The ANSI palette is xterm's own — a shell's colours
- * are the shell's business, and re-inking them is how a terminal stops looking
- * like the terminal the person already knows.
+ * A URL in the output, clicked. The same path a link in a node body takes —
+ * an anchor with `_blank` — so the two open the same way in the chassis and
+ * there is no second opinion here about what "open a link" means.
  */
-const THEME = {
-  background: '#12141a',
-  foreground: '#e9eaee',
-  cursor: '#e9eaee',
-  selectionBackground: '#33384a',
-} as const;
+function openLink(_event: MouseEvent, uri: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = uri;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  anchor.click();
+}
 
 export interface TerminalPaneProps {
   /** Close the pane. The shell keeps running; this is closing a window. */
@@ -119,17 +122,12 @@ export function TerminalPane({
     const host = hostRef.current;
     if (!host) return;
 
-    const term = new Terminal({
-      fontSize: 12,
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-      lineHeight: 1.15,
-      cursorBlink: true,
-      scrollback: 5_000,
-      allowProposedApi: true,
-      theme: { ...THEME },
-    });
+    // Look and palette come from the chrome's tokens (`terminalTheme.ts`),
+    // read at mount: the pane opens in the app's colours, not xterm's.
+    const term = new Terminal(terminalOptions());
     const fit = new FitAddon();
     term.loadAddon(fit);
+    term.loadAddon(new WebLinksAddon(openLink));
     term.open(host);
     termRef.current = term;
     focusRef.current = () => term.focus();
@@ -276,7 +274,6 @@ export function TerminalPane({
             <span className="truncate font-mono text-[10px] text-danger">{trouble}</span>
           )
         )}
-        <div className="min-w-0 flex-1" />
         {gone !== null && (
           <button
             type="button"
