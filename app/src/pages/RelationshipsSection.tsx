@@ -1,10 +1,9 @@
 import { typeColor } from '../canvas/palette.js';
-import { shortId } from '../data/graph.js';
 import type { RelationshipEntry, RelationshipGroup } from './relationships.js';
 
 /**
  * The panel's Relationships section: every relation the node has, both
- * directions, each row named by title.
+ * directions, each row tagged with the target's type and named by title.
  *
  * The file is `RelationshipsSection.tsx` and not `Relationships.tsx` for a
  * boring reason worth writing down: `relationships.ts` sits beside it, and on
@@ -26,23 +25,31 @@ import type { RelationshipEntry, RelationshipGroup } from './relationships.js';
 /** The colour of "no answer" — an id the graph cannot resolve to a type. */
 const UNKNOWN_COLOR = 'var(--color-ink-600)';
 
+/**
+ * The type column. A fixed minimum so titles line up under each other and a
+ * reader can run an eye down either column; a type longer than the column
+ * (config can declare any name) pushes its own title along and nothing else.
+ */
+const TAG_CLASS =
+  'min-w-[58px] shrink-0 font-mono text-[9.5px] uppercase leading-[1.45] tracking-[0.08em]';
+
 function Row({ entry, onOpen }: { entry: RelationshipEntry; onOpen: (id: string) => void }) {
   const color = entry.known ? typeColor(entry.type ?? '') : UNKNOWN_COLOR;
   const body = (
     <>
+      {/* The type carries the colour so the title need not: a column of
+          titles all in decision-magenta is a column nobody can read. */}
+      <span className={TAG_CLASS} style={{ color }}>
+        {entry.known ? (entry.type ?? '?') : '?'}
+      </span>
+      {/* Two lines, then clipped: a question-shaped title is the point of the
+          row, and the tag column has already taken sixty pixels from it. */}
       <span
-        aria-hidden
-        className="h-1.5 w-1.5 shrink-0 rounded-full"
-        style={{ background: entry.known ? color : 'var(--color-ink-700)' }}
-      />
-      <span className="min-w-0 truncate text-[12.5px] leading-[1.45]" style={{ color }}>
+        className={`min-w-0 line-clamp-2 text-[12.5px] leading-[1.45] ${entry.known ? 'text-ink-200' : ''}`}
+        style={entry.known ? undefined : { color }}
+      >
         {entry.title}
       </span>
-      {/* The short id beside the title, muted — the ref people paste. Omitted
-          on an unknown target, whose title *is* its short id already. */}
-      {entry.known && (
-        <span className="shrink-0 font-mono text-[10.5px] text-ink-600">{shortId(entry.id)}</span>
-      )}
     </>
   );
 
@@ -50,7 +57,7 @@ function Row({ entry, onOpen }: { entry: RelationshipEntry; onOpen: (id: string)
   // and still their type's colour, because archiving did not change what they are.
   const row = (...extra: string[]): string =>
     [
-      'flex w-full items-center gap-2 py-[3px] text-left',
+      'flex w-full items-start gap-2 py-[3px] text-left',
       entry.archived ? 'opacity-55' : '',
       ...extra,
     ]

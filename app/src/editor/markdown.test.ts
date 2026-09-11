@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isTaskList, parseMarkdown, type Block, type Inline } from './markdown.js';
+import { isTaskList, parseMarkdown, sectionize, type Block, type Inline } from './markdown.js';
 
 /** Flatten an inline run to its visible text. */
 const textOf = (nodes: Inline[]): string =>
@@ -25,17 +25,79 @@ const block = (source: string, index = 0): Block => {
 };
 
 describe('headings', () => {
-  it('collapses every level to the one pane treatment', () => {
-    for (const source of ['# one', '### three', '###### six', 'setext\n===']) {
-      const b = block(source);
-      expect(b.kind).toBe('heading');
-    }
+  it('carries the level, atx and setext alike', () => {
+    expect(block('# one')).toMatchObject({ kind: 'heading', level: 1 });
+    expect(block('### three')).toMatchObject({ kind: 'heading', level: 3 });
+    expect(block('###### six')).toMatchObject({ kind: 'heading', level: 6 });
+    expect(block('setext\n===')).toMatchObject({ kind: 'heading', level: 1 });
+    expect(block('setext\n---')).toMatchObject({ kind: 'heading', level: 2 });
   });
 
   it('drops the marks from the content', () => {
     const b = block('## What to build');
     if (b.kind !== 'heading') throw new Error(b.kind);
     expect(textOf(b.children)).toBe('What to build');
+  });
+});
+
+describe('sectionize', () => {
+  const headingText = (node: ReturnType<typeof sectionize>[number]): string => {
+    if (node.kind !== 'section') throw new Error(node.kind);
+    return textOf(node.heading.children);
+  };
+
+  it('leaves blocks before the first heading at the top level', () => {
+    const outline = sectionize(parseMarkdown('intro\n\n# One\n\nbody'));
+    expect(outline.map((n) => n.kind)).toEqual(['paragraph', 'section']);
+  });
+
+  it('gives a heading the blocks up to the next heading of its level', () => {
+    const outline = sectionize(parseMarkdown('# A\n\na1\n\na2\n\n# B\n\nb1'));
+    expect(outline.map(headingText)).toEqual(['A', 'B']);
+    const a = outline[0]!;
+    if (a.kind !== 'section') throw new Error(a.kind);
+    expect(a.children.map((n) => n.kind)).toEqual(['paragraph', 'paragraph']);
+  });
+
+  it('nests deeper headings and pops back out on a shallower one', () => {
+    const outline = sectionize(parseMarkdown('# A\n\n## A1\n\n### A1a\n\n## A2\n\n# B'));
+    expect(outline.map(headingText)).toEqual(['A', 'B']);
+    const a = outline[0]!;
+    if (a.kind !== 'section') throw new Error(a.kind);
+    expect(a.children.map(headingText)).toEqual(['A1', 'A2']);
+    const a1 = a.children[0]!;
+    if (a1.kind !== 'section') throw new Error(a1.kind);
+    expect(a1.children.map(headingText)).toEqual(['A1a']);
+  });
+
+  it('nests across skipped levels', () => {
+    // An ### straight after a # is the #'s child; the ## that follows is a
+    // sibling of the ###, not its child.
+    const outline = sectionize(parseMarkdown('# A\n\n### deep\n\n## mid'));
+    const a = outline[0]!;
+    if (a.kind !== 'section') throw new Error(a.kind);
+    expect(a.children.map(headingText)).toEqual(['deep', 'mid']);
+  });
+
+  it('does not section a heading inside a quote', () => {
+    const outline = sectionize(parseMarkdown('> # quoted\n> text'));
+    expect(outline.map((n) => n.kind)).toEqual(['blockquote']);
+  });
+
+  it('keys a section by level, text and repeat, stable under edits elsewhere', () => {
+    const keysOf = (source: string) =>
+      sectionize(parseMarkdown(source)).map((n) => (n.kind === 'section' ? n.key : n.kind));
+    expect(keysOf('# A\n\n## Notes\n\n## Notes')).toEqual(['1:A#1']);
+    const a = sectionize(parseMarkdown('# A\n\n## Notes\n\n## Notes'))[0]!;
+    if (a.kind !== 'section') throw new Error(a.kind);
+    expect(a.children.map((n) => (n.kind === 'section' ? n.key : n.kind))).toEqual(['2:Notes#1', '2:Notes#2']);
+    // A paragraph inserted above changes nothing about the keys.
+    expect(keysOf('intro\n\n# A\n\n## Notes\n\n## Notes')).toEqual(['paragraph', '1:A#1']);
+  });
+
+  it('keeps a body with no headings flat', () => {
+    const outline = sectionize(parseMarkdown('one\n\ntwo'));
+    expect(outline.map((n) => n.kind)).toEqual(['paragraph', 'paragraph']);
   });
 });
 
@@ -172,12 +234,13 @@ describe('node references', () => {
     if (ref?.kind !== 'node-ref') throw new Error('no ref');
     expect(ref.id).toBe('01KZZGV80B4QF1XW2YHM3NRT5C');
     expect(ref.text).toBe('01kzzgv80b4qf1xw2yhm3nrt5c');
+    expect(ref.full).toBe(true);
   });
 
   it('ignores near-misses', () => {
-    // 25 chars, embedded in a word, and an illegal character.
+    // Too short to be even a prefix, embedded in a word, and an illegal character.
     for (const source of [
-      'short 01KZZGV80B4QF1XW2YHM3NRT5 end',
+      'short 01KZZGV end',
       'stuck x01KZZGV80B4QF1XW2YHM3NRT5C end',
       'bad 01KZZGV80B4QF1XW2YHM3NRTIL end',
     ]) {
@@ -185,6 +248,23 @@ describe('node references', () => {
       if (b.kind !== 'paragraph') throw new Error(b.kind);
       expect(b.children.every((c) => c.kind !== 'node-ref')).toBe(true);
     }
+  });
+
+  it('marks a quoted prefix as a candidate, not a whole id', () => {
+    const b = block('ruling 01kzzw49kx frozen');
+    if (b.kind !== 'paragraph') throw new Error(b.kind);
+    const ref = b.children.find((c) => c.kind === 'node-ref');
+    if (ref?.kind !== 'node-ref') throw new Error('no ref');
+    expect(ref).toMatchObject({ id: '01KZZW49KX', text: '01kzzw49kx', full: false, code: false });
+  });
+
+  it('reads a code span that is nothing but an id as a reference', () => {
+    const b = block('spec `01M21RJYQP` filed');
+    if (b.kind !== 'paragraph') throw new Error(b.kind);
+    expect(b.children.map((c) => c.kind)).toEqual(['text', 'node-ref', 'text']);
+    const ref = b.children[1]!;
+    if (ref.kind !== 'node-ref') throw new Error(ref.kind);
+    expect(ref).toMatchObject({ id: '01M21RJYQP', text: '01M21RJYQP', full: false, code: true });
   });
 
   it('does not linkify inside inline code', () => {

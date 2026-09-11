@@ -25,8 +25,14 @@ export type Inline =
   | { kind: 'strong'; children: Inline[] }
   | { kind: 'strike'; children: Inline[] }
   | { kind: 'link'; href: string; children: Inline[] }
-  /** A bare ULID in body text — rendered as a link to that node. */
-  | { kind: 'node-ref'; id: string; text: string }
+  /**
+   * A node reference: a ULID, or the 8–10 character prefix people quote,
+   * bare in prose or alone inside backticks. `id` is uppercased so it can be
+   * looked up as written in frontmatter; `full` says whether it is a whole
+   * ULID or a prefix; `code` says it came from a code span, so an unresolved
+   * one can still be drawn as the code it was.
+   */
+  | { kind: 'node-ref'; id: string; text: string; full: boolean; code: boolean }
   | { kind: 'break' };
 
 export interface ListItem {
@@ -40,8 +46,10 @@ export interface TableRow {
   cells: Inline[][];
 }
 
+export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
 export type Block =
-  | { kind: 'heading'; children: Inline[] }
+  | { kind: 'heading'; level: HeadingLevel; children: Inline[] }
   | { kind: 'paragraph'; children: Inline[] }
   | { kind: 'list'; ordered: boolean; items: ListItem[] }
   | { kind: 'blockquote'; children: Block[] }
@@ -49,18 +57,17 @@ export type Block =
   | { kind: 'table'; rows: TableRow[] }
   | { kind: 'rule' };
 
-/** All heading levels collapse to one treatment at pane width — the design's
- *  call, and why the model has no `level`. */
-const HEADINGS = new Set([
-  'ATXHeading1',
-  'ATXHeading2',
-  'ATXHeading3',
-  'ATXHeading4',
-  'ATXHeading5',
-  'ATXHeading6',
-  'SetextHeading1',
-  'SetextHeading2',
-]);
+/** Lezer's heading node names, by the level the reader typesets them at. */
+const HEADING_LEVEL: Record<string, HeadingLevel> = {
+  ATXHeading1: 1,
+  ATXHeading2: 2,
+  ATXHeading3: 3,
+  ATXHeading4: 4,
+  ATXHeading5: 5,
+  ATXHeading6: 6,
+  SetextHeading1: 1,
+  SetextHeading2: 2,
+};
 
 /** Syntax the reader never sees: delimiters, not content. */
 const MARKS = new Set([
@@ -79,11 +86,21 @@ const MARKS = new Set([
 ]);
 
 /**
- * A ULID: 26 chars of Crockford base32, first char 0–7, not embedded in a
- * longer word. Bodies quote ids in either case; node ids are stored uppercase,
- * so the ref is uppercased before it is used as one.
+ * A reference as it appears in text: a whole ULID (26 chars of Crockford
+ * base32, first char 0–7) or the prefix people quote — the CLI prints ten
+ * characters, the panel eight — not embedded in a longer word. Bodies quote
+ * ids in either case; node ids are stored uppercase, so the ref is uppercased
+ * before it is used as one. A prefix is only a *candidate*: the view draws it
+ * as a link when the graph resolves it and as plain text otherwise, so a
+ * stray ten-character token never becomes a route to nowhere.
  */
-const ULID = /(?<![0-9A-Za-z])[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}(?![0-9A-Za-z])/g;
+const REF_CHARS = '[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{7,25}';
+const REF = new RegExp(`(?<![0-9A-Za-z])${REF_CHARS}(?![0-9A-Za-z])`, 'g');
+const WHOLE_REF = new RegExp(`^${REF_CHARS}$`);
+
+function ref(text: string, code: boolean): Inline {
+  return { kind: 'node-ref', id: text.toUpperCase(), text, full: text.length === 26, code };
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -106,13 +123,13 @@ function decodeEntity(raw: string): string {
   return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw;
 }
 
-/** Plain text, with any bare ULIDs split out as node references. */
+/** Plain text, with any bare node references split out. */
 function textRuns(text: string): Inline[] {
   const runs: Inline[] = [];
   let last = 0;
-  for (const match of text.matchAll(ULID)) {
+  for (const match of text.matchAll(REF)) {
     if (match.index > last) runs.push({ kind: 'text', text: text.slice(last, match.index) });
-    runs.push({ kind: 'node-ref', id: match[0].toUpperCase(), text: match[0] });
+    runs.push(ref(match[0], false));
     last = match.index + match[0].length;
   }
   if (last < text.length) runs.push({ kind: 'text', text: text.slice(last) });
@@ -180,8 +197,12 @@ function inlines(src: string, node: SyntaxNode, insideLink = false): Inline[] {
       out.push({ kind: 'strong', children: inlines(src, child, insideLink) });
     else if (name === 'Strikethrough')
       out.push({ kind: 'strike', children: inlines(src, child, insideLink) });
-    else if (name === 'InlineCode')
-      out.push({ kind: 'code', text: betweenMarks(src, child, 'CodeMark') });
+    else if (name === 'InlineCode') {
+      // A code span that is nothing but an id is how this repository's own
+      // documents cite a node — `01M21RJYQP` — so it is a reference first.
+      const text = betweenMarks(src, child, 'CodeMark');
+      out.push(WHOLE_REF.test(text.trim()) ? ref(text.trim(), true) : { kind: 'code', text });
+    }
     else if (name === 'Link' || name === 'Image')
       out.push({ kind: 'link', href: linkHref(src, child), children: inlines(src, child, true) });
     else if (name === 'URL') {
@@ -237,7 +258,8 @@ function blocks(src: string, node: SyntaxNode): Block[] {
   for (let child = node.firstChild; child; child = child.nextSibling) {
     const name = child.name;
     if (MARKS.has(name)) continue;
-    if (HEADINGS.has(name)) out.push({ kind: 'heading', children: trimEdges(inlines(src, child)) });
+    if (name in HEADING_LEVEL)
+      out.push({ kind: 'heading', level: HEADING_LEVEL[name]!, children: trimEdges(inlines(src, child)) });
     else if (name === 'Paragraph') out.push({ kind: 'paragraph', children: inlines(src, child) });
     else if (name === 'BulletList' || name === 'OrderedList') {
       const items: ListItem[] = [];
@@ -270,4 +292,74 @@ export function parseMarkdown(source: string): Block[] {
 /** True when every item carries a box — the design's task-list treatment. */
 export function isTaskList(items: ListItem[]): boolean {
   return items.length > 0 && items.every((item) => item.checked !== null);
+}
+
+export type HeadingBlock = Extract<Block, { kind: 'heading' }>;
+
+/**
+ * A heading and everything it owns: the blocks after it up to the next heading
+ * of its own level or shallower. `MarkdownView` folds a section closed as one
+ * unit, which is the whole reason the outline exists.
+ */
+export interface Section {
+  kind: 'section';
+  /**
+   * Stable across edits elsewhere in the document: level, heading text, and
+   * which repeat of that pair this is. Fold state is remembered by it, so
+   * inserting a paragraph above does not forget which sections were shut —
+   * renaming the heading does, which is the honest outcome.
+   */
+  key: string;
+  heading: HeadingBlock;
+  children: OutlineNode[];
+}
+
+export type OutlineNode = Block | Section;
+
+/**
+ * The flat model as a tree of sections. Blocks before the first heading stay
+ * at the top level; a deeper heading nests under the nearest shallower one,
+ * whatever levels were skipped in between (an `###` straight after a `#` is
+ * that `#`'s child). Only document-level headings become sections — one inside
+ * a blockquote or list item is just a heading there, because folding half a
+ * quote makes no sense.
+ */
+export function sectionize(model: Block[]): OutlineNode[] {
+  const root: OutlineNode[] = [];
+  const open: Section[] = [];
+  const seen = new Map<string, number>();
+  for (const block of model) {
+    if (block.kind === 'heading') {
+      while (open.length > 0 && open[open.length - 1]!.heading.level >= block.level) open.pop();
+      const name = `${block.level}:${plainText(block.children)}`;
+      const nth = (seen.get(name) ?? 0) + 1;
+      seen.set(name, nth);
+      const section: Section = { kind: 'section', key: `${name}#${nth}`, heading: block, children: [] };
+      (open.length > 0 ? open[open.length - 1]!.children : root).push(section);
+      open.push(section);
+    } else {
+      (open.length > 0 ? open[open.length - 1]!.children : root).push(block);
+    }
+  }
+  return root;
+}
+
+/** An inline run as the text a reader sees: marks gone, structure flattened. */
+export function plainText(nodes: Inline[]): string {
+  let out = '';
+  for (const node of nodes) {
+    switch (node.kind) {
+      case 'text':
+      case 'code':
+      case 'node-ref':
+        out += node.text;
+        break;
+      case 'break':
+        out += ' ';
+        break;
+      default:
+        out += plainText(node.children);
+    }
+  }
+  return out;
 }

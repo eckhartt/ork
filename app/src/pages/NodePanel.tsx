@@ -11,7 +11,8 @@ import { MaximizeButton } from '../canvas/MaximizeButton.js';
 import type { Maximized } from '../canvas/maximize.js';
 import { BodyEditor } from '../editor/BodyEditor.js';
 import { DiagramView } from '../editor/DiagramView.js';
-import { MarkdownView } from '../editor/MarkdownView.js';
+import { MarkdownView, type ResolvedNode } from '../editor/MarkdownView.js';
+import { foldsKey } from '../editor/folds.js';
 import { RelationshipsSection } from './RelationshipsSection.js';
 import { relationships } from './relationships.js';
 import {
@@ -209,6 +210,23 @@ export function NodePanel({
     () => (snapshot ? relationships(node.fm.id, snapshot) : []),
     [snapshot, node.fm.id],
   );
+  // An id in the body reads as its node's title, in its type's colour. Whole
+  // ids hit a map; the 8–10 character prefixes documents quote scan once and
+  // are remembered, so a close-out that cites forty rulings scans forty times,
+  // not forty times per render.
+  const resolveNode = useMemo(() => {
+    const nodes = snapshot?.nodes ?? [];
+    const byId = new Map(nodes.map((n) => [n.fm.id, n]));
+    const byPrefix = new Map<string, NodeSnapshot | null>();
+    return (ref: string): ResolvedNode | null => {
+      let target = byId.get(ref) ?? null;
+      if (target === null && ref.length < 26) {
+        if (!byPrefix.has(ref)) byPrefix.set(ref, nodes.find((n) => n.fm.id.startsWith(ref)) ?? null);
+        target = byPrefix.get(ref) ?? null;
+      }
+      return target ? { title: target.fm.title, color: typeColor(target.fm.type) } : null;
+    };
+  }, [snapshot]);
 
   const act = (op: Parameters<typeof rpc>[0], args: unknown[]) => {
     setActionError(null);
@@ -560,7 +578,15 @@ export function NodePanel({
           {node.fm.type === 'diagram' ? (
             <DiagramView source={readSource} />
           ) : (
-            <MarkdownView source={readSource} onOpenNode={onOpen} />
+            // Keyed per node so a section folded in one node is not folded at
+            // the same position in the next node opened.
+            <MarkdownView
+              key={node.fm.id}
+              source={readSource}
+              onOpenNode={onOpen}
+              resolveNode={resolveNode}
+              foldKey={foldsKey(node.fm.id)}
+            />
           )}
           {/* Under the body, inside the one region that scrolls: the body is
               what the reader came for and the relations are the appendix — and
