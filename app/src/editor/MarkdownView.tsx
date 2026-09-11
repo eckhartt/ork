@@ -52,7 +52,7 @@ const STYLE = {
   code: 'rounded bg-ink-850 px-[5px] py-px font-mono text-[12.5px] hyphens-none',
   /** Hover brightens the link without naming a colour the tokens do not have. */
   link: 'hover:[filter:brightness(1.2)]',
-  /** A bare id the graph could not name: the id, in the link colour. */
+  /** A whole ULID the graph could not name: the id, in the link colour. */
   nodeRef: 'cursor-pointer font-mono text-[12.5px] hyphens-none hover:[filter:brightness(1.2)]',
   /**
    * A bare id the graph did name: the node's title in its type's colour, so a
@@ -127,9 +127,13 @@ const STYLE = {
    */
   summary:
     'group/summary sticky top-0 z-[1] flex cursor-pointer list-none items-start gap-2 outline-none focus-visible:ring-1 focus-visible:ring-ink-600 [&::-webkit-details-marker]:hidden',
-  /** How much a shut section hides. Shown only while it is shut. */
-  foldCount:
-    'hidden h-[1.3em] items-center font-mono text-[11px] font-normal normal-case tracking-normal text-ink-600 [details:not([open])>summary>&]:flex',
+  /**
+   * How much a shut section hides. Shown only while it is shut. The outer box
+   * is one heading line tall — sized in the heading's em, like the chevron —
+   * so the small number centres on the same line the chevron does.
+   */
+  foldCount: 'hidden h-[1.3em] items-center [details:not([open])>summary>&]:flex',
+  foldCountText: 'font-mono text-[11px] font-normal normal-case leading-none tracking-normal text-ink-600',
   /**
    * The fold mark. As tall as one line of its heading so it centres on the
    * first line whatever the size; points right when the section is shut and
@@ -177,37 +181,42 @@ function InlineRun({ nodes, ctx }: { nodes: Inline[]; ctx: Ctx }) {
   );
 }
 
-function NodeRef({ id, text, ctx }: { id: string; text: string; ctx: Ctx }) {
-  const target = ctx.resolveNode?.(id) ?? null;
-  const open = () => ctx.onOpenNode?.(id);
-  if (target === null) {
+function NodeRef({ node, ctx }: { node: Extract<Inline, { kind: 'node-ref' }>; ctx: Ctx }) {
+  const target = ctx.resolveNode?.(node.id) ?? null;
+  const open = () => ctx.onOpenNode?.(node.id);
+  if (target !== null) {
+    // A span, not a button: a button is inline-block and cannot wrap mid-title.
     return (
-      <button type="button" className={STYLE.nodeRef} style={LINK_STYLE} title="open this node" onClick={open}>
-        {text}
-      </button>
+      <span
+        role="button"
+        tabIndex={0}
+        className={STYLE.nodeChip}
+        style={{ color: target.color }}
+        title={node.text}
+        onClick={open}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            open();
+          }
+        }}
+      >
+        <span aria-hidden className={STYLE.nodeChipMark}>
+          ↗
+        </span>
+        {target.title}
+      </span>
     );
   }
-  // A span, not a button: a button is inline-block and cannot wrap mid-title.
+  // Unresolved. What it was: code stays code, a prefix stays a word — only a
+  // whole ULID is unmistakably an id, and that one is offered as a link so a
+  // click can at least say the node is not on the graph.
+  if (node.code) return <code className={STYLE.code}>{node.text}</code>;
+  if (!node.full) return node.text;
   return (
-    <span
-      role="button"
-      tabIndex={0}
-      className={STYLE.nodeChip}
-      style={{ color: target.color }}
-      title={text}
-      onClick={open}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          open();
-        }
-      }}
-    >
-      <span aria-hidden className={STYLE.nodeChipMark}>
-        ↗
-      </span>
-      {target.title}
-    </span>
+    <button type="button" className={STYLE.nodeRef} style={LINK_STYLE} title="open this node" onClick={open}>
+      {node.text}
+    </button>
   );
 }
 
@@ -244,7 +253,7 @@ function inlineElement(node: Inline, ctx: Ctx): ReactNode {
         </a>
       );
     case 'node-ref':
-      return <NodeRef id={node.id} text={node.text} ctx={ctx} />;
+      return <NodeRef node={node} ctx={ctx} />;
   }
 }
 
@@ -381,7 +390,7 @@ function SectionView({
           <InlineRun nodes={heading.children} ctx={ctx} />
         </Tag>
         <span aria-hidden className={STYLE.foldCount}>
-          {children.length}
+          <span className={STYLE.foldCountText}>{children.length}</span>
         </span>
         <Chevron />
       </summary>

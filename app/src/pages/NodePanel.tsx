@@ -210,12 +210,20 @@ export function NodePanel({
     () => (snapshot ? relationships(node.fm.id, snapshot) : []),
     [snapshot, node.fm.id],
   );
-  // A bare id in the body reads as its node's title, in its type's colour.
-  // One map per snapshot, not per id: a close-out can mention dozens.
+  // An id in the body reads as its node's title, in its type's colour. Whole
+  // ids hit a map; the 8–10 character prefixes documents quote scan once and
+  // are remembered, so a close-out that cites forty rulings scans forty times,
+  // not forty times per render.
   const resolveNode = useMemo(() => {
-    const byId = new Map(snapshot?.nodes.map((n) => [n.fm.id, n]) ?? []);
-    return (id: string): ResolvedNode | null => {
-      const target = byId.get(id);
+    const nodes = snapshot?.nodes ?? [];
+    const byId = new Map(nodes.map((n) => [n.fm.id, n]));
+    const byPrefix = new Map<string, NodeSnapshot | null>();
+    return (ref: string): ResolvedNode | null => {
+      let target = byId.get(ref) ?? null;
+      if (target === null && ref.length < 26) {
+        if (!byPrefix.has(ref)) byPrefix.set(ref, nodes.find((n) => n.fm.id.startsWith(ref)) ?? null);
+        target = byPrefix.get(ref) ?? null;
+      }
       return target ? { title: target.fm.title, color: typeColor(target.fm.type) } : null;
     };
   }, [snapshot]);

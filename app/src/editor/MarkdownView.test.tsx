@@ -101,10 +101,30 @@ describe('MarkdownView', () => {
     expect(out).not.toContain('>01KZZGV80B4QF1XW2YHM3NRT5C<');
   });
 
+  it('resolves a quoted prefix and a backticked id to the same chip', () => {
+    const resolveNode = (id: string) =>
+      '01KZZGV80B4QF1XW2YHM3NRT5C'.startsWith(id) ? { title: 'the camera ruling', color: 'c' } : null;
+    for (const source of ['see 01kzzgv80b for why', 'see `01KZZGV80B` for why']) {
+      const out = renderToStaticMarkup(createElement(MarkdownView, { source, resolveNode }));
+      expect(out).toContain('the camera ruling</span>');
+      expect(out).not.toContain('01KZZGV80B<');
+    }
+  });
+
+  it('leaves an unresolved prefix as the text or code it was', () => {
+    const prose = html('date 2026091100 is not a node');
+    expect(prose).not.toContain('<button');
+    expect(prose).toContain('date 2026091100 is not a node');
+    const code = html('path `01M21RJYQP` unknown');
+    expect(code).not.toContain('<button');
+    expect(code).toContain('<code');
+    expect(code).toContain('01M21RJYQP</code>');
+  });
+
   it('tells a shut section how much it hides', () => {
     const out = html('# A\n\none\n\ntwo\n\n## B\n\nthree');
     // A owns two paragraphs and one subsection; B owns one paragraph.
-    const counts = [...out.matchAll(/aria-hidden="true" class="hidden[^"]*">(\d+)</g)].map((m) => m[1]);
+    const counts = [...out.matchAll(/aria-hidden="true" class="hidden[^"]*"><span[^>]*>(\d+)</g)].map((m) => m[1]);
     expect(counts).toEqual(['3', '1']);
   });
 

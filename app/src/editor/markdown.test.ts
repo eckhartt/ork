@@ -234,12 +234,13 @@ describe('node references', () => {
     if (ref?.kind !== 'node-ref') throw new Error('no ref');
     expect(ref.id).toBe('01KZZGV80B4QF1XW2YHM3NRT5C');
     expect(ref.text).toBe('01kzzgv80b4qf1xw2yhm3nrt5c');
+    expect(ref.full).toBe(true);
   });
 
   it('ignores near-misses', () => {
-    // 25 chars, embedded in a word, and an illegal character.
+    // Too short to be even a prefix, embedded in a word, and an illegal character.
     for (const source of [
-      'short 01KZZGV80B4QF1XW2YHM3NRT5 end',
+      'short 01KZZGV end',
       'stuck x01KZZGV80B4QF1XW2YHM3NRT5C end',
       'bad 01KZZGV80B4QF1XW2YHM3NRTIL end',
     ]) {
@@ -247,6 +248,23 @@ describe('node references', () => {
       if (b.kind !== 'paragraph') throw new Error(b.kind);
       expect(b.children.every((c) => c.kind !== 'node-ref')).toBe(true);
     }
+  });
+
+  it('marks a quoted prefix as a candidate, not a whole id', () => {
+    const b = block('ruling 01kzzw49kx frozen');
+    if (b.kind !== 'paragraph') throw new Error(b.kind);
+    const ref = b.children.find((c) => c.kind === 'node-ref');
+    if (ref?.kind !== 'node-ref') throw new Error('no ref');
+    expect(ref).toMatchObject({ id: '01KZZW49KX', text: '01kzzw49kx', full: false, code: false });
+  });
+
+  it('reads a code span that is nothing but an id as a reference', () => {
+    const b = block('spec `01M21RJYQP` filed');
+    if (b.kind !== 'paragraph') throw new Error(b.kind);
+    expect(b.children.map((c) => c.kind)).toEqual(['text', 'node-ref', 'text']);
+    const ref = b.children[1]!;
+    if (ref.kind !== 'node-ref') throw new Error(ref.kind);
+    expect(ref).toMatchObject({ id: '01M21RJYQP', text: '01M21RJYQP', full: false, code: true });
   });
 
   it('does not linkify inside inline code', () => {

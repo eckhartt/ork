@@ -25,8 +25,14 @@ export type Inline =
   | { kind: 'strong'; children: Inline[] }
   | { kind: 'strike'; children: Inline[] }
   | { kind: 'link'; href: string; children: Inline[] }
-  /** A bare ULID in body text — rendered as a link to that node. */
-  | { kind: 'node-ref'; id: string; text: string }
+  /**
+   * A node reference: a ULID, or the 8–10 character prefix people quote,
+   * bare in prose or alone inside backticks. `id` is uppercased so it can be
+   * looked up as written in frontmatter; `full` says whether it is a whole
+   * ULID or a prefix; `code` says it came from a code span, so an unresolved
+   * one can still be drawn as the code it was.
+   */
+  | { kind: 'node-ref'; id: string; text: string; full: boolean; code: boolean }
   | { kind: 'break' };
 
 export interface ListItem {
@@ -80,11 +86,21 @@ const MARKS = new Set([
 ]);
 
 /**
- * A ULID: 26 chars of Crockford base32, first char 0–7, not embedded in a
- * longer word. Bodies quote ids in either case; node ids are stored uppercase,
- * so the ref is uppercased before it is used as one.
+ * A reference as it appears in text: a whole ULID (26 chars of Crockford
+ * base32, first char 0–7) or the prefix people quote — the CLI prints ten
+ * characters, the panel eight — not embedded in a longer word. Bodies quote
+ * ids in either case; node ids are stored uppercase, so the ref is uppercased
+ * before it is used as one. A prefix is only a *candidate*: the view draws it
+ * as a link when the graph resolves it and as plain text otherwise, so a
+ * stray ten-character token never becomes a route to nowhere.
  */
-const ULID = /(?<![0-9A-Za-z])[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}(?![0-9A-Za-z])/g;
+const REF_CHARS = '[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{7,25}';
+const REF = new RegExp(`(?<![0-9A-Za-z])${REF_CHARS}(?![0-9A-Za-z])`, 'g');
+const WHOLE_REF = new RegExp(`^${REF_CHARS}$`);
+
+function ref(text: string, code: boolean): Inline {
+  return { kind: 'node-ref', id: text.toUpperCase(), text, full: text.length === 26, code };
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -107,13 +123,13 @@ function decodeEntity(raw: string): string {
   return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw;
 }
 
-/** Plain text, with any bare ULIDs split out as node references. */
+/** Plain text, with any bare node references split out. */
 function textRuns(text: string): Inline[] {
   const runs: Inline[] = [];
   let last = 0;
-  for (const match of text.matchAll(ULID)) {
+  for (const match of text.matchAll(REF)) {
     if (match.index > last) runs.push({ kind: 'text', text: text.slice(last, match.index) });
-    runs.push({ kind: 'node-ref', id: match[0].toUpperCase(), text: match[0] });
+    runs.push(ref(match[0], false));
     last = match.index + match[0].length;
   }
   if (last < text.length) runs.push({ kind: 'text', text: text.slice(last) });
@@ -181,8 +197,12 @@ function inlines(src: string, node: SyntaxNode, insideLink = false): Inline[] {
       out.push({ kind: 'strong', children: inlines(src, child, insideLink) });
     else if (name === 'Strikethrough')
       out.push({ kind: 'strike', children: inlines(src, child, insideLink) });
-    else if (name === 'InlineCode')
-      out.push({ kind: 'code', text: betweenMarks(src, child, 'CodeMark') });
+    else if (name === 'InlineCode') {
+      // A code span that is nothing but an id is how this repository's own
+      // documents cite a node — `01M21RJYQP` — so it is a reference first.
+      const text = betweenMarks(src, child, 'CodeMark');
+      out.push(WHOLE_REF.test(text.trim()) ? ref(text.trim(), true) : { kind: 'code', text });
+    }
     else if (name === 'Link' || name === 'Image')
       out.push({ kind: 'link', href: linkHref(src, child), children: inlines(src, child, true) });
     else if (name === 'URL') {
