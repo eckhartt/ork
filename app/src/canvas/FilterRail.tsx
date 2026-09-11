@@ -992,7 +992,7 @@ export function FilterRail({
   onToggleCanvasMaximize,
 }: FilterRailProps) {
   const [menu, setMenu] = useState<RailMenu>(null);
-  const [orcPlaying, setOrcPlaying] = useState(true);
+  const [orcPlaying, setOrcPlaying] = useState<boolean | null>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -1392,7 +1392,7 @@ export function FilterRail({
             <NeedsYouIcon />
           </StripButton>
         </div>
-        <RailOrc collapsed playing={orcPlaying} onToggle={() => setOrcPlaying((was) => !was)} />
+        <RailOrc collapsed playing={orcPlaying} onPlayingChange={setOrcPlaying} />
         <div className="relative shrink-0">
           <StripButton
             title="filters — the toggles, status and type; the badge counts what is applied"
@@ -1547,7 +1547,7 @@ export function FilterRail({
         </div>
       </div>
 
-      <RailOrc collapsed={false} playing={orcPlaying} onToggle={() => setOrcPlaying((was) => !was)} />
+      <RailOrc collapsed={false} playing={orcPlaying} onPlayingChange={setOrcPlaying} />
 
       {/* Pinned to the bottom: the single truth for what is filtering the
           graph, derived from the state above on every render. Chips stack —

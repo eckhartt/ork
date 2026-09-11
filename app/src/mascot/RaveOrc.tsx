@@ -6,6 +6,8 @@ import './rave-orc.css';
 export type RaveOrcProps = {
   mode?: DanceMode;
   playing?: boolean;
+  /** Set false only after an explicit request to animate. */
+  respectReducedMotion?: boolean;
   bpm?: number;
   energy?: number;
   palette?: number;
@@ -16,7 +18,7 @@ export type RaveOrcProps = {
 };
 
 /** A decorative, silent mascot. No transport, storage, or app-state dependencies. */
-export function RaveOrc({ mode = 'auto', playing = true, bpm = 128, energy = 1, palette = 0, size = 112, lights = true, className = '', onMoveChange }: RaveOrcProps) {
+export function RaveOrc({ mode = 'auto', playing = true, respectReducedMotion = true, bpm = 128, energy = 1, palette = 0, size = 112, lights = true, className = '', onMoveChange }: RaveOrcProps) {
   const host = useRef<HTMLDivElement>(null);
   const uniqueId = useId().replace(/[^a-zA-Z0-9]/g, '');
   // Keep the injected subtree stable: React must not replace the SVG nodes
@@ -24,9 +26,9 @@ export function RaveOrc({ mode = 'auto', playing = true, bpm = 128, energy = 1, 
   const artwork = useMemo(() => <div className="rave-orc__art" dangerouslySetInnerHTML={{
     __html: rig.replaceAll('ork-', `ork-${uniqueId}-`),
   }} />, [uniqueId]);
-  const settings = useRef({ mode, playing, bpm, energy, onMoveChange });
+  const settings = useRef({ mode, playing, respectReducedMotion, bpm, energy, onMoveChange });
   const colors = PALETTES[palette] ?? PALETTES[0];
-  useEffect(() => { settings.current = { mode, playing, bpm, energy, onMoveChange }; }, [mode, playing, bpm, energy, onMoveChange]);
+  useEffect(() => { settings.current = { mode, playing, respectReducedMotion, bpm, energy, onMoveChange }; }, [mode, playing, respectReducedMotion, bpm, energy, onMoveChange]);
 
   useEffect(() => {
     const element = host.current;
@@ -45,7 +47,7 @@ export function RaveOrc({ mode = 'auto', playing = true, bpm = 128, energy = 1, 
       const elapsed = last ? Math.min((now - last) / 1000, .1) : 0;
       last = now;
       const opts = settings.current;
-      if (!opts.playing || !inView || document.hidden || motion.matches) return;
+      if (!opts.playing || !inView || document.hidden || (opts.respectReducedMotion && motion.matches)) return;
       const advance = elapsed * Math.min(180, Math.max(60, opts.bpm)) / 60;
       beat += advance;
       phrase += advance;
@@ -65,8 +67,9 @@ export function RaveOrc({ mode = 'auto', playing = true, bpm = 128, energy = 1, 
     const sync = () => {
       cancelAnimationFrame(frame);
       last = 0;
-      if (motion.matches) { current = REST; paint(REST); }
-      if (settings.current.playing && inView && !document.hidden && !motion.matches) frame = requestAnimationFrame(tick);
+      const reduceMotion = settings.current.respectReducedMotion && motion.matches;
+      if (reduceMotion) { current = REST; paint(REST); }
+      if (settings.current.playing && inView && !document.hidden && !reduceMotion) frame = requestAnimationFrame(tick);
     };
     const observer = new IntersectionObserver(entries => { inView = entries[0]?.isIntersecting ?? true; sync(); });
     observer.observe(element);
@@ -85,7 +88,7 @@ export function RaveOrc({ mode = 'auto', playing = true, bpm = 128, energy = 1, 
       element.removeEventListener('ork-rave-settings', sync);
     };
   }, []);
-  useEffect(() => { host.current?.dispatchEvent(new Event('ork-rave-settings')); }, [playing, mode]);
+  useEffect(() => { host.current?.dispatchEvent(new Event('ork-rave-settings')); }, [playing, mode, respectReducedMotion]);
 
   return <div
     ref={host}
