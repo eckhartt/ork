@@ -1,6 +1,6 @@
 [package]
 name = "ork-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "ork desktop shell: thin Rust chassis supervising the Node daemon"
 edition = "2021"
 # The crate has two binaries now (see `[[bin]]` below), so "the app" has to be

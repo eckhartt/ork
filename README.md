@@ -57,12 +57,20 @@ renders as a document in the app. The audit log is git itself —
 The default taxonomy (each repo can change it in `config.yml` on the data
 branch — re-run `ork write-skill` after editing it so the skills follow):
 
-- **Types** — `feature` (a unit of buildable work; records which PR and
-  branch realize it), `doc`, `research` (read-only sessions), `session`
-  (close-out records, created by `ork session close` — never by hand),
-  `group`, `decision` (frozen once done).
+- **Types** — `feature`, `bug` and `spike` (units of takeable work; each
+  records which PR and branch realize it and gets a git worktree), `doc`,
+  `research` (read-only sessions), `diagram`, `group`, `decision` (frozen
+  once ruled), and `session` (close-out records, created by
+  `ork session close` — never by hand).
 - **Edges** — `relates`, `implements`, `supersedes`, `blocks`.
-- **Statuses** — `idea`, `active`, `done`, `archived`.
+- **Statuses** — declared per type, and every name maps to one of four
+  categories: `todo`, `active`, `done`, `dropped`. Work types use those four
+  names directly; a `doc` moves `planned → draft → living → filed`; a
+  `decision` moves `proposed → deciding → ruled` (or `moot`). Cross-type
+  questions ask by category, never by name.
+- **Archived** is a flag, not a status. `ork archive <ref>` hides a node from
+  listings without changing what happened to it; `ork restore <ref>` brings
+  it back.
 
 The taxonomy is data on that branch rather than something the binary
 hardcodes, so a graph created before a type existed can still adopt it:
@@ -74,13 +82,18 @@ rewrites your skill files — re-run `ork write-skill` after either.
 
 A few rules do most of the work:
 
-- A `decision` node's body freezes when it reaches `done`; changing course
-  means a new node with a `supersedes` edge. There is no delete — `archived`
-  is the only removal, and archived nodes stay readable.
+- A `decision` node freezes once it is `ruled` or `moot`; changing course
+  means a new node with a `supersedes` edge. There is no delete —
+  `ork archive` is the only removal, and archived nodes stay readable.
 - `blocked` is never stored. It is derived from incoming `blocks` edges, and
-  `ork frontier <ref>` computes what is takeable right now: open, unblocked,
-  unclaimed. (A claim is just a `claimed` meta key a session sets when it
-  picks up a node and clears when it releases it.)
+  `ork frontier <ref>` computes what is takeable right now: todo, unblocked,
+  unclaimed. A claim is atomic: `ork claim <ref> --owner <label>` takes it and
+  hands back a token, `ork release <ref> --token <token>` gives it back, and a
+  node someone else holds answers with a conflict rather than a second owner.
+- A body write names the version it read. `ork body <ref> --stdin` requires
+  `--expect-body-version`, and a stale version is refused with the competing
+  text rather than overwritten — the same precondition the app's editor uses,
+  so two writers cannot silently lose each other's edit.
 - Every agent session ends with `ork session close`, which writes a close-out
   record for the *next* session, attached to the node it worked on. Blank or
   boilerplate close-outs are refused.
@@ -187,6 +200,23 @@ state — which stays readable with no daemon running. `ORK_HOME` selects a
 different home, and each home is its own service. An exported `ORK_SOCKET`
 must name the service for the home you selected, or it is refused with
 `ORK_SOCKET_OVERRIDE_STALE` rather than quietly used.
+
+The home also holds `state.sqlite3`: the machine-local state that is not part
+of any graph — which repositories are registered and open, the window's
+arrangement (tabs, panes, selection), global preferences, and live session
+tethers. It is written only by the service, through one ordered queue, and
+its schema upgrades itself on the first start of a build that extends it,
+backing the file up under `~/.ork/migrations/<id>/` first. Graph content
+never lives there; presentation never lives in git.
+
+```sh
+ork daemon stop       # drain the work already accepted, release the locks, exit
+ork daemon force-stop # record the marker and signal the process, when it will not
+```
+
+A stop is durable and irreversible: the service records why it stopped before
+it starts draining, and a window that was attached stays disconnected until
+you ask it to reconnect, rather than starting a service you just stopped.
 
 One service serves every repository you work in. A command opens a session on
 it, then opens the repository this invocation is about — explicit `--repo`,
@@ -302,11 +332,23 @@ graph.
 cd app && ORK_REPO=<path-to-your-repo> bun run tauri dev
 ```
 
-Point `ORK_REPO` at a repository where `ork init` has run. The app spawns
-the daemon as a supervised sidecar and renders the graph as a canvas:
+Point `ORK_REPO` at a repository where `ork init` has run. The app joins the
+shared service for your ork home through the same election the CLI uses —
+it never runs a daemon of its own — and renders the graph as a canvas:
 nested containers, drag-to-connect, drill-in navigation, a markdown editor
 for node bodies, and frontier/blocked/needs-you accents driven by the same
 derived state the CLI reports.
+
+One window holds several repositories. The switcher on the rail moves
+between them without reloading anything; each repository keeps its own
+canvas, tabs and needs-you count, and a repository that fails or goes
+unavailable in the background never blocks the one you are looking at. Open
+list, selection, tabs and pane sizes are stored in local state and come back
+on the next launch. Unsaved text survives the things that usually lose it: a
+draft is kept outside the editor until the service acknowledges it, a save
+that conflicts with an edit made elsewhere shows the other edit and keeps
+yours behind Copy / Discard, and closing a repository or quitting flushes
+what is pending first and refuses to close over anything it could not store.
 
 **Where the app installs to.** On launch the app copies its bundled CLI,
 daemon and native service host into `~/.ork/versions/<build>/` and points
@@ -321,6 +363,46 @@ dialog hands you the one `export PATH` line that reaches the shim. Set
 The `ork` menu shows the build the app is running, and the status area in
 the window shows the daemon's; when they differ, the daemon is still running
 from the build before the app was replaced and a relaunch is the fix.
+
+### Upgrading from 0.1
+
+0.2 is the shared-service release, and it changes two things on disk:
+graph format 2 becomes **format 3** (claims carry a token, presentation
+keys leave git), and the per-repository daemons and their layout files give
+way to one service per home with `state.sqlite3`. Neither happens on its own.
+A repository at format 2 opens as `migrate-required` — readable enough to say
+so, and nothing else — until you convert it:
+
+```sh
+ork migrate --shared-daemon --initial   # once per home: every declared
+                                        # repository, plus recents, layouts
+                                        # and any tab export from the old UI
+ork migrate --shared-daemon             # later, for one repository at a time
+```
+
+The initial cutover runs in whole-home maintenance. It inventories the old
+installation and refuses to proceed while an old daemon, an old window or a
+busy old CLI is still alive — it names the process and what to do about it,
+and never kills anything. Then, checkpoint by checkpoint: it backs every data
+branch up as a git bundle under `~/.ork/migrations/<id>/`, stages the
+imported settings, converts each graph in one auditable commit, publishes the
+lot in one SQLite transaction, and only then admits ordinary requests. A
+crash or a refusal at any point keeps the home in maintenance with every file
+where it was; nothing is ever rolled back for you.
+
+```sh
+ork migrate status [<id>]   # what stopped, where, and why — no service needed
+ork migrate resume <id>     # carry on, under the ownership that makes it safe
+ork migrate recover [<id>]  # stage the retained backups somewhere separate
+ork migrate restore <id> --repo <path> | --local-state
+                            # put a backup back, after capturing what is live now
+ork migrate prune           # drop old recovery sets — never the last one
+```
+
+After the cutover, agent sessions that were alive across it have to catch up:
+use the new `ork` on PATH, unset any inherited `ORK_SOCKET`, take claims again
+(every legacy claim was cleared by the conversion) and `ork tether` again. The
+cutover's report says exactly that.
 
 ### Browser dev (no Tauri)
 
@@ -338,9 +420,11 @@ cd app && bun run dev
 
 ```sh
 bun install
-bun run build       # the CLI test suite runs the built dist/, so build first
-bun run test        # core, cli, daemon — on the Bun runtime
-bun run test:app    # the app's own suite
+bun run build             # the CLI test suite runs the built dist/, so build first
+bun run test              # core, cli, daemon — on the Bun runtime
+bun run test:app          # the app's own suite
+bun run bundle:resources  # the packaged artifact set: CLI, daemon, host, manifest
+bun run smoke:resources   # the release smoke on that set, in a disposable home
 ```
 
 ### One build ID, in development too
