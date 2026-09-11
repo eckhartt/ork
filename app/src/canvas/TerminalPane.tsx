@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal } from '@xterm/xterm';
+import { ClipboardAddon } from '@xterm/addon-clipboard';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import { useOrk } from '../data/connection.js';
+import {
+  readTerminalShell,
+  terminalShellTitle,
+  toggleTerminalShell,
+  type TerminalShell,
+} from './terminalShell.js';
 import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
 import { terminalOptions } from './terminalTheme.js';
 import { MaximizeButton } from './MaximizeButton.js';
@@ -69,6 +76,14 @@ export interface TerminalPaneProps {
    * thing inside an effect, and there is nothing to re-render when it changes.
    */
   focusRef: RefObject<(() => void) | null>;
+  /**
+   * The stored preference: what a NEW shell is. The chassis is told it when
+   * the pane asks for its endpoint and honours it for a shell it starts then;
+   * a shell already running is what it is, and the header says which.
+   */
+  shell: TerminalShell;
+  /** The header's button stores the other mode here, then asks for the switch. */
+  onSetShell: (next: TerminalShell) => void;
 }
 
 export function TerminalPane({
@@ -76,6 +91,8 @@ export function TerminalPane({
   maximized,
   onToggleMaximize,
   focusRef,
+  shell,
+  onSetShell,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   /**
@@ -97,6 +114,19 @@ export function TerminalPane({
    * worse than a dead terminal.
    */
   const [gone, setGone] = useState<string | null>(null);
+  /**
+   * What the shell in the slot actually is, and the chassis's one line when
+   * that is not what was asked — "tmux is not installed". Null until the
+   * endpoint answers; the header shows nothing until then.
+   */
+  const [running, setRunning] = useState<TerminalShell | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  /**
+   * The preference at the moment the endpoint is asked for. A ref for the
+   * same reason `selectedRef` is: the ask must not re-run when it changes.
+   */
+  const shellRef = useRef(shell);
+  shellRef.current = shell;
   /** Kept so the header's buttons can reach the live socket and terminal. */
   const termRef = useRef<Terminal | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
@@ -118,6 +148,18 @@ export function TerminalPane({
     termRef.current?.focus();
   }, [send]);
 
+  /**
+   * Flip the preference and switch the running shell to match. The chassis
+   * ends the one in the slot and starts the other kind: an `exit` frame and
+   * then a `respawned` one, which is what the screen shows too.
+   */
+  const switchShell = useCallback(() => {
+    const next = toggleTerminalShell(running ?? shell);
+    onSetShell(next);
+    send(JSON.stringify({ shell: next }));
+    termRef.current?.focus();
+  }, [onSetShell, running, send, shell]);
+
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -128,6 +170,8 @@ export function TerminalPane({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon(openLink));
+    // OSC 52: what tmux's copy mode uses to reach the clipboard through us.
+    term.loadAddon(new ClipboardAddon());
     term.open(host);
     termRef.current = term;
     focusRef.current = () => term.focus();
@@ -200,9 +244,14 @@ export function TerminalPane({
     const observer = new ResizeObserver(refit);
     observer.observe(host);
 
-    void invoke<{ url: string }>('terminal_endpoint', { selected: selectedRef.current })
+    void invoke<{ url: string; shell?: unknown; note?: unknown }>('terminal_endpoint', {
+      selected: selectedRef.current,
+      shell: shellRef.current,
+    })
       .then((endpoint) => {
         if (closed) return;
+        setRunning(readTerminalShell(endpoint.shell));
+        setNote(typeof endpoint.note === 'string' && endpoint.note !== '' ? endpoint.note : null);
         const ws = new WebSocket(endpoint.url);
         ws.binaryType = 'arraybuffer';
         socketRef.current = ws;
@@ -228,6 +277,8 @@ export function TerminalPane({
               // here would be the dead shell's, with a live prompt under it.
               term.reset();
               setGone(null);
+              if (frame.shell !== null) setRunning(frame.shell);
+              setNote(frame.note);
               resize();
             }
             return;
@@ -273,6 +324,33 @@ export function TerminalPane({
           trouble !== null && (
             <span className="truncate font-mono text-[10px] text-danger">{trouble}</span>
           )
+        )}
+        {note !== null && gone === null && trouble === null && (
+          <span className="truncate font-mono text-[10px] text-ink-400">{note}</span>
+        )}
+        <div className="min-w-0 flex-1" />
+        {/* The shell's kind, and the switch. Pressed while tmux is what is
+            running — the answer, not the preference — so a machine without
+            tmux shows the button up even with the preference set. */}
+        {running !== null && (
+          <button
+            type="button"
+            onClick={switchShell}
+            title={terminalShellTitle(running)}
+            aria-pressed={running === 'tmux'}
+            className="flex h-[22px] shrink-0 items-center rounded-[5px] border px-2 font-mono text-[10.5px] hover:text-ink-50"
+            style={
+              running === 'tmux'
+                ? {
+                    borderColor: 'var(--color-ink-700)',
+                    background: 'var(--color-ink-800)',
+                    color: 'var(--color-ink-50)',
+                  }
+                : { borderColor: 'var(--color-ink-800)', color: 'var(--color-ink-400)' }
+            }
+          >
+            tmux
+          </button>
         )}
         {gone !== null && (
           <button

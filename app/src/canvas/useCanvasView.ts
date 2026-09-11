@@ -13,6 +13,7 @@ import { NO_DEVIATIONS, sameVisibility, type VisibilityDeviations } from './visi
 import { DEFAULT_PANEL_WIDTH } from './splitPane.js';
 import { DEFAULT_ACTIVITY_OPEN } from './activityPrefs.js';
 import { DEFAULT_RAIL_MODE, type RailMode } from './railPrefs.js';
+import { DEFAULT_TERMINAL_SHELL, type TerminalShell } from './terminalShell.js';
 import { DEFAULT_TERMINAL_WIDTH } from './terminalSplit.js';
 
 /**
@@ -80,6 +81,14 @@ export interface CanvasPrefs {
    */
   terminalWidth: number;
   setTerminalWidth: (next: number) => void;
+  /**
+   * What the terminal pane's shell is — plain, or inside the one tmux session
+   * `ork`. Global: there is one window per Ork home and one shell in it. It
+   * decides what the NEXT shell is; the pane's own button both stores it and
+   * asks the chassis to switch the running one.
+   */
+  terminalShell: TerminalShell;
+  setTerminalShell: (next: TerminalShell) => void;
 }
 
 function viewOf(presentation: GraphPresentation): CanvasView {
@@ -116,6 +125,9 @@ export function useCanvasPrefs(): CanvasPrefs {
   );
   const [railMode, setRailModeState] = useState<RailMode>(() =>
     settled ? preferences.railMode : DEFAULT_RAIL_MODE,
+  );
+  const [terminalShell, setTerminalShellState] = useState<TerminalShell>(() =>
+    settled ? (preferences.terminalShell ?? DEFAULT_TERMINAL_SHELL) : DEFAULT_TERMINAL_SHELL,
   );
 
   /**
@@ -200,6 +212,11 @@ export function useCanvasPrefs(): CanvasPrefs {
     setRailMode: useCallback((next: RailMode) => {
       setRailModeState(next);
       if (writable.current) savePreferences({ railMode: next }, false);
+    }, []),
+    terminalShell,
+    setTerminalShell: useCallback((next: TerminalShell) => {
+      setTerminalShellState(next);
+      if (writable.current) savePreferences({ terminalShell: next }, false);
     }, []),
   };
 }

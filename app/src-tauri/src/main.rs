@@ -975,6 +975,7 @@ fn terminal_endpoint(
     state: State<AppState>,
     terminal: State<Terminal>,
     selected: Option<String>,
+    shell: Option<String>,
 ) -> Result<terminal::Endpoint, String> {
     let home = app.path().home_dir().ok().map(|home| home.display().to_string());
     let cwd = terminal_cwd(
@@ -983,7 +984,10 @@ fn terminal_endpoint(
         home.as_deref(),
         |path| Path::new(path).is_dir(),
     );
-    terminal.endpoint(LABEL, cwd)
+    // The page's stored preference decides what a NEW shell is; an existing
+    // one is what it is, and the endpoint says which.
+    let mode = terminal::ShellMode::parse(shell.as_deref());
+    terminal.endpoint(LABEL, terminal::Launch { cwd, mode, path: child_path() })
 }
 
 /// Where a new window lifetime's login shell opens: "the valid explicit launch

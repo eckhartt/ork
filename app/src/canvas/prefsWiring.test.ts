@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_PREFERENCES, DEFAULT_PRESENTATION } from '@ork/core/types';
 import { DEFAULT_ACTIVITY_OPEN } from './activityPrefs.js';
 import { DEFAULT_RAIL_MODE } from './railPrefs.js';
+import { DEFAULT_TERMINAL_SHELL } from './terminalShell.js';
 import { DEFAULT_PANEL_WIDTH } from './splitPane.js';
 import { DEFAULT_TERMINAL_WIDTH } from './terminalSplit.js';
 import { DEFAULT_VIEW } from './viewMode.js';
@@ -44,6 +45,7 @@ describe('the defaults are the specification’s', () => {
     expect(DEFAULT_PANEL_WIDTH).toBe(DEFAULT_PREFERENCES.panelWidth);
     expect(DEFAULT_RAIL_MODE).toBe(DEFAULT_PREFERENCES.railMode);
     expect(DEFAULT_ACTIVITY_OPEN).toBe(DEFAULT_PREFERENCES.activityOpen);
+    expect(DEFAULT_TERMINAL_SHELL).toBe(DEFAULT_PREFERENCES.terminalShell);
     expect(DEFAULT_VIEW).toEqual({
       mode: DEFAULT_PRESENTATION.viewMode,
       direction: DEFAULT_PRESENTATION.direction,
@@ -84,6 +86,7 @@ describe('what each gesture costs', () => {
     expect(HOOK).toContain('savePreferences({ terminalWidth: next }, true)');
     expect(HOOK).toContain('savePreferences({ activityOpen: next }, false)');
     expect(HOOK).toContain('savePreferences({ railMode: next }, false)');
+    expect(HOOK).toContain('savePreferences({ terminalShell: next }, false)');
   });
 
   it('sends named fields rather than a whole document', () => {

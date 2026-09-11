@@ -267,6 +267,7 @@ describe('one cutover over a home with two legacy repositories', () => {
       terminalWidth: 700,
       railMode: 'collapsed',
       activityOpen: true,
+      terminalShell: 'plain',
     });
 
     // The publication: both registrations, both views, no legacy recents.
@@ -287,6 +288,7 @@ describe('one cutover over a home with two legacy repositories', () => {
       terminalWidth: 700,
       railMode: 'collapsed',
       activityOpen: true,
+      terminalShell: 'plain',
     });
     expect(state.globalSeedCompleted).toBe(true);
 

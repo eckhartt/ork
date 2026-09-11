@@ -105,6 +105,109 @@ pub struct Endpoint {
     /// `ws://127.0.0.1:<port>/pty?token=<token>` — the token rides in the URL
     /// because a browser WebSocket cannot set request headers.
     pub url: String,
+    /// What the shell in this session actually is — `plain` or `tmux`. The
+    /// answer, not the ask: a page that asked for tmux on a machine without
+    /// it gets `plain` here and the reason in `note`.
+    pub shell: String,
+    /// One line for the pane's header when the shell is not what was asked for.
+    pub note: Option<String>,
+}
+
+/// What the page asked the shell to be.
+///
+/// `Tmux` runs the login shell with `exec tmux -u new -A -s ork` — one tmux
+/// session named `ork`, created the first time and attached to every time
+/// after, which is also what lets a shell outlive the app. One window per
+/// Ork home (specification `01M21RJYQP`, decision 7) is why one name is
+/// enough. `Plain` is the login shell on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellMode {
+    Plain,
+    Tmux,
+}
+
+impl ShellMode {
+    /// The page's word for it. Anything unrecognized is `Plain`: a stale page
+    /// asking for a mode this build does not know should get a shell, not a
+    /// refusal.
+    pub fn parse(word: Option<&str>) -> ShellMode {
+        match word {
+            Some("tmux") => ShellMode::Tmux,
+            _ => ShellMode::Plain,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellMode::Plain => "plain",
+            ShellMode::Tmux => "tmux",
+        }
+    }
+}
+
+/// The one tmux session this app ever attaches to.
+const TMUX_SESSION: &str = "ork";
+
+/// What the shell is, as the page last saw it: the mode in the slot and the
+/// note explaining a mode that is not the one asked for.
+type Resolved = (ShellMode, Option<String>);
+
+/// Where the shell is launched from: the handful of things `start` and
+/// `respawn` both need, so a respawn is the shell coming back as it was.
+#[derive(Clone)]
+pub struct Launch {
+    pub cwd: Option<String>,
+    pub mode: ShellMode,
+    /// The PATH tmux is looked up on — the chassis's extended one, since a
+    /// GUI launch's own PATH rarely has Homebrew on it.
+    pub path: String,
+}
+
+/// `tmux` on `path`, as an executable, or None.
+fn find_tmux(path: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    path.split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| std::path::Path::new(dir).join("tmux"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+}
+
+/// The arguments after the login shell's own path: `-l` alone for a plain
+/// shell, `-l -c 'exec <tmux> -u new -A -s ork'` for tmux. Through the login
+/// shell rather than exec'd directly so tmux inherits the PATH and locale the
+/// user's dotfiles set up, which is what the shells inside it will want.
+fn shell_args(mode: ShellMode, tmux: Option<&std::path::Path>) -> Vec<String> {
+    match (mode, tmux) {
+        (ShellMode::Tmux, Some(tmux)) => {
+            let quoted = tmux.display().to_string().replace('\'', "'\\''");
+            vec![
+                "-l".to_string(),
+                "-c".to_string(),
+                format!("exec '{quoted}' -u new -A -s {TMUX_SESSION}"),
+            ]
+        }
+        _ => vec!["-l".to_string()],
+    }
+}
+
+/// What a request for `mode` resolves to on this machine, and why if it is
+/// not what was asked.
+fn resolve_mode(mode: ShellMode, path: &str) -> (ShellMode, Option<std::path::PathBuf>, Option<String>) {
+    match mode {
+        ShellMode::Plain => (ShellMode::Plain, None, None),
+        ShellMode::Tmux => match find_tmux(path) {
+            Some(tmux) => (ShellMode::Tmux, Some(tmux), None),
+            None => (
+                ShellMode::Plain,
+                None,
+                Some("tmux is not installed on PATH — this is a plain shell".to_string()),
+            ),
+        },
+    }
 }
 
 /// What the client thread owes its socket.
@@ -165,6 +268,12 @@ struct Session {
     /// give it. Replaced with the shell on every respawn, so this always kills
     /// the shell that is actually up.
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// What the shell was asked to be. `mode` moves with `switch_shell`; the
+    /// rest is the first shell's, like `cwd`.
+    launch: Mutex<Launch>,
+    /// What the shell in the slot actually is, and the note if that differs
+    /// from the ask. A reattaching page is told this, not what it asked for.
+    resolved: Mutex<Resolved>,
 }
 
 impl Session {
@@ -321,9 +430,11 @@ fn respawn(session: &Arc<Session>) -> Result<(), String> {
     if !session.is_dead() {
         return Err("the shell is still running".to_string());
     }
-    let (shell, reader, child) = open_shell(session.cwd.as_deref())?;
+    let launch = session.launch.lock().unwrap().clone();
+    let (shell, reader, child, resolved) = open_shell(&launch)?;
     // Each lock taken and released in turn — nothing here nests, so this can
     // never meet `publish`'s client-then-ring order head on.
+    *session.resolved.lock().unwrap() = resolved.clone();
     *session.killer.lock().unwrap() = child.clone_killer();
     *session.shell.lock().unwrap() = shell;
     session.ring.lock().unwrap().clear();
@@ -333,8 +444,35 @@ fn respawn(session: &Arc<Session>) -> Result<(), String> {
         let session = Arc::clone(session);
         std::thread::spawn(move || pump(session, generation, reader, child));
     }
-    session.announce(serde_json::json!({ "respawned": {} }).to_string());
+    session.announce(respawned_frame(&resolved));
     Ok(())
+}
+
+fn respawned_frame(resolved: &Resolved) -> String {
+    serde_json::json!({ "respawned": { "shell": resolved.0.as_str(), "note": resolved.1 } })
+        .to_string()
+}
+
+/// How long a live shell gets to die after `kill` before a switch gives up.
+const SWITCH_WAIT: Duration = Duration::from_secs(3);
+
+/// Change what the shell is, now: end the one in the slot and put the other
+/// kind in its place. Under tmux the kill only detaches — the session lives
+/// on — so switching away from tmux loses nothing; switching away from a
+/// plain shell ends it, which is what the pane's button says it will do.
+fn switch_shell(session: &Arc<Session>, mode: ShellMode) -> Result<(), String> {
+    session.launch.lock().unwrap().mode = mode;
+    if !session.is_dead() {
+        session.kill();
+        let deadline = std::time::Instant::now() + SWITCH_WAIT;
+        while !session.is_dead() {
+            if std::time::Instant::now() > deadline {
+                return Err("the shell did not stop".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    respawn(session)
 }
 
 /// What a text frame from the page can ask for.
@@ -360,6 +498,11 @@ fn control(session: &Arc<Session>, text: &str) {
     if message.get("respawn").is_some() {
         if let Err(err) = respawn(session) {
             session.announce(exit_frame(&format!("could not restart the shell: {err}")));
+        }
+    }
+    if let Some(word) = message.get("shell").and_then(serde_json::Value::as_str) {
+        if let Err(err) = switch_shell(session, ShellMode::parse(Some(word))) {
+            session.announce(exit_frame(&format!("could not switch the shell: {err}")));
         }
     }
 }
@@ -519,15 +662,18 @@ fn mint_token() -> Result<String, String> {
 /// terminal. Reading their profile is how that becomes true rather than
 /// nearly true.
 fn open_shell(
-    cwd: Option<&str>,
-) -> Result<(Shell, Box<dyn Read + Send>, Box<dyn Child + Send>), String> {
+    launch: &Launch,
+) -> Result<(Shell, Box<dyn Read + Send>, Box<dyn Child + Send>, Resolved), String> {
     let pair = native_pty_system()
         .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
         .map_err(|err| format!("opening a pty: {err}"))?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| FALLBACK_SHELL.to_string());
+    let (mode, tmux, note) = resolve_mode(launch.mode, &launch.path);
     let mut command = CommandBuilder::new(&shell);
-    command.arg("-l");
+    for arg in shell_args(mode, tmux.as_deref()) {
+        command.arg(arg);
+    }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
     // A GUI launch can arrive with no locale at all, and a terminal that
@@ -536,7 +682,7 @@ fn open_shell(
     if std::env::var("LANG").is_err() {
         command.env("LANG", "en_US.UTF-8");
     }
-    if let Some(dir) = cwd.filter(|dir| std::path::Path::new(dir).is_dir()) {
+    if let Some(dir) = launch.cwd.as_deref().filter(|dir| std::path::Path::new(dir).is_dir()) {
         command.cwd(dir);
     }
 
@@ -549,12 +695,13 @@ fn open_shell(
 
     let reader = pair.master.try_clone_reader().map_err(|err| format!("reading the pty: {err}"))?;
     let writer = pair.master.take_writer().map_err(|err| format!("writing the pty: {err}"))?;
-    Ok((Shell { master: pair.master, writer }, reader, child))
+    Ok((Shell { master: pair.master, writer }, reader, child, (mode, note)))
 }
 
 /// Open the PTY, start the shell, and put a loopback listener in front of it.
-fn start(cwd: Option<String>) -> Result<(Endpoint, Arc<Session>), String> {
-    let (shell, reader, child) = open_shell(cwd.as_deref())?;
+fn start(launch: Launch) -> Result<(Endpoint, Arc<Session>), String> {
+    let (shell, reader, child, resolved) = open_shell(&launch)?;
+    let cwd = launch.cwd.clone();
     let session = Arc::new(Session {
         shell: Mutex::new(shell),
         ring: Mutex::new(ReplayRing::new(RING_BYTES)),
@@ -565,6 +712,8 @@ fn start(cwd: Option<String>) -> Result<(Endpoint, Arc<Session>), String> {
         generation: AtomicU64::new(0),
         cwd,
         killer: Mutex::new(child.clone_killer()),
+        launch: Mutex::new(launch),
+        resolved: Mutex::new(resolved.clone()),
     });
 
     // Loopback, explicitly and only. Nothing about this listener is safe to
@@ -601,7 +750,14 @@ fn start(cwd: Option<String>) -> Result<(Endpoint, Arc<Session>), String> {
     let pumped = Arc::clone(&session);
     std::thread::spawn(move || pump(pumped, 0, reader, child));
 
-    Ok((Endpoint { url: format!("ws://127.0.0.1:{port}/pty?token={token}") }, session))
+    Ok((
+        Endpoint {
+            url: format!("ws://127.0.0.1:{port}/pty?token={token}"),
+            shell: resolved.0.as_str().to_string(),
+            note: resolved.1,
+        },
+        session,
+    ))
 }
 
 /// One window's terminal: its endpoint, where its shell was started, and the
@@ -633,14 +789,19 @@ struct Open<S> {
 fn attach_or_start<S>(
     sessions: &Mutex<HashMap<String, Open<S>>>,
     window: &str,
-    cwd: Option<String>,
-    start: impl FnOnce(Option<String>) -> Result<(Endpoint, S), String>,
+    launch: Launch,
+    start: impl FnOnce(Launch) -> Result<(Endpoint, S), String>,
+    current: impl Fn(&S) -> Resolved,
 ) -> Result<Endpoint, String> {
     let mut sessions = sessions.lock().unwrap();
     if let Some(open) = sessions.get(window) {
-        return Ok(open.endpoint.clone());
+        // The endpoint names the shell that is THERE — which a switch may have
+        // changed since the start — not the one this page would now prefer.
+        let (shell, note) = current(&open.session);
+        return Ok(Endpoint { shell: shell.as_str().to_string(), note, ..open.endpoint.clone() });
     }
-    let (endpoint, session) = start(cwd.clone())?;
+    let cwd = launch.cwd.clone();
+    let (endpoint, session) = start(launch)?;
     sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), cwd, session });
     Ok(endpoint)
 }
@@ -656,11 +817,14 @@ impl Terminal {
     /// The ws URL for `window`'s page, starting that window's shell on the
     /// first ask.
     ///
-    /// `cwd` is where the shell opens — the launch checkout, the selected one,
-    /// or the user's home, decided by the caller. Resolved once, at the first
-    /// ask, and then never again.
-    pub fn endpoint(&self, window: &str, cwd: Option<String>) -> Result<Endpoint, String> {
-        attach_or_start(&self.sessions, window, cwd, start)
+    /// `launch.cwd` is where the shell opens — the launch checkout, the
+    /// selected one, or the user's home, decided by the caller — and
+    /// `launch.mode` what it is. Both resolved once, at the first ask; a
+    /// later ask is told what is there.
+    pub fn endpoint(&self, window: &str, launch: Launch) -> Result<Endpoint, String> {
+        attach_or_start(&self.sessions, window, launch, start, |session| {
+            session.resolved.lock().unwrap().clone()
+        })
     }
 
     /// The window is going: end its shell.
@@ -684,15 +848,30 @@ mod tests {
 
     /// A start that opens nothing: it records what it was asked for and hands
     /// back an endpoint naming the call it was.
-    fn recorder() -> (Arc<Mutex<Vec<Option<String>>>>, impl Fn(Option<String>) -> Result<(Endpoint, ()), String>)
+    fn recorder() -> (Arc<Mutex<Vec<Option<String>>>>, impl Fn(Launch) -> Result<(Endpoint, ()), String>)
     {
         let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&seen);
-        (seen, move |cwd: Option<String>| {
+        (seen, move |launch: Launch| {
             let mut seen = recording.lock().unwrap();
-            seen.push(cwd);
-            Ok((Endpoint { url: format!("ws://127.0.0.1:1/pty?token=t{}", seen.len()) }, ()))
+            seen.push(launch.cwd);
+            Ok((
+                Endpoint {
+                    url: format!("ws://127.0.0.1:1/pty?token=t{}", seen.len()),
+                    shell: "plain".to_string(),
+                    note: None,
+                },
+                (),
+            ))
         })
+    }
+
+    fn at(cwd: Option<&str>) -> Launch {
+        Launch { cwd: cwd.map(str::to_string), mode: ShellMode::Plain, path: String::new() }
+    }
+
+    fn plain(_: &()) -> Resolved {
+        (ShellMode::Plain, None)
     }
 
     // — one PTY for the window's lifetime —
@@ -702,9 +881,9 @@ mod tests {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         let (seen, start) = recorder();
         let first =
-            attach_or_start(&sessions, "main", Some("/work/a".into()), &start).expect("started");
+            attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain).expect("started");
         let again =
-            attach_or_start(&sessions, "main", Some("/work/b".into()), &start).expect("attached");
+            attach_or_start(&sessions, "main", at(Some("/work/b")), &start, plain).expect("attached");
         assert_eq!(first.url, again.url, "the same endpoint, so the same PTY");
         assert_eq!(seen.lock().unwrap().len(), 1, "the shell was started exactly once");
         assert_eq!(sessions.lock().unwrap().len(), 1);
@@ -718,8 +897,8 @@ mod tests {
         // `01M21RJYQP`, decision 7).
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         let (seen, start) = recorder();
-        attach_or_start(&sessions, "main", Some("/work/a".into()), &start).expect("started");
-        attach_or_start(&sessions, "main", Some("/work/b".into()), &start).expect("attached");
+        attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain).expect("started");
+        attach_or_start(&sessions, "main", at(Some("/work/b")), &start, plain).expect("attached");
         assert_eq!(*seen.lock().unwrap(), vec![Some("/work/a".to_string())]);
         assert_eq!(
             sessions.lock().unwrap()["main"].cwd,
@@ -732,7 +911,7 @@ mod tests {
     fn a_window_with_no_repository_still_gets_a_shell() {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         let (seen, start) = recorder();
-        attach_or_start(&sessions, "main", None, &start).expect("started");
+        attach_or_start(&sessions, "main", at(None), &start, plain).expect("started");
         assert_eq!(*seen.lock().unwrap(), vec![None]);
     }
 
@@ -741,9 +920,81 @@ mod tests {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         // `Endpoint` has no `Debug` on purpose — it carries a token — so the
         // refusal is read rather than compared.
-        let refused = attach_or_start(&sessions, "main", None, |_| Err("no pty".to_string()));
+        let refused = attach_or_start(&sessions, "main", at(None), |_| Err("no pty".to_string()), plain);
         assert_eq!(refused.err(), Some("no pty".to_string()));
         assert!(sessions.lock().unwrap().is_empty(), "the next ask may still try");
+    }
+
+    // — what the shell is —
+
+    #[test]
+    fn a_plain_shell_is_the_login_shell_alone() {
+        assert_eq!(shell_args(ShellMode::Plain, None), vec!["-l"]);
+        // Asked for tmux with none to be had: still just the login shell.
+        assert_eq!(shell_args(ShellMode::Tmux, None), vec!["-l"]);
+    }
+
+    #[test]
+    fn tmux_is_create_or_attach_to_the_one_ork_session() {
+        let args = shell_args(ShellMode::Tmux, Some(std::path::Path::new("/opt/homebrew/bin/tmux")));
+        assert_eq!(args[..2], ["-l", "-c"]);
+        assert_eq!(args[2], "exec '/opt/homebrew/bin/tmux' -u new -A -s ork");
+    }
+
+    #[test]
+    fn a_missing_tmux_resolves_to_plain_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("ork-no-tmux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mode, tmux, note) = resolve_mode(ShellMode::Tmux, &dir.display().to_string());
+        assert_eq!(mode, ShellMode::Plain);
+        assert!(tmux.is_none());
+        assert!(note.as_deref().unwrap_or("").contains("tmux is not installed"));
+        // And a plain ask never looks for anything.
+        assert_eq!(resolve_mode(ShellMode::Plain, "/nowhere"), (ShellMode::Plain, None, None));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn a_present_tmux_is_found_on_the_extended_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ork-tmux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("tmux");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("/nowhere:{}", dir.display());
+        let (mode, tmux, note) = resolve_mode(ShellMode::Tmux, &path);
+        assert_eq!((mode, tmux.as_deref(), note), (ShellMode::Tmux, Some(fake.as_path()), None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reattach_reports_the_shell_that_is_there() {
+        // The page reattaches asking for plain; the slot holds tmux (a switch
+        // happened, or the stored preference moved). The endpoint says tmux.
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        let (_, start) = recorder();
+        attach_or_start(&sessions, "main", at(None), &start, plain).expect("started");
+        let again = attach_or_start(&sessions, "main", at(None), &start, |_: &()| {
+            (ShellMode::Tmux, None)
+        })
+        .expect("attached");
+        assert_eq!(again.shell, "tmux");
+    }
+
+    #[test]
+    fn the_page_word_for_a_mode_round_trips_and_unknown_is_plain() {
+        assert_eq!(ShellMode::parse(Some("tmux")), ShellMode::Tmux);
+        assert_eq!(ShellMode::parse(Some("plain")), ShellMode::Plain);
+        assert_eq!(ShellMode::parse(Some("zellij")), ShellMode::Plain);
+        assert_eq!(ShellMode::parse(None), ShellMode::Plain);
+        assert_eq!(ShellMode::Tmux.as_str(), "tmux");
+    }
+
+    #[test]
+    fn the_respawned_frame_names_the_shell() {
+        let frame = respawned_frame(&(ShellMode::Tmux, None));
+        assert_eq!(frame, r#"{"respawned":{"note":null,"shell":"tmux"}}"#);
     }
 
     #[test]

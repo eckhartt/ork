@@ -88,8 +88,28 @@ describe('control frames from the chassis', () => {
     });
   });
 
-  it('reads a respawn', () => {
-    expect(readTerminalFrame('{"respawned":{}}')).toEqual({ kind: 'respawned' });
+  it('reads a respawn, with what the new shell is', () => {
+    expect(readTerminalFrame('{"respawned":{"shell":"tmux","note":null}}')).toEqual({
+      kind: 'respawned',
+      shell: 'tmux',
+      note: null,
+    });
+    expect(
+      readTerminalFrame(
+        '{"respawned":{"shell":"plain","note":"tmux is not installed on PATH — this is a plain shell"}}',
+      ),
+    ).toEqual({
+      kind: 'respawned',
+      shell: 'plain',
+      note: 'tmux is not installed on PATH — this is a plain shell',
+    });
+    // A chassis from before the shell had a name: still a respawn.
+    expect(readTerminalFrame('{"respawned":{}}')).toEqual({ kind: 'respawned', shell: null, note: null });
+    expect(readTerminalFrame('{"respawned":{"shell":"zellij","note":""}}')).toEqual({
+      kind: 'respawned',
+      shell: null,
+      note: null,
+    });
   });
 
   /**
