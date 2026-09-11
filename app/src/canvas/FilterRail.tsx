@@ -9,6 +9,7 @@ import {
 } from 'react';
 import type { AtcWireState } from '@ork/core/types';
 import type { StatusFacetGroup } from '../data/taxonomy.js';
+import { RailOrc } from '../mascot/RailOrc.js';
 import {
   NEIGHBOURHOOD_HOPS,
   TOUCHED_WINDOWS,
@@ -991,6 +992,7 @@ export function FilterRail({
   onToggleCanvasMaximize,
 }: FilterRailProps) {
   const [menu, setMenu] = useState<RailMenu>(null);
+  const [orcPlaying, setOrcPlaying] = useState(true);
   const wrap = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -1390,7 +1392,8 @@ export function FilterRail({
             <NeedsYouIcon />
           </StripButton>
         </div>
-        <div className="relative mt-auto">
+        <RailOrc collapsed playing={orcPlaying} onToggle={() => setOrcPlaying((was) => !was)} />
+        <div className="relative shrink-0">
           <StripButton
             title="filters — the toggles, status and type; the badge counts what is applied"
             active={chips.length > 0}
@@ -1544,11 +1547,13 @@ export function FilterRail({
         </div>
       </div>
 
+      <RailOrc collapsed={false} playing={orcPlaying} onToggle={() => setOrcPlaying((was) => !was)} />
+
       {/* Pinned to the bottom: the single truth for what is filtering the
           graph, derived from the state above on every render. Chips stack —
           no overflow in the vertical placement. */}
       {(chips.length > 0 || canClear) && (
-        <div className="mt-auto flex flex-col gap-[7px]">
+        <div className="flex shrink-0 flex-col gap-[7px]">
           <span className={GROUP_LABEL}>applied {chips.length}</span>
           <div className="flex flex-col gap-1 rounded-md border border-ink-700 bg-ink-900 p-1.5">
             <Chips chips={chips} state={state} onChange={onChange} />

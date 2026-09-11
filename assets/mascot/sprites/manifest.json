@@ -1,0 +1,87 @@
+{
+  "beats": 8,
+  "columns": 8,
+  "frames": 48,
+  "height": 288,
+  "rows": 6,
+  "width": 256,
+  "order": "row-major",
+  "bpm": 128,
+  "durationMs": 3750,
+  "fps": 12.8,
+  "palette": "Acid meadow",
+  "moves": [
+    {
+      "id": "groove",
+      "name": "The warm-up",
+      "note": "A nod. A bounce. We\u2019re in.",
+      "file": "groove.png"
+    },
+    {
+      "id": "shuffle",
+      "name": "Dungeon shuffle",
+      "note": "Surprisingly light on those boots.",
+      "file": "shuffle.png"
+    },
+    {
+      "id": "stomp",
+      "name": "Boss stomp",
+      "note": "The floor had it coming.",
+      "file": "stomp.png"
+    },
+    {
+      "id": "pump",
+      "name": "One more task",
+      "note": "A small victory. A large fist.",
+      "file": "pump.png"
+    },
+    {
+      "id": "headbang",
+      "name": "Merge metal",
+      "note": "The build is green.",
+      "file": "headbang.png"
+    },
+    {
+      "id": "step",
+      "name": "Side quest",
+      "note": "Two steps outside the backlog.",
+      "file": "step.png"
+    },
+    {
+      "id": "wave",
+      "name": "Liquid ork",
+      "note": "No bones. Only flow.",
+      "file": "wave.png"
+    },
+    {
+      "id": "glow",
+      "name": "Glow patrol",
+      "note": "A legendary item, apparently.",
+      "file": "glow.png"
+    },
+    {
+      "id": "heels",
+      "name": "Steel-toe disco",
+      "note": "Heavy armour. Fancy footwork.",
+      "file": "heels.png"
+    },
+    {
+      "id": "reach",
+      "name": "Hands to the ceiling",
+      "note": "The ceiling is somebody else\u2019s problem.",
+      "file": "reach.png"
+    },
+    {
+      "id": "jump",
+      "name": "Ship it",
+      "note": "For the ones worth celebrating.",
+      "file": "jump.png"
+    },
+    {
+      "id": "sway",
+      "name": "After hours",
+      "note": "Still here. Still vibing.",
+      "file": "sway.png"
+    }
+  ]
+}
