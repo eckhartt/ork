@@ -525,6 +525,12 @@ export const ERROR_CODES = {
   ORK_FROZEN: [409],
   ORK_CYCLE: [409],
   ORK_CAPABILITY_UNSUPPORTED: [409],
+  /**
+   * A rejected outcome that restart reconciliation proved never committed:
+   * definitive, not retry-later. An identical retry of the same operation ID
+   * answers it again with the rejected receipt; nothing was written.
+   */
+  ORK_INTERRUPTED: [409],
   ORK_GRAPH_SUSPENDED: [423],
   ORK_BAD_REQUEST: [400],
   ORK_VALIDATION: [400],
@@ -577,9 +583,11 @@ export interface Receipt {
   errorCode?: string;
 }
 
-const ERROR_CODE_SHAPE_RE = /^ORK_[A-Z0-9_]{1,64}$/;
+/** The shape every error code has; a reader accepts an unknown code of this shape. */
+export const ERROR_CODE_SHAPE_RE = /^ORK_[A-Z0-9_]{1,64}$/;
 
-const RECEIPT_FIELDS: Fields = {
+/** A receipt's fields, as `parseReceipt` checks them. Adapters derive their published schemas from these. */
+export const RECEIPT_FIELDS: Fields = {
   operationId: req(operationId, ''),
   graphId: req({ kind: 'string', pattern: GRAPH_ID_RE, describe: 'a graph ID' }, ''),
   generation: req(generation, ''),
@@ -670,7 +678,8 @@ export interface FailureEnvelope extends EnvelopeBase {
 
 export type Envelope<T = unknown> = SuccessEnvelope<T> | FailureEnvelope;
 
-const ENVELOPE_BASE: Fields = {
+/** An envelope's fields, as `parseEnvelope` checks them. Adapters derive their published schemas from these. */
+export const ENVELOPE_FIELDS: Fields = {
   contractVersion: req({ kind: 'integer', min: 1, max: 1_000_000 }, ''),
   serviceId: req({ kind: 'string', pattern: SERVICE_ID_RE, describe: 'a service ID' }, ''),
   ok: req({ kind: 'boolean' }, ''),
@@ -713,7 +722,7 @@ export function parseEnvelope(value: unknown, mode: ParseMode = 'tolerant'): Env
     throw new ContractError('envelope must be an object', 'ORK_BAD_REQUEST', { field: 'envelope' });
   }
   const env = checkFields(
-    ENVELOPE_BASE,
+    ENVELOPE_FIELDS,
     value as Record<string, unknown>,
     '',
     null,

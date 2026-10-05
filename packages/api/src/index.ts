@@ -7,8 +7,10 @@
  * the private administrator interface with its kernel-checked peer identity,
  * the final authorization gate, request-time authorization and discovery,
  * the HTTP ingress for capabilities and graph discovery, the MCP adapter over
- * the pinned SDK's streamable-HTTP transport (not yet started by the service:
- * hosted MCP waits for OAuth), the stopped-service
+ * the pinned SDK's streamable-HTTP transport, one admission controller shared
+ * by every adapter, Ork's own OAuth connector (protected OAuth state,
+ * request-bound owner approval, grants, and the hosted ingress that mounts
+ * MCP only behind its carrier), the stopped-service
  * maintenance commands (`ork-api`), and GitHub repository registration — the
  * GitHub App connector and the registry's stable-identity lifecycle with
  * durable suspension and explicit reconnect.
@@ -33,6 +35,9 @@ export * from './adminIpc.js';
 export * from './http.js';
 export * from './refusal.js';
 export * from './mcp.js';
+export * from './admission.js';
+export * from './oauth.js';
+export * from './connector.js';
 export * from './github.js';
 export * from './registry.js';
 export * from './journal.js';

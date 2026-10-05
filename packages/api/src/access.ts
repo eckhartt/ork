@@ -3,6 +3,7 @@ import type { ManagedStateService } from '@ork/core/managed-state';
 import { OrkError } from '@ork/core/types';
 import { ORK_SCOPE_DENIED, tierSatisfies, type AccessNeed, type KeyStore, type Principal } from './credentials.js';
 import { AuthorizationGate, suspendedError } from './gate.js';
+import { isOAuthPrincipal, type OAuthStore } from './oauth.js';
 
 /**
  * Request-time authorization and graph discovery (specification `01M44SZ5ZZ`
@@ -123,11 +124,22 @@ export const EnrolledGraphDirectory = RegisteredGraphDirectory;
 export type EnrolledGraphDirectory = RegisteredGraphDirectory;
 
 export class Authorizer {
+  private oauth: OAuthStore | null = null;
+
   constructor(
     private readonly keys: KeyStore,
     private readonly directory: GraphDirectory,
     readonly gate: AuthorizationGate,
   ) {}
+
+  /**
+   * Attach the OAuth connector's store, so principals its carrier admitted
+   * are rechecked — carrier and grant — wherever a named key's credential
+   * would be. Without it, an OAuth principal never passes a recheck.
+   */
+  attachOAuth(oauth: OAuthStore): void {
+    this.oauth = oauth;
+  }
 
   /** Authenticate a bearer token. Throws `ORK_UNAUTHENTICATED`. */
   authenticate(token: unknown): Principal {
@@ -153,7 +165,11 @@ export class Authorizer {
 
   /** Request time and every later recheck: credential still valid at its tier, need met, graph available. */
   recheck(principal: Principal, need: AccessNeed, graphId?: string): void {
-    this.keys.recheck(principal);
+    if (isOAuthPrincipal(principal)) {
+      // The carrier (its access token) and the Ork grant, as they stand now.
+      if (this.oauth === null) throw new OrkError('the request is not authenticated', 'ORK_UNAUTHENTICATED');
+      this.oauth.recheck(principal);
+    } else this.keys.recheck(principal);
     this.requireTier(principal, need);
     if (graphId !== undefined) this.requireGraph(graphId);
   }

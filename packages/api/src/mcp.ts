@@ -12,15 +12,11 @@ import {
 import {
   CONTRACT_VERSION,
   ContractError,
+  ENVELOPE_FIELDS,
   ERROR_CODES,
-  GENERATION_RE,
   GRAPH_ID_RE,
-  NODE_ID_RE,
   OPERATIONS,
-  OPERATION_ID_RE,
-  RECEIPT_STATES,
-  REVISION_RE,
-  SERVICE_ID_RE,
+  RECEIPT_FIELDS,
   httpStatusOf,
   isOperationName,
   mcpToolFields,
@@ -39,6 +35,7 @@ import type { Authorizer, GraphDirectory } from './access.js';
 import type { AccessNeed, Principal } from './credentials.js';
 import type { GraphService } from './graphService.js';
 import { DEFAULT_INGRESS_LIMITS, LOOPBACK, boundedBody, type IngressLimits, type RespondPoint } from './http.js';
+import { AdmissionController, type AdmissionTicket } from './admission.js';
 import { Refusal, asRefusal, refusalEnvelope, safeMessage } from './refusal.js';
 
 /**
@@ -105,10 +102,14 @@ export interface PrincipalCarrier {
   /** A label for the credential kind, e.g. `named-key`. */
   readonly kind: string;
   /**
-   * May this carrier admit an external hosted connector? Only OAuth may
-   * (specification §3), and it is not wired yet; every carrier here says no.
+   * May this carrier admit an external hosted connector? Only the OAuth
+   * carrier may (specification §3), and only when its validated issuer and
+   * resource configuration is an external HTTPS origin (`oauthCarrier`).
+   * Every other carrier says no.
    */
   readonly hosted: boolean;
+  /** The `WWW-Authenticate` challenge a 401 carries; default `Bearer realm="ork"`. */
+  readonly challenge?: string;
   /** Throws `ORK_UNAUTHENTICATED`. */
   authenticate(req: Request): Principal;
 }
@@ -191,59 +192,43 @@ export function objectSchemaOf(fields: Fields): JsonSchema {
   return { type: 'object', properties, ...(required.length > 0 ? { required } : {}), additionalProperties: false };
 }
 
-const str = (re: RegExp): JsonSchema => ({ type: 'string', pattern: pattern(re) });
-
-/** The contract receipt (`parseReceipt`'s fields). */
-const RECEIPT_SCHEMA: JsonSchema = {
-  type: 'object',
-  properties: {
-    operationId: str(OPERATION_ID_RE),
-    graphId: str(GRAPH_ID_RE),
-    generation: str(GENERATION_RE),
-    state: { type: 'string', enum: [...RECEIPT_STATES] },
-    changed: { type: 'boolean' },
-    affectedIds: { type: 'array', items: str(NODE_ID_RE) },
-    revision: str(REVISION_RE),
-    errorCode: { type: 'string', pattern: '^ORK_[A-Z0-9_]{1,64}$' },
-  },
-  required: ['operationId', 'graphId', 'generation', 'state', 'affectedIds'],
-  additionalProperties: false,
-};
+/**
+ * The contract receipt, derived from RemoteContract's `RECEIPT_FIELDS`:
+ * the same field set, patterns and required fields `parseReceipt` checks.
+ */
+export const RECEIPT_SCHEMA: JsonSchema = objectSchemaOf(RECEIPT_FIELDS);
 
 /**
  * Every tool's output: the contract envelope as this service produces it
- * (`successEnvelope`/`failureEnvelope`, strict). Success carries `result`,
- * failure carries `error` with one of the contract's codes.
+ * (`successEnvelope`/`failureEnvelope`, strict), derived from
+ * RemoteContract's `ENVELOPE_FIELDS` — so a field the contract adds appears
+ * here without anyone copying it. Three places are narrowed to what this
+ * service actually sends, never widened: `contractVersion` is this build's,
+ * `error.code` is one of this build's `ERROR_CODES` (the contract reader
+ * accepts any code of the `ORK_` shape), and `receipt` is the receipt schema
+ * (the envelope reader checks it separately). Success carries `result`,
+ * failure carries `error`.
  */
-export const ENVELOPE_SCHEMA: JsonSchema = {
-  type: 'object',
-  properties: {
-    contractVersion: { type: 'integer', const: CONTRACT_VERSION },
-    serviceId: str(SERVICE_ID_RE),
-    ok: { type: 'boolean' },
-    graphId: str(GRAPH_ID_RE),
-    generation: str(GENERATION_RE),
-    revision: str(REVISION_RE),
-    result: {},
-    error: {
-      type: 'object',
-      properties: {
-        code: { type: 'string', enum: Object.keys(ERROR_CODES) },
-        message: { type: 'string' },
-        details: { type: 'object' },
+export const ENVELOPE_SCHEMA: JsonSchema = (() => {
+  const base = objectSchemaOf(ENVELOPE_FIELDS) as { properties: Record<string, JsonSchema> } & JsonSchema;
+  const error = base.properties.error as { properties: Record<string, JsonSchema> } & JsonSchema;
+  return {
+    ...base,
+    properties: {
+      ...base.properties,
+      contractVersion: { type: 'integer', const: CONTRACT_VERSION },
+      error: {
+        ...error,
+        properties: { ...error.properties, code: { type: 'string', enum: Object.keys(ERROR_CODES) } },
       },
-      required: ['code', 'message'],
-      additionalProperties: false,
+      receipt: RECEIPT_SCHEMA,
     },
-    receipt: RECEIPT_SCHEMA,
-  },
-  required: ['contractVersion', 'serviceId', 'ok'],
-  oneOf: [
-    { properties: { ok: { const: true } }, required: ['result'], not: { required: ['error'] } },
-    { properties: { ok: { const: false } }, required: ['error'], not: { required: ['result'] } },
-  ],
-  additionalProperties: false,
-};
+    oneOf: [
+      { properties: { ok: { const: true } }, required: ['result'], not: { required: ['error'] } },
+      { properties: { ok: { const: false } }, required: ['error'], not: { required: ['result'] } },
+    ],
+  };
+})();
 
 /** One operation as an MCP tool. */
 export function mcpTool(name: OperationName): Tool {
@@ -302,6 +287,12 @@ export interface McpIngressOptions {
   capabilities: Capabilities;
   graphs: GraphService;
   limits?: Partial<IngressLimits>;
+  /**
+   * The service's shared admission controller (one service-wide and one
+   * per-principal bound across HTTP and MCP). Absent: this ingress bounds
+   * itself alone, from `limits`.
+   */
+  admission?: AdmissionController;
   log?: (record: McpLogRecord) => void;
   /** Test control: awaited after a tool's answer is prepared and before the final recheck. */
   beforeRespond?: (point: RespondPoint) => void | Promise<void>;
@@ -319,7 +310,7 @@ export interface McpIngress {
 const RPC_LABELS = new Set(['initialize', 'tools/list', 'tools/call', 'ping']);
 
 /** A pre-transport refusal, as a JSON-RPC error with the service code in `data`. */
-function rpcRefusal(refusal: Refusal): Response {
+function rpcRefusal(refusal: Refusal, challenge = 'Bearer realm="ork"'): Response {
   const status = httpStatusOf(refusal.code, refusal.limit);
   return new Response(
     JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: safeMessage(refusal), data: { code: refusal.code } }, id: null }),
@@ -329,7 +320,7 @@ function rpcRefusal(refusal: Refusal): Response {
         'content-type': 'application/json',
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
-        ...(refusal.code === 'ORK_UNAUTHENTICATED' ? { 'www-authenticate': 'Bearer realm="ork"' } : {}),
+        ...(refusal.code === 'ORK_UNAUTHENTICATED' ? { 'www-authenticate': challenge } : {}),
       },
     },
   );
@@ -342,15 +333,24 @@ function rpcError(status: number, code: number, message: string, extra: Record<s
   });
 }
 
-export function startMcpIngress(options: McpIngressOptions): McpIngress {
-  const hostname = options.hostname ?? '127.0.0.1';
-  if (!LOOPBACK.has(hostname)) {
-    throw new OrkError(`the MCP adapter binds loopback only; ${hostname} is not loopback`, 'ORK_VALIDATION');
-  }
-  const external = new Set((options.allowedHosts ?? []).map((h) => h.toLowerCase()));
-  if (external.size > 0 && !options.carrier.hosted) {
-    throw new OrkError('hosted MCP is unavailable until OAuth authentication is wired', 'ORK_UNAVAILABLE');
-  }
+/** The MCP adapter as a request handler, for an ingress that serves it among other routes. */
+export interface McpHandler {
+  /** The tool names served. */
+  readonly tools: readonly string[];
+  /** Answer one request (and log it). Paths other than `/mcp` answer as unknown routes. */
+  fetch(req: Request): Promise<Response>;
+  /** The answer for a failure outside the handler. */
+  internalError(): Response;
+}
+
+/**
+ * Build the adapter's request handler. `allowedHosts` is read per request:
+ * the ingress that serves it knows its bound authority only after binding.
+ */
+export function createMcpHandler(
+  options: Omit<McpIngressOptions, 'hostname' | 'port' | 'allowedHosts'>,
+  allowedHostsOf: () => ReadonlySet<string>,
+): McpHandler {
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
   if (allowedOrigins.has('null')) throw new OrkError('the null origin is never allowed', 'ORK_VALIDATION');
   const limits: IngressLimits = { ...DEFAULT_INGRESS_LIMITS, ...options.limits };
@@ -360,9 +360,7 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
   const tools = operations.map(mcpTool);
   const byTool = new Map(operations.map((name) => [mcpToolName(name), name] as const));
 
-  let inFlight = 0;
-  const perPrincipal = new Map<string, number>();
-  let allowedHosts = new Set<string>();
+  const admission = options.admission ?? new AdmissionController(limits);
 
   const log = (record: McpLogRecord): void => {
     try {
@@ -457,16 +455,13 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
     let route = 'unmatched';
     let rpc: McpLogRecord['rpc'];
     let credentialId: string | undefined;
-    let principalKey: string | null = null;
-    let admitted = false;
+    let ticket: AdmissionTicket | null = null;
     try {
       const host = (req.headers.get('host') ?? '').toLowerCase();
-      if (!allowedHosts.has(host)) throw new Refusal('ORK_BAD_REQUEST', 'host-not-allowed');
+      if (!allowedHostsOf().has(host)) throw new Refusal('ORK_BAD_REQUEST', 'host-not-allowed');
       const origin = req.headers.get('origin');
       if (origin !== null && (origin === 'null' || !allowedOrigins.has(origin))) throw new Refusal('ORK_SCOPE_DENIED', 'origin-not-allowed');
-      if (inFlight >= limits.maxInFlight) throw new Refusal('ORK_LIMIT', 'service-busy', 'admission');
-      inFlight += 1;
-      admitted = true;
+      ticket = admission.enter();
 
       const url = new URL(req.url);
       if (url.search !== '' || req.url.includes('#')) throw new Refusal('ORK_BAD_REQUEST', 'query-not-accepted');
@@ -479,10 +474,7 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
       const principal = carrier.authenticate(req);
       authorizer.recheck(principal, 'read');
       credentialId = principal.credentialId;
-      const count = perPrincipal.get(principal.actorId) ?? 0;
-      if (count >= limits.maxInFlightPerPrincipal) throw new Refusal('ORK_LIMIT', 'principal-busy', 'admission');
-      perPrincipal.set(principal.actorId, count + 1);
-      principalKey = principal.actorId;
+      ticket.principal(principal.actorId);
 
       if (req.method !== 'POST') {
         // Stateless and JSON-only: no standalone SSE stream, no session to delete.
@@ -524,23 +516,15 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
     } catch (err) {
       const refusal = asRefusal(err);
       seen.code = refusal.code;
-      return { response: rpcRefusal(refusal), route, rpc, seen, credentialId };
+      return { response: rpcRefusal(refusal, carrier.challenge), route, rpc, seen, credentialId };
     } finally {
-      if (admitted) inFlight -= 1;
-      if (principalKey !== null) {
-        const left = (perPrincipal.get(principalKey) ?? 1) - 1;
-        if (left <= 0) perPrincipal.delete(principalKey);
-        else perPrincipal.set(principalKey, left);
-      }
+      ticket?.leave();
     }
   };
 
-  const server = Bun.serve({
-    hostname,
-    port: options.port ?? 0,
-    // A backstop above the contract limit; the handler refuses first.
-    maxRequestBodySize: limits.requestBytes * 4,
-    development: false,
+  return {
+    tools: tools.map((t) => t.name),
+    internalError: () => rpcRefusal(new Refusal('ORK_UNAVAILABLE', 'internal')),
     async fetch(req) {
       const started = performance.now();
       const requestId = randomBytes(8).toString('hex');
@@ -560,9 +544,31 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
       });
       return outcome.response;
     },
-    error() {
-      return rpcRefusal(new Refusal('ORK_UNAVAILABLE', 'internal'));
-    },
+  };
+}
+
+/** The request body bound Bun enforces as a backstop above the contract limit; handlers refuse first. */
+export const backstopBodyBytes = (limits?: Partial<IngressLimits>): number =>
+  ({ ...DEFAULT_INGRESS_LIMITS, ...limits }).requestBytes * 4;
+
+export function startMcpIngress(options: McpIngressOptions): McpIngress {
+  const hostname = options.hostname ?? '127.0.0.1';
+  if (!LOOPBACK.has(hostname)) {
+    throw new OrkError(`the MCP adapter binds loopback only; ${hostname} is not loopback`, 'ORK_VALIDATION');
+  }
+  const external = new Set((options.allowedHosts ?? []).map((h) => h.toLowerCase()));
+  if (external.size > 0 && !options.carrier.hosted) {
+    throw new OrkError('hosted MCP needs the OAuth carrier with an external HTTPS issuer', 'ORK_UNAVAILABLE');
+  }
+  let allowedHosts: ReadonlySet<string> = new Set<string>();
+  const handler = createMcpHandler(options, () => allowedHosts);
+  const server = Bun.serve({
+    hostname,
+    port: options.port ?? 0,
+    maxRequestBodySize: backstopBodyBytes(options.limits),
+    development: false,
+    fetch: (req) => handler.fetch(req),
+    error: () => handler.internalError(),
   });
   const port = server.port!;
   const authority = hostname === '::1' ? `[::1]:${port}` : `${hostname}:${port}`;
@@ -571,7 +577,7 @@ export function startMcpIngress(options: McpIngressOptions): McpIngress {
     url: `http://${authority}${MCP_PATH}`,
     port,
     hostname,
-    tools: tools.map((t) => t.name),
+    tools: handler.tools,
     stop: async () => {
       await server.stop(true);
     },

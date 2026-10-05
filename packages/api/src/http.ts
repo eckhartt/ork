@@ -17,6 +17,7 @@ import { OrkError } from '@ork/core/types';
 import type { Authorizer, GraphDirectory } from './access.js';
 import type { AccessNeed, Principal } from './credentials.js';
 import type { GraphService } from './graphService.js';
+import { AdmissionController, type AdmissionTicket } from './admission.js';
 import { Refusal, asRefusal, refusalEnvelope } from './refusal.js';
 
 /**
@@ -104,6 +105,12 @@ export interface HttpIngressOptions {
   /** The graph operations and receipts served. Absent: every graph operation is unsupported. */
   graphs?: GraphService;
   limits?: Partial<IngressLimits>;
+  /**
+   * The service's shared admission controller, so HTTP and MCP count
+   * against one service-wide and one per-principal bound. Absent: this
+   * ingress bounds itself alone, from `limits`.
+   */
+  admission?: AdmissionController;
   log?: (record: IngressLogRecord) => void;
   /** Test control: awaited after the answer is prepared and before the final recheck. */
   beforeRespond?: (point: RespondPoint) => void | Promise<void>;
@@ -166,8 +173,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
   if (allowedOrigins.has('null')) throw new OrkError('the null origin is never allowed', 'ORK_VALIDATION');
   const external = new Set((options.allowedHosts ?? []).map((h) => h.toLowerCase()));
   const { authorizer, directory, capabilities, serviceId, graphs } = options;
-  let inFlight = 0;
-  const perPrincipal = new Map<string, number>();
+  const admission = options.admission ?? new AdmissionController(limits);
   let allowedHosts = new Set<string>();
 
   const log = (record: IngressLogRecord): void => {
@@ -246,8 +252,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
   const handle = async (req: Request): Promise<{ response: Response; route: string; credentialId?: string; code?: string }> => {
     let routeName = 'unmatched';
     let credentialId: string | undefined;
-    let principalKey: string | null = null;
-    let admitted = false;
+    let ticket: AdmissionTicket | null = null;
     let delivery: { principal: Principal; routed: Routed } | null = null;
     try {
       const host = (req.headers.get('host') ?? '').toLowerCase();
@@ -256,9 +261,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
       if (origin !== null && (origin === 'null' || !allowedOrigins.has(origin))) {
         throw new Refusal('ORK_SCOPE_DENIED', 'origin-not-allowed');
       }
-      if (inFlight >= limits.maxInFlight) throw new Refusal('ORK_LIMIT', 'service-busy', 'admission');
-      inFlight += 1;
-      admitted = true;
+      ticket = admission.enter();
 
       const url = new URL(req.url);
       if (url.search !== '' || req.url.includes('#')) throw new Refusal('ORK_BAD_REQUEST', 'query-not-accepted');
@@ -271,10 +274,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
       const bearer = authorization !== null && /^Bearer [^\s]+$/.test(authorization) ? authorization.slice(7) : null;
       const principal = authorizer.authenticate(bearer);
       credentialId = principal.credentialId;
-      const count = perPrincipal.get(principal.actorId) ?? 0;
-      if (count >= limits.maxInFlightPerPrincipal) throw new Refusal('ORK_LIMIT', 'principal-busy', 'admission');
-      perPrincipal.set(principal.actorId, count + 1);
-      principalKey = principal.actorId;
+      ticket.principal(principal.actorId);
 
       const routed = route(req.method, url.pathname);
       routeName = routed.route;
@@ -322,12 +322,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
       }
       return { response: refuse(refusal), route: routeName, credentialId, code: refusal.code };
     } finally {
-      if (admitted) inFlight -= 1;
-      if (principalKey !== null) {
-        const left = (perPrincipal.get(principalKey) ?? 1) - 1;
-        if (left <= 0) perPrincipal.delete(principalKey);
-        else perPrincipal.set(principalKey, left);
-      }
+      ticket?.leave();
     }
   };
 

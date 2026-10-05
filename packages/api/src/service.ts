@@ -10,15 +10,19 @@ import type { AuthorityFaults } from './authority.js';
 import { AuthorizationGate, type GateHooks } from './gate.js';
 import { GraphService, SERVED_OPERATIONS } from './graphService.js';
 import type { GitHubConnector } from './github.js';
-import { startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
+import { DEFAULT_INGRESS_LIMITS, startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
 import { GraphRegistry } from './registry.js';
 import { reconcileOperations, type GraphRecovery, type RecoveryFaults } from './recovery.js';
 import type { PeerCredentials } from './peer.js';
+import { AdmissionController } from './admission.js';
+import { startConnectorIngress, type ConnectorIngress, type ConnectorLogRecord } from './connector.js';
+import type { McpLogRecord } from './mcp.js';
+import { OAuthStore, oauthConfig, type OAuthConfig } from './oauth.js';
 
 /**
  * The API service as one running thing: managed state (ownership, protected
  * metadata, enrolled graphs), the key store over that metadata, one
- * authorization gate, the repository registry and its background access
+ * authorization gate, one admission controller shared by every adapter, the repository registry and its background access
  * reconciliation, the graph service with one write lane per graph, the
  * private administrator interface and the HTTP ingress. Ordinary start only: it never initializes; metadata that is not
  * admitted (maintenance, held) starts nothing and returns the diagnosis.
@@ -52,6 +56,38 @@ export interface ApiServiceOptions extends StartOptions {
   authorityFaults?: AuthorityFaults;
   /** Test control inside restart reconciliation. Production passes none. */
   recoveryFaults?: RecoveryFaults;
+  /**
+   * The hosted OAuth connector: its issuer (an external HTTPS origin; an
+   * `http://` loopback origin only for development) and its MCP resource
+   * (the issuer plus `/mcp`). Absent: no connector, no OAuth administration,
+   * and MCP is not mounted anywhere. The connector listens only when this
+   * configuration validates and the protected OAuth state is admitted.
+   */
+  connector?: {
+    issuer: string;
+    resource?: string;
+    hostname?: string;
+    port?: number;
+    allowedOrigins?: readonly string[];
+    log?: (record: ConnectorLogRecord) => void;
+    mcpLog?: (record: McpLogRecord) => void;
+    /** Test control: the OAuth clock. Production passes none. */
+    now?: () => number;
+    /** Test control: skip token cleanup after a grant revocation (the cutoff must not need it). */
+    skipTokenCleanup?: boolean;
+    /** Test control: awaited before an MCP answer's final recheck. */
+    beforeRespond?: HttpIngressOptions['beforeRespond'];
+  };
+}
+
+/** Whether, and how, the hosted connector is served — from configuration and state, never from a request's shape. */
+export interface ConnectorStatus {
+  state: 'not-configured' | 'unavailable' | 'serving';
+  /** True only while serving with an external HTTPS issuer. */
+  hosted: boolean;
+  issuer?: string;
+  resource?: string;
+  reason?: string;
 }
 
 export interface ApiService {
@@ -65,6 +101,13 @@ export interface ApiService {
   readonly capabilities: Capabilities;
   readonly admin: AdminIpc;
   readonly http: HttpIngress;
+  /** The admission bound every adapter shares. */
+  readonly admission: AdmissionController;
+  /** The OAuth connector's store, when a connector is configured. */
+  readonly oauth: OAuthStore | null;
+  /** The connector ingress (OAuth endpoints and `/mcp`), when it is serving. */
+  readonly connector: ConnectorIngress | null;
+  connectorStatus(): ConnectorStatus;
   /** What restart reconciliation found and decided, graph by graph, before anything was admitted. */
   readonly recovery: readonly GraphRecovery[];
   /** Suspend a graph's access through the gate, durably (an explicit administrator disconnect's effect). */
@@ -109,6 +152,7 @@ export async function startApiService(
   }
   let admin: AdminIpc | null = null;
   let http: HttpIngress | null = null;
+  let connector: ConnectorIngress | null = null;
   try {
     const keys = new KeyStore(managed.metadata);
     const gate = new AuthorizationGate(options.gateHooks);
@@ -117,12 +161,31 @@ export async function startApiService(
     const registry = new GraphRegistry({ managed, gate, keys, connector: options.github ?? null });
     const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults });
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
+    const admission = new AdmissionController({ ...DEFAULT_INGRESS_LIMITS, ...options.http?.limits });
+    // The OAuth connector: configured, validated, and over an admitted OAuth state — or not served.
+    let config: OAuthConfig | null = null;
+    let oauth: OAuthStore | null = null;
+    let notServing: string | undefined;
+    if (options.connector !== undefined) {
+      config = oauthConfig(options.connector);
+      oauth = new OAuthStore({
+        database: managed.oauth,
+        metadata: managed.metadata,
+        config,
+        gate,
+        now: options.connector.now,
+        skipTokenCleanup: options.connector.skipTokenCleanup,
+      });
+      authorizer.attachOAuth(oauth);
+      if (!oauth.available) notServing = managed.diagnosis().oauth?.reasons[0]?.message ?? 'the OAuth state is not initialized';
+    }
     admin = await startAdminIpc({
       socketPath: join(options.hostState, ADMIN_SOCKET_NAME),
       administratorUid: options.administratorUid,
       keys,
       gate,
       registry,
+      oauth,
       log: options.adminLog,
       peer: options.adminPeer,
     });
@@ -133,8 +196,30 @@ export async function startApiService(
       directory,
       capabilities,
       graphs,
+      admission,
       log: options.httpLog,
     });
+    if (oauth !== null && notServing === undefined) {
+      connector = startConnectorIngress({
+        serviceId: managed.serviceId,
+        hostname: options.connector!.hostname,
+        port: options.connector!.port,
+        allowedOrigins: options.connector!.allowedOrigins,
+        oauth,
+        authorizer,
+        directory,
+        capabilities,
+        graphs,
+        admission,
+        limits: options.http?.limits,
+        log: options.connector!.log,
+        mcpLog: options.connector!.mcpLog,
+        beforeRespond: options.connector!.beforeRespond,
+      });
+    }
+    const connectorIngress = connector;
+    const oauthStore = oauth;
+    const connectorConfig = config;
     const adminIpc = admin;
     let stopping: Promise<void> | null = null;
     const ingress = http;
@@ -163,6 +248,16 @@ export async function startApiService(
       capabilities,
       admin: adminIpc,
       http: ingress,
+      admission,
+      oauth: oauthStore,
+      connector: connectorIngress,
+      connectorStatus: () => {
+        if (connectorConfig === null) return { state: 'not-configured', hosted: false };
+        const base = { issuer: connectorConfig.issuer, resource: connectorConfig.resource };
+        if (connectorIngress === null) return { state: 'unavailable', hosted: false, ...base, reason: notServing ?? 'not serving' };
+        if (!oauthStore!.available) return { state: 'unavailable', hosted: false, ...base, reason: 'the OAuth state closed its admission' };
+        return { state: 'serving', hosted: connectorConfig.hosted, ...base };
+      },
       recovery,
       suspendGraph: async (graphId, reason = 'disconnected') => {
         await registry.suspend(graphId, reason, { service: 'suspendGraph' });
@@ -173,6 +268,7 @@ export async function startApiService(
           await reconciling;
           // Close write admission and let queued and committing work settle before anything else closes.
           await graphs.close();
+          await connectorIngress?.stop();
           await ingress.stop();
           await adminIpc.close();
           await managed.stop();
@@ -182,6 +278,7 @@ export async function startApiService(
     };
     return { diagnosis: managed.diagnosis(), service };
   } catch (err) {
+    await connector?.stop();
     await http?.stop();
     await admin?.close();
     await managed.stop();

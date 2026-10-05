@@ -49,6 +49,7 @@ const SAFE_MESSAGE: Partial<Record<ErrorCode, string>> = {
   ORK_FROZEN: 'the node does not accept that edit',
   ORK_AMBIGUOUS: 'the ref matches more than one node',
   ORK_CYCLE: 'the edit would form a cycle',
+  ORK_INTERRUPTED: 'the operation was interrupted before it committed; nothing was written',
 };
 
 /** The fixed message a refusal travels with. */

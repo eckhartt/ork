@@ -51,9 +51,31 @@ describe('the MCP adapter', () => {
     expect(code('mcp.ts')).not.toMatch(/operationForTool|dispatch\(|CLIENT_OPS|DAEMON/);
   });
 
-  it('is not started by the production service or the CLI: hosted MCP waits for OAuth', () => {
-    for (const file of ['service.ts', 'main.ts', 'http.ts']) {
-      expect(code(file), file).not.toMatch(/startMcpIngress|namedKeyCarrier|from '\.\/mcp\.js'/);
+  it('is mounted by production only behind the OAuth carrier: never the named-key carrier, never on the HTTP ingress or CLI', () => {
+    for (const file of ['service.ts', 'main.ts', 'http.ts', 'connector.ts']) {
+      expect(code(file), file).not.toMatch(/startMcpIngress|namedKeyCarrier/);
     }
+    for (const file of ['main.ts', 'http.ts']) expect(code(file), file).not.toMatch(/from '\.\/mcp\.js'|from '\.\/connector\.js'/);
+    // The service reaches MCP through the connector only; from mcp.js it takes a log record type, nothing else.
+    expect(code('service.ts')).toMatch(/import type \{ McpLogRecord \} from '\.\/mcp\.js'/);
+    expect(code('service.ts')).toMatch(/startConnectorIngress\(/);
+    // The connector builds its MCP handler with the carrier it derives from the OAuth store, and no other.
+    expect([...code('connector.ts').matchAll(/carrier[:,]/g)].length).toBeGreaterThan(0);
+    expect(code('connector.ts')).toMatch(/const carrier = oauthCarrier\(oauth\);/);
+    expect(code('connector.ts')).toMatch(/createMcpHandler\(\s*\{ \.\.\.options, carrier,/);
+    // `hosted` is derived from validated configuration, never declared true.
+    expect(code('connector.ts')).toMatch(/hosted: config\.hosted/);
+    expect(code('mcp.ts')).not.toMatch(/hosted: true/);
+  });
+
+  it('the OAuth connector reuses nothing of ATC or GitHub, registers no client dynamically, and reaches no file, process or graph store', () => {
+    for (const file of ['oauth.ts', 'connector.ts']) {
+      const found = imports(file);
+      expect(found.filter((s) => /github|atc|registry|journal|authority|graphService|supervised|child_process|node:fs|bun:ffi|daemon|protocol|pty|better-auth/.test(s)), file).toEqual([]);
+      expect(code(file), file).not.toMatch(/Bun\.spawn|spawnSync|execFile|\bspawn\(|readFileSync|writeFileSync|GITHUB|ATC_|process\.env/);
+    }
+    expect(code('connector.ts')).not.toMatch(/registration_endpoint|'\/register'/);
+    expect(imports('connector.ts').filter((s) => s.startsWith('@modelcontextprotocol/'))).toEqual([]);
+    expect(imports('oauth.ts').filter((s) => s.startsWith('@modelcontextprotocol/'))).toEqual([]);
   });
 });

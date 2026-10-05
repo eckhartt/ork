@@ -319,6 +319,106 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
   },
 ];
 
+/**
+ * The OAuth connector's private state (specification `01M44SZ5ZZ` §3, §9):
+ * manually registered public clients, Ork grants (the provider-grant to
+ * actor/tier/revocation mapping), single-use authorization codes and opaque
+ * access/refresh tokens. A separate protected database — its own file in the
+ * home, its own witness beside the service's, its own incarnation, sequence
+ * and ledger — so a failure of either stops only its own credential
+ * admission. Codes and tokens are stored only as SHA-256 hashes; the
+ * administrator approval codes of pending authorizations are never stored
+ * at all. Nothing here enters a recovery export: a restore reissues
+ * connector authentication rather than restoring it.
+ *
+ * `oauth_identity` binds the state to the service ID and to the service
+ * database incarnation it was created beside. A verified restore of the
+ * service metadata gives that database a new incarnation, so every OAuth
+ * grant stops admitting until the administrator replaces this state
+ * (`replaceOAuthState`) — no grant survives a restore by accident.
+ */
+export const OAUTH_KIND = 'oauth';
+export const OAUTH_DB = 'oauth.db';
+
+/** The OAuth state's own forward-only migrations, after the protocol's own. Never edit one; append. */
+export const OAUTH_MIGRATIONS: readonly Migration[] = [
+  {
+    name: '0001-oauth-state',
+    sql: `
+      create table oauth_identity (
+        singleton integer primary key check (singleton = 1),
+        service_id text not null,
+        service_incarnation text not null,
+        created_at text not null,
+        created_by text not null
+      ) strict;
+      create table oauth_client (
+        client_id text primary key,
+        actor_id text not null unique,
+        label text not null unique,
+        redirect_uris text not null,
+        registered_at text not null,
+        registered_by text not null,
+        revoked_at text,
+        revoked_by text
+      ) strict;
+      create table oauth_grant (
+        grant_id text primary key,
+        client_id text not null references oauth_client (client_id),
+        actor_id text not null,
+        tier text not null check (tier in ('read', 'read-write')),
+        scopes text not null,
+        issuer text not null,
+        resource text not null,
+        request_id text not null unique,
+        approved_by text not null,
+        granted_at text not null,
+        revoked_at text,
+        revoked_reason text,
+        check ((revoked_at is null) = (revoked_reason is null))
+      ) strict;
+      create table oauth_code (
+        code_hash text primary key check (length(code_hash) = 64),
+        grant_id text not null references oauth_grant (grant_id),
+        client_id text not null,
+        redirect_uri text not null,
+        code_challenge text not null,
+        issued_at text not null,
+        expires_at text not null,
+        consumed_at text
+      ) strict;
+      create table oauth_token (
+        token_id text primary key,
+        kind text not null check (kind in ('access', 'refresh')),
+        token_hash text not null unique check (length(token_hash) = 64),
+        grant_id text not null references oauth_grant (grant_id),
+        family_id text not null,
+        issued_at text not null,
+        expires_at text not null,
+        rotated_at text,
+        revoked_at text,
+        revoked_reason text,
+        check ((revoked_at is null) = (revoked_reason is null)),
+        check (kind = 'refresh' or rotated_at is null)
+      ) strict;
+      create index oauth_token_family on oauth_token (family_id);
+      create index oauth_token_grant on oauth_token (grant_id);
+      create table oauth_audit (
+        position integer primary key,
+        at text not null,
+        action text not null,
+        outcome text not null check (outcome in ('succeeded', 'refused')),
+        administrator text,
+        client_id text,
+        grant_id text,
+        actor_id text,
+        error_code text,
+        detail text not null
+      ) strict;
+    `,
+  },
+];
+
 const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;
 const newServiceId = (): string => `svc-${randomBytes(16).toString('hex')}`;
 const now = (): string => new Date().toISOString();
@@ -599,12 +699,29 @@ export interface Diagnosis {
   orphans: string[];
   /** Database state against witness, when read. */
   metadata: { witness: Witness | null; database: DatabaseState | null } | null;
+  /**
+   * The OAuth state, separately: `absent` when it was never initialized,
+   * `maintenance` when it does not open against its witness or no longer
+   * belongs to this service database. Neither stops the service; only OAuth
+   * credential admission depends on it.
+   */
+  oauth?: OAuthStateDiagnosis;
+}
+
+/** How the protected OAuth state stands. */
+export interface OAuthStateDiagnosis {
+  state: 'ready' | 'maintenance' | 'absent';
+  reasons: Reason[];
+  witness: Witness | null;
+  database: DatabaseState | null;
 }
 
 export interface StartOptions extends ManagedServiceOptions {
   hostState: string;
   migrations?: readonly Migration[];
   faults?: TransactionFaults;
+  /** Test control inside the OAuth state's transactions. Production passes none. */
+  oauthFaults?: TransactionFaults;
 }
 
 export interface ManagedStateService {
@@ -613,6 +730,12 @@ export interface ManagedStateService {
   readonly hostState: string;
   /** The protected service metadata. */
   readonly metadata: ProtectedDatabase;
+  /**
+   * The protected OAuth state, when it was initialized and opened against
+   * its witness; null otherwise (see `diagnosis().oauth`). Its admission
+   * closes on its own — a closed OAuth state stops OAuth credentials only.
+   */
+  readonly oauth: ProtectedDatabase | null;
   readonly managed: ManagedService;
   /** The current runtime state: a closed metadata admission is maintenance. */
   readonly state: Exclude<RuntimeState, 'starting'>;
@@ -970,6 +1093,60 @@ export async function startManagedState(
     return stopWith('maintenance', ORK_RECOVERY_REQUIRED, `the database's service ID is not the enrolled service ${enrollment.serviceId}`);
   }
 
+  // The OAuth state, if it was initialized: opened against its own witness,
+  // bound to this service and this service database's incarnation. Any
+  // failure leaves it out of admission and the service running.
+  const oauthDiagnosis: OAuthStateDiagnosis = { state: 'absent', reasons: [], witness: null, database: null };
+  let oauth: ProtectedDatabase | null = null;
+  const enrolledOAuth = enrollment.databases[OAUTH_KIND];
+  if (enrolledOAuth !== undefined) {
+    const oauthPath = join(options.home, OAUTH_DB);
+    const openedOAuth = ProtectedDatabase.open({
+      kind: OAUTH_KIND,
+      path: oauthPath,
+      witnessDir,
+      migrations: OAUTH_MIGRATIONS,
+      boundary: rootBoundary,
+      faults: options.oauthFaults,
+    });
+    oauthDiagnosis.witness = openedOAuth.verdict.witness;
+    oauthDiagnosis.database = openedOAuth.verdict.database;
+    const refuseOAuth = (message: string): void => {
+      oauthDiagnosis.state = 'maintenance';
+      oauthDiagnosis.reasons.push({ code: ORK_RECOVERY_REQUIRED, message });
+    };
+    if (openedOAuth.database === null) {
+      oauthDiagnosis.state = 'maintenance';
+      oauthDiagnosis.reasons.push(...openedOAuth.verdict.reasons);
+    } else {
+      const candidate = openedOAuth.database;
+      const identity = candidate.read((db) =>
+        db
+          .query<{ service_id: string; service_incarnation: string }, []>(
+            'select service_id, service_incarnation from oauth_identity where singleton = 1',
+          )
+          .get(),
+      );
+      const drift = observationDrift(enrolledOAuth.observation, observe(oauthPath));
+      if (enrolledOAuth.incarnation !== candidate.expected.incarnation) {
+        refuseOAuth('the OAuth database incarnation is not the enrolled one; replace the OAuth state in maintenance');
+      } else if (drift.length > 0) {
+        refuseOAuth(`the OAuth database file is not the enrolled file (${drift.join('; ')}); replace the OAuth state in maintenance`);
+      } else if (identity?.service_id !== serviceId || identity.service_incarnation !== metadata.expected.incarnation) {
+        refuseOAuth(
+          'the OAuth state belongs to another service database incarnation (a restore or replacement); no grant survives it — replace the OAuth state in maintenance',
+        );
+      }
+      if (oauthDiagnosis.reasons.length > 0) candidate.close();
+      else {
+        oauth = candidate;
+        oauthDiagnosis.state = 'ready';
+        cleanup.push(() => candidate.close());
+      }
+    }
+  }
+  diagnosis.oauth = oauthDiagnosis;
+
   // A format-4 graph is opened as this service's server authority; any other
   // enrolled format through the ordinary gate.
   const authorityOf = (row: { graph_id: string; format: bigint | number }): ServerAuthority | undefined =>
@@ -1035,8 +1212,17 @@ export async function startManagedState(
     if (states.includes('needs-recovery')) return 'needs-recovery';
     return 'ready';
   };
+  const oauthNow = (): OAuthStateDiagnosis =>
+    oauth !== null && !oauth.admission.open
+      ? {
+          ...oauthDiagnosis,
+          state: 'maintenance',
+          reasons: [{ code: ORK_RECOVERY_REQUIRED, message: oauth.admission.reason ?? 'the OAuth state closed its admission' }],
+        }
+      : { ...oauthDiagnosis, reasons: [...oauthDiagnosis.reasons] };
   const snapshot = (): Diagnosis => ({
     ...diagnosis,
+    oauth: oauthNow(),
     state: overall(),
     reasons: closedReason !== null ? [{ code: ORK_RECOVERY_REQUIRED, message: closedReason }] : [...diagnosis.reasons],
     graphs: Object.fromEntries([...graphState].map(([id, g]) => [id, { ...g }])),
@@ -1053,6 +1239,7 @@ export async function startManagedState(
     home: options.home,
     hostState: options.hostState,
     metadata,
+    oauth,
     managed,
     get state() {
       return overall();
@@ -1944,3 +2131,198 @@ export function migrateInMaintenance(
 /** The migration a database's ledger must carry, in order — exported for inspection tooling. */
 export const ledgerOf = (migrations: readonly Migration[] = SERVICE_MIGRATIONS): Array<{ name: string; checksum: string }> =>
   [PROTOCOL_MIGRATION, ...migrations].map((m) => ({ name: m.name, checksum: migrationChecksum(m) }));
+
+// ── the OAuth state: explicit initialization, inspection, replacement ───
+
+export interface OAuthStateReport {
+  serviceId: string;
+  incarnation: string;
+  sequence: number;
+  digest: string;
+  witness: string;
+  /** The files a replacement renamed aside, preserved for inspection. */
+  superseded: string[];
+}
+
+export interface OAuthInspection {
+  enrolled: boolean;
+  classification: MetadataClassification | 'absent';
+  witness: Witness | null;
+  database: DatabaseState | null;
+  databaseFileDrift: string[];
+  /** Whether the OAuth state belongs to the service database as it is now. */
+  boundToService: boolean | null;
+}
+
+/** The service database as it stands now, which an OAuth state is bound to; it must be consistent with its witness. */
+function consistentService(layout: ManagedStateLayout, owned: Owned): { enrollment: Enrollment; incarnation: string } {
+  const report = inspectOwned(layout, owned);
+  if (report.enrollment === null) {
+    throw new OrkError('the service is not initialized; the OAuth state is created beside an initialized service', ORK_NOT_INITIALIZED);
+  }
+  if (report.classification !== 'consistent' || report.database === null || report.homeDrift.length > 0) {
+    throw new OrkError(
+      `the service metadata is ${report.classification}${report.homeDrift.length > 0 ? ' with a drifted home' : ''}; bring it to a consistent enrolled state first`,
+      ORK_RECOVERY_REQUIRED,
+    );
+  }
+  return { enrollment: report.enrollment, incarnation: report.database.incarnation };
+}
+
+function createOAuthState(
+  layout: ManagedStateLayout,
+  owned: Owned,
+  enrollment: Enrollment,
+  serviceIncarnation: string,
+  action: string,
+  detail: Record<string, unknown>,
+  faults?: TransactionFaults,
+): Omit<OAuthStateReport, 'superseded'> {
+  if (owned.witnessDir === null) throw new OrkError('the witness directory is missing', ORK_RECOVERY_REQUIRED);
+  const path = join(layout.home, OAUTH_DB);
+  const database = ProtectedDatabase.create(
+    { kind: OAUTH_KIND, path, witnessDir: owned.witnessDir, migrations: OAUTH_MIGRATIONS, faults },
+    (db) => {
+      const at = now();
+      db.query(
+        'insert into oauth_identity (singleton, service_id, service_incarnation, created_at, created_by) values (1, ?, ?, ?, ?)',
+      ).run(enrollment.serviceId, serviceIncarnation, at, osActor());
+      db.query(
+        'insert into oauth_audit (at, action, outcome, administrator, detail) values (?, ?, ?, ?, ?)',
+      ).run(at, action, 'succeeded', osActor(), canonicalJson(detail));
+    },
+  );
+  const expected = database.expected;
+  const observation = observe(path);
+  database.close();
+  owned.homeDir.sync();
+  writeEnrollment(owned.hostDir, {
+    ...enrollment,
+    databases: { ...enrollment.databases, [OAUTH_KIND]: { file: OAUTH_DB, incarnation: expected.incarnation, observation } },
+  });
+  return {
+    serviceId: enrollment.serviceId,
+    incarnation: expected.incarnation,
+    sequence: expected.sequence,
+    digest: expected.digest,
+    witness: join(owned.witnessDir.path, `${OAUTH_KIND}.witness.json`),
+  };
+}
+
+/**
+ * Explicit initialization of the OAuth state beside an initialized,
+ * stopped service whose metadata is consistent with its witness. Never
+ * adopts: an existing OAuth database, witness or enrollment entry refuses.
+ */
+export function initializeOAuthState(layout: ManagedStateLayout & { faults?: TransactionFaults }): OAuthStateReport {
+  const owned = own(layout);
+  try {
+    const { enrollment, incarnation } = consistentService(layout, owned);
+    if (enrollment.databases[OAUTH_KIND] !== undefined) {
+      throw new OrkError('the OAuth state is already initialized; it is replaced only by replaceOAuthState', ORK_ALREADY_INITIALIZED);
+    }
+    return { ...createOAuthState(layout, owned, enrollment, incarnation, 'oauth.initialize', {}, layout.faults), superseded: [] };
+  } finally {
+    owned.release();
+  }
+}
+
+/** Inspect the OAuth state of a stopped service. Takes both locks; changes nothing. */
+export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
+  const owned = own(layout);
+  try {
+    const enrollment = readEnrollment(owned.hostDir);
+    const enrolled = enrollment?.databases[OAUTH_KIND];
+    const witness = owned.witnessDir === null ? null : readWitness(owned.witnessDir, OAUTH_KIND);
+    const path = join(layout.home, OAUTH_DB);
+    if (enrolled === undefined && !present(path) && witness === null) {
+      return { enrolled: false, classification: 'absent', witness: null, database: null, databaseFileDrift: [], boundToService: null };
+    }
+    let database: DatabaseState | null = null;
+    let boundToService: boolean | null = null;
+    if (present(path)) {
+      const db = openExisting(path);
+      try {
+        database = readDatabaseState(db, OAUTH_KIND, OAUTH_MIGRATIONS);
+        const identity = db
+          .query<{ service_id: string; service_incarnation: string }, []>('select service_id, service_incarnation from oauth_identity')
+          .get();
+        const service = inspectOwned(layout, owned);
+        boundToService =
+          identity !== null && identity.service_id === enrollment?.serviceId && identity.service_incarnation === service.database?.incarnation;
+      } catch {
+        database = null;
+      } finally {
+        db.close();
+      }
+    }
+    let classification: MetadataClassification = classify(witness, database);
+    if (present(path) && database === null) classification = 'foreign';
+    if (classification === 'consistent' && enrolled !== undefined && enrolled.incarnation !== database?.incarnation) classification = 'mismatch';
+    return {
+      enrolled: enrolled !== undefined,
+      classification,
+      witness,
+      database,
+      databaseFileDrift: enrolled !== undefined && present(path) ? observationDrift(enrolled.observation, observe(path)) : [],
+      boundToService,
+    };
+  } finally {
+    owned.release();
+  }
+}
+
+/**
+ * Replace the OAuth state with a fresh, empty one, in stopped-service
+ * maintenance — the recovery for an OAuth database that does not match its
+ * witness, was interrupted between witness and commit, or no longer belongs
+ * to the service database (a verified restore). Nothing is repaired by
+ * accepting what was found and nothing is deleted: the old database files
+ * and witness are renamed aside. The new state has a new incarnation and no
+ * clients, grants, codes or tokens, so every connector is registered and
+ * approved again (specification `01M44SZ5ZZ` §9: "restore with fresh graph
+ * generations and reissued authentication").
+ */
+export function replaceOAuthState(layout: ManagedStateLayout & { reason: string; faults?: TransactionFaults }): OAuthStateReport {
+  if (typeof layout.reason !== 'string' || layout.reason.trim() === '') {
+    throw new OrkError('name why the OAuth state is replaced', 'ORK_VALIDATION');
+  }
+  const owned = own(layout);
+  try {
+    const { enrollment, incarnation } = consistentService(layout, owned);
+    if (owned.witnessDir === null) throw new OrkError('the witness directory is missing', ORK_RECOVERY_REQUIRED);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const superseded: string[] = [];
+    const previous = enrollment.databases[OAUTH_KIND]?.incarnation ?? null;
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const from = join(layout.home, `${OAUTH_DB}${suffix}`);
+      if (!present(from)) continue;
+      const to = join(layout.home, `${OAUTH_DB}.superseded-${stamp}${suffix}`);
+      if (present(to)) throw new OrkError(`${to} already exists; nothing is overwritten`, ORK_RECOVERY_REQUIRED);
+      renameSync(from, to);
+      superseded.push(to);
+    }
+    owned.homeDir.sync();
+    const witnessFrom = join(owned.witnessDir.path, `${OAUTH_KIND}.witness.json`);
+    if (present(witnessFrom)) {
+      const witnessTo = join(owned.witnessDir.path, `${OAUTH_KIND}.witness.superseded-${stamp}.json`);
+      if (present(witnessTo)) throw new OrkError(`${witnessTo} already exists; nothing is overwritten`, ORK_RECOVERY_REQUIRED);
+      renameSync(witnessFrom, witnessTo);
+      owned.witnessDir.sync();
+      superseded.push(witnessTo);
+    }
+    const { [OAUTH_KIND]: _old, ...others } = enrollment.databases;
+    const created = createOAuthState(
+      layout,
+      owned,
+      { ...enrollment, databases: others },
+      incarnation,
+      'oauth.replace',
+      { reason: layout.reason.slice(0, 200), previousIncarnation: previous },
+      layout.faults,
+    );
+    return { ...created, superseded };
+  } finally {
+    owned.release();
+  }
+}

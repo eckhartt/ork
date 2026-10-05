@@ -55,7 +55,9 @@ describe('the API server package', () => {
       [
         'access.ts',
         'adminIpc.ts',
+        'admission.ts',
         'authority.ts',
+        'connector.ts',
         'credentials.ts',
         'gate.ts',
         'github.ts',
@@ -65,6 +67,7 @@ describe('the API server package', () => {
         'journal.ts',
         'main.ts',
         'mcp.ts',
+        'oauth.ts',
         'peer.ts',
         'recovery.ts',
         'refusal.ts',

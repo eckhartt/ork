@@ -5,8 +5,9 @@ import { OrkError } from './types.js';
  * The administrator IPC protocol and its client — the `@ork/core/service-admin`
  * entry (specification `01M44SZ5ZZ` §3, "Administrator commands").
  *
- * Key issue, list, revoke and rotate — and repository registration, activation,
- * disconnect, reconnect and verification — are served only on the service's private
+ * Key issue, list, revoke and rotate, repository registration, activation,
+ * disconnect, reconnect and verification, and OAuth client, approval and
+ * grant administration are served only on the service's private
  * Unix socket, beside its protected host state, and only to a peer whose
  * kernel-reported identity is the configured service administrator. No HTTP
  * route, MCP tool, data key, OAuth token or GitHub grant reaches them.
@@ -41,6 +42,16 @@ export const ADMIN_COMMANDS = [
   'graphs.disconnect',
   'graphs.reconnect',
   'graphs.verify',
+  // The OAuth connector (specification `01M44SZ5ZZ` §3): manual client
+  // registration, the owner's request-bound approval, and grants.
+  'oauth.clients.register',
+  'oauth.clients.list',
+  'oauth.clients.revoke',
+  'oauth.pending',
+  'oauth.approve',
+  'oauth.deny',
+  'oauth.grants.list',
+  'oauth.grants.revoke',
 ] as const;
 export type AdminCommand = (typeof ADMIN_COMMANDS)[number];
 

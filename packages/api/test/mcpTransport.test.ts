@@ -11,11 +11,12 @@ import { LATEST_PROTOCOL_VERSION, McpError, SUPPORTED_PROTOCOL_VERSIONS } from '
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { bodyVersion, serviceHostPath, type OrkNode, type ServerMutationOutcome } from '@ork/core';
 import { initializeManagedService } from '@ork/core/managed-state';
-import { OPERATIONS, mcpToolFields, mcpToolName, parseEnvelope, requestDigest, type OperationName } from '@ork/core/remote';
+import { ENVELOPE_FIELDS, OPERATIONS, RECEIPT_FIELDS, mcpToolFields, mcpToolName, parseEnvelope, requestDigest, type OperationName } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/service-admin';
 import {
   ENVELOPE_SCHEMA,
   GraphRefusal,
+  RECEIPT_SCHEMA,
   MCP_PATH,
   SERVED_OPERATIONS,
   namedKeyCarrier,
@@ -100,6 +101,8 @@ interface Fixture {
   mcpLog: McpLogRecord[];
   httpLog: IngressLogRecord[];
   admin: (command: AdminCommand, args?: Record<string, unknown>) => Promise<unknown>;
+  /** Stop the service and its MCP ingress, then start both again over the same homes. */
+  restart: () => Promise<Fixture>;
 }
 
 /** A fresh service with one registered, activated disposable graph, three keys, and an MCP ingress over its GraphService. */
@@ -151,7 +154,31 @@ async function fixture(mcpExtra: Partial<McpIngressOptions> = {}): Promise<Fixtu
     ...mcpExtra,
   });
   ingresses.push(mcp);
-  return { home: roots.home, service: service!, mcp, graphId: reg.registration.graphId, generation: act.generation, writer, reader, other, switches, mcpLog, httpLog, admin };
+  const f: Fixture = { home: roots.home, service: service!, mcp, graphId: reg.registration.graphId, generation: act.generation, writer, reader, other, switches, mcpLog, httpLog, admin, restart: async () => f };
+  const restartFrom = (current: Fixture): (() => Promise<Fixture>) => async () => {
+    await current.mcp.stop();
+    await current.service.stop();
+    const again = await startApiService(options);
+    expect(again.service, JSON.stringify(again.diagnosis.reasons)).not.toBeNull();
+    running.push(again.service!);
+    const mcpAgain = startMcpIngress({
+      serviceId: again.service!.managed.serviceId,
+      authorizer: again.service!.authorizer,
+      directory: again.service!.directory,
+      capabilities: again.service!.capabilities,
+      graphs: observed(again.service!.graphs, switches),
+      carrier: namedKeyCarrier(again.service!.authorizer),
+      log: (r) => mcpLog.push(r),
+      beforeRespond: async () => switches.beforeRespond?.(),
+      ...mcpExtra,
+    });
+    ingresses.push(mcpAgain);
+    const next: Fixture = { ...current, service: again.service!, mcp: mcpAgain, restart: async () => next };
+    next.restart = restartFrom(next);
+    return next;
+  };
+  f.restart = restartFrom(f);
+  return f;
 }
 
 /**
@@ -423,6 +450,30 @@ describe.skipIf(!READY)('initialization, negotiation, tools/list, tools/call, no
     expect(commitCount(f)).toBe(Number(git(repoOf(f), 'rev-list', '--count', head)) + 1);
   });
 
+  it('a task-augmented tools/call (params.task) is refused before the handler runs: no reservation, no commit', async () => {
+    // Permanent regression (review L3/P1): no `tasks` capability is declared,
+    // so the pinned SDK refuses a task-augmented call before any handler. If
+    // that ever changed, a write would commit and then fail as a
+    // CreateTaskResult — a protocol error for a committed write.
+    const f = await fixture();
+    const head = headOf(f);
+    const journalled = journalCount(f);
+    const args = createArgs(f, { title: 'As a background task' });
+    const reply = await rpc(f, {
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: { name: 'ork_create', arguments: { graphId: f.graphId, ...args }, task: { ttl: 60_000 } },
+    });
+    expect(reply.json.result).toBeUndefined();
+    expect(reply.json.error.code).toBe(-32603);
+    expect(reply.json.error.message).toMatch(/task/i);
+    expect([headOf(f), journalCount(f), journal(f, args.operationId)]).toEqual([head, journalled, null]);
+    // The same call without `task` runs once.
+    const real = await rpc(f, { jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'ork_create', arguments: { graphId: f.graphId, ...args } } });
+    expect(real.json.result.structuredContent.receipt.state).toBe('committed');
+  });
+
   it('authentication and admission failures are protocol-correct HTTP errors carrying the service code', async () => {
     const f = await fixture({ limits: { requestBytes: 4096 } });
     const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'raw', version: '0' } } };
@@ -527,7 +578,17 @@ describe.skipIf(!READY)('tool schemas derive from RemoteContract; only enabled o
     expect([headOf(f), journalCount(f)]).toEqual([head, journalled]);
   });
 
-  it('hosted MCP is unavailable until OAuth: an external host needs a hosted carrier, and none exists', async () => {
+  it('the output schemas are derived from the contract: their property sets are exactly the contract fields', () => {
+    expect(Object.keys((ENVELOPE_SCHEMA as any).properties).sort()).toEqual(Object.keys(ENVELOPE_FIELDS).sort());
+    expect(Object.keys((RECEIPT_SCHEMA as any).properties).sort()).toEqual(Object.keys(RECEIPT_FIELDS).sort());
+    expect((ENVELOPE_SCHEMA as any).required).toEqual(Object.entries(ENVELOPE_FIELDS).filter(([, f]) => f.required).map(([k]) => k));
+    expect((RECEIPT_SCHEMA as any).required).toEqual(Object.entries(RECEIPT_FIELDS).filter(([, f]) => f.required).map(([k]) => k));
+    // Narrowed only to what this service sends: its own codes, including the definitive ORK_INTERRUPTED.
+    expect((ENVELOPE_SCHEMA as any).properties.error.properties.code.enum).toContain('ORK_INTERRUPTED');
+    expect((ENVELOPE_SCHEMA as any).properties.receipt).toBe(RECEIPT_SCHEMA);
+  });
+
+  it('hosted MCP needs the OAuth carrier: the named-key carrier can never serve an external host', async () => {
     const f = await fixture();
     const base: McpIngressOptions = {
       serviceId: f.service.managed.serviceId,
@@ -757,6 +818,40 @@ describe.skipIf(!READY)('service errors are equivalent on both transports', () =
 });
 
 // ── 5–6. the carrier boundary and what is logged ─────────────────────
+
+describe.skipIf(!READY)('a definitive interrupted outcome is ORK_INTERRUPTED (409) on both transports', () => {
+  it('an identical retry after restart proved interrupted-before-commit answers 409 with the unchanged rejected receipt and no mutation', async () => {
+    const f = await fixture();
+    const nodeId = (await tool(f, 'ork_create', { graphId: f.graphId, ...createArgs(f) })).env.result.nodeId;
+    const head = headOf(f);
+    // A no-op the store could not confirm: nothing committed, nothing known durably — held unknown until restart.
+    f.switches.outcome = (_id, o) =>
+      o.outcome === 'noop' ? { outcome: 'uncertain', error: new GraphRefusal('fixture', 'ORK_RECOVERY_REQUIRED'), parentRevision: head, observedRevision: head } : o;
+    const request = setBodyArgs(f, nodeId, 'first draft', bodyVersion('first draft'));
+    expect((await tool(f, 'ork_set_body', { graphId: f.graphId, ...request })).env.receipt.state).toBe('unknown');
+    f.switches.outcome = null;
+    const g = await f.restart();
+    const receiptBefore = journal(g, request.operationId);
+    expect(receiptBefore).toMatchObject({ phase: 'rejected', error_code: 'ORK_INTERRUPTED' });
+    const count = commitCount(g);
+    const journalled = journalCount(g);
+
+    const h = await viaHttp(g, 'setBody', request);
+    const m = await tool(g, 'ork_set_body', { graphId: g.graphId, ...request });
+    expect([h.status, h.env.error.code]).toEqual([409, 'ORK_INTERRUPTED']);
+    expect(h.env.error.message).toBe('the operation was interrupted before it committed; nothing was written');
+    expect(h.env.error.details).toEqual({ reason: 'interrupted-before-commit' });
+    expect(h.env.receipt).toEqual({ operationId: request.operationId, graphId: g.graphId, generation: g.generation, state: 'rejected', changed: false, affectedIds: [], revision: head, errorCode: 'ORK_INTERRUPTED' });
+    expect(m.isError).toBe(true);
+    expect(m.env).toEqual(h.env);
+    // Receipt lookup agrees, and nothing moved: same receipt row, no commit, no new journal row.
+    const looked = await tool(g, 'ork_operation_status', { graphId: g.graphId, operationId: request.operationId }, g.reader.token);
+    expect(looked.env).toEqual(await receiptViaHttp(g, request.operationId));
+    expect(looked.env.result.receipt).toEqual(h.env.receipt);
+    expect([commitCount(g), journalCount(g), headOf(g)]).toEqual([count, journalled, head]);
+    expect(journal(g, request.operationId)).toEqual(receiptBefore);
+  });
+});
 
 describe.skipIf(!READY)('a validated principal from its carrier, and nothing sensitive in logs', () => {
   it('a carrier cannot mint access: a forged, revoked or narrowed principal is refused by the shared authorizer', async () => {
