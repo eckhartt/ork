@@ -41,3 +41,4 @@ export * from './remote/capabilities.js';
 export * from './remote/fixtures.js';
 export * from './remote/profiles.js';
 export * from './remote/remoteClient.js';
+export * from './remote/stream.js';

@@ -171,6 +171,8 @@ describe('the @ork/core/remote entry', () => {
       // The query results' wire shapes, shared with the CLI's --json output.
       'remote/results.ts',
       'remote/schema.ts',
+      // The snapshot-plus-event stream frames and the reader's ordering rules.
+      'remote/stream.ts',
       'remote/versions.ts',
       // The status predicates the adapter composes (takeability, hidden types).
       'status.ts',

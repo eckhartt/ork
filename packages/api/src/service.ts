@@ -22,6 +22,8 @@ import { startConnectorIngress, type ConnectorIngress, type ConnectorIngressOpti
 import type { McpLogRecord } from './mcp.js';
 import { OAuthStore, oauthConfig, type OAuthConfig } from './oauth.js';
 import { serviceReport } from './health.js';
+import { StreamHub, type StreamFaults, type StreamLogRecord } from './streams.js';
+import { StreamTickets } from './streamTickets.js';
 
 /**
  * The API service as one running thing: managed state (ownership, protected
@@ -65,6 +67,18 @@ export interface ApiServiceOptions extends StartOptions {
   authorityFaults?: AuthorityFaults;
   /** Test control inside restart reconciliation. Production passes none. */
   recoveryFaults?: RecoveryFaults;
+  /**
+   * The snapshot-plus-event stream's bounds, log and test control. The
+   * stream is always served; these only tune it.
+   */
+  streams?: {
+    bufferEvents?: number;
+    ticketTtlMs?: number;
+    /** Test control: the ticket clock. */
+    now?: () => number;
+    faults?: StreamFaults;
+    log?: (record: StreamLogRecord) => void;
+  };
   /**
    * The hosted OAuth connector: its issuer (an external HTTPS origin; an
    * `http://` loopback origin only for development) and its MCP resource
@@ -133,6 +147,10 @@ export interface ApiService {
   readonly http: HttpIngress;
   /** The admission bound every adapter shares. */
   readonly admission: AdmissionController;
+  /** Open stream connections and their subscriptions. */
+  readonly streams: StreamHub;
+  /** The memory-only stream tickets. */
+  readonly streamTickets: StreamTickets;
   /** The OAuth connector's store, when a connector is configured. */
   readonly oauth: OAuthStore | null;
   /** The connector ingress (OAuth endpoints and `/mcp`), when it is serving. */
@@ -179,7 +197,8 @@ export function serviceCapabilities(serviceId: string, limits?: { requestBytes?:
     operations: [...SERVED_OPERATIONS],
     preconditions: servedPreconditions(),
     receipts: true,
-    snapshotStream: false,
+    // Snapshot-plus-event subscriptions over the ticketed WebSocket (`streams.ts`).
+    snapshotStream: true,
     // History reads page on revision-bound cursors (`reads.ts`).
     features: ['historyCursor'],
     ...(limits?.requestBytes === undefined ? {} : { limits: { requestBytes: limits.requestBytes } }),
@@ -226,6 +245,20 @@ export async function startApiService(
     const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults, publication: publisher });
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
     const admission = new AdmissionController({ ...DEFAULT_INGRESS_LIMITS, ...options.http?.limits });
+    // This start's connection epoch: tickets, connections and stream sequences belong to it alone.
+    const epoch = randomBytes(16).toString('hex');
+    const streamTickets = new StreamTickets({ epoch, authorizer, ttlMs: options.streams?.ticketTtlMs, now: options.streams?.now });
+    const streams = new StreamHub({
+      serviceId: managed.serviceId,
+      epoch,
+      authorizer,
+      gate,
+      source: graphs,
+      tickets: streamTickets,
+      bufferEvents: options.streams?.bufferEvents,
+      faults: options.streams?.faults,
+      log: options.streams?.log,
+    });
     // The OAuth connector: configured, validated, and over an admitted OAuth state — or not served.
     let statusOf: (() => unknown) | null = null;
     let config: OAuthConfig | null = null;
@@ -265,6 +298,7 @@ export async function startApiService(
       capabilities,
       graphs,
       admission,
+      streams: { tickets: streamTickets, hub: streams },
       log: options.httpLog,
     });
     if (oauth !== null && notServing === undefined) {
@@ -307,7 +341,7 @@ export async function startApiService(
         : null;
     timer?.unref();
     const service: ApiService = {
-      epoch: randomBytes(16).toString('hex'),
+      epoch,
       startedAt: new Date().toISOString(),
       managed,
       keys,
@@ -321,6 +355,8 @@ export async function startApiService(
       admin: adminIpc,
       http: ingress,
       admission,
+      streams,
+      streamTickets,
       oauth: oauthStore,
       connector: connectorIngress,
       connectorStatus: () => {
@@ -339,6 +375,8 @@ export async function startApiService(
           if (timer !== null) clearInterval(timer);
           await publisher.stop();
           await reconciling;
+          // Streams end first: every subscription resets, no ticket survives, before the lanes close.
+          streams.close();
           // Close write admission and let queued and committing work settle before anything else closes.
           await graphs.close();
           await connectorIngress?.stop();

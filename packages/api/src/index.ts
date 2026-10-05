@@ -13,7 +13,8 @@
  * MCP only behind its carrier), the stopped-service
  * maintenance commands (`ork-api`), and GitHub repository registration — the
  * GitHub App connector and the registry's stable-identity lifecycle with
- * durable suspension and explicit reconnect.
+ * durable suspension and explicit reconnect — and the ticketed
+ * snapshot-plus-event stream for direct GUI subscriptions.
  *
  * What stays in `@ork/core`, and why: the shared primitives this server is
  * built over and the contracts its clients speak — `@ork/core/remote` (the
@@ -47,3 +48,5 @@ export * from './publication.js';
 export * from './health.js';
 export * from './serve.js';
 export * from './service.js';
+export * from './streamTickets.js';
+export * from './streams.js';
