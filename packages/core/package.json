@@ -33,6 +33,10 @@
     "./service-admin": {
       "types": "./dist/serviceAdmin.d.ts",
       "default": "./dist/serviceAdmin.js"
+    },
+    "./client-persistence": {
+      "types": "./dist/clientPersistence.d.ts",
+      "default": "./dist/clientPersistence.js"
     }
   },
   "engines": {

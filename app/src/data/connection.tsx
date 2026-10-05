@@ -36,6 +36,8 @@ import {
   type ArrangementRpc,
 } from '../state/arrangement.js';
 import type { LaunchSource } from '../launch/launchState.js';
+import { chassisInvoke } from '../launch/open.js';
+import { restoreFromTestDeviceState } from '../state/deviceStateOptIn.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import {
   NO_REPOS,
@@ -891,6 +893,15 @@ export function OrkProvider({ children }: { children: ReactNode }) {
    */
   const restoredRef = useRef(false);
   /**
+   * The test-only device-state restore, started at mount: true once this
+   * launch opted in and the arrangement was read from ClientPersistence — with
+   * no daemon — and applied; false at once where the daemon adapter, the
+   * production default, still reads it. Unsettled while an opted-in read is
+   * failing, and attach waits on it before opening a session, so no repository
+   * opens and no canvas or preference control exists over unread state.
+   */
+  const deviceRestoreRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  /**
    * Whether an explicit launch or Open target has been applied.
    *
    * "An explicit valid launch/Open target wins over restored selection"
@@ -994,7 +1005,20 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         // the reader's own arrangement rather than a default they are about to
         // have replaced. A canvas cannot mount until the entry resolves, and
         // the entry does not resolve until this returns.
-        await readView(registration);
+        try {
+          await readView(registration);
+        } catch (err) {
+          // Only a store that refuses to mount over defaults throws here (the
+          // device-state opt-in): the Open is refused below, so the handle it
+          // took is given back now rather than held until the session ends.
+          if (handlesRef.current.get(registration) === repository.handle) {
+            handlesRef.current.delete(registration);
+          }
+          await rpcOver(endpoint, { op: 'repo.close', args: [repository.handle], session }).catch(
+            () => {},
+          );
+          throw err;
+        }
         if (sessionRef.current !== session) return;
         updateRepos((state) =>
           resolveRepo(state, key, {
@@ -1267,6 +1291,29 @@ export function OrkProvider({ children }: { children: ReactNode }) {
     return () => setArrangementTransport(null);
   }, [rpcOn]);
 
+  /**
+   * Test-only: a chassis launched with explicit device-state graph
+   * associations moves the arrangement onto ClientPersistence and reads it
+   * now, at mount, rather than after the daemon answers — so the stored
+   * arrangement comes back with no daemon running (`01M44WRCFC`). Without
+   * the opt-in this settles false at once and the daemon adapter reads the
+   * arrangement in `attach`, exactly as before.
+   */
+  useEffect(() => {
+    if (!hasChassis()) return;
+    const claim = () => {
+      if (restoredRef.current) return false;
+      restoredRef.current = true;
+      return true;
+    };
+    deviceRestoreRef.current = restoreFromTestDeviceState(
+      chassisInvoke,
+      () => reposRef.current,
+      claim,
+      restoreArrangement,
+    ).then((started) => started.restored.then(() => started.optedIn));
+  }, [restoreArrangement]);
+
   useEffect(() => {
     const handle = openConnection({
         discover: async () => {
@@ -1281,6 +1328,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         attach: async () => {
           const endpoint = endpointRef.current;
           if (endpoint === null) return null;
+          // Under the test-only device-state opt-in, nothing is opened until the
+          // stored arrangement has been read and applied: a failing read keeps
+          // this window at its banner and Retry, never on defaults.
+          const deviceState = await deviceRestoreRef.current.catch(() => false);
           const opened = await rpcOver<SessionOpenResult>(endpoint, { op: 'session.open' });
           sessionRef.current = opened.session;
           setBuild({
@@ -1301,10 +1352,17 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // list and tab snapshots, then load the selected graph" (decision
           // 7). First, and once per window: a reconnect reopens what this
           // window holds now, not what it started from.
-          if (!restoredRef.current) {
-            restoredRef.current = true;
-            const stored = await readState();
-            if (stored !== null) restoreArrangement(stored);
+          // Under the test-only device-state opt-in the arrangement is read at
+          // mount, without the daemon, and only that read may restore it: one
+          // that failed stays on the banner with Retry and the window is not
+          // marked restored, so nothing here reads it again or writes over it.
+          // The repositories a successful restore put back are reopened below.
+          if (!deviceState) {
+            if (!restoredRef.current) {
+              restoredRef.current = true;
+              const stored = await readState();
+              if (stored !== null) restoreArrangement(stored);
+            }
           }
           // Every repository this window has open is reacquired, in list
           // order. One that refuses is recorded and the next is still opened:
