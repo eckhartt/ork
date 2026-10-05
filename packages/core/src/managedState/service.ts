@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, copyFileSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -10,6 +10,7 @@ import type { ServerAuthority } from '../format.js';
 import type { GitResult } from '../git.js';
 import { OrkError } from '../types.js';
 import { newUlid } from '../ids.js';
+import { parseOperationMarker, REVISION_RE as REVISION_ID, type OperationMarker } from '../operationMarker.js';
 import { acquirePermanentLock, heldInThisProcess, type PermanentLock } from '../supervised/lock.js';
 import {
   checkGitLinks,
@@ -658,8 +659,77 @@ export interface ManagedStateService {
     graphId: string,
     how: { mode: 'validated' } | { mode: 'verified-restore'; verifiedHead: string },
   ): Promise<GraphDiagnosis>;
+  /**
+   * Operation reconciliation for one enrolled graph, before anything admits
+   * its writes (specification `01M44SZ5ZZ` §6, §9). `reconcile` gets a
+   * read-only view of the graph's history and worktree through the graph's
+   * own supervised Git seam — admitted or not, so a graph held
+   * needs-recovery because its branch moved can still be inspected — and
+   * the one way to move its accepted head: `adopt`, which re-runs every
+   * start-time check against the head it adopts and then records it in one
+   * protected transaction with the caller's finalization. A graph that was
+   * not admitted is admitted only by a successful `adopt`; otherwise it is
+   * closed again and stays as it was, with every file preserved. Nothing
+   * here writes to the graph.
+   */
+  reconcileGraph<T>(graphId: string, reconcile: (view: GraphRecoveryView) => Promise<T>): Promise<{ result: T; diagnosis: GraphDiagnosis }>;
   /** Close admission, drain every graph and runner, close the database and every held descriptor. */
   stop(): Promise<StopReport>;
+}
+
+/** One commit as a reconciler reads it: its parents, the files it touched and the operation marker it carries, if any. */
+export interface RecoveryCommit {
+  revision: string;
+  parents: string[];
+  files: string[];
+  marker: OperationMarker | null;
+}
+
+/** What `GraphRecoveryView.inspect` found. */
+export interface GraphInspection {
+  /** The data branch's head, or null when the branch is missing. */
+  branchHead: string | null;
+  /**
+   * Every start-time check run against the branch head as found — root,
+   * Git links, format and identity, the worktree attached to the branch and
+   * clean — except whether that head is the accepted one. Empty: the graph
+   * is clean at `branchHead`.
+   */
+  reasons: Reason[];
+}
+
+/** A reconciler's view of one graph. Reads only, plus `adopt`. */
+export interface GraphRecoveryView {
+  readonly graphId: string;
+  readonly branch: string;
+  /** The accepted head the metadata records now. */
+  readonly acceptedHead: string;
+  readonly generation: string;
+  /** Whether the graph was admitted when reconciliation began. */
+  readonly admitted: boolean;
+  inspect(): Promise<GraphInspection>;
+  /**
+   * The commits after `base` up to `head`, oldest first, when they form one
+   * strictly linear single-parent chain from `base` (`[]` when equal); null
+   * when `base` is not on `head`'s first-parent line, either is missing, the
+   * chain merges, or it is longer than `limit` commits. A reconciler treats
+   * null as missing or ambiguous history.
+   */
+  chain(base: string, head: string, limit?: number): Promise<RecoveryCommit[] | null>;
+  /**
+   * The bytes of `path` as committed at `revision`, but only when the
+   * worktree is clean at the branch head and holds exactly that blob for the
+   * path (so `revision`'s content is what the worktree has); otherwise null.
+   */
+  committedFile(revision: string, path: string): Promise<string | null>;
+  /**
+   * Move the accepted head from the one recorded now to `to` — refused unless
+   * every start-time check passes against `to` (branch exactly there, clean,
+   * attached) — in one protected transaction with `alongside`, then admit
+   * the graph ready. Throws, recording nothing, if any check or the
+   * transaction fails.
+   */
+  adopt(to: string, alongside: (db: Database) => void): Promise<void>;
 }
 
 /** How `enrollNewGraph` makes its store. */
@@ -1134,6 +1204,144 @@ export async function startManagedState(
       } catch (err) {
         await graph.close();
         throw err;
+      }
+    },
+    async reconcileGraph(graphId, reconcile) {
+      if (closedReason !== null || !metadata.admission.open) {
+        throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
+      }
+      const start = requireRow(graphId);
+      const before = graphState.get(graphId);
+      if (before?.state === 'held-by-survivors') {
+        throw new OrkError(`graph ${graphId} is held by survivors; nothing is reconciled while another process owns it`, ORK_RECOVERY_REQUIRED);
+      }
+      const wasAdmitted = admitted.get(graphId);
+      const root = join(options.home, 'graphs', graphId);
+      let graph: ManagedGraph;
+      if (wasAdmitted !== undefined) graph = wasAdmitted;
+      else {
+        checkPrivateDir(root, `graph ${graphId}'s root`);
+        graph = await managed.openGraph(graphId, { boundary: graphBoundary(graphId) });
+      }
+      let adopted = false;
+      const rowNow = (): GraphRow => requireRow(graphId);
+      const checksAt = (head: string): Promise<Reason[]> => {
+        const row = rowNow();
+        return checkGraph(
+          graph,
+          { ...row, accepted_head: head, format: Number(row.format), root_observation: JSON.parse(row.root_observation) as Observation },
+          root,
+          authorityOf(row),
+        );
+      };
+      const branchHead = async (): Promise<string | null> => {
+        const head = await git(graph, graph.repository, 'rev-parse', '--verify', '--quiet', `refs/heads/${start.branch}`);
+        return head.code === 0 ? head.stdout.trim() : null;
+      };
+      const attached = async (): Promise<Reason[]> => {
+        const ref = await git(graph, graph.worktree, 'symbolic-ref', '-q', 'HEAD');
+        return ref.code === 0 && ref.stdout.trim() === `refs/heads/${start.branch}`
+          ? []
+          : [{ code: ORK_RECOVERY_REQUIRED, message: `the data worktree is not attached to refs/heads/${start.branch}` }];
+      };
+      const commit = async (revision: string): Promise<RecoveryCommit | null> => {
+        const parents = await git(graph, graph.repository, 'rev-list', '--parents', '-n1', revision);
+        const message = await git(graph, graph.repository, 'log', '-1', '--format=%B', revision);
+        const files = await git(graph, graph.repository, 'diff-tree', '--root', '--no-commit-id', '--name-only', '-r', '-z', revision);
+        if (parents.code !== 0 || message.code !== 0 || files.code !== 0) return null;
+        const [self, ...rest] = parents.stdout.trim().split(' ');
+        if (self !== revision) return null;
+        return { revision, parents: rest, files: files.stdout.split('\0').filter(Boolean), marker: parseOperationMarker(message.stdout) };
+      };
+      const view: GraphRecoveryView = {
+        graphId,
+        branch: start.branch,
+        get acceptedHead() {
+          return rowNow().accepted_head;
+        },
+        get generation() {
+          return rowNow().generation;
+        },
+        admitted: wasAdmitted !== undefined,
+        async inspect() {
+          const head = await branchHead();
+          if (head === null) return { branchHead: null, reasons: [{ code: ORK_RECOVERY_REQUIRED, message: `the data branch ${start.branch} is missing` }] };
+          return { branchHead: head, reasons: [...(await checksAt(head)), ...(await attached())] };
+        },
+        async chain(base, head, limit = 10_000) {
+          if (!REVISION_ID.test(base) || !REVISION_ID.test(head)) return null;
+          if (base === head) return [];
+          const listed = await git(graph, graph.repository, 'log', '-n', String(limit + 1), '--format=%H %P', `${base}..${head}`);
+          if (listed.code !== 0) return null;
+          const lines = listed.stdout.split('\n').filter(Boolean);
+          if (lines.length === 0 || lines.length > limit) return null;
+          // Newest first: each commit's one parent is the next line's commit, the last one's is `base`.
+          const pairs = lines.map((l) => l.split(' '));
+          if (pairs[0]![0] !== head) return null;
+          for (let i = 0; i < pairs.length; i += 1) {
+            const [, ...parents] = pairs[i]!;
+            const expected = i + 1 < pairs.length ? pairs[i + 1]![0] : base;
+            if (parents.length !== 1 || parents[0] !== expected) return null;
+          }
+          const out: RecoveryCommit[] = [];
+          for (const [revision] of pairs.reverse()) {
+            const read = await commit(revision!);
+            if (read === null) return null;
+            out.push(read);
+          }
+          return out;
+        },
+        async committedFile(revision, path) {
+          if (!REVISION_ID.test(revision) || isAbsolute(path) || path.split('/').some((p) => p === '..' || p === '' || p === '.')) return null;
+          const found = await view.inspect();
+          if (found.reasons.length > 0 || found.branchHead === null) return null;
+          const blob = await git(graph, graph.repository, 'rev-parse', '--verify', '--quiet', `${revision}:${path}`);
+          if (blob.code !== 0) return null;
+          let bytes: Buffer;
+          try {
+            const fd = openSync(join(graph.worktree, path), constants.O_RDONLY | constants.O_NOFOLLOW);
+            try {
+              bytes = readFileSync(fd);
+            } finally {
+              closeSync(fd);
+            }
+          } catch {
+            return null;
+          }
+          const id = blob.stdout.trim();
+          const computed = createHash(id.length === 64 ? 'sha256' : 'sha1')
+            .update(`blob ${bytes.length}\0`)
+            .update(bytes)
+            .digest('hex');
+          return computed === id ? bytes.toString('utf8') : null;
+        },
+        async adopt(to, alongside) {
+          if (adopted) throw new OrkError('a reconciliation adopts at most once', ORK_RECOVERY_REQUIRED);
+          const from = rowNow().accepted_head;
+          const reasons = [...(await checksAt(to)), ...(await attached())];
+          if (reasons.length > 0) {
+            throw new OrkError(`graph ${graphId} cannot adopt ${to.slice(0, 12)}: ${reasons.map((r) => r.message).join('; ')}`, ORK_RECOVERY_REQUIRED);
+          }
+          metadata.transact((db) => {
+            const changed = db
+              .query('update graph_enrollment set accepted_head = ? where graph_id = ? and accepted_head = ?')
+              .run(to, graphId, from).changes;
+            if (changed !== 1) throw new OrkError(`graph ${graphId}'s accepted head is not ${from.slice(0, 12)}; nothing recorded`, 'ORK_OBJECT_CONFLICT');
+            alongside(db);
+          });
+          adopted = true;
+          admitted.set(graphId, graph);
+          graphState.set(graphId, { state: 'ready', reasons: [], holders: null, generation: rowNow().generation, acceptedHead: to });
+        },
+      };
+      try {
+        const result = await reconcile(view);
+        return { result, diagnosis: { ...graphState.get(graphId)! } };
+      } finally {
+        if (wasAdmitted === undefined && !adopted) {
+          graph.closeAdmission(`graph ${graphId} still needs recovery after reconciliation`);
+          await graph.close();
+        }
       }
     },
     async stop() {
