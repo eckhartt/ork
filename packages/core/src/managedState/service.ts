@@ -5,6 +5,8 @@ import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { canonicalJson } from '../remote/canonical.js';
 import { DATA_BRANCH, OrkStore } from '../store.js';
+import { SERVER_MANIFEST_FORMAT } from '../defaults.js';
+import type { ServerAuthority } from '../format.js';
 import type { GitResult } from '../git.js';
 import { OrkError } from '../types.js';
 import { newUlid } from '../ids.js';
@@ -212,6 +214,60 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
         "update credential set revoked_at = coalesce(revoked_at, ?), revoked_reason = coalesce(revoked_reason, 'restore'), secret_hash = null",
       ).run(now());
     },
+  },
+  {
+    // GitHub repository registration and durable graph access (specification
+    // `01M44SZ5ZZ` §2). One registration per stable provider repository ID —
+    // unique across every lifecycle and access state, so a staged, verified,
+    // active, suspended or renamed registration all refuse a duplicate. The
+    // graph ID is server-minted and never the repository ID; owner and name
+    // are display metadata only. `graph_access` holds every graph's access
+    // state durably (registered or a development enrollment), so suspension
+    // survives restart and is changed only by a protected transaction.
+    // `registration_event` is the registration's retained history.
+    name: '0003-graph-registration',
+    sql: `
+      create table graph_registration (
+        graph_id text primary key,
+        provider text not null check (provider = 'github'),
+        repository_id text not null check (repository_id glob '[1-9]*' and repository_id not glob '*[^0-9]*' and length(repository_id) <= 20),
+        display_owner text not null,
+        display_name text not null,
+        installation_id text not null check (installation_id glob '[1-9]*' and installation_id not glob '*[^0-9]*'),
+        lifecycle text not null check (lifecycle in ('staging', 'verified', 'active', 'needs-recovery')),
+        lifecycle_reason text,
+        storage text not null check (storage in ('reserved', 'started', 'enrolled')),
+        import_id text not null unique,
+        import_mode text not null check (import_mode in ('new-graph')),
+        verification_health text not null check (verification_health in ('healthy', 'degraded')),
+        verification_reason text,
+        last_verified_at text,
+        fork_of text,
+        publication_ref text,
+        recovery_repository_id text,
+        recovery_ref text,
+        registered_at text not null,
+        verified_at text,
+        activated_at text,
+        unique (provider, repository_id),
+        check ((verification_health = 'degraded') = (verification_reason is not null)),
+        check ((recovery_repository_id is null) = (recovery_ref is null))
+      ) strict;
+      create table graph_access (
+        graph_id text primary key,
+        access_state text not null check (access_state in ('connected', 'suspended')),
+        reason text,
+        changed_at text not null,
+        check ((access_state = 'suspended') = (reason is not null))
+      ) strict;
+      create table registration_event (
+        position integer primary key,
+        graph_id text not null,
+        at text not null,
+        event text not null,
+        detail text not null
+      ) strict;
+    `,
   },
 ];
 
@@ -523,7 +579,20 @@ export interface ManagedStateService {
    * and its seeded head as the accepted head. Registration and import are
    * later work; this is the enrollment primitive they will call.
    */
-  enrollNewGraph(): Promise<{ graphId: string; generation: string; acceptedHead: string; store: OrkStore }>;
+  enrollNewGraph(options?: EnrollNewGraphOptions): Promise<{ graphId: string; generation: string; acceptedHead: string; store: OrkStore }>;
+  /**
+   * Run every start-time check on an admitted graph now — root, Git links,
+   * data branch at the accepted head, format and identity, clean worktree —
+   * and return the reasons it fails (empty: it checks).
+   */
+  checkGraphNow(graphId: string): Promise<Reason[]>;
+  /**
+   * Allocate a fresh opaque authority generation for an admitted, ready
+   * graph, durably, in one protected transaction with `alongside`. Only
+   * under this service's held ownership of the graph; never a counter, never
+   * a reused value. Ordinary restart never calls this.
+   */
+  renewGeneration(graphId: string, alongside?: (db: Database, generation: string) => void): string;
   /** Advance a graph's accepted head, compare-and-set from the head it replaces. */
   recordAcceptedHead(graphId: string, from: string, to: string): void;
   /**
@@ -539,6 +608,24 @@ export interface ManagedStateService {
   ): Promise<GraphDiagnosis>;
   /** Close admission, drain every graph and runner, close the database and every held descriptor. */
   stop(): Promise<StopReport>;
+}
+
+/** How `enrollNewGraph` makes its store. */
+export interface EnrollNewGraphOptions {
+  /** A graph ID reserved beforehand (registration); default: a new ULID. */
+  graphId?: string;
+  /** Create this service's format-4 server-authority graph instead of a format-3 store. */
+  serverAuthority?: boolean;
+  /**
+   * The reservation's storage work was started before and interrupted: what
+   * is under the graph's root is not refused as unexpected but validated —
+   * a server-authority seed naming this service and graph, exactly one
+   * commit, a clean worktree — and enrolled only if it checks. Nothing found
+   * there is ever deleted; a failure leaves it for inspection.
+   */
+  resume?: boolean;
+  /** Changes made in the very protected transaction that enrolls the graph. */
+  alongside?: (db: Database, enrolled: { graphId: string; generation: string; acceptedHead: string }) => void;
 }
 
 interface GraphRow {
@@ -565,6 +652,7 @@ async function checkGraph(
   graph: ManagedGraph,
   row: { branch: string; accepted_head: string; format: number; root_observation: Observation | null },
   root: string,
+  authority: ServerAuthority | undefined,
 ): Promise<Reason[]> {
   const reasons: Reason[] = [];
   const add = (code: string, message: string): Reason[] => {
@@ -592,7 +680,7 @@ async function checkGraph(
   }
   let store: OrkStore;
   try {
-    store = await graph.store();
+    store = await graph.store(authority === undefined ? {} : { serverAuthority: authority });
   } catch (err) {
     return add((err as OrkError).code ?? ORK_RECOVERY_REQUIRED, `the graph store does not open: ${(err as Error).message}`);
   }
@@ -760,6 +848,11 @@ export async function startManagedState(
     return stopWith('maintenance', ORK_RECOVERY_REQUIRED, `the database's service ID is not the enrolled service ${enrollment.serviceId}`);
   }
 
+  // A format-4 graph is opened as this service's server authority; any other
+  // enrolled format through the ordinary gate.
+  const authorityOf = (row: { graph_id: string; format: bigint | number }): ServerAuthority | undefined =>
+    Number(row.format) === SERVER_MANIFEST_FORMAT ? { serviceId, graphId: row.graph_id } : undefined;
+
   // Graphs: every enrolled graph is opened and checked; anything else under graphs/ is an orphan, left alone.
   const rows = metadata.read(graphRows);
   const enrolledIds = new Set(rows.map((r) => r.graph_id));
@@ -798,6 +891,7 @@ export async function startManagedState(
         graph,
         { ...row, format: Number(row.format), root_observation: JSON.parse(row.root_observation) as Observation },
         root,
+        authorityOf(row),
       );
     } catch (err) {
       reasons = [{ code: (err as OrkError).code ?? ORK_RECOVERY_REQUIRED, message: (err as Error).message }];
@@ -859,26 +953,51 @@ export async function startManagedState(
     generation(graphId) {
       return requireRow(graphId).generation;
     },
-    async enrollNewGraph() {
+    async enrollNewGraph(enroll = {}) {
       if (closedReason !== null || !metadata.admission.open) {
         throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
       }
-      const graphId = newUlid();
+      const graphId = enroll.graphId ?? newUlid();
+      if (enroll.graphId !== undefined && !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(graphId)) {
+        throw new OrkError(`${graphId} is not a graph ID`, 'ORK_VALIDATION');
+      }
+      if (metadata.read((db) => db.query('select 1 from graph_enrollment where graph_id = ?').get(graphId)) !== null) {
+        throw new OrkError(`graph ${graphId} is already enrolled`, 'ORK_OBJECT_CONFLICT');
+      }
       const root = join(options.home, 'graphs', graphId);
-      if (present(root)) throw new OrkError(`${root} already exists; never adopted`, ORK_MANAGED_ROOT);
-      mkdirSync(root, { mode: 0o700 });
-      graphsDir.sync();
+      const resuming = enroll.resume === true && present(root);
+      if (!resuming) {
+        if (present(root)) throw new OrkError(`${root} already exists; never adopted`, ORK_MANAGED_ROOT);
+        mkdirSync(root, { mode: 0o700 });
+        graphsDir.sync();
+      } else {
+        checkPrivateDir(root, `graph ${graphId}'s root`);
+      }
+      const authority: ServerAuthority | undefined = enroll.serverAuthority === true ? { serviceId, graphId } : undefined;
       const graph = await managed.openGraph(graphId, { create: true, boundary: graphBoundary(graphId) });
       try {
-        const store = await graph.store({ create: true });
+        const store = await graph.store({ create: true, ...(authority === undefined ? {} : { serverAuthority: authority }) });
         const head = await git(graph, graph.repository, 'rev-parse', '--verify', `refs/heads/${DATA_BRANCH}`);
         if (head.code !== 0) throw new OrkError(`the new graph has no ${DATA_BRANCH} branch`, ORK_RECOVERY_REQUIRED);
         const acceptedHead = head.stdout.trim();
+        if (resuming) {
+          // What an interrupted creation left is enrolled only if it is exactly
+          // a fresh seed: one parentless commit, a clean worktree.
+          const parents = await git(graph, graph.repository, 'rev-list', '--parents', '-n1', acceptedHead);
+          const status = await git(graph, graph.worktree, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignored=matching');
+          if (parents.code !== 0 || parents.stdout.trim() !== acceptedHead || status.code !== 0 || status.stdout !== '') {
+            throw new OrkError(
+              `graph ${graphId}'s interrupted store is not a clean fresh seed; preserved for inspection`,
+              ORK_RECOVERY_REQUIRED,
+            );
+          }
+        }
         const generation = random256();
         metadata.transact((db) => {
           db.query(
             'insert into graph_enrollment (graph_id, store_id, format, branch, accepted_head, generation, root_observation, enrolled_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
           ).run(graphId, newStoreId(), store.format, DATA_BRANCH, acceptedHead, generation, canonicalJson(observe(root)), now());
+          enroll.alongside?.(db, { graphId, generation, acceptedHead });
         });
         admitted.set(graphId, graph);
         graphState.set(graphId, { state: 'ready', reasons: [], holders: null, generation, acceptedHead });
@@ -888,6 +1007,28 @@ export async function startManagedState(
         await graph.close();
         throw err;
       }
+    },
+    async checkGraphNow(graphId) {
+      const graph = service.graph(graphId);
+      const row = requireRow(graphId);
+      return checkGraph(
+        graph,
+        { ...row, format: Number(row.format), root_observation: JSON.parse(row.root_observation) as Observation },
+        join(options.home, 'graphs', graphId),
+        authorityOf(row),
+      );
+    },
+    renewGeneration(graphId, alongside) {
+      service.graph(graphId); // admitted and ready, under this service's held lock
+      const generation = random256();
+      metadata.transact((db) => {
+        const changed = db.query('update graph_enrollment set generation = ? where graph_id = ?').run(generation, graphId).changes;
+        if (changed !== 1) throw new OrkError(`graph ${graphId} is not enrolled`, 'ORK_GRAPH_NOT_FOUND');
+        alongside?.(db, generation);
+      });
+      const state = graphState.get(graphId);
+      if (state !== undefined) state.generation = generation;
+      return generation;
     },
     recordAcceptedHead(graphId, from, to) {
       metadata.transact((db) => {
@@ -913,6 +1054,7 @@ export async function startManagedState(
           graph,
           { branch: row.branch, accepted_head: expectedHead, format: Number(row.format), root_observation: null },
           root,
+          authorityOf(row),
         );
         if (reasons.length > 0) {
           throw new OrkError(

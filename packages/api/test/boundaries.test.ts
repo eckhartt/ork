@@ -44,7 +44,7 @@ describe('the API server package', () => {
 
   it('holds the server modules; core no longer does', () => {
     expect(files.sort()).toEqual(
-      ['access.ts', 'adminIpc.ts', 'credentials.ts', 'gate.ts', 'http.ts', 'index.ts', 'main.ts', 'peer.ts', 'service.ts'].sort(),
+      ['access.ts', 'adminIpc.ts', 'credentials.ts', 'gate.ts', 'github.ts', 'http.ts', 'index.ts', 'main.ts', 'peer.ts', 'registry.ts', 'service.ts'].sort(),
     );
     const core = resolve(SRC, '../../core/src');
     expect(readdirSync(core).filter((f) => /serviceApi|credentials|adminIpc|gate|http/.test(f))).toEqual([]);

@@ -5,7 +5,8 @@ import { OrkError } from './types.js';
  * The administrator IPC protocol and its client — the `@ork/core/service-admin`
  * entry (specification `01M44SZ5ZZ` §3, "Administrator commands").
  *
- * Key issue, list, revoke and rotate are served only on the service's private
+ * Key issue, list, revoke and rotate — and repository registration, activation,
+ * disconnect, reconnect and verification — are served only on the service's private
  * Unix socket, beside its protected host state, and only to a peer whose
  * kernel-reported identity is the configured service administrator. No HTTP
  * route, MCP tool, data key, OAuth token or GitHub grant reaches them.
@@ -27,7 +28,20 @@ export const ADMIN_SOCKET_NAME = 'admin.sock';
 export const ADMIN_REQUEST_LIMIT = 64 * 1024;
 export const ADMIN_RESPONSE_LIMIT = 4 * 1024 * 1024;
 
-export const ADMIN_COMMANDS = ['keys.issue', 'keys.list', 'keys.revoke', 'keys.rotate'] as const;
+export const ADMIN_COMMANDS = [
+  'keys.issue',
+  'keys.list',
+  'keys.revoke',
+  'keys.rotate',
+  // Repository registration (specification `01M44SZ5ZZ` §2): explicit,
+  // owner-only, never a data-key operation.
+  'graphs.list',
+  'graphs.register',
+  'graphs.activate',
+  'graphs.disconnect',
+  'graphs.reconnect',
+  'graphs.verify',
+] as const;
 export type AdminCommand = (typeof ADMIN_COMMANDS)[number];
 
 export const isAdminCommand = (value: unknown): value is AdminCommand =>
@@ -41,10 +55,12 @@ export interface AdminRequest {
 
 export type AdminResponse =
   | { v: typeof ADMIN_PROTOCOL_VERSION; ok: true; result: unknown }
-  | { v: typeof ADMIN_PROTOCOL_VERSION; ok: false; error: { code: string; message: string } };
+  | { v: typeof ADMIN_PROTOCOL_VERSION; ok: false; error: { code: string; message: string; details?: Record<string, unknown> } };
 
-/** A refusal the administrator interface answered with. */
-export class AdminError extends OrkError {}
+/** A refusal the administrator interface answered with, and its safe details when it gave any. */
+export class AdminError extends OrkError {
+  details?: Record<string, unknown>;
+}
 
 /**
  * Send one administrator command and return its result. Throws `AdminError`
@@ -101,7 +117,9 @@ export function adminRequest(
         } else if (answer.ok) {
           resolve(answer.result);
         } else {
-          reject(new AdminError(answer.error?.message ?? 'refused', answer.error?.code ?? 'ORK_UNAVAILABLE'));
+          const refused = new AdminError(answer.error?.message ?? 'refused', answer.error?.code ?? 'ORK_UNAVAILABLE');
+          if (answer.error?.details !== undefined) refused.details = answer.error.details;
+          reject(refused);
         }
       });
     });

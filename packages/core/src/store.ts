@@ -37,7 +37,16 @@ import {
 } from './taxonomy.js';
 import type { ActivityCommit } from './protocol.js';
 import { activityKeyOf } from './snapshot.js';
-import { classifyFormat, formatUnsupportedError, type FormatVerdict } from './format.js';
+import {
+  assertServerManifest,
+  classifyFormat,
+  formatUnsupportedError,
+  requiresServerAuthority,
+  serverAuthorityRequiredError,
+  serverManifest,
+  type FormatVerdict,
+  type ServerAuthority,
+} from './format.js';
 import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
@@ -319,6 +328,15 @@ export interface StoreOptions {
    * source is scanned for exactly that (`no-direct-git.test.ts`).
    */
   spawnGit?: GitSpawn;
+  /**
+   * Open (or create) the branch as this server authority's graph: a format-4
+   * manifest requiring the `server-authority` capability and naming exactly
+   * this service and graph (specification `01M44SZ5ZZ` §9). Only the API
+   * service's managed stores pass it. Without it — every local CLI, daemon,
+   * migration and library entrypoint — a server-authority branch refuses
+   * `ORK_SERVER_AUTHORITY_REQUIRED` before its worktree is claimed.
+   */
+  serverAuthority?: ServerAuthority;
 }
 
 /** The seam a set of store options asks for; the direct one by default. */
@@ -427,6 +445,8 @@ export class OrkStore {
   private identityFlags: string[] = [];
   private observedFormat = MANIFEST_FORMAT;
   private observedStamp: unknown = MANIFEST_FORMAT;
+  private observedManifest: unknown = null;
+  private serverAuthority: ServerAuthority | null = null;
 
   /**
    * The format stamp this branch was opened at, which is not necessarily the
@@ -525,13 +545,16 @@ export class OrkStore {
     const branch = opts.branch ?? DATA_BRANCH;
     const seam = seamOf(opts);
     const repoRoot = await OrkStore.repoRootOf(cwd, seam);
-    if (!(await OrkStore.branchExists(repoRoot, branch, seam))) {
-      if (await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`)) {
-        await seam.git(repoRoot, 'branch', branch, `origin/${branch}`);
-      } else {
-        throw new OrkNotInitializedError(branch);
-      }
+    const local = await OrkStore.branchExists(repoRoot, branch, seam);
+    if (!local && !(await seam.gitOk(repoRoot, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${branch}`))) {
+      throw new OrkNotInitializedError(branch);
     }
+    if (opts.serverAuthority === undefined) {
+      // A server-authority branch is refused before anything here is claimed:
+      // no local branch is created for it and no worktree is added.
+      await OrkStore.refuseServerAuthority(repoRoot, local ? `refs/heads/${branch}` : `refs/remotes/origin/${branch}`, seam);
+    }
+    if (!local) await seam.git(repoRoot, 'branch', branch, `origin/${branch}`);
     const store = await OrkStore.attach(repoRoot, branch, opts, false);
     await store.readStamp();
     return store;
@@ -550,6 +573,17 @@ export class OrkStore {
     await store.seed();
     await store.checkManifest();
     return store;
+  }
+
+  /** Refuse, unclaimed, a branch whose committed manifest requires the server-authority capability. */
+  private static async refuseServerAuthority(repoRoot: string, ref: string, seam: GitSeam): Promise<void> {
+    let manifest: unknown = null;
+    try {
+      manifest = JSON.parse(await seam.git(repoRoot, 'cat-file', 'blob', `${ref}:manifest.json`));
+    } catch {
+      return; // No readable manifest: the ordinary gate judges it after attach.
+    }
+    if (requiresServerAuthority(manifest)) throw serverAuthorityRequiredError(ref);
   }
 
   private static async attach(
@@ -609,6 +643,7 @@ export class OrkStore {
       }
 
       const store = new OrkStore(repoRoot, dataDir, branch, config, seam);
+      store.serverAuthority = opts.serverAuthority ?? null;
       if (!(await seam.gitOk(dataDir, 'config', 'user.email'))) {
         store.identityFlags = ['-c', 'user.name=ork', '-c', 'user.email=ork@localhost'];
       }
@@ -671,10 +706,8 @@ export class OrkStore {
     await mkdir(join(this.dataDir, 'layout'), { recursive: true });
     await mkdir(join(this.dataDir, 'assets'), { recursive: true });
     await mkdir(join(this.dataDir, 'prompts'), { recursive: true });
-    await writeFile(
-      join(this.dataDir, 'manifest.json'),
-      JSON.stringify({ format: MANIFEST_FORMAT }) + '\n',
-    );
+    const manifest = this.serverAuthority === null ? { format: MANIFEST_FORMAT } : serverManifest(this.serverAuthority);
+    await writeFile(join(this.dataDir, 'manifest.json'), JSON.stringify(manifest) + '\n');
     await writeFile(join(this.dataDir, 'config.yml'), DEFAULT_CONFIG_YML);
     for (const [name, content] of Object.entries(DEFAULT_PROMPTS)) {
       await writeFile(join(this.dataDir, 'prompts', name), content);
@@ -682,7 +715,7 @@ export class OrkStore {
     for (const dir of ['nodes', 'layout', 'assets']) {
       await writeFile(join(this.dataDir, dir, '.gitkeep'), '');
     }
-    await this.commitAll(`ork init: seed ${this.branch} branch (format ${MANIFEST_FORMAT})`);
+    await this.commitAll(`ork init: seed ${this.branch} branch (format ${manifest.format})`);
   }
 
   /**
@@ -722,6 +755,7 @@ export class OrkStore {
    */
   async revalidateVerdict(): Promise<FormatVerdict> {
     const found = await this.readStamp();
+    if (this.serverGate()) return 'current';
     const verdict = classifyFormat(found);
     if (verdict === 'unsupported') throw formatUnsupportedError(found, this.dataDir);
     return verdict;
@@ -740,13 +774,32 @@ export class OrkStore {
     opts: StoreOptions = {},
   ): Promise<{ store: OrkStore; verdict: FormatVerdict }> {
     const store = await OrkStore.openUnchecked(cwd, opts);
+    if (store.serverGate()) return { store, verdict: 'current' };
     const verdict = classifyFormat(store.stamp);
     if (verdict === 'unsupported') throw formatUnsupportedError(store.stamp, store.dataDir);
     return { store, verdict };
   }
 
   private async checkManifest(): Promise<void> {
-    assertFormatSupported(await this.readStamp());
+    const found = await this.readStamp();
+    if (this.serverGate()) return;
+    assertFormatSupported(found);
+  }
+
+  /**
+   * The server-authority half of the gate, on the manifest just read. For the
+   * server's own store: the manifest must be exactly this authority's format-4
+   * manifest (true: the branch is servable). For anyone else: a manifest that
+   * requires the capability refuses (a stamp raised under a live local
+   * context included); otherwise false, and the ordinary format gate judges.
+   */
+  private serverGate(): boolean {
+    if (this.serverAuthority !== null) {
+      assertServerManifest(this.observedManifest, this.serverAuthority, this.dataDir);
+      return true;
+    }
+    if (requiresServerAuthority(this.observedManifest)) throw serverAuthorityRequiredError(this.dataDir);
+    return false;
   }
 
   /**
@@ -759,10 +812,12 @@ export class OrkStore {
     try {
       const manifest = JSON.parse(await readFile(join(this.dataDir, 'manifest.json'), 'utf8'));
       const found = (manifest as { format?: unknown })?.format;
+      this.observedManifest = manifest;
       this.observedStamp = found;
       if (typeof found === 'number') this.observedFormat = found;
       return found;
     } catch {
+      this.observedManifest = null;
       this.observedStamp = undefined;
       return undefined;
     }

@@ -34,6 +34,29 @@ export const MANIFEST_FORMAT = 3;
 export const MIN_MANIFEST_FORMAT = 3;
 
 /**
+ * The server-required graph format: the next unused manifest format at the
+ * reviewed format-3 baseline (specification `01M44SZ5ZZ` §9, "Use the next
+ * graph manifest format, format 4 at the reviewed format-3 baseline, with a
+ * server-required authority capability, stable graph/service identity and no
+ * secrets").
+ *
+ * Deliberately *not* `MANIFEST_FORMAT`: this build's local entrypoints still
+ * write and read format 3, and a local store refuses a format-4 branch
+ * (`ORK_SERVER_AUTHORITY_REQUIRED`) unless it was opened as that graph's
+ * server authority. A build from before this constant classifies 4 as above
+ * its ceiling and refuses it as unsupported, which is the other half of the
+ * same fence.
+ *
+ * The stamp alone fences nothing that is already running: it neither stops an
+ * open writer nor proves filesystem identity. Stopping, draining, routing and
+ * retiring an old writer are separate, mandatory fences.
+ */
+export const SERVER_MANIFEST_FORMAT = 4;
+
+/** The capability a format-4 manifest requires of whoever opens it. */
+export const SERVER_AUTHORITY_CAPABILITY = 'server-authority';
+
+/**
  * The taxonomy conversion's target, pinned forever at 2.
  *
  * "The existing format-1 to format-2 conversion remains an ordered earlier

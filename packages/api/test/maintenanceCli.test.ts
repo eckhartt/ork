@@ -75,7 +75,7 @@ describe.skipIf(!READY)('ork-api maintenance', () => {
       '--expect-incarnation', incarnation, '--expect-sequence', String(sequence), '--expect-digest', digest, '--json');
     expect(migrated.code).toBe(0);
     const result = JSON.parse(migrated.stdout);
-    expect(result.applied).toEqual(['0002-named-keys-audit']);
+    expect(result.applied).toEqual(SERVICE_MIGRATIONS.slice(1).map((m) => m.name));
     expect(result.backup).toMatchObject({ incarnation, sequence, digest });
     expect(result.database.incarnation).toBe(incarnation);
 

@@ -30,10 +30,9 @@ export interface GraphAvailability {
 }
 
 /**
- * The registered graphs discovery shows. Registration records (display
- * names, lifecycle, access state) are later work; until they exist the
- * enrolled managed graphs are the registered ones, named by graph ID. A
- * registration-backed directory replaces this without changing callers.
+ * The registered graphs discovery shows, and their admission. Backed by the
+ * durable registration and access records (`registry.ts`); callers never see
+ * the difference.
  */
 export interface GraphDirectory {
   list(): GraphSummary[];
@@ -46,41 +45,82 @@ const SAFE_REASON: Record<string, string> = {
   'held-by-survivors': 'held-by-survivors',
 };
 
-/**
- * Enrolled managed graphs, with their runtime state, plus the in-process
- * suspension set the gate maintains until registration supplies a durable
- * access state.
- */
-export class EnrolledGraphDirectory implements GraphDirectory {
-  private readonly suspended = new Set<string>();
+interface DirectoryRow {
+  graph_id: string;
+  registered: number;
+  display_owner: string | null;
+  display_name: string | null;
+  lifecycle: string | null;
+  access_state: string | null;
+}
 
+/**
+ * Registered graphs — and development enrollments made without a
+ * registration — with their durable lifecycle and access state and their
+ * runtime state.
+ *
+ * A registered graph is shown by its validated provider display name
+ * (`owner/name`), never by a mutable name used as identity: the graph ID
+ * stays the address. Content is available only when the registration is
+ * active, access is connected and the store is ready; otherwise the graph is
+ * listed with a safe reason, in this order: `suspended`, `needs-recovery`,
+ * `staging` (staging or verified, not yet active), then the runtime's
+ * `needs-recovery` / `held-by-survivors`. A development enrollment (the
+ * managed-state primitive, no repository) keeps its graph ID as display name;
+ * its suspension is durable too.
+ *
+ * Suspension is read from `graph_access` — written only inside the
+ * authorization gate's protected transaction — so it survives restart and is
+ * reopened only by an explicit reconnect.
+ */
+export class RegisteredGraphDirectory implements GraphDirectory {
   constructor(private readonly service: ManagedStateService) {}
 
-  /** Mark a graph suspended. Call only inside `AuthorizationGate.suspend`. */
-  markSuspended(graphId: string): void {
-    if (this.availability(graphId) === null) throw new OrkError(`graph ${graphId} is not registered`, 'ORK_GRAPH_NOT_FOUND');
-    this.suspended.add(graphId);
+  private rows(graphId?: string): DirectoryRow[] {
+    return this.service.metadata.read((db) =>
+      db
+        .query<DirectoryRow, [string | null, string | null]>(
+          `select g.graph_id, (r.graph_id is not null) as registered, r.display_owner, r.display_name, r.lifecycle, a.access_state
+           from (select graph_id from graph_enrollment union select graph_id from graph_registration) g
+           left join graph_registration r on r.graph_id = g.graph_id
+           left join graph_access a on a.graph_id = g.graph_id
+           where ? is null or g.graph_id = ?
+           order by g.graph_id`,
+        )
+        .all(graphId ?? null, graphId ?? null),
+    );
+  }
+
+  private judge(row: DirectoryRow): { summary: GraphSummary; availability: GraphAvailability } {
+    const displayName = row.registered ? `${row.display_owner}/${row.display_name}` : row.graph_id;
+    const runtime = this.service.diagnosis().graphs[row.graph_id];
+    let reason: string | undefined;
+    if (row.access_state === 'suspended') reason = 'suspended';
+    else if (row.registered && row.lifecycle === 'needs-recovery') reason = 'needs-recovery';
+    else if (row.registered && row.lifecycle !== 'active') reason = 'staging';
+    else if (runtime === undefined) reason = 'needs-recovery';
+    else if (runtime.state !== 'ready') reason = SAFE_REASON[runtime.state] ?? 'unavailable';
+    return reason === undefined
+      ? { summary: { graphId: row.graph_id, displayName, availability: 'available' }, availability: { available: true } }
+      : {
+          summary: { graphId: row.graph_id, displayName, availability: 'unavailable', reason },
+          availability: { available: false, reason },
+        };
   }
 
   list(): GraphSummary[] {
-    return Object.keys(this.service.diagnosis().graphs)
-      .sort()
-      .map((graphId) => {
-        const a = this.availability(graphId)!;
-        return a.available
-          ? { graphId, displayName: graphId, availability: 'available' }
-          : { graphId, displayName: graphId, availability: 'unavailable', reason: a.reason! };
-      });
+    return this.rows().map((row) => this.judge(row).summary);
   }
 
   availability(graphId: string): GraphAvailability | null {
-    const state = this.service.diagnosis().graphs[graphId];
-    if (state === undefined) return null;
-    if (this.suspended.has(graphId)) return { available: false, reason: 'suspended' };
-    if (state.state !== 'ready') return { available: false, reason: SAFE_REASON[state.state] ?? 'unavailable' };
-    return { available: true };
+    const [row] = this.rows(graphId);
+    return row === undefined ? null : this.judge(row).availability;
   }
 }
+
+/** The name this directory had before registration: kept so callers need not change. */
+export const EnrolledGraphDirectory = RegisteredGraphDirectory;
+export type EnrolledGraphDirectory = RegisteredGraphDirectory;
 
 export class Authorizer {
   constructor(

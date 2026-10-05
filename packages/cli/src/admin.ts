@@ -5,7 +5,8 @@ import { fail, printJson } from './ui.js';
 
 /**
  * `ork admin keys …` — the API service's named-key administration
- * (specification `01M44SZ5ZZ` §3).
+ * (specification `01M44SZ5ZZ` §3) — and `ork admin graphs …`, its explicit
+ * GitHub repository registration (§2).
  *
  * A thin client of the service's private administrator socket: the service
  * checks who is calling from the kernel, not from anything sent here, and
@@ -35,8 +36,31 @@ async function call(opts: { hostState: string; json?: boolean }, command: AdminC
   try {
     return await adminRequest(socketFor(opts.hostState), command, args);
   } catch (err) {
+    const details = (err as { details?: Record<string, unknown> }).details;
+    if (details !== undefined && !opts.json) process.stderr.write(`details: ${JSON.stringify(details)}\n`);
     return fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
   }
+}
+
+interface GraphRegistrationView {
+  graphId: string;
+  repositoryId: string;
+  displayOwner: string;
+  displayName: string;
+  lifecycle: string;
+  lifecycleReason: string | null;
+  accessState: string;
+  accessReason: string | null;
+  verificationHealth: string;
+  verificationReason: string | null;
+  importId: string;
+}
+
+function graphLine(g: GraphRegistrationView): string {
+  const access = g.accessState === 'suspended' ? `suspended (${g.accessReason})` : 'connected';
+  const health = g.verificationHealth === 'degraded' ? `, verification degraded (${g.verificationReason})` : '';
+  const lifecycle = g.lifecycleReason === null ? g.lifecycle : `${g.lifecycle} (${g.lifecycleReason})`;
+  return `${g.graphId}  github:${g.repositoryId} ${g.displayOwner}/${g.displayName}  ${lifecycle}, ${access}${health}`;
 }
 
 function keyLine(k: KeyRecordView): string {
@@ -102,5 +126,103 @@ export function registerAdminCommands(program: Command): void {
       };
       if (opts.json) printJson(rotated);
       else process.stdout.write(`${revealOnce(rotated, 'rotated')}revoked ${keyLine(rotated.revoked)}\n`);
+    });
+
+  const graphs = admin.command('graphs').description('explicit GitHub repository registration; App access alone enrolls nothing');
+
+  graphs
+    .command('list')
+    .description('every registration, with lifecycle, access and verification health')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'graphs.list', {})) as { graphs: GraphRegistrationView[] };
+      if (opts.json) printJson(result);
+      else process.stdout.write(result.graphs.length === 0 ? 'no registered graphs\n' : `${result.graphs.map(graphLine).join('\n')}\n`);
+    });
+
+  graphs
+    .command('register [repository]')
+    .description('register owner/name (or a repository ID) as a new graph, or resume one by --import-id; ends verified')
+    .requiredOption(...hostState)
+    .option('--import-id <id>', 'resume the interrupted registration that reserved this import ID')
+    .option('--publication-ref <ref>', 'publish graph history to this branch ref of the registered repository')
+    .option('--publish-public', 'allow publication to a public repository')
+    .option('--recovery-repository <repository>', 'the private repository for recovery checkpoints')
+    .option('--recovery-ref <ref>', 'the branch ref for recovery checkpoints')
+    .option('--json', 'machine-readable output')
+    .action(
+      async (
+        repository: string | undefined,
+        opts: {
+          hostState: string;
+          importId?: string;
+          publicationRef?: string;
+          publishPublic?: boolean;
+          recoveryRepository?: string;
+          recoveryRef?: string;
+          json?: boolean;
+        },
+      ) => {
+        const args: Record<string, unknown> = {};
+        if (repository !== undefined) args.repository = repository;
+        if (opts.importId !== undefined) args.importId = opts.importId;
+        if (opts.publicationRef !== undefined) args.publicationRef = opts.publicationRef;
+        if (opts.publishPublic) args.publishPublic = true;
+        if (opts.recoveryRepository !== undefined) args.recoveryRepository = opts.recoveryRepository;
+        if (opts.recoveryRef !== undefined) args.recoveryRef = opts.recoveryRef;
+        const report = (await call(opts, 'graphs.register', args)) as {
+          registration: GraphRegistrationView;
+          keyCoverage: { statement: string };
+        };
+        if (opts.json) printJson(report);
+        else process.stdout.write(`registered ${graphLine(report.registration)}\nimport ${report.registration.importId}\n${report.keyCoverage.statement}\n`);
+      },
+    );
+
+  for (const [verb, command, describe] of [
+    ['activate', 'graphs.activate', 'activate a verified graph with no previous authority, under a fresh generation'],
+    ['disconnect', 'graphs.disconnect', "suspend a graph's access; its identity, content and history are kept"],
+  ] as const) {
+    graphs
+      .command(`${verb} <graphId>`)
+      .description(describe)
+      .requiredOption(...hostState)
+      .option('--json', 'machine-readable output')
+      .action(async (graphId: string, opts: { hostState: string; json?: boolean }) => {
+        const result = (await call(opts, command, { graph: graphId })) as GraphRegistrationView | { registration: GraphRegistrationView };
+        if (opts.json) printJson(result);
+        else process.stdout.write(`${verb}d ${graphLine('registration' in result ? result.registration : result)}\n`);
+      });
+  }
+
+  graphs
+    .command('reconnect <graphId>')
+    .description('restore a suspended graph after a fresh check of the same repository; never imports or rebinds')
+    .requiredOption(...hostState)
+    .option('--repository <repository>', 'assert the repository (it must be the registered one)')
+    .option('--json', 'machine-readable output')
+    .action(async (graphId: string, opts: { hostState: string; repository?: string; json?: boolean }) => {
+      const view = (await call(opts, 'graphs.reconnect', opts.repository === undefined ? { graph: graphId } : { graph: graphId, repository: opts.repository })) as GraphRegistrationView;
+      if (opts.json) printJson(view);
+      else process.stdout.write(`reconnected ${graphLine(view)}\n`);
+    });
+
+  graphs
+    .command('verify [graphId]')
+    .description("check registrations' GitHub App access now (the background check's pass)")
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (graphId: string | undefined, opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'graphs.verify', graphId === undefined ? {} : { graph: graphId })) as {
+        outcomes: Array<{ graphId: string; evidence: string; reason?: string; changed: string[] }>;
+      };
+      if (opts.json) printJson(result);
+      else
+        process.stdout.write(
+          result.outcomes.length === 0
+            ? 'nothing to verify\n'
+            : `${result.outcomes.map((o) => `${o.graphId}  ${o.evidence}${o.reason ? ` (${o.reason})` : ''}${o.changed.length ? `  changed: ${o.changed.join(', ')}` : ''}`).join('\n')}\n`,
+        );
     });
 }

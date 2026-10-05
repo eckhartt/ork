@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
 import { isUlid } from '../ids.js';
 import { OrkStore } from '../store.js';
+import type { ServerAuthority } from '../format.js';
 import { OrkError } from '../types.js';
 import { acquirePermanentLock, heldInThisProcess, type PermanentLock } from './lock.js';
 import { describeHolders, scanHolders, type HolderScan } from './procfs.js';
@@ -634,8 +635,12 @@ export interface ManagedGraph {
   /** Runners still alive — Git, or something Git left behind. */
   readonly live: number;
   readonly survivors: readonly SurvivorRecord[];
-  /** Open (or, with `create`, initialize) the graph's OrkStore over this graph's seam. */
-  store(options?: { create?: boolean }): Promise<OrkStore>;
+  /**
+   * Open (or, with `create`, initialize) the graph's OrkStore over this
+   * graph's seam. With `serverAuthority`, the store is this service's
+   * format-4 server-authority graph (`StoreOptions.serverAuthority`).
+   */
+  store(options?: { create?: boolean; serverAuthority?: ServerAuthority }): Promise<OrkStore>;
   /** Explicit, supervised maintenance: `git maintenance run --task=gc --quiet`. */
   maintain(): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
@@ -945,8 +950,12 @@ class ManagedGraphImpl implements ManagedGraph {
     return createHash('sha256').update(readFileSync(path)).digest('hex');
   }
 
-  async store(options: { create?: boolean } = {}): Promise<OrkStore> {
-    const opts = { spawnGit: this.spawn, worktreeDir: this.worktree };
+  async store(options: { create?: boolean; serverAuthority?: ServerAuthority } = {}): Promise<OrkStore> {
+    const opts = {
+      spawnGit: this.spawn,
+      worktreeDir: this.worktree,
+      ...(options.serverAuthority === undefined ? {} : { serverAuthority: options.serverAuthority }),
+    };
     return options.create === true ? OrkStore.init(this.repository, opts) : OrkStore.open(this.repository, opts);
   }
 

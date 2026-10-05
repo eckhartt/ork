@@ -8,6 +8,7 @@ import {
   ORK_MIGRATION_INCOMPLETE,
   ORK_REPO_IDENTITY_UNSUPPORTED,
   ORK_REPO_OWNED_ELSEWHERE,
+  ORK_SERVER_AUTHORITY_REQUIRED,
   OrkError,
   bindUpgradeResponder,
   checkpointCutover,
@@ -240,6 +241,7 @@ const BLOCKING_CODES: readonly string[] = [
   ORK_MIGRATION_INCOMPLETE,
   ORK_REPO_IDENTITY_UNSUPPORTED,
   ORK_GRAPH_FORMAT_UNSUPPORTED,
+  ORK_SERVER_AUTHORITY_REQUIRED,
 ];
 
 /** The refusal that means: an old writer is still there, and it is not ours to end. */

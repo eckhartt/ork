@@ -13,6 +13,7 @@ import {
 import { OrkError } from '@ork/core/types';
 import type { AdministratorIdentity, KeyStore } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
+import { ORK_DUPLICATE_REGISTRATION, RegistryError, type GraphRegistry } from './registry.js';
 import { peerCredentials, type PeerCredentials } from './peer.js';
 
 /**
@@ -26,8 +27,9 @@ import { peerCredentials, type PeerCredentials } from './peer.js';
  * dispatched. The audit actor of every command is that checked identity —
  * never a string the caller sends.
  *
- * Only key administration is served here today. Registration, OAuth client
- * administration, maintenance and activation join this interface in their own
+ * Key administration and repository registration (register, activate,
+ * disconnect, reconnect, verify, list) are served here. OAuth client
+ * administration, import and maintenance join this interface in their own
  * slices; none of them is reachable from HTTP or MCP.
  */
 
@@ -48,6 +50,7 @@ export interface AdminIpcOptions {
   administratorUid?: number;
   keys: KeyStore;
   gate: AuthorizationGate;
+  registry: GraphRegistry;
   log?: (record: AdminLogRecord) => void;
   /** Test seam: stands in for the kernel's answer. */
   peer?: (fd: unknown) => PeerCredentials;
@@ -97,10 +100,10 @@ const respond = (socket: Socket, answer: AdminResponse): void => {
   socket.once('close', () => clearTimeout(cutoff));
 };
 
-const refusal = (code: string, message: string): AdminResponse => ({
+const refusal = (code: string, message: string, details?: Record<string, unknown>): AdminResponse => ({
   v: ADMIN_PROTOCOL_VERSION,
   ok: false,
-  error: { code, message },
+  error: details === undefined ? { code, message } : { code, message, details },
 });
 
 /** Commands whose refusals are audited: the ones that would change access. */
@@ -110,14 +113,44 @@ const AUDITED: Partial<Record<AdminCommand, string>> = {
   'keys.rotate': 'key.rotate',
 };
 
+/** Registration commands whose refusals are audited (a duplicate is audited where it is detected). */
+const AUDITED_GRAPH: Partial<Record<AdminCommand, string>> = {
+  'graphs.register': 'graph.register',
+  'graphs.activate': 'graph.activate',
+  'graphs.disconnect': 'graph.disconnect',
+  'graphs.reconnect': 'graph.reconnect',
+};
+
+const graphArg = (args: Record<string, unknown>): string | null =>
+  typeof args.graph === 'string' && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(args.graph) ? args.graph : null;
+
 async function dispatch(
   options: AdminIpcOptions,
   admin: AdministratorIdentity,
   command: AdminCommand,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const { keys, gate } = options;
+  const { keys, gate, registry } = options;
   switch (command) {
+    case 'graphs.list': {
+      if (Object.keys(args).length > 0) throw new OrkError('graphs.list takes no arguments', 'ORK_VALIDATION');
+      return {
+        graphs: registry.list().map((r) => ({ ...r, lastPositiveCheck: registry.lastPositiveCheck(r.graphId) })),
+      };
+    }
+    case 'graphs.register':
+      return registry.register(admin, args);
+    case 'graphs.activate':
+      return registry.activate(admin, args);
+    case 'graphs.disconnect':
+      return registry.disconnect(admin, args);
+    case 'graphs.reconnect':
+      return registry.reconnect(admin, args);
+    case 'graphs.verify': {
+      const graph = args.graph === undefined ? undefined : graphArg(args);
+      if (graph === null || Object.keys(args).some((k) => k !== 'graph')) throw new OrkError('graphs.verify takes an optional graph ID', 'ORK_VALIDATION');
+      return { outcomes: await registry.reconcile(graph) };
+    }
     case 'keys.issue':
       return keys.issue(admin, { name: args.name, tier: args.tier });
     case 'keys.list':
@@ -215,10 +248,13 @@ export function startAdminIpc(options: AdminIpcOptions): Promise<AdminIpc> {
       } catch (err) {
         let code = err instanceof OrkError ? err.code : 'ORK_UNAVAILABLE';
         let message = err instanceof OrkError ? err.message : 'the command failed';
+        const details = err instanceof RegistryError ? err.details : undefined;
         const action = AUDITED[command];
-        if (action !== undefined && code !== ORK_RECOVERY_REQUIRED && code !== 'ORK_WITNESS_WRITE') {
+        const graphAction = AUDITED_GRAPH[command];
+        if ((action !== undefined || graphAction !== undefined) && code !== ORK_RECOVERY_REQUIRED && code !== 'ORK_WITNESS_WRITE' && code !== ORK_DUPLICATE_REGISTRATION) {
           try {
-            options.keys.recordRefusal(admin, action, code, args as Record<string, unknown>);
+            if (action !== undefined) options.keys.recordRefusal(admin, action, code, args as Record<string, unknown>);
+            else options.registry.recordRefusal(admin, graphAction!, code, graphArg(args as Record<string, unknown>));
           } catch (auditErr) {
             // A refusal that cannot be audited is reported as the audit failure.
             code = auditErr instanceof OrkError ? auditErr.code : 'ORK_UNAVAILABLE';
@@ -226,7 +262,7 @@ export function startAdminIpc(options: AdminIpcOptions): Promise<AdminIpc> {
           }
         }
         log({ peer: { pid: peer.pid, uid: peer.uid }, command, outcome: 'refused', code });
-        respond(socket, refusal(code, message));
+        respond(socket, refusal(code, message, details));
       }
     };
   });

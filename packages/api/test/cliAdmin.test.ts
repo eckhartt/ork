@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { serviceHostPath } from '@ork/core';
 import { initializeManagedService } from '@ork/core/managed-state';
 import { startApiService, type ApiService } from '../src/index.js';
+import { FakeGitHub } from './githubFixture.js';
 
 /**
  * `ork admin keys …` end to end: the built CLI as its own process, talking to
@@ -38,6 +39,8 @@ beforeAll(async () => {
     runner: HOST!,
     git: GIT!,
     identity: { name: 'ork-test-service', email: 'service@ork.invalid' },
+    github: new FakeGitHub().install('7001').grant('7001', { repositoryId: '1001', owner: 'acme', name: 'plans' }),
+    reconcileIntervalMs: 0,
   });
   service = started.service;
 });
@@ -92,5 +95,33 @@ describe.skipIf(!READY)('ork admin keys', () => {
     const nowhere = await ork('admin', 'keys', 'list', '--host-state', join(box, 'missing'), '--json');
     expect(nowhere.code).toBe(1);
     expect(JSON.parse(nowhere.stdout).error.code).toBe('ORK_UNAVAILABLE');
+  });
+});
+
+describe.skipIf(!READY)('ork admin graphs', () => {
+  it('registers, activates, disconnects, verifies and reconnects through the private socket', async () => {
+    expect((await ork('admin', 'graphs', 'list', '--host-state', hostState)).stdout).toBe('no registered graphs\n');
+    const registered = await ork('admin', 'graphs', 'register', 'acme/plans', '--host-state', hostState, '--json');
+    expect(registered.code).toBe(0);
+    const report = JSON.parse(registered.stdout);
+    const graphId = report.registration.graphId as string;
+    expect(report.registration).toMatchObject({ repositoryId: '1001', lifecycle: 'verified', accessState: 'connected' });
+    expect(report.keyCoverage.statement).toContain('future registered graphs');
+
+    const duplicate = await ork('admin', 'graphs', 'register', '1001', '--host-state', hostState);
+    expect(duplicate.code).toBe(1);
+    expect(duplicate.stderr).toContain(`already registered as graph ${graphId}`);
+    expect(duplicate.stderr).toContain('details: ');
+
+    const activated = await ork('admin', 'graphs', 'activate', graphId, '--host-state', hostState);
+    expect(activated.stdout).toMatch(new RegExp(`^activated ${graphId}  github:1001 acme/plans  active, connected$`, 'm'));
+    const disconnected = await ork('admin', 'graphs', 'disconnect', graphId, '--host-state', hostState);
+    expect(disconnected.stdout).toContain('suspended (disconnected)');
+    const verified = await ork('admin', 'graphs', 'verify', '--host-state', hostState, '--json');
+    expect(JSON.parse(verified.stdout).outcomes).toEqual([{ graphId, evidence: 'granted', changed: [] }]);
+    expect(service!.registry.get(graphId)!.accessState).toBe('suspended');
+    const reconnected = await ork('admin', 'graphs', 'reconnect', graphId, '--repository', 'acme/plans', '--host-state', hostState);
+    expect(reconnected.code).toBe(0);
+    expect((await ork('admin', 'graphs', 'list', '--host-state', hostState)).stdout).toMatch(new RegExp(`^${graphId}  github:1001 acme/plans  active, connected$`, 'm'));
   });
 });

@@ -488,6 +488,17 @@ export const ORK_MIGRATE_REQUIRED = 'ORK_MIGRATE_REQUIRED';
 export const ORK_GRAPH_FORMAT_UNSUPPORTED = 'ORK_GRAPH_FORMAT_UNSUPPORTED';
 
 /**
+ * The data branch is a server-authority graph (format 4, requiring the
+ * `server-authority` capability): its one writer is an Ork API service, and a
+ * local entrypoint must route to that service rather than open the branch.
+ *
+ * Distinct from `ORK_GRAPH_FORMAT_UNSUPPORTED` because the remedy differs: not
+ * a newer build, but a remote route. Neither code claims that the stamp has
+ * fenced any process — it only refuses the opener that reads it.
+ */
+export const ORK_SERVER_AUTHORITY_REQUIRED = 'ORK_SERVER_AUTHORITY_REQUIRED';
+
+/**
  * A maintenance fence is present on the repository's common directory.
  *
  * "Its existence always denies ordinary repository admission, including when

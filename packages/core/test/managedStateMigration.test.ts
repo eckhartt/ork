@@ -46,6 +46,9 @@ const MANAGED_STATE = fileURLToPath(new URL('../src/managedState.ts', import.met
 
 /** The ledger an earlier build initialized with: the service identity only. */
 const OLDER = SERVICE_MIGRATIONS.slice(0, 1);
+/** What migrating OLDER applies, and the schema it ends at (later builds append migrations). */
+const NEWER = SERVICE_MIGRATIONS.slice(1).map((m) => m.name);
+const LATEST = SERVICE_MIGRATIONS.at(-1)!.name;
 /** A later build's ledger: this build's, plus one more migration. */
 const LATER_FIXTURE: Migration = {
   name: '0003-fixture-later-build',
@@ -131,7 +134,7 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     const before = witnessOf(roots);
 
     const migrated = migrateInMaintenance(roots, { expect: state });
-    expect(migrated.applied).toEqual(['0002-named-keys-audit']);
+    expect(migrated.applied).toEqual(NEWER);
     expect(migrated.classification).toBe('consistent');
     // The consistent backup holds exactly the inspected state, owner-only.
     expect(migrated.backup).toMatchObject({ ...state, schema: '0001-service-identity' });
@@ -141,7 +144,7 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     backup.close();
     // Same incarnation, sequence past every witnessed one, witness confirmed.
     const after = witnessOf(roots);
-    expect(after).toMatchObject({ incarnation: before.incarnation, committed: true, schema: '0002-named-keys-audit' });
+    expect(after).toMatchObject({ incarnation: before.incarnation, committed: true, schema: LATEST });
     expect(after.sequence).toBe(before.sequence + 1);
     expect(after.previous).toEqual({ sequence: before.sequence, digest: before.digest });
     expect(query<{ action: string }>(roots, "select action from maintenance_log where action = 'migrate'")).toHaveLength(1);
@@ -321,7 +324,7 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     expect(() => migrateInMaintenance({ ...roots, faults: failCommit }, { expect: state })).toThrow(
       expect.objectContaining({ code: ORK_RECOVERY_REQUIRED }),
     );
-    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit', previous: { sequence: state.sequence, digest: state.digest } });
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: LATEST, previous: { sequence: state.sequence, digest: state.digest } });
     const start = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
     expect(start.diagnosis.state).toBe('maintenance');
     const rerun = migrateInMaintenance(roots, { expect: inspected(roots).expect });
@@ -334,13 +337,13 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     const { expect: state } = inspected(roots);
     expect(await migrateAndDie(roots, state, 'beforeCommit')).toBeNull();
     expect(query<{ name: string }>(roots, 'select name from ork_migration_ledger').map((r) => r.name)).not.toContain('0002-named-keys-audit');
-    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit' });
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: LATEST });
     const refused = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
     expect(refused.diagnosis.state).toBe('maintenance');
     // A second crash in the same window is still recoverable.
     expect(await migrateAndDie(roots, inspected(roots).expect, 'beforeCommit')).toBeNull();
     const rerun = migrateInMaintenance(roots, { expect: inspected(roots).expect });
-    expect(rerun.applied).toEqual(['0002-named-keys-audit']);
+    expect(rerun.applied).toEqual(NEWER);
     const { diagnosis, service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
     expect(diagnosis.state).toBe('ready');
     expect(service!.generation(graph.graphId)).toBe(graph.generation);
@@ -351,7 +354,7 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     const { roots, graph } = await olderHomeWithGraph();
     const { expect: state } = inspected(roots);
     expect(await migrateAndDie(roots, state, 'afterCommit')).toBeNull();
-    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit' });
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: LATEST });
     const { diagnosis, service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
     expect(diagnosis.reasons).toEqual([]);
     expect(diagnosis.state).toBe('ready');

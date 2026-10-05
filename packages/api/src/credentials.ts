@@ -209,7 +209,8 @@ export function recordAudit(
  */
 export function advanceRecoveryNeeded(db: Database): void {
   db.run(
-    "insert or ignore into recovery_sequence (scope, needed, covered) select 'graph:' || graph_id, 0, 0 from graph_enrollment",
+    `insert or ignore into recovery_sequence (scope, needed, covered)
+     select 'graph:' || graph_id, 0, 0 from graph_enrollment union select 'graph:' || graph_id, 0, 0 from graph_registration`,
   );
   db.run("update recovery_sequence set needed = needed + 1 where scope = 'service' or scope like 'graph:%'");
 }

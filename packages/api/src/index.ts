@@ -3,11 +3,13 @@
  * `01M44SZ5ZZ` §1 module plan: GraphService, MetadataStore access,
  * administrator commands and the HTTP/MCP adapters live here).
  *
- * This slice: named keys and their audit over the protected service
- * metadata, the private administrator interface with its kernel-checked peer
- * identity, the final authorization gate, request-time authorization and
- * discovery, the HTTP ingress for capabilities and graph discovery, and the
- * stopped-service maintenance commands (`ork-api`).
+ * So far: named keys and their audit over the protected service metadata,
+ * the private administrator interface with its kernel-checked peer identity,
+ * the final authorization gate, request-time authorization and discovery,
+ * the HTTP ingress for capabilities and graph discovery, the stopped-service
+ * maintenance commands (`ork-api`), and GitHub repository registration — the
+ * GitHub App connector and the registry's stable-identity lifecycle with
+ * durable suspension and explicit reconnect.
  *
  * What stays in `@ork/core`, and why: the shared primitives this server is
  * built over and the contracts its clients speak — `@ork/core/remote` (the
@@ -27,4 +29,6 @@ export * from './access.js';
 export * from './peer.js';
 export * from './adminIpc.js';
 export * from './http.js';
+export * from './github.js';
+export * from './registry.js';
 export * from './service.js';
