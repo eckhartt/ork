@@ -56,13 +56,40 @@ export function readJournal(db: Database, graphId: string, operationId: string):
     .get(graphId, operationId);
 }
 
-/** Operations of a graph that crossed into committing, or were held unknown, and are not resolved. */
-export function unresolvedOperations(db: Database, graphId: string): JournalRow[] {
-  return db
+/**
+ * Operations of a graph that crossed into committing, or were held unknown,
+ * and are not resolved. With `generation`, only those requested under it:
+ * the ones that keep this authority's writes closed. An unresolved operation
+ * from an older generation (a restore or authority transfer intervened) is
+ * fenced by the generation itself — no process runs it and any retry is
+ * stale — so it stays held unknown without closing the new authority.
+ */
+export function unresolvedOperations(db: Database, graphId: string, generation?: string): JournalRow[] {
+  const rows = db
     .query<JournalRow, [string]>(
       "select * from operation_journal where graph_id = ? and phase in ('committing', 'unknown') order by reserved_at, operation_id",
     )
     .all(graphId);
+  return generation === undefined ? rows : rows.filter((r) => r.request_generation === generation);
+}
+
+/** Every operation of a graph a restart must reconcile: anything not terminal, a held unknown included. */
+export function reconcilableOperations(db: Database, graphId: string): JournalRow[] {
+  return db
+    .query<JournalRow, [string]>(
+      "select * from operation_journal where graph_id = ? and phase in ('reserved', 'committing', 'unknown') order by reserved_at, operation_id",
+    )
+    .all(graphId);
+}
+
+/** Graphs with anything to reconcile. */
+export function graphsToReconcile(db: Database): string[] {
+  return db
+    .query<{ graph_id: string }, []>(
+      "select distinct graph_id from operation_journal where phase in ('reserved', 'committing', 'unknown') order by graph_id",
+    )
+    .all()
+    .map((r) => r.graph_id);
 }
 
 export interface Reservation {
@@ -122,18 +149,44 @@ export interface Committed {
 }
 
 /**
+ * How a terminal outcome was established when it was not by the lane that
+ * ran the operation: restart reconciliation, from the phase it found.
+ */
+export interface Recovered {
+  from: JournalPhase;
+  /** Why this outcome is proven: a marker commit, or the never-committing / unchanged-base proof. */
+  proof: string;
+  /** The marker commit, for a recovered commit. */
+  markerRevision?: string;
+  /**
+   * Whether the graph's publication target moves to this revision. A commit
+   * recovered from history already beneath the accepted head (after a
+   * restore) leaves the newer target alone.
+   */
+  publish?: boolean;
+}
+
+/** Test control inside a finalization transaction: throwing fails it, so nothing in it commits. */
+export interface FinalizeFaults {
+  /** After the receipt row, before its audit is written. */
+  beforeAudit?: (row: JournalRow) => void;
+}
+
+/**
  * A committed outcome — changed or not — with its audit, the graph's
  * publication target at the accepted revision and its recovery-needed
  * sequence, in the caller's one transaction. The row must be committing:
  * every outcome that can succeed — a metadata-only one included — crossed
- * the authorization cutoff first.
+ * the authorization cutoff first. Reconciliation (`recovered`) may also
+ * resolve a held unknown.
  */
-export function finalizeCommitted(db: Database, row: JournalRow, outcome: Committed): void {
+export function finalizeCommitted(db: Database, row: JournalRow, outcome: Committed, recovered?: Recovered, faults?: FinalizeFaults): void {
+  const from = recovered === undefined ? "('committing')" : "('committing', 'unknown')";
   const changed = db
     .query(
       `update operation_journal set phase = 'committed', changed = ?, affected_ids = ?, terminal_revision = ?, result = ?,
          error_code = null, finished_at = ?
-       where graph_id = ? and operation_id = ? and phase = 'committing'`,
+       where graph_id = ? and operation_id = ? and phase in ${from}`,
     )
     .run(
       outcome.changed ? 1 : 0,
@@ -145,32 +198,56 @@ export function finalizeCommitted(db: Database, row: JournalRow, outcome: Commit
       row.operation_id,
     ).changes;
   if (changed !== 1) throw new Error(`operation ${row.operation_id} is not committing`);
+  faults?.beforeAudit?.(row);
   recordAudit(db, {
     action: `graph.${row.operation}`,
     outcome: 'succeeded',
     actorId: row.actor_id,
     credentialId: row.committing_credential_id ?? row.credential_id,
     graphId: row.graph_id,
-    detail: { operationId: row.operation_id, changed: outcome.changed, revision: outcome.revision, affectedIds: outcome.affectedIds },
+    detail: {
+      operationId: row.operation_id,
+      changed: outcome.changed,
+      revision: outcome.revision,
+      affectedIds: outcome.affectedIds,
+      ...(recovered === undefined ? {} : { recovered: recoveredDetail(recovered) }),
+    },
   });
-  setPublicationTarget(db, row.graph_id, outcome.revision);
+  if (recovered?.publish !== false) setPublicationTarget(db, row.graph_id, outcome.revision);
   advanceGraphRecoveryNeeded(db, row.graph_id);
 }
+
+function recoveredDetail(r: Recovered): Record<string, unknown> {
+  return { from: r.from, proof: r.proof, ...(r.markerRevision === undefined ? {} : { markerRevision: r.markerRevision }) };
+}
+
+/** The receipt error code of an operation reconciliation proved never committed. */
+export const ORK_INTERRUPTED = 'ORK_INTERRUPTED';
 
 /**
  * A rejected outcome: the server established that this operation made no
  * graph mutation. Its receipt, a refused audit and the recovery-needed
  * sequence (its deduplication outcome belongs in the recovery export) commit
- * together; no publication target moves.
+ * together; no publication target moves. Reconciliation (`recovered`) may
+ * also resolve a held unknown, as interrupted-before-commit.
  */
-export function finalizeRejected(db: Database, row: JournalRow, errorCode: string, revision: string | null): void {
+export function finalizeRejected(
+  db: Database,
+  row: JournalRow,
+  errorCode: string,
+  revision: string | null,
+  recovered?: Recovered,
+  faults?: FinalizeFaults,
+): void {
+  const from = recovered === undefined ? "('reserved', 'committing')" : "('reserved', 'committing', 'unknown')";
   const changed = db
     .query(
       `update operation_journal set phase = 'rejected', terminal_revision = ?, error_code = ?, finished_at = ?
-       where graph_id = ? and operation_id = ? and phase in ('reserved', 'committing')`,
+       where graph_id = ? and operation_id = ? and phase in ${from}`,
     )
     .run(revision, errorCode, now(), row.graph_id, row.operation_id).changes;
   if (changed !== 1) throw new Error(`operation ${row.operation_id} is already terminal`);
+  faults?.beforeAudit?.(row);
   recordAudit(db, {
     action: `graph.${row.operation}`,
     outcome: 'refused',
@@ -178,7 +255,34 @@ export function finalizeRejected(db: Database, row: JournalRow, errorCode: strin
     credentialId: row.committing_credential_id ?? row.credential_id,
     graphId: row.graph_id,
     errorCode,
-    detail: { operationId: row.operation_id },
+    detail: { operationId: row.operation_id, ...(recovered === undefined ? {} : { recovered: recoveredDetail(recovered) }) },
+  });
+  advanceGraphRecoveryNeeded(db, row.graph_id);
+}
+
+/**
+ * Reconciliation could not establish an outcome: the operation is held
+ * unknown with its original ID. Audited once, on the transition from a
+ * crossed or reserved phase — a restart that finds it still unknown records
+ * nothing new, so holding never feeds a checkpoint loop.
+ */
+export function holdForRecovery(db: Database, row: JournalRow, reason: string): void {
+  if (row.phase === 'unknown') return;
+  const changed = db
+    .query(
+      `update operation_journal set phase = 'unknown', error_code = ?, finished_at = ?
+       where graph_id = ? and operation_id = ? and phase in ('reserved', 'committing')`,
+    )
+    .run('ORK_RECOVERY_REQUIRED', now(), row.graph_id, row.operation_id).changes;
+  if (changed !== 1) throw new Error(`operation ${row.operation_id} is not reserved or committing`);
+  recordAudit(db, {
+    action: `graph.${row.operation}`,
+    outcome: 'refused',
+    actorId: row.actor_id,
+    credentialId: row.committing_credential_id ?? row.credential_id,
+    graphId: row.graph_id,
+    errorCode: 'ORK_RECOVERY_REQUIRED',
+    detail: { operationId: row.operation_id, held: { from: row.phase, reason } },
   });
   advanceGraphRecoveryNeeded(db, row.graph_id);
 }

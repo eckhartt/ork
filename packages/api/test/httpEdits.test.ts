@@ -640,10 +640,17 @@ describe.skipIf(!READY)('outcomes finalize atomically with their obligations', (
     expect(journal(f, fresh.operationId)).toBeNull();
     expect(strict(await readBody(f, nodeId))).toMatchObject({ revision: accepted, result: { body: 'first draft' } });
 
-    // Restart: the moved head is not adopted; the graph is unavailable for recovery, its receipt row kept.
+    // Restart: reconciliation adopts the moved head only from the operation's unique marker (receipt-recovery,
+    // ticket 01M44WQV74 — the full matrix is recovery.test.ts); the same ID still replays nothing.
+    const landed = headOf(f);
+    const count = commitCount(f);
     await stop(f.service);
     const again = await start(f.roots, f.gh, {});
-    expect(again.directory.availability(f.graphId)).toEqual({ available: false, reason: 'needs-recovery' });
+    const g = { ...f, service: again };
+    expect(again.directory.availability(f.graphId)).toEqual({ available: true });
+    expect(strict(await http(again, receiptPath(g, request.operationId), f.reader.token)).result.receipt).toMatchObject({ state: 'committed', changed: true, revision: landed });
+    expect(strict(await http(again, op(g, 'setBody'), f.writer.token, { body: request })).receipt.revision).toBe(landed);
+    expect([headOf(f), commitCount(f)]).toEqual([landed, count]);
   });
 });
 
@@ -673,7 +680,7 @@ describe.skipIf(!READY)('uncertain outcomes hold identity; delayed delivery rech
     expect(journal(f, request.operationId)!.phase).toBe('unknown');
   });
 
-  it('an unknown with no commit keeps writes closed after restart, while reads continue', async () => {
+  it('an unknown with no commit keeps writes closed until restart reconciliation proves it never committed', async () => {
     const f = await fixture();
     const nodeId = strict((await create(f)).reply).result.nodeId as string;
     const head = headOf(f);
@@ -689,9 +696,15 @@ describe.skipIf(!READY)('uncertain outcomes hold identity; delayed delivery rech
     const g = { ...f, service: again };
     expect(again.directory.availability(f.graphId)).toEqual({ available: true });
     expect(strict(await readBody(g, nodeId))).toMatchObject({ revision: head, result: { body: 'first draft' } });
-    const blocked = await http(again, op(g, 'setBody'), f.writer.token, { body: setBodyRequest(f, nodeId, 'y', bodyVersion('first draft')) });
-    expect([blocked.status, strict(blocked).error.code]).toEqual([503, 'ORK_RECOVERY_REQUIRED']);
-    expect(strict(await http(again, receiptPath(g, request.operationId), f.reader.token)).result.receipt.state).toBe('unknown');
+    // Reconciliation found its base, the branch and the clean worktree unchanged and no marker:
+    // rejected, interrupted before commit (ticket 01M44WQV74) — and only then do writes reopen.
+    expect(strict(await http(again, receiptPath(g, request.operationId), f.reader.token)).result.receipt).toMatchObject({
+      state: 'rejected',
+      changed: false,
+      errorCode: 'ORK_INTERRUPTED',
+    });
+    const next = strict(await http(again, op(g, 'setBody'), f.writer.token, { body: setBodyRequest(f, nodeId, 'y', bodyVersion('first draft')) }));
+    expect(next.receipt).toMatchObject({ state: 'committed', changed: true });
   });
 
   it('an abandoned connection does not undo admission: the write commits once and the same ID recovers it', async () => {

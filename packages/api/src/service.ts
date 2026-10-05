@@ -12,6 +12,7 @@ import { GraphService, SERVED_OPERATIONS } from './graphService.js';
 import type { GitHubConnector } from './github.js';
 import { startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
 import { GraphRegistry } from './registry.js';
+import { reconcileOperations, type GraphRecovery, type RecoveryFaults } from './recovery.js';
 import type { PeerCredentials } from './peer.js';
 
 /**
@@ -21,6 +22,13 @@ import type { PeerCredentials } from './peer.js';
  * reconciliation, the graph service with one write lane per graph, the
  * private administrator interface and the HTTP ingress. Ordinary start only: it never initializes; metadata that is not
  * admitted (maintenance, held) starts nothing and returns the diagnosis.
+ *
+ * Between ownership and admission sits restart reconciliation
+ * (`recovery.ts`): with the metadata admitted against its witness and
+ * before any graph authority, service or listener exists, every
+ * interrupted operation is resolved from its commit marker, proven
+ * interrupted before commit, or held. If reconciliation itself leaves the
+ * metadata out of admission, start stops there and returns the diagnosis.
  */
 
 export interface ApiServiceOptions extends StartOptions {
@@ -42,6 +50,8 @@ export interface ApiServiceOptions extends StartOptions {
   reconcileIntervalMs?: number;
   /** Test control at the write lanes' fault boundaries. Production passes none. */
   authorityFaults?: AuthorityFaults;
+  /** Test control inside restart reconciliation. Production passes none. */
+  recoveryFaults?: RecoveryFaults;
 }
 
 export interface ApiService {
@@ -55,6 +65,8 @@ export interface ApiService {
   readonly capabilities: Capabilities;
   readonly admin: AdminIpc;
   readonly http: HttpIngress;
+  /** What restart reconciliation found and decided, graph by graph, before anything was admitted. */
+  readonly recovery: readonly GraphRecovery[];
   /** Suspend a graph's access through the gate, durably (an explicit administrator disconnect's effect). */
   suspendGraph(graphId: string, reason?: string): Promise<void>;
   stop(): Promise<void>;
@@ -83,6 +95,18 @@ export async function startApiService(
   const started = await startManagedState(options);
   if (started.service === null) return { diagnosis: started.diagnosis, service: null };
   const managed = started.service;
+  let recovery: GraphRecovery[];
+  try {
+    recovery = await reconcileOperations(managed, options.recoveryFaults);
+  } catch (err) {
+    await managed.stop();
+    throw err;
+  }
+  if (!managed.metadata.admission.open) {
+    const diagnosis = managed.diagnosis();
+    await managed.stop();
+    return { diagnosis, service: null };
+  }
   let admin: AdminIpc | null = null;
   let http: HttpIngress | null = null;
   try {
@@ -139,6 +163,7 @@ export async function startApiService(
       capabilities,
       admin: adminIpc,
       http: ingress,
+      recovery,
       suspendGraph: async (graphId, reason = 'disconnected') => {
         await registry.suspend(graphId, reason, { service: 'suspendGraph' });
       },
@@ -155,7 +180,7 @@ export async function startApiService(
         return stopping;
       },
     };
-    return { diagnosis: started.diagnosis, service };
+    return { diagnosis: managed.diagnosis(), service };
   } catch (err) {
     await http?.stop();
     await admin?.close();

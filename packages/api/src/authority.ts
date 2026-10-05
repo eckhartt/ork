@@ -22,9 +22,11 @@ import {
   insertReservation,
   markCommitting,
   markUnknown,
+  ORK_INTERRUPTED,
   readJournal,
   receiptOf,
   unresolvedOperations,
+  type FinalizeFaults,
   type JournalRow,
 } from './journal.js';
 
@@ -66,8 +68,10 @@ import {
  * `uncertain` store outcome, or a commit (or no-op) whose finalization did
  * not commit, latches this authority; the journal row stays committing or is
  * marked unknown, so a restart finds it and keeps writes closed too. Nothing
- * here retries, replays, or issues a fresh operation ID. Reconciliation is
- * the receipt-recovery work, not this lane's.
+ * here retries, replays, or issues a fresh operation ID. Restart
+ * reconciliation (`recovery.ts`) runs before any authority exists and
+ * resolves what it can prove; an authority is created closed only if an
+ * operation of its current generation is still unresolved after it.
  *
  * Only the store's `server*` methods are called. No legacy mutator, no
  * daemon dispatcher, no process or ATC execution is reachable from here.
@@ -82,6 +86,10 @@ export interface AuthorityFaults {
     operationId: string,
     outcome: ServerMutationOutcome<OrkNode>,
   ) => ServerMutationOutcome<OrkNode> | Promise<ServerMutationOutcome<OrkNode>>;
+  /** Called as the committed snapshot is (re)loaded inside the lane; throwing fails that load. */
+  beforeLoad?: (revision: string) => void | Promise<void>;
+  /** Inside the lane's finalization transactions. */
+  finalize?: FinalizeFaults;
 }
 
 /** The immutable committed view reads are answered from. */
@@ -162,7 +170,13 @@ export class GraphAuthority {
 
   constructor(private readonly options: GraphAuthorityOptions) {
     this.graphId = options.graphId;
-    const unresolved = options.managed.metadata.read((db) => unresolvedOperations(db, this.graphId));
+    let generation: string | undefined;
+    try {
+      generation = options.managed.generation(this.graphId);
+    } catch {
+      generation = undefined; // not enrolled: every unresolved row closes it
+    }
+    const unresolved = options.managed.metadata.read((db) => unresolvedOperations(db, this.graphId, generation));
     if (unresolved.length > 0) {
       this.writeClosed = `operation ${unresolved[0]!.operation_id} is ${unresolved[0]!.phase} and must be reconciled first`;
     }
@@ -223,6 +237,7 @@ export class GraphAuthority {
   private async load(): Promise<CommittedSnapshot> {
     const store = await this.openStore();
     const revision = this.acceptedHead();
+    await this.options.faults?.beforeLoad?.(revision);
     const graph = await store.load(true);
     this.current = Object.freeze({ revision, graph });
     return this.current;
@@ -309,7 +324,9 @@ export class GraphAuthority {
     }
     if (receipt.state === 'rejected') {
       const code = isErrorCode(receipt.errorCode) ? receipt.errorCode : 'ORK_UNAVAILABLE';
-      throw new GraphRefusal(`operation ${row.operation_id} was rejected (${code})`, code, undefined, receipt, {
+      // Proven by restart reconciliation never to have committed: definite, and named as such.
+      const details = receipt.errorCode === ORK_INTERRUPTED ? { reason: 'interrupted-before-commit' } : undefined;
+      throw new GraphRefusal(`operation ${row.operation_id} was rejected (${receipt.errorCode ?? code})`, code, details, receipt, {
         generation: row.request_generation,
       });
     }
@@ -453,7 +470,9 @@ export class GraphAuthority {
         if (outcome.revision !== base) return this.holdUnknown(row, `a no-op answered at ${outcome.revision}, not the starting ${base}`);
         const result = describe(prepared.operation, outcome.result);
         try {
-          this.metadata.transact((db) => finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }));
+          this.metadata.transact((db) =>
+            finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }, undefined, this.options.faults?.finalize),
+          );
         } catch (err) {
           return this.holdUnknown(row, `the no-op's receipt was not made durable (${(err as Error).message})`);
         }
@@ -467,7 +486,7 @@ export class GraphAuthority {
         const affectedIds = outcome.marker.affectedIds;
         try {
           this.options.managed.recordAcceptedHead(this.graphId, base, outcome.revision, (db) =>
-            finalizeCommitted(db, row, { changed: true, revision: outcome.revision, affectedIds, result }),
+            finalizeCommitted(db, row, { changed: true, revision: outcome.revision, affectedIds, result }, undefined, this.options.faults?.finalize),
           );
         } catch (err) {
           return this.holdUnknown(row, `committed at ${outcome.revision} but not finalized (${(err as Error).message})`);

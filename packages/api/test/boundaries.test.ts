@@ -57,6 +57,7 @@ describe('the API server package', () => {
         'journal.ts',
         'main.ts',
         'peer.ts',
+        'recovery.ts',
         'registry.ts',
         'service.ts',
       ].sort(),
