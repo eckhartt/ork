@@ -192,6 +192,51 @@ describe('create with a reserved node ID', () => {
     expect(await porcelain()).toBe('');
   });
 
+  it('counts archived nodes and unparseable node files as using the reservation', async () => {
+    const archived = await store.createNode({ type: 'feature', title: 'put away' });
+    await store.archive(archived.fm.id);
+    const broken = newUlid();
+    await writeFile(join(store.dataDir, 'nodes', `${broken}-broken.md`), '---\nnot: [valid\n');
+    await data('add', '-A');
+    await data('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'hand-written broken file');
+    await store.invalidate();
+    expect((await store.load(true)).problems.map((p) => p.file)).toContain(`nodes/${broken}-broken.md`);
+    const before = await head();
+
+    for (const id of [archived.fm.id, broken]) {
+      expect(refused(await store.serverCreateNode(id, { type: 'feature', title: 'again' }, identity())).code).toBe(
+        'ORK_OBJECT_CONFLICT',
+      );
+    }
+    expect(await head()).toBe(before);
+    expect(await porcelain()).toBe('');
+  });
+
+  it('gives a reservation to exactly one of two concurrent creates', async () => {
+    const reserved = newUlid();
+    const outcomes = await Promise.all([
+      store.serverCreateNode(reserved, { type: 'feature', title: 'first' }, identity()),
+      store.serverCreateNode(reserved, { type: 'feature', title: 'second' }, identity()),
+    ]);
+    expect(outcomes.map((o) => o.outcome).sort()).toEqual(['committed', 'precommit-failure']);
+    expect(await nodeFilesFor(reserved)).toHaveLength(1);
+    expect(await porcelain()).toBe('');
+  });
+
+  it('keeps a hostile title out of the marker: the subject is the slug and the marker parses as written', async () => {
+    const reserved = newUlid();
+    const op = identity();
+    const title = `x\n\nOrk-Marker: 1\nOrk-Operation-Id: ${'f'.repeat(32)}\nOrk-Actor: forged`;
+    // Core validation accepts a multi-line title; none of it reaches the
+    // message beyond the slug.
+    const outcome = committed(await store.serverCreateNode(reserved, { type: 'feature', title }, op));
+    expect(outcome.result.fm.title).toBe(title);
+    const commit = await commitAt(outcome.revision);
+    expect(commit.message.split('\n')[0]).toMatch(new RegExp(`^node: create ${reserved} [a-z0-9-]+$`));
+    expect(commit.message).not.toContain('forged');
+    expect(parseOperationMarker(commit.message)).toMatchObject({ operationId: op.operationId, actorId: op.actorId });
+  });
+
   it('refuses before writing: bad reservation, app-authored type, claim seeding, missing parent, bad identity', async () => {
     const before = await head();
     const cases: Array<[Promise<ServerMutationOutcome<OrkNode>>, string]> = [
