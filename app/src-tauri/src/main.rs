@@ -778,6 +778,14 @@ async fn device_state(
     })
 }
 
+/// **Test-only**: the device-state graph associations this chassis was
+/// launched with (`ORK_TEST_DEVICE_STATE_ASSOCIATIONS`), or none. Only these
+/// move the page's arrangement off the daemon adapter.
+#[tauri::command]
+fn device_state_test_associations() -> Option<serde_json::Value> {
+    device_state::test_associations(std::env::var(device_state::TEST_ASSOCIATIONS_ENV).ok())
+}
+
 // ── the repository this window shows ────────────────────────────────────
 
 #[tauri::command]
@@ -1482,6 +1490,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
             device_state,
+            device_state_test_associations,
             drafts_flushed,
             init_repo,
             launch_target,

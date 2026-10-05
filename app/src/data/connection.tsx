@@ -36,6 +36,8 @@ import {
   type ArrangementRpc,
 } from '../state/arrangement.js';
 import type { LaunchSource } from '../launch/launchState.js';
+import { chassisInvoke } from '../launch/open.js';
+import { optInTestDeviceState } from '../state/deviceStateOptIn.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import {
   NO_REPOS,
@@ -1303,6 +1305,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // window holds now, not what it started from.
           if (!restoredRef.current) {
             restoredRef.current = true;
+            // Test-only: a chassis launched with explicit device-state graph
+            // associations moves the arrangement onto ClientPersistence
+            // before the first read. Otherwise the daemon adapter stays.
+            if (hasChassis()) await optInTestDeviceState(chassisInvoke, () => reposRef.current);
             const stored = await readState();
             if (stored !== null) restoreArrangement(stored);
           }

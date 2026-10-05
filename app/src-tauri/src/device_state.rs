@@ -159,6 +159,25 @@ pub fn run_with_deadline(
     parse_answer(&printed)
 }
 
+/// **Test-only** opt-in: the environment variable a tester sets on the chassis
+/// to put the window's arrangement on ClientPersistence, with the graph
+/// associations they choose — `{"graphs":[{"checkout","serviceId","graphId"}]}`.
+/// Unset, the production daemon adapter stays; nothing derives an identity.
+pub const TEST_ASSOCIATIONS_ENV: &str = "ORK_TEST_DEVICE_STATE_ASSOCIATIONS";
+
+/// The tester's associations as JSON, or `None` for "not opted in". The page
+/// checks the shape strictly; unparseable text is reported and ignored.
+pub fn test_associations(raw: Option<String>) -> Option<Value> {
+    let raw = raw.filter(|text| !text.trim().is_empty())?;
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            eprintln!("ork: ignoring {TEST_ASSOCIATIONS_ENV}: {err}");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +202,17 @@ mod tests {
         for bad in ["", "not json", "{\"ok\":true}", "{\"result\":1}", "{\"ok\":false,\"error\":{}}"] {
             assert_eq!(parse_answer(bad).unwrap_err().code, ORK_DEVICE_STATE_BRIDGE, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_test_opt_in_is_off_unless_set_to_json() {
+        assert_eq!(test_associations(None), None);
+        assert_eq!(test_associations(Some("  ".into())), None);
+        assert_eq!(test_associations(Some("{not json".into())), None);
+        assert_eq!(
+            test_associations(Some("{\"graphs\":[]}".into())),
+            Some(json!({ "graphs": [] }))
+        );
     }
 
     #[test]
