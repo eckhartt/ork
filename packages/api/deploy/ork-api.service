@@ -1,0 +1,63 @@
+# EXAMPLE ONLY — the headless Ork API service as its own systemd system unit.
+#
+# Inspect and adapt; installing it (copying it to /etc/systemd/system,
+# `systemctl enable`, starting it) is a separate operator action that needs
+# explicit authorization. It is independent of every ATC unit: its own name,
+# user-owned state, ports and health listener. Nothing here references,
+# orders against or restarts atc-daemon, atc-mcp or cloudflared.
+#
+# Compatible with systemd 249 (Ubuntu 22.04). Placeholders to set:
+#   User/Group                the existing non-root service owner
+#   /opt/ork-api/current      a symlink to the installed artifact directory
+#                             (one directory per build ID; switching it is the upgrade)
+#   /home/ork/.config/ork-api/config.json   the owner-controlled configuration
+[Unit]
+Description=Ork API service (headless graph authority; independent of ATC)
+Documentation=file:///opt/ork-api/current/examples/README.md
+After=network-online.target
+Wants=network-online.target
+# Bounded restart: at most 5 starts in 10 minutes, then the unit stays failed
+# for an operator. (systemd 249 has no RestartSteps/RestartMaxDelaySec; on
+# systemd >= 254 add `RestartSteps=5` and `RestartMaxDelaySec=120` for an
+# exponential backoff.) Waiting for surviving Git writers is not a restart:
+# the process stays alive, not ready, and retries ownership itself.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=nicholas
+Group=nicholas
+# Private files by default: state, sockets, backups.
+UMask=0077
+# The locked runtime by absolute path; never resolved from PATH.
+ExecStart=/usr/local/bin/bun /opt/ork-api/current/api/ork-api.mjs serve --config /home/ork/.config/ork-api/config.json
+# Crash restarts only; a clean drain exits 0 and stays stopped.
+Restart=on-failure
+RestartSec=5s
+# Graceful drain: SIGTERM goes to the service process alone. It closes
+# admission, settles committing writes, cancels publication and waits for
+# every supervised Git child and descendant before releasing ownership —
+# Git children run in their own process groups and must not be signalled
+# first. Only if the drain overruns TimeoutStopSec does systemd SIGKILL what
+# remains of the cgroup; ownership then stays with any survivor until it
+# exits (restart reports held-by-survivors and waits).
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=180
+# Hardening that leaves the service home and Git working.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Logs are already structured one-line JSON without bodies, tokens or keys.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ork-api
+
+[Install]
+WantedBy=multi-user.target

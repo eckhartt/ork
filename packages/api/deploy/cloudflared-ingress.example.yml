@@ -1,0 +1,21 @@
+# EXAMPLE ONLY — the two ingress rules an Ork hostname would add to the
+# existing cloudflared tunnel's configuration. Not a whole configuration:
+# the tunnel ID, credentials file and every existing rule (ATC's included)
+# stay exactly as they are, and the existing catch-all stays last. Adding
+# these, creating DNS for the hostname or reloading cloudflared are separate
+# operator actions that need explicit authorization.
+#
+# One external HTTPS origin, split by path onto two loopback listeners:
+#   /v1/...    the HTTP v1 API (named keys: CLI, desktop)
+#   the rest   the OAuth connector: discovery, authorize, login/consent,
+#              token, and /mcp (Xoji)
+# The health listener (127.0.0.1:8422) is never routed: it is for the local
+# supervisor and operator only.
+ingress:
+  - hostname: ork.example.invalid
+    path: ^/v1/
+    service: http://127.0.0.1:8420
+  - hostname: ork.example.invalid
+    service: http://127.0.0.1:8421
+  # ... existing rules (for example the ATC hostname) unchanged ...
+  # - service: http_status:404     # the existing catch-all, still last

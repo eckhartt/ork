@@ -1,0 +1,28 @@
+{
+  "$comment": "EXAMPLE ONLY. The ork-api serve configuration (version 1). Owner-controlled file, not group/world writable. Every path is canonical and absolute. Listeners are loopback only; the tunnel reaches http and connector, never health. github.privateKeyFile is the location of an owner-only (0600) App key the operator provisions separately; this file never contains a key. Remove connector/github/publication to run without them.",
+  "version": 1,
+  "home": "/home/ork/.local/state/ork-server/home",
+  "hostState": "/home/ork/.local/state/ork-server/host",
+  "git": "/usr/local/bin/git",
+  "identity": { "name": "Ork service", "email": "ork-service@example.invalid" },
+  "http": {
+    "hostname": "127.0.0.1",
+    "port": 8420,
+    "allowedHosts": ["ork.example.invalid"],
+    "allowedOrigins": []
+  },
+  "health": { "hostname": "127.0.0.1", "port": 8422 },
+  "connector": {
+    "issuer": "https://ork.example.invalid",
+    "hostname": "127.0.0.1",
+    "port": 8421,
+    "allowedOrigins": ["https://ork.example.invalid"]
+  },
+  "github": {
+    "appId": "1",
+    "privateKeyFile": "/home/ork/.config/ork-api/github-app.pem"
+  },
+  "publication": { "host": "github.com", "attemptDeadlineSeconds": 120 },
+  "heldRetry": { "initialSeconds": 1, "maxSeconds": 60 },
+  "reconcileIntervalSeconds": 60
+}
