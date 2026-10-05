@@ -1,6 +1,6 @@
-import type { Graph, OrkNode } from '@ork/core';
 import type { ManagedStateService } from '@ork/core/managed-state';
 import {
+  DEFAULT_LIMITS,
   OPERATIONS,
   canonicalBody,
   bodyVersion,
@@ -16,15 +16,21 @@ import { GraphAuthority, GraphRefusal, nodeView, type AuthorityFaults, type Writ
 import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { PublicationStatus } from './publication.js';
+import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
  * shared by every adapter (specification `01M44SZ5ZZ` §1, §4).
  *
  * It serves exactly `SERVED_OPERATIONS`: the service reads, receipt lookup,
- * `resolve` and `body` from a graph's immutable committed snapshot, the two
- * writes `create` and conditional `setBody`, and the metadata-only `sync`
- * catch-up request, through that graph's `GraphAuthority`. A `sync` answer
+ * the graph read catalogue from a graph's immutable committed snapshot —
+ * `info`, `snapshot`, `resolve`, `body`, `search`, `frontier`, `backlinks`,
+ * `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and
+ * `readAsset` (`reads.ts`) — the two writes `create` and conditional
+ * `setBody`, and the metadata-only `sync` catch-up request, through that
+ * graph's `GraphAuthority`. `list` and `context` are held: `list` until its
+ * named-root hidden-count semantics are ruled, `context` until it is defined
+ * (ticket `01M44WR3DT`); neither is advertised or dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
  * receipt, and the publisher's current status beside them — publication is
  * never implied by acceptance. Every other catalogue operation answers
@@ -43,15 +49,39 @@ export const SERVED_OPERATIONS = [
   'capabilities',
   'listGraphs',
   'operationStatus',
+  'info',
+  'snapshot',
   'resolve',
   'body',
+  'search',
+  'frontier',
+  'backlinks',
+  'export',
+  'nodeHistory',
+  'activityLog',
+  'readPrompt',
+  'readLayout',
+  'readAsset',
   'create',
   'setBody',
   'sync',
 ] as const satisfies readonly OperationName[];
 
 const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync']);
-const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body']);
+const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
+  'info',
+  'snapshot',
+  'search',
+  'frontier',
+  'backlinks',
+  'export',
+  'nodeHistory',
+  'activityLog',
+  'readPrompt',
+  'readLayout',
+  'readAsset',
+]);
+const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body', ...CATALOGUE]);
 
 /** A graph-scoped answer: the result and the committed revision it describes. */
 export interface GraphAnswer {
@@ -74,27 +104,9 @@ export interface GraphServiceOptions {
   };
 }
 
-/** `store.resolve`'s rule over a snapshot: exact ID, then unique ID prefix, then unique slug fragment. */
-function resolveIn(graph: Graph, ref: string): OrkNode {
-  if (graph.has(ref)) return graph.get(ref)!;
-  const needle = ref.toUpperCase();
-  let matches = graph.all().filter((n) => n.fm.id.startsWith(needle));
-  if (matches.length === 0) {
-    const fragment = ref.toLowerCase();
-    matches = graph.all().filter((n) => slugOf(n.file).includes(fragment));
-  }
-  if (matches.length === 1) return matches[0]!;
-  if (matches.length === 0) throw new GraphRefusal('no node matches that ref', 'ORK_NOT_FOUND');
-  throw new GraphRefusal('that ref is ambiguous', 'ORK_AMBIGUOUS', { matches: matches.slice(0, 5).map((n) => n.fm.id) });
-}
-
-/** The slug of a node file name, `nodes/<ULID>-<slug>.md`, lowercased; empty when it has none. */
-function slugOf(file: string): string {
-  return (/^nodes\/[0-9A-Z]{26}-(.+)\.md$/.exec(file)?.[1] ?? '').toLowerCase();
-}
-
 export class GraphService {
   private readonly authorities = new Map<string, GraphAuthority>();
+  private readonly reads = new GraphReads();
   private closed = false;
 
   constructor(private readonly options: GraphServiceOptions) {}
@@ -140,9 +152,19 @@ export class GraphService {
     if (args.expectGeneration !== undefined && args.expectGeneration !== generation) {
       throw new GraphRefusal('the authority generation has moved; refresh', 'ORK_STALE_GENERATION', { currentGeneration: generation });
     }
+    if (CATALOGUE.has(name)) {
+      const answer = await this.reads.answer(name as CatalogueRead, args, {
+        graphId,
+        snapshot,
+        generation,
+        graph: this.options.managed.graph(graphId),
+        artifactBytes: DEFAULT_LIMITS.assetResponseBytes,
+      });
+      return { result: answer.result, graphId, generation, revision: answer.revision };
+    }
     let result: unknown;
     if (name === 'resolve') {
-      result = { node: nodeView(resolveIn(snapshot.graph, args.ref as string)) };
+      result = { node: nodeView(snapshot.graph.get(resolveRef(snapshot, args.ref as string))!) };
     } else {
       const node = snapshot.graph.get(args.nodeId as string);
       if (node === undefined) throw new GraphRefusal('no such node', 'ORK_NOT_FOUND');

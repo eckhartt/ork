@@ -592,7 +592,7 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
       expect(env).toMatchObject({ ok: true, contractVersion: 1, serviceId: service.managed.serviceId });
       expect(env).not.toHaveProperty('graphId');
       const parsed = parseCapabilities((env as { result: unknown }).result);
-      expect(parsed.operations).toEqual(['body', 'capabilities', 'create', 'listGraphs', 'operationStatus', 'resolve', 'setBody', 'sync']);
+      expect(parsed.operations).toEqual(['activityLog', 'backlinks', 'body', 'capabilities', 'create', 'export', 'frontier', 'info', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'resolve', 'search', 'setBody', 'snapshot', 'sync']);
       expect(parsed).toMatchObject({ receipts: true, preconditions: ['body-v1'], snapshotStream: false, serviceId: service.managed.serviceId });
       expect(caps.headers['cache-control']).toBe('no-store');
 

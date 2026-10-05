@@ -153,8 +153,9 @@ export interface ApiService {
 
 /**
  * What this build serves, and nothing more: the service reads, receipt
- * lookup, `resolve`/`body` reads, the `create`/`setBody` writes and the
- * `sync` catch-up request, with body-v1 preconditions and durable receipts.
+ * lookup, the graph read catalogue but the held `list` and `context`, the
+ * `create`/`setBody` writes and the `sync` catch-up request, with body-v1
+ * preconditions, durable receipts and revision-bound history cursors.
  * The optional `publicationStatus` feature is not advertised: it promises
  * recoverable-checkpoint status as well, which this build does not report.
  */
@@ -166,6 +167,8 @@ export function serviceCapabilities(serviceId: string, limits?: { requestBytes?:
     preconditions: ['body-v1'],
     receipts: true,
     snapshotStream: false,
+    // History reads page on revision-bound cursors (`reads.ts`).
+    features: ['historyCursor'],
     ...(limits?.requestBytes === undefined ? {} : { limits: { requestBytes: limits.requestBytes } }),
   });
 }

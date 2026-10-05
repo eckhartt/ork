@@ -298,6 +298,8 @@ const VERBS: Record<string, VerbRule> = {
     flags: {
       '-1': bare,
       '-n': { value: COUNT },
+      // Paging a history read: a count, like -n.
+      '--skip': { value: COUNT },
       '--date=short': bare,
       '--name-only': bare,
       '--no-renames': bare,

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import type { Command } from 'commander';
-import { EXIT_UNKNOWN, OrkError } from '@ork/core';
+import { EXIT_UNKNOWN, OrkError, statusNames, type OrkConfig } from '@ork/core';
 import {
   deviceStateRoot,
   openClientPersistence,
@@ -459,7 +459,33 @@ function newOperationId(given: string | undefined): string {
   return given;
 }
 
-// ── the narrow command path: show, body, create ───────────────────────
+// ── the narrow command path: info, show, body, create ─────────────────
+
+/**
+ * `ork info` for a migrated graph: the service's `info` read — configuration
+ * and graph-relative artifact descriptors, labelled with the authority
+ * generation and the revision it describes. It is the graph-level read that
+ * names a generation even when the graph has no node yet, so it is also what
+ * lets a device observe the generation a first root create must name.
+ */
+export async function remoteInfo(session: RemoteSession, opts: { json: boolean }): Promise<void> {
+  const answer = await session.client.read<Record<string, unknown>>(session.selection.graphId, 'info', {});
+  observe(session, answer.generation);
+  const { serviceId, graphId } = session.selection;
+  if (opts.json) {
+    printJson({ serviceId, graphId, generation: answer.generation, revision: answer.revision, ...answer.result });
+    return;
+  }
+  // The local `ork info` layout, with the graph's identity where a checkout's paths would be.
+  const config = answer.result.config as OrkConfig;
+  const out = process.stdout;
+  out.write(`graph:   ${serviceId}/${graphId}${answer.revision ? ` @ ${answer.revision.slice(0, 12)}` : ''}\n`);
+  out.write(`edges:   ${config.edgeTypes.join(', ')}\n`);
+  const types = Object.keys(config.types);
+  const width = Math.max(...types.map((name) => name.length));
+  out.write('types:\n');
+  for (const name of types) out.write(`  ${name.padEnd(width)}  ${statusNames(name, config).join(' | ')}\n`);
+}
 
 export async function remoteShow(session: RemoteSession, ref: string, opts: { body?: boolean; json: boolean }): Promise<void> {
   const answer = await session.client.resolve(session.selection.graphId, ref);
@@ -567,7 +593,7 @@ export async function remoteCreate(session: RemoteSession, input: RemoteCreateIn
   if (generation === undefined) {
     throw new RemoteError(
       `no authority generation has been observed for graph ${graphId} on this device, so a create cannot name one; ` +
-        'read any node of the graph first (ork show <ref>) or create under a --parent. nothing was sent',
+        'read the graph first (ork info, or ork show <ref>) or create under a --parent. nothing was sent',
       'ORK_PRECONDITION_REQUIRED',
       { outcome: 'refused', graphId },
     );

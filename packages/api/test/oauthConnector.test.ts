@@ -819,7 +819,11 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
 
     const client = await connect();
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(['ork_body', 'ork_capabilities', 'ork_create', 'ork_list_graphs', 'ork_operation_status', 'ork_resolve', 'ork_set_body', 'ork_sync'].sort());
+    expect(tools).toEqual([
+      'ork_activity_log', 'ork_backlinks', 'ork_body', 'ork_capabilities', 'ork_create', 'ork_export', 'ork_frontier', 'ork_info',
+      'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
+      'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
+    ].sort());
     const body = (await client.callTool({ name: 'ork_body', arguments: { graphId: f.graphId, nodeId } })) as any;
     expect(body.structuredContent.result.body).toBe('from the CLI');
     const operationId = randomUUID();

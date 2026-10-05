@@ -35,6 +35,7 @@ export * from './remote/canonical.js';
 export * from './remote/versions.js';
 export * from './remote/schema.js';
 export * from './remote/query.js';
+export * from './remote/results.js';
 export * from './remote/contract.js';
 export * from './remote/capabilities.js';
 export * from './remote/fixtures.js';

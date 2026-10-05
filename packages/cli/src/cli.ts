@@ -39,7 +39,7 @@ import {
   UnknownOutcomeError,
   cliIdentity,
 } from './socket-client.js';
-import { evaluateSearch } from '@ork/core/remote';
+import { EXPORT_FORMAT, backlinksResult, evaluateSearch, frontierResult, searchResult } from '@ork/core/remote';
 import { badge, fail, nodeJson, nodeLine, printJson, shortId } from './ui.js';
 import { checkFilters, runList, searchQueryFromFlags, type Filters } from './listing.js';
 import {
@@ -79,6 +79,7 @@ import {
   registerRemote,
   remoteBody,
   remoteCreate,
+  remoteInfo,
   remoteShow,
   remoteStore,
   remoteUnsupported,
@@ -156,9 +157,6 @@ function routeOrFail(json: boolean): Route {
     fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
   }
 }
-
-/** Shape version of the `ork export` document; bump when keys change meaning. */
-const EXPORT_FORMAT = 1;
 
 interface Ctx {
   client: OrkClient;
@@ -630,8 +628,16 @@ program
   .command('info')
   .description('where the data lives and what the taxonomy is')
   .option('--json', 'machine-readable output')
-  .action(async (opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (opts: { json?: boolean }) => {
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      try {
+        return await remoteInfo(openRemote(route), { json: !!opts.json });
+      } catch (err) {
+        failRemote(err, !!opts.json);
+      }
+    }
+    return withClient(!!opts.json, async ({ client, json }) => {
       const info = await client.info();
       if (json) printJson(info);
       else {
@@ -650,8 +656,8 @@ program
           process.stdout.write(`  ${name.padEnd(width)}  ${statuses}\n`);
         }
       }
-    }),
-  );
+    });
+  });
 
 // ── reading ───────────────────────────────────────────────────────────
 
@@ -982,15 +988,7 @@ program
       // everything for the same reason, and `ork show <ref>` always resolves.
       const hits = evaluateSearch(snapshot, searchQueryFromFlags(query, opts));
       if (json) {
-        printJson({
-          query,
-          count: hits.length,
-          results: hits.map((hit) => ({
-            ...nodeJson(hit.node),
-            matched: hit.matched,
-            excerpt: hit.excerpt,
-          })),
-        });
+        printJson(searchResult(query, hits));
         return;
       }
       if (hits.length === 0) {
@@ -1014,11 +1012,7 @@ program
       const snapshot = await client.snapshot();
       const links = backlinksOf(snapshot, node.fm.id);
       if (json) {
-        printJson({
-          id: node.fm.id,
-          count: links.length,
-          backlinks: links.map((link) => ({ edgeType: link.edgeType, ...nodeJson(link.node) })),
-        });
+        printJson(backlinksResult(node.fm.id, links));
         return;
       }
       if (links.length === 0) {
@@ -1053,12 +1047,7 @@ program
       // One walk, two renderings: a script reading --json sees the set the
       // terminal printed, down to the order.
       if (json) {
-        printJson({
-          map: map.fm.id,
-          mode: opts.blocked ? 'blocked' : 'frontier',
-          count: entries.length,
-          nodes: entries.map((entry) => nodeJson(entry.node)),
-        });
+        printJson(frontierResult(map.fm.id, opts.blocked ? 'blocked' : 'frontier', entries));
         return;
       }
       if (entries.length === 0) {

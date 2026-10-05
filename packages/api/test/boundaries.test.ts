@@ -78,6 +78,7 @@ describe('the API server package', () => {
         'peer.ts',
         'providerStore.ts',
         'publication.ts',
+        'reads.ts',
         'recovery.ts',
         'refusal.ts',
         'registry.ts',

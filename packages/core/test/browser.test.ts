@@ -168,6 +168,8 @@ describe('the @ork/core/remote entry', () => {
       'remote/profiles.ts',
       'remote/query.ts',
       'remote/remoteClient.ts',
+      // The query results' wire shapes, shared with the CLI's --json output.
+      'remote/results.ts',
       'remote/schema.ts',
       'remote/versions.ts',
       // The status predicates the adapter composes (takeability, hidden types).

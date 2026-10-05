@@ -251,7 +251,7 @@ describe.skipIf(!READY)('reads answer one committed revision', () => {
     const f = await fixture();
     const caps = parseCapabilities(strict(await http(f.service, '/v1/capabilities', f.reader.token)).result);
     expect(caps).toMatchObject({ receipts: true, preconditions: ['body-v1'] });
-    expect(caps.operations).toEqual(['body', 'capabilities', 'create', 'listGraphs', 'operationStatus', 'resolve', 'setBody', 'sync']);
+    expect(caps.operations).toEqual(['activityLog', 'backlinks', 'body', 'capabilities', 'create', 'export', 'frontier', 'info', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'resolve', 'search', 'setBody', 'snapshot', 'sync']);
     expect(strict(await http(f.service, '/v1/graphs', f.reader.token)).result.graphs).toEqual([
       { graphId: f.graphId, displayName: 'acme/plans', availability: 'available' },
     ]);
