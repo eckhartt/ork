@@ -15,7 +15,7 @@ import {
   setArrangementTransport,
   type ArrangementRpc,
 } from './arrangement.js';
-import { optInTestDeviceState, readTestAssociations } from './deviceStateOptIn.js';
+import { optInTestDeviceState, readTestAssociations, restoreFromTestDeviceState } from './deviceStateOptIn.js';
 import { flushSaves, hasPending, resetSaves } from './saves.js';
 
 /**
@@ -154,5 +154,52 @@ describe('with explicit test associations', () => {
     await flushSaves();
     expect(hasPending()).toBe(true);
     expect(disk.revision).toBe(0);
+  });
+});
+
+describe('the mount-time restore', () => {
+  it('reads the stored arrangement with no daemon transport at all', async () => {
+    disk = {
+      ...emptyDeviceState(),
+      revision: 1,
+      open: [{ serviceId: 'svc-test', graphId: 'GA' }],
+      selected: { serviceId: 'svc-test', graphId: 'GA' },
+    };
+    // No daemon: nothing behind the legacy adapter, and nothing to attach to.
+    setArrangementTransport(null);
+    const restored: unknown[] = [];
+    const opted = await restoreFromTestDeviceState(
+      chassis(ASSOCIATIONS),
+      () => ({ open: [], selected: null }),
+      () => true,
+      (state) => restored.push(state),
+    );
+    expect(opted).toBe(true);
+    expect(restored).toMatchObject([
+      { open: [{ checkout: '/work/a' }], selected: { kind: 'registration', id: '/work/a' } },
+    ]);
+    expect(daemonCalls).toEqual([]);
+  });
+
+  it('reads nothing, claims nothing and leaves the daemon adapter without the opt-in', async () => {
+    let claimed = false;
+    const restored: unknown[] = [];
+    const opted = await restoreFromTestDeviceState(
+      chassis(null),
+      () => repos,
+      () => (claimed = true),
+      (state) => restored.push(state),
+    );
+    expect([opted, claimed, restored]).toEqual([false, false, []]);
+    await readState();
+    expect(daemonCalls).toEqual(['state.read']);
+  });
+
+  it('does not read twice when the window already restored', async () => {
+    const restored: unknown[] = [];
+    expect(
+      await restoreFromTestDeviceState(chassis(ASSOCIATIONS), () => repos, () => false, (s) => restored.push(s)),
+    ).toBe(true);
+    expect(restored).toEqual([]);
   });
 });

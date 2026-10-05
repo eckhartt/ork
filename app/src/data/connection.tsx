@@ -37,7 +37,7 @@ import {
 } from '../state/arrangement.js';
 import type { LaunchSource } from '../launch/launchState.js';
 import { chassisInvoke } from '../launch/open.js';
-import { optInTestDeviceState } from '../state/deviceStateOptIn.js';
+import { restoreFromTestDeviceState } from '../state/deviceStateOptIn.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import {
   NO_REPOS,
@@ -893,6 +893,13 @@ export function OrkProvider({ children }: { children: ReactNode }) {
    */
   const restoredRef = useRef(false);
   /**
+   * The test-only device-state restore, started at mount and settled before
+   * the first attach reopens anything: true where this launch opted in and
+   * the arrangement was read from ClientPersistence — with no daemon — and
+   * false where the daemon adapter, the production default, still reads it.
+   */
+  const deviceRestoreRef = useRef<Promise<boolean>>(Promise.resolve(false));
+  /**
    * Whether an explicit launch or Open target has been applied.
    *
    * "An explicit valid launch/Open target wins over restored selection"
@@ -1269,6 +1276,29 @@ export function OrkProvider({ children }: { children: ReactNode }) {
     return () => setArrangementTransport(null);
   }, [rpcOn]);
 
+  /**
+   * Test-only: a chassis launched with explicit device-state graph
+   * associations moves the arrangement onto ClientPersistence and reads it
+   * now, at mount, rather than after the daemon answers — so the stored
+   * arrangement comes back with no daemon running (`01M44WRCFC`). Without
+   * the opt-in this settles false at once and the daemon adapter reads the
+   * arrangement in `attach`, exactly as before.
+   */
+  useEffect(() => {
+    if (!hasChassis()) return;
+    const claim = () => {
+      if (restoredRef.current) return false;
+      restoredRef.current = true;
+      return true;
+    };
+    deviceRestoreRef.current = restoreFromTestDeviceState(
+      chassisInvoke,
+      () => reposRef.current,
+      claim,
+      restoreArrangement,
+    );
+  }, [restoreArrangement]);
+
   useEffect(() => {
     const handle = openConnection({
         discover: async () => {
@@ -1303,12 +1333,11 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // list and tab snapshots, then load the selected graph" (decision
           // 7). First, and once per window: a reconnect reopens what this
           // window holds now, not what it started from.
+          // A test-only device-state restore already ran without the daemon;
+          // the repositories it put back are reopened below like any other.
+          await deviceRestoreRef.current.catch(() => false);
           if (!restoredRef.current) {
             restoredRef.current = true;
-            // Test-only: a chassis launched with explicit device-state graph
-            // associations moves the arrangement onto ClientPersistence
-            // before the first read. Otherwise the daemon adapter stays.
-            if (hasChassis()) await optInTestDeviceState(chassisInvoke, () => reposRef.current);
             const stored = await readState();
             if (stored !== null) restoreArrangement(stored);
           }

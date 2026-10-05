@@ -1,6 +1,11 @@
-import { readGraphRef, type GraphRef } from '@ork/core/types';
+import { readGraphRef, type ApplicationState, type GraphRef } from '@ork/core/types';
 import type { ReposState } from '../repos/repos.js';
-import { deviceStateArrangement, setArrangementStore, type GraphAssociations } from './arrangement.js';
+import {
+  deviceStateArrangement,
+  readState,
+  setArrangementStore,
+  type GraphAssociations,
+} from './arrangement.js';
 import { nativeDeviceStateBridge, type DeviceStateInvoke } from './deviceBridge.js';
 
 /**
@@ -91,5 +96,27 @@ export async function optInTestDeviceState(
   setArrangementStore(
     deviceStateArrangement(nativeDeviceStateBridge(invoke as DeviceStateInvoke), testAssociations(entries, repos)),
   );
+  return true;
+}
+
+/**
+ * The window's mount-time restore under the test-only opt-in: switch the
+ * store and read the arrangement straight from ClientPersistence, without
+ * waiting for — or needing — a daemon connection.
+ *
+ * `claim` answers whether this window may still read its stored arrangement
+ * (it is read once per window) and takes that right if so. Answers whether
+ * this launch opted in; false leaves the daemon adapter to read it as before.
+ */
+export async function restoreFromTestDeviceState(
+  invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
+  repos: () => ReposState,
+  claim: () => boolean,
+  restore: (state: ApplicationState) => void,
+): Promise<boolean> {
+  if (!(await optInTestDeviceState(invoke, repos))) return false;
+  if (!claim()) return true;
+  const stored = await readState();
+  if (stored !== null) restore(stored);
   return true;
 }

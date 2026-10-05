@@ -76,8 +76,8 @@ pub fn request_line(request: &Value) -> Result<String, BridgeError> {
         let message = format!("'{op}' is not a device-state bridge operation");
         return Err(error(ORK_BAD_REQUEST, message));
     }
-    let mut line = serde_json::to_string(request)
-        .map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
+    let mut line =
+        serde_json::to_string(request).map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
     line.push('\n');
     Ok(line)
 }
