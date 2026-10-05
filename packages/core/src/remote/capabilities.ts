@@ -19,6 +19,19 @@
  * client must not send that request or rely on that behaviour, and refuses
  * locally with `ORK_CAPABILITY_UNSUPPORTED` before any network effect.
  *
+ * ## Strict to produce, tolerant to consume
+ *
+ * A service checks its own document strictly (`buildCapabilities`,
+ * `assertCapabilities`): it may only advertise operations and features this
+ * contract defines, never a v1-unsupported name, never a write without
+ * receipts. A client reads a document from a service that may be *newer*
+ * than itself (`parseCapabilities`): an operation, feature or key it does not
+ * know is set aside under `unrecognized` rather than refused, so a later v1
+ * service adding an optional feature does not lock out every older client.
+ * Known fields are type-checked exactly as strictly either way, and nothing
+ * set aside is ever negotiable — `negotiate` matches only names this build
+ * knows, exactly.
+ *
  * There is deliberately no "all v1 operations" constant and no default
  * operation list: the only way to build a capabilities document is to name
  * what is implemented, so a later slice cannot advertise an operation by
@@ -108,6 +121,11 @@ export interface Capabilities {
   limits: Limits;
   /** Diagnostic build provenance. Never negotiated. */
   build?: string;
+  /**
+   * Consumer side only: what a (newer) service advertised that this build
+   * does not know — set aside for diagnostics, never negotiable, never sent.
+   */
+  unrecognized?: { operations: string[]; features: string[]; keys: string[] };
 }
 
 const positiveInts = { kind: 'set', of: { kind: 'integer', min: 1, max: 1_000_000 } } as const;
@@ -118,7 +136,7 @@ const CAPABILITIES_FIELDS: Fields = {
   contractVersions: { spec: positiveInts, required: true, doc: '' },
   graphFormats: { spec: positiveInts, required: true, doc: '' },
   operations: { spec: { kind: 'list', of: { kind: 'string' } }, required: true, doc: '' },
-  preconditions: { spec: { kind: 'list', of: { kind: 'enum', values: PRECONDITION_FAMILIES } }, required: true, doc: '' },
+  preconditions: { spec: { kind: 'list', of: { kind: 'string', nonempty: true } }, required: true, doc: '' },
   receipts: { spec: { kind: 'boolean' }, required: true, doc: '' },
   snapshotStream: { spec: { kind: 'boolean' }, required: true, doc: '' },
   features: { spec: { kind: 'list', of: { kind: 'string' } }, required: true, doc: '' },
@@ -141,40 +159,96 @@ const CAPABILITIES_FIELDS: Fields = {
 
 const sortedUnique = <T extends string>(values: T[]): T[] => [...new Set(values)].sort(compareCodePoints);
 
-/**
- * Validate a capabilities document, as a client receives it or a service
- * builds it. Operations must exist in the catalogue and features in
- * `FEATURES`; `UNSUPPORTED_IN_V1` names refuse; advertising any write without
- * receipts refuses, because every write's outcome is a receipt.
- */
-export function parseCapabilities(value: unknown): Capabilities {
+function asObject(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new ContractError('capabilities must be an object', 'ORK_BAD_REQUEST', { field: 'capabilities' });
   }
-  const caps = checkFields(CAPABILITIES_FIELDS, value as Record<string, unknown>, '') as unknown as Capabilities;
-  const bad = (why: string, field: string): never => {
-    throw new ContractError(`capabilities ${why}`, 'ORK_VALIDATION', { field, reason: why });
-  };
+  return value as Record<string, unknown>;
+}
+
+function refuse(why: string, field: string): never {
+  throw new ContractError(`capabilities ${why}`, 'ORK_VALIDATION', { field, reason: why });
+}
+
+/** Checks on known fields that hold in either direction. */
+function checkKnownFields(caps: Capabilities): void {
+  if (caps.limits.historyPageDefault > caps.limits.historyPageMax) refuse('page default exceeds the maximum', 'limits');
+}
+
+/**
+ * Validate a capabilities document **a service is about to send**: strict.
+ * Unknown keys refuse; operations must exist in the catalogue and features in
+ * `FEATURES`; `UNSUPPORTED_IN_V1` names refuse; advertising any write without
+ * receipts and `operationStatus` refuses, because every write's outcome is a
+ * receipt.
+ */
+export function assertCapabilities(value: unknown): Capabilities {
+  const caps = checkFields(CAPABILITIES_FIELDS, asObject(value), '') as unknown as Capabilities;
   for (const name of [...caps.operations, ...caps.features]) {
-    if (UNSUPPORTED_IN_V1.includes(name)) bad(`advertise ${name}, which v1 does not support`, 'operations');
+    if (UNSUPPORTED_IN_V1.includes(name)) refuse(`advertise ${name}, which v1 does not support`, 'operations');
   }
   for (const name of caps.operations) {
-    if (!isOperationName(name)) bad(`name an operation the contract does not define: ${name}`, 'operations');
+    if (!isOperationName(name)) refuse(`name an operation the contract does not define: ${name}`, 'operations');
   }
   for (const name of caps.features) {
-    if (!Object.hasOwn(FEATURES, name)) bad(`name an unknown feature: ${name}`, 'features');
+    if (!Object.hasOwn(FEATURES, name)) refuse(`name an unknown feature: ${name}`, 'features');
+  }
+  for (const family of caps.preconditions as string[]) {
+    if (!(PRECONDITION_FAMILIES as readonly string[]).includes(family)) {
+      refuse(`name an unknown precondition family: ${family}`, 'preconditions');
+    }
   }
   const writes = caps.operations.filter((name) => (OPERATIONS[name] as OperationSpec).tier === 'write');
-  if (writes.length > 0 && !caps.receipts) bad('advertise writes without receipts', 'receipts');
+  if (writes.length > 0 && !caps.receipts) refuse('advertise writes without receipts', 'receipts');
   if (writes.length > 0 && !caps.operations.includes('operationStatus')) {
-    bad('advertise writes without operationStatus receipt lookup', 'operations');
+    refuse('advertise writes without operationStatus receipt lookup', 'operations');
   }
-  if (caps.limits.historyPageDefault > caps.limits.historyPageMax) bad('page default exceeds the maximum', 'limits');
+  checkKnownFields(caps);
   return {
     ...caps,
     operations: sortedUnique(caps.operations),
     preconditions: sortedUnique(caps.preconditions),
     features: sortedUnique(caps.features),
+  };
+}
+
+/**
+ * Read a capabilities document **a client received**: tolerant of a newer v1
+ * service. Every known field is validated as strictly as `assertCapabilities`
+ * does — types, grammars, limits — but an operation or feature this build
+ * does not know, and any unknown key, is set aside under `unrecognized`
+ * instead of refusing the whole document. Set-aside names include anything in
+ * `UNSUPPORTED_IN_V1`: a client can never come to rely on one.
+ *
+ * Cross-field promises a service makes about itself (writes need receipts)
+ * are not re-litigated here; `negotiate` requires receipts and receipt lookup
+ * for every write a client is about to send, which is the check that matters
+ * on this side.
+ */
+export function parseCapabilities(value: unknown): Capabilities {
+  const input = asObject(value);
+  const caps = checkFields(CAPABILITIES_FIELDS, input, '', null, true) as unknown as Capabilities;
+  const known = (names: string[], isKnown: (name: string) => boolean) => ({
+    known: sortedUnique(names.filter(isKnown)),
+    other: sortedUnique(names.filter((name) => !isKnown(name))),
+  });
+  const operations = known(caps.operations, isOperationName);
+  const features = known(caps.features, (name) => Object.hasOwn(FEATURES, name));
+  // A precondition family this build does not know is equally unusable here.
+  const preconditions = (caps.preconditions as string[]).filter((family) =>
+    (PRECONDITION_FAMILIES as readonly string[]).includes(family),
+  ) as PreconditionFamily[];
+  checkKnownFields(caps);
+  return {
+    ...caps,
+    operations: operations.known as OperationName[],
+    preconditions: sortedUnique(preconditions),
+    features: features.known as FeatureName[],
+    unrecognized: {
+      operations: operations.other,
+      features: features.other,
+      keys: Object.keys(input).filter((key) => !Object.hasOwn(CAPABILITIES_FIELDS, key)).sort(compareCodePoints),
+    },
   };
 }
 
@@ -191,9 +265,9 @@ export interface CapabilitiesInput {
   build?: string;
 }
 
-/** Build a validated capabilities document from what a service implements. */
+/** Build a strictly validated capabilities document from what a service implements. */
 export function buildCapabilities(input: CapabilitiesInput): Capabilities {
-  return parseCapabilities({
+  return assertCapabilities({
     serviceId: input.serviceId,
     contractVersions: [...SUPPORTED_CONTRACT_VERSIONS],
     graphFormats: input.graphFormats,
@@ -239,9 +313,17 @@ export function negotiate(caps: Capabilities, need: Requirement = {}): Negotiati
   const preconditions = new Set<PreconditionFamily>();
   let needsReceipts = false;
   for (const name of need.operations ?? []) {
+    // A name this build does not define can never be satisfied; it is
+    // already reported missing above, since no parsed document lists one.
+    if (!isOperationName(name)) continue;
     const op = OPERATIONS[name] as OperationSpec;
     for (const family of op.preconditions) if (!caps.preconditions.includes(family)) preconditions.add(family);
     if (op.tier === 'write') needsReceipts = true;
+  }
+  // A write's outcome is a receipt, and recovering it after an uncertain
+  // reply needs receipt lookup: both are implied by sending any write.
+  if (needsReceipts && !caps.operations.includes('operationStatus')) {
+    missing.operations = [...((missing.operations as string[] | undefined) ?? []), 'operationStatus'];
   }
   if (preconditions.size > 0) missing.preconditions = [...preconditions].sort();
   if (needsReceipts && !caps.receipts) missing.receipts = true;

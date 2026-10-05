@@ -11,6 +11,8 @@ import {
   listJson,
   normalizeListQuery,
   normalizeSearchQuery,
+  requestDigest,
+  utcInstant,
   validateArgs,
   type ListQuery,
 } from '../src/remote.js';
@@ -273,6 +275,26 @@ describe('query input fixtures — defaults and invalid combinations', () => {
     expect(ids(list({ since: '-271821-04-20T00:00:00.000Z' }))).toEqual([ROOT, LONE]);
   });
 
+  it('since names a real calendar instant and normalizes to one canonical spelling', () => {
+    expect(normalizeListQuery({ since: '2024-02-29T23:59:59Z' }).since).toBe('2024-02-29T23:59:59.000Z');
+    expect(normalizeListQuery({ since: '2026-10-01T00:00:00.5Z' }).since).toBe('2026-10-01T00:00:00.500Z');
+    expect(normalizeListQuery({ since: '0099-12-31T00:00:00Z' }).since).toBe('0099-12-31T00:00:00.000Z');
+    // Equivalent spellings of one bound hash the same.
+    const graph = '01K7G000000000000000000000';
+    expect(requestDigest(graph, 'list', { since: '2026-10-01T00:00:00Z' })).toBe(
+      requestDigest(graph, 'list', { since: '2026-10-01T00:00:00.000Z' }),
+    );
+    expect(utcInstant('2026-02-31T00:00:00Z')).toBeNull();
+    expect(utcInstant('2026-03-03T00:00:00Z')).toBe(Date.UTC(2026, 2, 3));
+  });
+
+  it('a whitespace-only type or status is a filter that matches nothing, not an error', () => {
+    // `ls --type '  '` and `search … --status '  '` have always answered empty.
+    expect(ids(list({ types: ['  '] }))).toEqual([]);
+    expect(ids(list({ statuses: [' \t'] }))).toEqual([]);
+    expect(evaluateSearch(snapshot(), normalizeSearchQuery({ query: 'needle', types: ['  '] }))).toEqual([]);
+  });
+
   it('normalizes sets: duplicates removed, sorted', () => {
     expect(normalizeListQuery({ types: ['feature', 'bug', 'feature'] }).types).toEqual(['bug', 'feature']);
     expect(normalizeListQuery({ categories: ['todo', 'active', 'todo'] }).categories).toEqual(['active', 'todo']);
@@ -311,6 +333,17 @@ describe('query input fixtures — defaults and invalid combinations', () => {
     ['list', { since: '2026-10-01' }, 'ORK_VALIDATION', 'since'],
     ['list', { since: '2026-10-01T00:00:00+10:00' }, 'ORK_VALIDATION', 'since'],
     ['list', { since: '2026-13-45T99:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-02-31T00:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-02-29T00:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-04-31T00:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-01-01T24:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-01-01T00:60:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-01-01T00:00:60Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '2026-01-01T00:00:00.0001Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { since: '-000000-01-01T00:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['search', { query: 'x', since: '2026-02-30T00:00:00Z' }, 'ORK_VALIDATION', 'since'],
+    ['list', { types: [''] }, 'ORK_VALIDATION', 'types[0]'],
+    ['list', { statuses: [''] }, 'ORK_VALIDATION', 'statuses[0]'],
     ['list', { recursive: 'yes' }, 'ORK_VALIDATION', 'recursive'],
     ['list', { rootRef: '' }, 'ORK_VALIDATION', 'rootRef'],
     ['list', { sort: 'title' }, 'ORK_BAD_REQUEST', 'sort'],

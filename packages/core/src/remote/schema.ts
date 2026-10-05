@@ -35,7 +35,7 @@ export class ContractError extends OrkError {
 }
 
 export type Spec =
-  | { kind: 'string'; pattern?: RegExp; nonblank?: boolean; describe?: string }
+  | { kind: 'string'; pattern?: RegExp; nonblank?: boolean; nonempty?: boolean; describe?: string }
   | { kind: 'boolean' }
   | { kind: 'integer'; min: number; max: number }
   | { kind: 'enum'; values: readonly string[] }
@@ -73,11 +73,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** Validate and normalize one value against its spec. */
-export function checkValue(spec: Spec, value: unknown, field: string): unknown {
+export function checkValue(spec: Spec, value: unknown, field: string, tolerant = false): unknown {
   switch (spec.kind) {
     case 'string': {
       if (typeof value !== 'string') return invalid(field, 'must be a string');
       if (spec.nonblank && value.trim() === '') return invalid(field, 'must not be blank');
+      if (spec.nonempty && value === '') return invalid(field, 'must not be empty');
       if (spec.pattern && !spec.pattern.test(value)) {
         return invalid(field, `must be ${spec.describe ?? `a string matching ${spec.pattern}`}`);
       }
@@ -102,7 +103,7 @@ export function checkValue(spec: Spec, value: unknown, field: string): unknown {
     case 'set': {
       if (!Array.isArray(value)) return invalid(field, 'must be an array');
       if (value.length === 0) return invalid(field, 'must not be empty; omit it instead');
-      const members = value.map((member, i) => checkValue(spec.of, member, `${field}[${i}]`));
+      const members = value.map((member, i) => checkValue(spec.of, member, `${field}[${i}]`, tolerant));
       const unique = [...new Set(members)];
       return unique.every((member) => typeof member === 'number')
         ? (unique as number[]).sort((a, b) => a - b)
@@ -111,7 +112,7 @@ export function checkValue(spec: Spec, value: unknown, field: string): unknown {
     case 'list': {
       if (!Array.isArray(value)) return invalid(field, 'must be an array');
       if (spec.nonempty && value.length === 0) return invalid(field, 'must not be empty');
-      return value.map((member, i) => checkValue(spec.of, member, `${field}[${i}]`));
+      return value.map((member, i) => checkValue(spec.of, member, `${field}[${i}]`, tolerant));
     }
     case 'record': {
       const proto = isObject(value) ? Object.getPrototypeOf(value) : undefined;
@@ -126,7 +127,7 @@ export function checkValue(spec: Spec, value: unknown, field: string): unknown {
         // defineProperty, not assignment: `__proto__` must stay an ordinary key
         // if a key grammar ever admits it, never reach the prototype setter.
         Object.defineProperty(out, key, {
-          value: checkValue(spec.value, record[key], `${field}.${key}`),
+          value: checkValue(spec.value, record[key], `${field}.${key}`, tolerant),
           enumerable: true,
           writable: true,
           configurable: true,
@@ -136,9 +137,9 @@ export function checkValue(spec: Spec, value: unknown, field: string): unknown {
     }
     case 'object':
       if (!isObject(value)) return invalid(field, 'must be an object');
-      return checkFields(spec.fields, value, field);
+      return checkFields(spec.fields, value, field, null, tolerant);
     case 'nullable':
-      return value === null ? null : checkValue(spec.of, value, field);
+      return value === null ? null : checkValue(spec.of, value, field, tolerant);
     case 'json':
       try {
         canonicalJson(value);
@@ -154,15 +155,23 @@ export function checkValue(spec: Spec, value: unknown, field: string): unknown {
  * fields must be present, defaults fill in. `known` names further keys the
  * contract recognizes but this object does not accept, so they refuse with a
  * validation error naming the operation instead of a bare "unknown key".
+ *
+ * `tolerant` is the consumer's mode, for documents a *newer* peer produced —
+ * capabilities and answers, never requests. Unknown keys, at any depth of a
+ * declared object shape, are dropped from the output instead of refused, so a
+ * later v1 service can add a field without breaking an older client. Every
+ * key the contract does know is still validated exactly as in strict mode:
+ * tolerance never admits a malformed known field.
  */
 export function checkFields(
   fields: Fields,
   input: Record<string, unknown>,
   where: string,
   known: { keys: ReadonlySet<string>; why: string } | null = null,
+  tolerant = false,
 ): Record<string, unknown> {
   for (const key of Object.keys(input)) {
-    if (Object.hasOwn(fields, key)) continue;
+    if (Object.hasOwn(fields, key) || tolerant) continue;
     const field = where ? `${where}.${key}` : key;
     if (known?.keys.has(key)) invalid(field, known.why);
     throw new ContractError(`unknown field ${field}`, 'ORK_BAD_REQUEST', {
@@ -188,7 +197,7 @@ export function checkFields(
       if (field.required) invalid(name, 'is required');
       continue;
     }
-    out[key] = checkValue(field.spec, value, name);
+    out[key] = checkValue(field.spec, value, name, tolerant);
   }
   return out;
 }

@@ -31,7 +31,7 @@ import {
   REVISION_RE,
   TYPE_NAME_RE,
 } from './patterns.js';
-import { QUERY_FIELD_NAMES, checkQueryCombination, queryFieldsFor } from './query.js';
+import { QUERY_FIELD_NAMES, queryFieldsFor, refineQueryArgs } from './query.js';
 import { ContractError, checkFields, checkValue, type Field, type Fields, type Spec } from './schema.js';
 
 /** The one contract version this build speaks. */
@@ -423,7 +423,7 @@ export function validateArgs(name: unknown, input: unknown): Record<string, unkn
     keys: ALL_KNOWN_FIELDS,
     why: `is not accepted by ${String(name)}`,
   });
-  if (op.query) checkQueryCombination(args);
+  if (op.query) refineQueryArgs(args);
   if (name === 'setMeta' || name === 'setBindings') checkTouchedVersions(args);
   return args;
 }
@@ -590,12 +590,33 @@ const RECEIPT_FIELDS: Fields = {
   errorCode: f({ kind: 'string', pattern: ERROR_CODE_SHAPE_RE, describe: 'an ORK_ error code' }, ''),
 };
 
-/** Validate a receipt, including the per-state field rules. */
-export function parseReceipt(value: unknown, where = 'receipt'): Receipt {
+/**
+ * Strict to produce, tolerant to consume — for receipts, envelopes and
+ * capabilities alike. A service builds what it sends in `strict` mode, where
+ * an unknown key is a bug and refuses. A client reads what it receives in
+ * `tolerant` mode, where an unknown key is a newer v1 peer's additive field
+ * and is dropped. Every field the contract knows is validated identically in
+ * both, and every cross-field rule below holds in both: tolerance admits
+ * unknown additions, never a malformed known field. A change that alters the
+ * meaning of a known field is a new contract version, not an addition.
+ */
+export type ParseMode = 'strict' | 'tolerant';
+
+/**
+ * Validate a receipt, including the per-state field rules. `tolerant` (the
+ * default, for a client reading a service's answer) drops unknown keys.
+ */
+export function parseReceipt(value: unknown, where = 'receipt', mode: ParseMode = 'tolerant'): Receipt {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new ContractError(`${where} must be an object`, 'ORK_BAD_REQUEST', { field: where });
   }
-  const receipt = checkFields(RECEIPT_FIELDS, value as Record<string, unknown>, where) as unknown as Receipt;
+  const receipt = checkFields(
+    RECEIPT_FIELDS,
+    value as Record<string, unknown>,
+    where,
+    null,
+    mode === 'tolerant',
+  ) as unknown as Receipt;
   const bad = (why: string): never => {
     throw new ContractError(`${where} ${why}`, 'ORK_VALIDATION', { field: where, reason: why });
   };
@@ -672,21 +693,32 @@ const ENVELOPE_BASE: Fields = {
 };
 
 /**
- * Validate an envelope as a client receives it or a server is about to send
- * it. Unknown keys refuse; a success needs `result` and no `error`, a failure
+ * Validate an envelope. A success needs `result` and no `error`, a failure
  * the reverse; `revision` needs `generation` and `generation` needs
  * `graphId`; a receipt must belong to the envelope's graph and generation,
- * and a success never carries a rejected receipt.
+ * and a success never carries a rejected receipt. The contract version must
+ * be this build's: a different version is not an addition.
+ *
+ * `tolerant` (the default) is a client reading an answer: unknown keys — on
+ * the envelope, its error or its receipt — are dropped, so a later v1 service
+ * can add a field. `strict` is a service checking what it is about to send:
+ * an unknown key refuses (`successEnvelope`/`failureEnvelope` use it).
  *
  * An error code outside this build's catalogue is accepted if it has the
  * `ORK_` shape — a newer server may refuse for a reason this client cannot
  * name — and the client treats it as an unrecognized refusal.
  */
-export function parseEnvelope(value: unknown): Envelope {
+export function parseEnvelope(value: unknown, mode: ParseMode = 'tolerant'): Envelope {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new ContractError('envelope must be an object', 'ORK_BAD_REQUEST', { field: 'envelope' });
   }
-  const env = checkFields(ENVELOPE_BASE, value as Record<string, unknown>, '') as Record<string, unknown>;
+  const env = checkFields(
+    ENVELOPE_BASE,
+    value as Record<string, unknown>,
+    '',
+    null,
+    mode === 'tolerant',
+  ) as Record<string, unknown>;
   const bad = (why: string, field = 'envelope'): never => {
     throw new ContractError(`envelope ${why}`, 'ORK_VALIDATION', { field, reason: why });
   };
@@ -701,7 +733,7 @@ export function parseEnvelope(value: unknown): Envelope {
     if (Object.hasOwn(env, 'result')) bad('is not ok but carries a result', 'result');
   }
   if (env.receipt !== undefined) {
-    const receipt = parseReceipt(env.receipt);
+    const receipt = parseReceipt(env.receipt, 'receipt', mode);
     if (receipt.graphId !== env.graphId) bad('carries a receipt for another graph', 'receipt');
     if (env.generation !== undefined && receipt.generation !== env.generation) {
       bad('carries a receipt from another generation', 'receipt');
@@ -714,7 +746,7 @@ export function parseEnvelope(value: unknown): Envelope {
 
 /** Build and validate a success envelope. */
 export function successEnvelope<T>(fields: Omit<SuccessEnvelope<T>, 'ok' | 'contractVersion'>): SuccessEnvelope<T> {
-  return parseEnvelope({ contractVersion: CONTRACT_VERSION, ok: true, ...fields }) as SuccessEnvelope<T>;
+  return parseEnvelope({ contractVersion: CONTRACT_VERSION, ok: true, ...fields }, 'strict') as SuccessEnvelope<T>;
 }
 
 /** Build and validate a failure envelope. The code must be one this contract defines. */
@@ -724,7 +756,7 @@ export function failureEnvelope(fields: Omit<FailureEnvelope, 'ok' | 'contractVe
       field: 'error.code',
     });
   }
-  return parseEnvelope({ contractVersion: CONTRACT_VERSION, ok: false, ...fields }) as FailureEnvelope;
+  return parseEnvelope({ contractVersion: CONTRACT_VERSION, ok: false, ...fields }, 'strict') as FailureEnvelope;
 }
 
 /** The failure envelope body for a thrown contract refusal. */

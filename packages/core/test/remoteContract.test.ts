@@ -37,6 +37,7 @@ import {
   UNSUPPORTED_IN_V1,
   UNSUPPORTED_VALUES,
   archivedVersion,
+  assertCapabilities,
   buildCapabilities,
   canonicalJson,
   claimVersion,
@@ -527,7 +528,6 @@ describe('envelopes', () => {
     const ok = { contractVersion: 1, serviceId: SERVICE, ok: true, result: null };
     expect(() => parseEnvelope(ok)).not.toThrow();
     const cases: Array<[string, Record<string, unknown>]> = [
-      ['unknown key', { ...ok, extra: 1 }],
       ['wrong contract version', { ...ok, contractVersion: 2 }],
       ['ok without result', { contractVersion: 1, serviceId: SERVICE, ok: true }],
       ['ok with error', { ...ok, error: { code: 'ORK_NOT_FOUND', message: 'x' } }],
@@ -538,7 +538,35 @@ describe('envelopes', () => {
       ['bad error code', { contractVersion: 1, serviceId: SERVICE, ok: false, error: { code: 'nope', message: 'x' } }],
       ['non-JSON result', { ...ok, result: Number.NaN }],
     ];
-    for (const [why, value] of cases) expect(() => parseEnvelope(value), why).toThrow(ContractError);
+    for (const [why, value] of cases) {
+      // Malformed known fields refuse in both modes: tolerance is for additions.
+      expect(() => parseEnvelope(value), why).toThrow(ContractError);
+      expect(() => parseEnvelope(value, 'strict'), why).toThrow(ContractError);
+    }
+  });
+
+  it('a client tolerates additive fields from a newer v1 service; a service may not send them', () => {
+    const newer = {
+      contractVersion: 1,
+      serviceId: SERVICE,
+      ok: false,
+      graphId: GRAPH,
+      generation: GEN,
+      error: { code: 'ORK_UNAVAILABLE', message: 'held', retryAfterMs: 500 },
+      receipt: { operationId: OP_ID, graphId: GRAPH, generation: GEN, state: 'unknown', affectedIds: [], queuedAt: 'x' },
+      traceId: 'abc',
+    };
+    const read = parseEnvelope(newer);
+    expect(read).not.toHaveProperty('traceId');
+    expect((read as { error: object }).error).toEqual({ code: 'ORK_UNAVAILABLE', message: 'held' });
+    expect(read.receipt).toEqual({ operationId: OP_ID, graphId: GRAPH, generation: GEN, state: 'unknown', affectedIds: [] });
+    expect(refusal(() => parseEnvelope(newer, 'strict')).code).toBe('ORK_BAD_REQUEST');
+    expect(() =>
+      successEnvelope({ serviceId: SERVICE, result: 1, ...({ traceId: 'abc' } as object) } as never),
+    ).toThrow(ContractError);
+    // Tolerance never relaxes the per-state receipt rules.
+    expect(() => parseEnvelope({ ...newer, receipt: { ...newer.receipt, revision: REV } })).toThrow(ContractError);
+    expect(() => parseReceipt({ ...newer.receipt, queuedAt: 'x' }, 'receipt', 'strict')).toThrow(ContractError);
   });
 
   it('accepts an unrecognized ORK_ code from a newer server, but builds only known ones', () => {
@@ -589,7 +617,8 @@ describe('receipts', () => {
 
   it('refuses unknown states, fields and malformed identities', () => {
     expect(() => parseReceipt({ ...base, state: 'done' })).toThrow(ContractError);
-    expect(() => parseReceipt({ ...base, state: 'pending', extra: 1 })).toThrow(ContractError);
+    expect(() => parseReceipt({ ...base, state: 'pending', extra: 1 }, 'receipt', 'strict')).toThrow(ContractError);
+    expect(parseReceipt({ ...base, state: 'pending', extra: 1 })).toEqual({ ...base, state: 'pending' });
     expect(() => parseReceipt({ ...base, state: 'pending', affectedIds: ['nope'] })).toThrow(ContractError);
     expect(() => parseReceipt({ ...base, state: 'pending', operationId: 'short' })).toThrow(ContractError);
   });
@@ -659,23 +688,98 @@ describe('capabilities and negotiation', () => {
     expect(none.operations).toEqual([]);
   });
 
-  it('refuses operations the contract lacks, unknown features and v1-unsupported observation', () => {
+  it('a service may not advertise operations the contract lacks, unknown features or v1-unsupported observation', () => {
     const doc = { ...reads };
-    expect(() => parseCapabilities({ ...doc, operations: ['zoom'] })).toThrow(ContractError);
-    expect(() => parseCapabilities({ ...doc, features: ['fancy'] })).toThrow(ContractError);
+    expect(() => assertCapabilities({ ...doc, operations: ['zoom'] })).toThrow(ContractError);
+    expect(() => assertCapabilities({ ...doc, features: ['fancy'] })).toThrow(ContractError);
+    expect(() => assertCapabilities({ ...doc, preconditions: ['object-v2'] })).toThrow(ContractError);
+    expect(refusal(() => assertCapabilities({ ...doc, eventsReplay: true })).code).toBe('ORK_BAD_REQUEST');
     for (const name of UNSUPPORTED_IN_V1) {
-      expect(() => parseCapabilities({ ...doc, features: [name] }), name).toThrow(ContractError);
-      expect(() => parseCapabilities({ ...doc, operations: [name] }), name).toThrow(ContractError);
+      expect(() => assertCapabilities({ ...doc, features: [name] }), name).toThrow(ContractError);
+      expect(() => assertCapabilities({ ...doc, operations: [name] }), name).toThrow(ContractError);
     }
     expect(Object.keys(FEATURES).some((name) => UNSUPPORTED_IN_V1.includes(name))).toBe(false);
   });
 
-  it('refuses advertising writes without receipts and receipt lookup', () => {
-    expect(() => parseCapabilities({ ...reads, operations: ['setBody'], receipts: false })).toThrow(/receipts/);
-    expect(() => parseCapabilities({ ...reads, operations: ['setBody'], receipts: true })).toThrow(/operationStatus/);
+  it('a service may not advertise writes without receipts and receipt lookup', () => {
+    expect(() => assertCapabilities({ ...reads, operations: ['setBody'], receipts: false })).toThrow(/receipts/);
+    expect(() => assertCapabilities({ ...reads, operations: ['setBody'], receipts: true })).toThrow(/operationStatus/);
     expect(() =>
-      parseCapabilities({ ...reads, operations: ['setBody', 'operationStatus'], receipts: true, preconditions: ['body-v1'] }),
+      assertCapabilities({ ...reads, operations: ['setBody', 'operationStatus'], receipts: true, preconditions: ['body-v1'] }),
     ).not.toThrow();
+  });
+
+  describe('newer service, older client', () => {
+    // What a later v1 service might send: an optional feature, an operation,
+    // a precondition family, a limit and a top-level key this build has never
+    // heard of — plus a name v1 rules out.
+    const newer = {
+      serviceId: SERVICE,
+      contractVersions: [1, 2],
+      graphFormats: [4, 5],
+      operations: ['capabilities', 'list', 'snapshot', 'setBody', 'operationStatus', 'futureOp', 'tether'],
+      preconditions: ['body-v1', 'object-v1', 'object-v2'],
+      receipts: true,
+      snapshotStream: true,
+      features: ['publicationStatus', 'someFutureFeature', 'presence'],
+      limits: { ...DEFAULT_LIMITS, futureLimit: 3 },
+      build: 'server-build-9',
+      eventsReplay: { since: 'never' },
+    };
+
+    it('parses, keeping what it knows and setting the rest aside', () => {
+      const caps = parseCapabilities(newer);
+      expect(caps.operations).toEqual(['capabilities', 'list', 'operationStatus', 'setBody', 'snapshot']);
+      expect(caps.features).toEqual(['publicationStatus']);
+      expect(caps.preconditions).toEqual(['body-v1', 'object-v1']);
+      expect(caps.limits).toEqual(DEFAULT_LIMITS);
+      expect(caps.unrecognized).toEqual({
+        operations: ['futureOp', 'tether'],
+        features: ['presence', 'someFutureFeature'],
+        keys: ['eventsReplay'],
+      });
+      expect(caps).not.toHaveProperty('eventsReplay');
+    });
+
+    it('negotiates exactly what the client requires and nothing it set aside', () => {
+      const caps = parseCapabilities(newer);
+      expect(negotiate(caps, { operations: ['list', 'setBody'], features: ['publicationStatus'], snapshotStream: true })).toEqual({
+        ok: true,
+        contractVersion: 1,
+      });
+      const futureOp = negotiate(caps, { operations: ['futureOp' as OperationName] });
+      expect(futureOp).toMatchObject({ ok: false, error: { details: { missing: { operations: ['futureOp'] } } } });
+      const tether = negotiate(caps, { operations: ['tether' as OperationName], features: ['presence' as never] });
+      expect(tether).toMatchObject({
+        ok: false,
+        error: { code: 'ORK_CAPABILITY_UNSUPPORTED', details: { missing: { operations: ['tether'], features: ['presence'] } } },
+      });
+    });
+
+    it('still refuses malformed known fields', () => {
+      const bad: Array<[string, Record<string, unknown>]> = [
+        ['service ID', { ...newer, serviceId: 'x' }],
+        ['operations type', { ...newer, operations: 'list' }],
+        ['operation member type', { ...newer, operations: [1] }],
+        ['receipts type', { ...newer, receipts: 'yes' }],
+        ['contract version type', { ...newer, contractVersions: ['1'] }],
+        ['empty contract versions', { ...newer, contractVersions: [] }],
+        ['negative limit', { ...newer, limits: { ...newer.limits, requestBytes: -1 } }],
+        ['missing limit', { ...newer, limits: { requestBytes: 1 } }],
+        ['page default over max', { ...newer, limits: { ...DEFAULT_LIMITS, historyPageDefault: 600 } }],
+        ['missing field', { ...newer, snapshotStream: undefined }],
+        ['not an object', [] as unknown as Record<string, unknown>],
+      ];
+      for (const [why, doc] of bad) expect(() => parseCapabilities(doc), why).toThrow(ContractError);
+    });
+
+    it('a write advertised without receipts parses, but cannot be negotiated', () => {
+      const caps = parseCapabilities({ ...newer, operations: ['setBody'], receipts: false });
+      expect(negotiate(caps, { operations: ['setBody'] })).toMatchObject({
+        ok: false,
+        error: { details: { missing: { receipts: true, operations: ['operationStatus'] } } },
+      });
+    });
   });
 
   it('negotiates by contract version and features, never by build ID', () => {

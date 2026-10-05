@@ -275,6 +275,10 @@ const FLAG_SETS: Array<Record<string, unknown>> = [
   { type: 'feature', tree: true },
   { type: 'feature', archived: true },
   { type: '' },
+  { type: '  ' },
+  { type: ' ', tree: true, all: true },
+  { status: '  ' },
+  { status: '\t', archived: true },
   { status: 'todo' },
   { status: 'someday' },
   { status: 'closed', hidden: true, tree: true },
@@ -408,6 +412,9 @@ describe('flag mapping onto the contract query input', () => {
       ['needle', { type: 'feature' }],
       ['odd', { status: 'someday' }],
       ['e', { category: 'done', since: '1d' }],
+      ['needle', { type: '  ' }],
+      ['needle', { status: '  ', all: true }],
+      ['close-out', { type: ' ', archived: true }],
     ];
     for (const [query, opts] of cases) {
       const now = remote.evaluateSearch(snapshot, searchQueryFromFlags(query, opts));

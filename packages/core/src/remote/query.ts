@@ -81,11 +81,45 @@ export interface QueryInput {
 }
 
 /**
- * ISO-8601 UTC: `YYYY-MM-DDTHH:MM:SS`, optional fraction, literal `Z`. The
- * year may use the expanded six-digit signed form `toISOString` writes
- * outside 0000–9999, so every representable instant has a spelling.
+ * ISO-8601 UTC: `YYYY-MM-DDTHH:MM:SS`, an optional fraction of at most three
+ * digits (a JavaScript instant's millisecond precision — a finer bound would
+ * have to be rounded, and a contract refuses rather than coerces), literal
+ * `Z`. The year may use the expanded six-digit signed form `toISOString`
+ * writes outside 0000–9999, so every representable instant has a spelling.
  */
-export const UTC_TIMESTAMP_RE = /^(?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+export const UTC_TIMESTAMP_RE =
+  /^(\d{4}|[+-]\d{6})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+
+/**
+ * The instant a contract timestamp names, or null when it names none.
+ *
+ * The grammar alone admits impossible calendar values that `Date.parse`
+ * silently rolls over — `2026-02-31` becomes 3 March, hour 24 the next day —
+ * so the fields are rebuilt into an instant and read back: any field that
+ * does not survive the round trip is not a real date. No leap seconds
+ * (`:60`); `-000000` is not a year.
+ */
+export function utcInstant(value: string): number | null {
+  const m = UTC_TIMESTAMP_RE.exec(value);
+  if (!m) return null;
+  const [, yearText, month, day, hour, minute, second, fraction] = m as unknown as string[];
+  if (yearText === '-000000') return null;
+  const year = Number(yearText);
+  const at = new Date(0);
+  at.setUTCFullYear(year, Number(month) - 1, Number(day));
+  at.setUTCHours(Number(hour), Number(minute), Number(second), Number((fraction ?? '').padEnd(3, '0')));
+  const ms = at.getTime();
+  if (Number.isNaN(ms)) return null;
+  const back = new Date(ms);
+  const same =
+    back.getUTCFullYear() === year &&
+    back.getUTCMonth() === Number(month) - 1 &&
+    back.getUTCDate() === Number(day) &&
+    back.getUTCHours() === Number(hour) &&
+    back.getUTCMinutes() === Number(minute) &&
+    back.getUTCSeconds() === Number(second);
+  return same ? ms : null;
+}
 
 /**
  * Every query field, once. Defaults are explicit so normalized input — and
@@ -102,12 +136,16 @@ export const QUERY_FIELDS: Fields = {
     default: false,
     doc: 'Walk the whole subtree instead of immediate children (ls --tree).',
   },
+  // Members are non-empty, not non-blank: a name is matched exactly and never
+  // validated against the taxonomy, so a whitespace-only name is a filter
+  // that matches nothing — what `ls --type '  '` has always answered — rather
+  // than a usage error the CLI never raised.
   types: {
-    spec: { kind: 'set', of: { kind: 'string', nonblank: true } },
-    doc: 'Type names (live taxonomy). On list, naming a hidden-by-default type reveals it.',
+    spec: { kind: 'set', of: { kind: 'string', nonempty: true } },
+    doc: 'Type names, matched exactly. On list, naming a hidden-by-default type reveals it.',
   },
   statuses: {
-    spec: { kind: 'set', of: { kind: 'string', nonblank: true } },
+    spec: { kind: 'set', of: { kind: 'string', nonempty: true } },
     doc: 'Status names as nodes carry them, including names their type does not declare.',
   },
   categories: {
@@ -181,13 +219,18 @@ export function queryFieldsFor(operation: QueryOperation, required: readonly str
 export const QUERY_FIELD_NAMES: ReadonlySet<string> = new Set(Object.keys(QUERY_FIELDS));
 
 /**
- * Cross-field rules no single field can state.
+ * The rules and normalizations no single field spec can state. Mutates the
+ * already-validated argument object.
  *
  * `archived` as a status is refused: it was a status before it became a flag,
  * so it is the wrong answer a user most likely has muscle memory for, and the
  * archived axis is the right one.
+ *
+ * `since` must name a real instant and is rewritten to its one canonical
+ * spelling (`toISOString`), so `…T00:00:00Z` and `…T00:00:00.000Z` — the same
+ * bound — normalize, and hash, the same.
  */
-export function checkQueryCombination(args: Record<string, unknown>): void {
+export function refineQueryArgs(args: Record<string, unknown>): void {
   const statuses = args.statuses as string[] | undefined;
   if (statuses?.includes('archived')) {
     throw new ContractError(
@@ -196,11 +239,15 @@ export function checkQueryCombination(args: Record<string, unknown>): void {
       { field: 'statuses', reason: 'archived is a flag, not a status' },
     );
   }
-  if (typeof args.since === 'string' && Number.isNaN(Date.parse(args.since))) {
-    throw new ContractError('since is not a real instant', 'ORK_VALIDATION', {
-      field: 'since',
-      reason: 'not a real instant',
-    });
+  if (typeof args.since === 'string') {
+    const ms = utcInstant(args.since);
+    if (ms === null) {
+      throw new ContractError('since is not a real UTC instant', 'ORK_VALIDATION', {
+        field: 'since',
+        reason: 'not a real instant',
+      });
+    }
+    args.since = new Date(ms).toISOString();
   }
 }
 
@@ -238,7 +285,7 @@ function normalizeQuery(operation: QueryOperation, input: unknown, required: str
     keys: QUERY_FIELD_NAMES,
     why: `is not accepted by ${operation}`,
   });
-  checkQueryCombination(args);
+  refineQueryArgs(args);
   return args;
 }
 
@@ -425,6 +472,17 @@ export function evaluateList(
   // archived-only filter, when asked for, stays a filter — diffed against what
   // was shown. A node both archived and of a hidden type is claimed by the
   // archived axis, because it would be hidden even if its type were not.
+  //
+  // KNOWN DISCREPANCY, preserved deliberately. Unlike the shown walk, this one
+  // does not re-anchor a named root that fails the explicit filters, so its
+  // children are adopted onto the top level and nothing under the root is
+  // counted: `ls <map> --archived` or `--category todo` under-reports hidden
+  // nodes, often as 0. That is `ork ls` exactly as it was, and this slice must
+  // not change its output. Specification §4's "the same root/depth walk"
+  // reads as counting them; the ruling belongs to the remote `list` owner
+  // (graph-reads / full operation parity) before that ships. The fix is one
+  // line — push `root` into `open` as above — and moves CLI and server
+  // together. Pinned by `remoteQuery.test.ts` "PRESERVED LEGACY".
   const shown = new Set(entries.map((entry) => entry.node.fm.id));
   const open = filterNodes(
     everyone,
