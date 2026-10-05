@@ -164,7 +164,10 @@ describe('the @ork/core/remote entry', () => {
       'remote/contract.ts',
       'remote/fixtures.ts',
       'remote/patterns.ts',
+      // Endpoint profiles and the shared RemoteClient (global fetch only).
+      'remote/profiles.ts',
       'remote/query.ts',
+      'remote/remoteClient.ts',
       'remote/schema.ts',
       'remote/versions.ts',
       // The status predicates the adapter composes (takeability, hidden types).

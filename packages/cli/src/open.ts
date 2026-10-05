@@ -10,6 +10,7 @@ import {
 } from '@ork/core';
 import { SocketClient } from './socket-client.js';
 import { startService } from './service.js';
+import { remoteStore, remoteUnsupported, selectRoute } from './remote.js';
 
 /**
  * How the CLI reaches a graph: through the one service that owns this Ork
@@ -143,6 +144,11 @@ export async function openClient(
   checkout: string,
   opts: { init?: boolean; maintenance?: boolean } = {},
 ): Promise<OrkClient> {
+  // A checkout associated with a migrated graph never reaches the local
+  // service: not through a graph command, and not through init, maintenance
+  // or anything else that opens a client here.
+  const route = selectRoute({ repo: checkout, store: remoteStore() });
+  if (route.kind === 'remote') throw remoteUnsupported(route);
   const client = await connectHomeService(checkout);
   try {
     await client.openSession();

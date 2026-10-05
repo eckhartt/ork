@@ -38,3 +38,5 @@ export * from './remote/query.js';
 export * from './remote/contract.js';
 export * from './remote/capabilities.js';
 export * from './remote/fixtures.js';
+export * from './remote/profiles.js';
+export * from './remote/remoteClient.js';

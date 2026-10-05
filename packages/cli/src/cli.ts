@@ -7,6 +7,7 @@ import {
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
   MIGRATION_RECORD_FILE,
+  OrkError,
   OrkStore,
   STATUS_CATEGORIES,
   migrateBranch,
@@ -72,6 +73,18 @@ import {
   type SkillFiles,
 } from './skill.js';
 import { registerDeviceState } from './deviceState.js';
+import {
+  failRemote,
+  openRemote,
+  registerRemote,
+  remoteBody,
+  remoteCreate,
+  remoteShow,
+  remoteStore,
+  remoteUnsupported,
+  selectRoute,
+  type Route,
+} from './remote.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -105,7 +118,12 @@ program
    * start --repo` keeps its own, with the same meaning, because the host takes
    * it as an argument.
    */
-  .option('--repo <path>', 'the checkout this command is about (default: ORK_REPO, else cwd)');
+  .option('--repo <path>', 'the checkout this command is about (default: ORK_REPO, else cwd)')
+  /**
+   * An explicit migrated graph, `<profile>:<graphId>`, with no checkout at
+   * all (specification `01M44SZ5ZZ` §8). It and `--repo` are alternatives.
+   */
+  .option('--graph <profile:graphId>', 'a migrated graph on a configured remote profile; needs no checkout');
 
 /**
  * The checkout every graph command resolves against.
@@ -114,7 +132,29 @@ program
  * `--repo` behaves like an option and not like a string search.
  */
 function orkCheckout(): string {
+  if (program.opts<{ graph?: string }>().graph !== undefined) {
+    throw new OrkError('--graph selects a migrated graph; this command works on a checkout', 'ORK_CAPABILITY_UNSUPPORTED');
+  }
   return checkoutFor(program.opts<{ repo?: string }>().repo);
+}
+
+/**
+ * Where this invocation's graph lives, decided before anything local runs: an
+ * explicit `--graph`, or the checkout's explicit association, routes to that
+ * service and never to the local daemon; anything else is local, unchanged.
+ */
+function orkRoute(): Route {
+  const { graph, repo } = program.opts<{ graph?: string; repo?: string }>();
+  return selectRoute({ graph, repo, store: remoteStore() });
+}
+
+/** The route, or the refusal that decided it, reported the way the command would report it. */
+function routeOrFail(json: boolean): Route {
+  try {
+    return orkRoute();
+  } catch (err) {
+    fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+  }
 }
 
 /** Shape version of the `ork export` document; bump when keys change meaning. */
@@ -127,6 +167,10 @@ interface Ctx {
 
 async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Promise<void> {
   let client: OrkClient | null = null;
+  // A migrated graph is answered by its service or not at all: commands not
+  // yet carried remotely refuse here, before any local service is touched.
+  const route = routeOrFail(json);
+  if (route.kind === 'remote') fail(remoteUnsupported(route).message, json, 'ORK_CAPABILITY_UNSUPPORTED');
   try {
     client = await openClient(orkCheckout());
     await run({ client, json });
@@ -640,8 +684,16 @@ program
   .description('print one node')
   .option('--body', 'include the markdown body')
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { body?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (ref: string, opts: { body?: boolean; json?: boolean }) => {
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      try {
+        return await remoteShow(openRemote(route), ref, { body: opts.body, json: !!opts.json });
+      } catch (err) {
+        failRemote(err, !!opts.json);
+      }
+    }
+    return withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
       if (json) {
         printJson(nodeJson(node, true));
@@ -661,8 +713,8 @@ program
         process.stdout.write(`  meta:   ${key} = ${JSON.stringify(value)}\n`);
       }
       if (opts.body && node.body) process.stdout.write(`\n${node.body}\n`);
-    }),
-  );
+    });
+  });
 
 /**
  * The one command that writes nothing and prints nothing: it drives the app.
@@ -1083,11 +1135,45 @@ program
   .option('--meta <k=v>', 'meta entry, repeatable', (v: string, acc: string[]) => [...acc, v], [])
   .option('--pr <number>', 'bindings.pr')
   .option('--branch <name>', 'bindings.branch')
+  .option('--operation-id <id>', 'migrated graphs: the durable operation ID to send under (default: a new random UUID)')
   .option('--json', 'machine-readable output')
   .action(async (type: string, title: string, opts: Record<string, any>) => {
     // Same gate as `bind`, and for the same reason: no transport ever sees a
     // --pr that is not a PR number.
     const pr = validated(!!opts.json, () => (opts.pr === undefined ? null : parsePr(opts.pr)));
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      try {
+        const edges = (opts.edge as string[]).map((spec) => {
+          const colon = spec.indexOf(':');
+          if (colon === -1) throw new OrkError(`--edge expects type:target, got '${spec}'`, 'ORK_VALIDATION');
+          return { type: spec.slice(0, colon), ref: spec.slice(colon + 1) };
+        });
+        const bindings: Record<string, number | string> = {};
+        if (pr !== null) bindings.pr = pr;
+        if (opts.branch) bindings.branch = opts.branch;
+        const body = await bodyFromFlags({ stdin: opts.bodyStdin, file: opts.bodyFile, body: opts.body });
+        return await remoteCreate(
+          openRemote(route),
+          {
+            type,
+            title,
+            edges,
+            ...(body !== undefined ? { body } : {}),
+            ...(opts.status ? { status: opts.status as string } : {}),
+            ...(opts.parent ? { parentRef: opts.parent as string } : {}),
+            ...(Object.keys(bindings).length ? { bindings } : {}),
+            ...(opts.meta.length ? { meta: parseMeta(opts.meta) } : {}),
+          },
+          { json: !!opts.json, ...(opts.operationId ? { operationId: opts.operationId as string } : {}) },
+        );
+      } catch (err) {
+        failRemote(err, !!opts.json);
+      }
+    }
+    if (opts.operationId !== undefined) {
+      fail('--operation-id applies to migrated graphs only', !!opts.json, 'ORK_VALIDATION');
+    }
     return withClient(!!opts.json, async ({ client, json }) => {
       const body = await bodyFromFlags({
         stdin: opts.bodyStdin,
@@ -1363,6 +1449,7 @@ program
     '--expect-body-version <version>',
     'the bodyVersion this replacement was written against (required to replace)',
   )
+  .option('--operation-id <id>', 'migrated graphs: the durable operation ID to send under (default: a new random UUID)')
   .option('--json', 'machine-readable output')
   .action(async (
     ref: string,
@@ -1371,10 +1458,27 @@ program
       file?: string;
       text?: string;
       expectBodyVersion?: string;
+      operationId?: string;
       json?: boolean;
     },
-  ) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  ) => {
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      try {
+        const body = await bodyFromFlags({ stdin: opts.stdin, file: opts.file, body: opts.text });
+        return await remoteBody(openRemote(route), ref, body, {
+          json: !!opts.json,
+          ...(opts.expectBodyVersion === undefined ? {} : { expectBodyVersion: opts.expectBodyVersion }),
+          ...(opts.operationId === undefined ? {} : { operationId: opts.operationId }),
+        });
+      } catch (err) {
+        failRemote(err, !!opts.json);
+      }
+    }
+    if (opts.operationId !== undefined) {
+      fail('--operation-id applies to migrated graphs only', !!opts.json, 'ORK_VALIDATION');
+    }
+    return withClient(!!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
       const body = await bodyFromFlags({ stdin: opts.stdin, file: opts.file, body: opts.text });
       if (body === undefined) {
@@ -1414,8 +1518,8 @@ program
         }
         throw err;
       }
-    }),
-  );
+    });
+  });
 
 /**
  * Archiving is visibility housekeeping, not a verdict: it sets a flag and
@@ -1967,6 +2071,10 @@ migrate
 // ── device state ──────────────────────────────────────────────────────
 
 registerDeviceState(program);
+
+// ── remote graphs ─────────────────────────────────────────────────────
+
+registerRemote(program, { checkout: () => checkoutFor(program.opts<{ repo?: string }>().repo) });
 
 // ── sessions ──────────────────────────────────────────────────────────
 
