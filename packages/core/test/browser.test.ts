@@ -82,6 +82,10 @@ describe('the @ork/core/types entry', () => {
       // daemon's, so the manifest shape and the mismatch vocabulary are shared
       // with the daemon rather than re-declared in the app.
       'build.ts',
+      // ClientPersistence's document shapes: the native store validates with
+      // them and a webview bridge can check the same shapes on the way out.
+      // Pure, and built on `viewState.ts` (`01M44WRCFC`).
+      'clientPersistence/deviceState.ts',
       'graph.ts',
       'protocol.ts',
       'snapshot.ts',

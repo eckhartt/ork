@@ -25,6 +25,10 @@
     "./supervised": {
       "types": "./dist/supervised.d.ts",
       "default": "./dist/supervised.js"
+    },
+    "./client-persistence": {
+      "types": "./dist/clientPersistence.d.ts",
+      "default": "./dist/clientPersistence.js"
     }
   },
   "engines": {
