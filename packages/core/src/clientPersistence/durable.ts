@@ -104,13 +104,13 @@ export interface DurableFaults {
  * `ORK_DEVICE_STATE_WRITE_FAILED`; the previous document at `path` is then
  * still whatever it was, because only the rename replaces it.
  */
-export function writePrivateDocument(path: string, text: string, faults: DurableFaults = {}): void {
+export function writePrivateDocument(path: string, text: string | Uint8Array, faults: DurableFaults = {}): void {
   const dir = dirname(path);
   const temp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
   try {
     const fd = openSync(temp, 'wx', PRIVATE_FILE);
     try {
-      writeSync(fd, text);
+      writeSync(fd, typeof text === 'string' ? Buffer.from(text, 'utf8') : text);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

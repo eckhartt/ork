@@ -328,6 +328,74 @@ describe('per-graph views', () => {
   });
 });
 
+describe('a failed write never turns retained state into empty defaults', () => {
+  const failOn = (suffix: RegExp) =>
+    openClientPersistence(root, {
+      faults: {
+        beforeRename: (path) => {
+          if (suffix.test(path)) throw new Error('injected: disk full');
+        },
+      },
+    });
+
+  const viewPath = (): string => {
+    const [file] = readdirSync(join(root, 'records', 'view')).filter((name) => !name.includes('.refused-'));
+    return join(root, 'records', 'view', file!);
+  };
+
+  it('keeps a damaged view record in place when its replacement fails', () => {
+    openClientPersistence(root).writeView(A, { tabs: TABS });
+    const path = viewPath();
+    writeFileSync(path, '{"v":1,"kind":"view","key":');
+    const store = failOn(/records\/view\/[0-9a-f]{64}\.json$/);
+    expect(codeOf(() => store.writeView(A, { presentation: { viewMode: 'tree' } }))).toBe(
+      ORK_DEVICE_STATE_WRITE_FAILED,
+    );
+    expect(text(path)).toBe('{"v":1,"kind":"view","key":');
+    // Still reported as refused — not silently an empty, clean view.
+    expect(store.readView(A).refusal).not.toBeNull();
+  });
+
+  it('keeps refused tabs in place when the tab write that would replace them fails', () => {
+    openClientPersistence(root).writeView(A, { tabs: TABS });
+    const path = viewPath();
+    const doc = JSON.parse(text(path));
+    doc.value.tabs = { v: 7, future: true };
+    writeFileSync(path, JSON.stringify(doc));
+    const before = text(path);
+    const store = failOn(/records\/view\/[0-9a-f]{64}\.json$/);
+    expect(codeOf(() => store.writeView(A, { tabs: TABS }))).toBe(ORK_DEVICE_STATE_WRITE_FAILED);
+    expect(text(path)).toBe(before);
+    expect(store.readView(A)).toMatchObject({ refusal: expect.stringMatching(/version 7/) });
+    // Once the disk recovers, the write lands and the refused copy is kept aside.
+    openClientPersistence(root).writeView(A, { tabs: TABS });
+    expect(store.readView(A)).toMatchObject({ view: { tabs: TABS }, refusal: null });
+    const aside = readdirSync(join(root, 'records', 'view')).filter((name) => name.includes('.refused-'));
+    expect(aside.map((name) => text(join(root, 'records', 'view', name)))).toContain(before);
+  });
+
+  it('keeps the current document when an explicit restore fails', () => {
+    const ok = openClientPersistence(root);
+    ok.patchState({ open: [A], selected: A });
+    ok.patchState({ open: [A, B], selected: B });
+    writeFileSync(join(root, 'state.json'), '{"v":1,"revis');
+    const store = failOn(/state\.json$/);
+    expect(codeOf(() => store.restorePreviousState())).toBe(ORK_DEVICE_STATE_WRITE_FAILED);
+    expect(text(join(root, 'state.json'))).toBe('{"v":1,"revis');
+    expect(store.readState()).toMatchObject({ ok: false, code: ORK_DEVICE_STATE_INVALID });
+  });
+
+  it('refuses a missing current document while a previous one is retained', () => {
+    const store = openClientPersistence(root);
+    store.patchState({ open: [A], selected: A });
+    store.patchState({ preferences: { panelWidth: 300 } });
+    rmSync(join(root, 'state.json'));
+    expect(store.readState()).toMatchObject({ ok: false, code: ORK_DEVICE_STATE_INVALID, previousAvailable: true });
+    expect(codeOf(() => store.patchState({ selected: null }))).toBe(ORK_DEVICE_STATE_INVALID);
+    expect(store.restorePreviousState()).toMatchObject({ open: [A], selected: A });
+  });
+});
+
 describe('the per-record compare-and-swap primitive', () => {
   interface Note {
     text: string;

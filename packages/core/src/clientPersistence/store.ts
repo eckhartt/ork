@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OrkError } from '../types.js';
 import {
@@ -172,21 +172,46 @@ export function openClientPersistence(root: string, options: ClientPersistenceOp
     return withDeviceLock(join(root, LOCK_FILE), fn, timeout);
   };
 
-  /** Keep a refused document for diagnosis by renaming it aside — never deleting. */
+  /**
+   * Keep a refused document for diagnosis by durably *copying* it aside —
+   * never moving or deleting it.
+   *
+   * A copy, not a rename: the document stays exactly where it is until the
+   * replacement's own atomic rename lands on top of it. Were it moved first, a
+   * replacement write that then failed would leave nothing at the path, and
+   * the next read would answer with empty defaults as if nothing had ever
+   * been stored there.
+   */
   const setAside = (path: string): string => {
     const aside = `${path.replace(/\.json$/, '')}.refused-${stamp()}.json`;
+    let bytes: Buffer;
     try {
-      renameSync(path, aside);
+      bytes = readFileSync(path);
     } catch (err) {
-      throw fail(ORK_DEVICE_STATE_WRITE_FAILED, `could not set ${path} aside: ${(err as Error).message}`);
+      throw fail(ORK_DEVICE_STATE_WRITE_FAILED, `could not read ${path} to set it aside: ${(err as Error).message}`);
     }
+    writePrivateDocument(aside, bytes, faults);
     return aside;
   };
 
   /** A state read, plus the stored text a write retains as the previous copy. */
   const stateAt = (path: string): StateRead & { text?: string } => {
     const raw = readJson(path);
-    if (!raw.found) return { ok: true, state: emptyDeviceState(), stored: false };
+    if (!raw.found) {
+      // No document and no retained predecessor is a device that never wrote
+      // one. A missing current beside a retained previous is lost state, and
+      // answering it with defaults would let the next write bury it.
+      if (path === statePath && existsSync(previousPath)) {
+        return {
+          ok: false,
+          code: ORK_DEVICE_STATE_INVALID,
+          reason: `${path} is missing although a previous state document is retained`,
+          version: null,
+          previousAvailable: true,
+        };
+      }
+      return { ok: true, state: emptyDeviceState(), stored: false };
+    }
     if (raw.value === UNPARSEABLE) {
       return {
         ok: false,
@@ -315,6 +340,8 @@ export function openClientPersistence(root: string, options: ClientPersistenceOp
         }
         const current = stateAt(statePath);
         const currentRevision = current.ok ? current.state.revision : 0;
+        // Copied aside, then replaced by one atomic rename: a failed restore
+        // leaves the current document exactly where it was.
         if (existsSync(statePath)) setAside(statePath);
         // Past every revision either document claimed, so a compare-and-swap
         // naming the set-aside document's revision cannot land on this one.
@@ -356,7 +383,8 @@ export function openClientPersistence(root: string, options: ClientPersistenceOp
             // A newer build's view is not ours to downgrade.
             throw fail(current.code, `${current.reason}; nothing was saved`);
           }
-          // Damaged at a version this build reads: preserved aside, then fresh.
+          // Damaged at a version this build reads: copied aside, then replaced
+          // by the fresh record's atomic rename — never removed first.
           setAside(path);
         } else if (current.state === 'ok') {
           base = current.value.view;
