@@ -567,6 +567,28 @@ export class GraphAuthority {
     }
   }
 
+  // ── recovery checkpoint barrier ───────────────────────────────────────
+
+  /**
+   * Hold this graph's lane for the recovery checkpoint barrier
+   * (`checkpoint.ts`): resolves, with the release, once everything enqueued
+   * before it has settled; writes enqueued meanwhile wait behind it until
+   * released. It only occupies a lane step — the write path, snapshot and
+   * events are untouched — and the holder releases it promptly.
+   */
+  hold(): Promise<() => void> {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return new Promise((entered) => {
+      void this.lane(async () => {
+        entered(release);
+        await released;
+      });
+    });
+  }
+
   // ── receipts ──────────────────────────────────────────────────────────
 
   /** The receipt for an operation ID on this graph, or `ORK_OPERATION_NOT_FOUND`. A read: no resubmission. */

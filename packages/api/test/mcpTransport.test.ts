@@ -341,6 +341,8 @@ function comparable(env: any): any {
     delete copy.receipt.operationId;
     copy.receipt.affectedIds = copy.receipt.affectedIds.length;
   }
+  // Two different syncs each advance the live recovery-needed sequence: the status's shape compares, not its count.
+  if (copy.result?.recovery?.recoveryNeededSequence !== undefined) copy.result.recovery.recoveryNeededSequence = 'live';
   return copy;
 }
 

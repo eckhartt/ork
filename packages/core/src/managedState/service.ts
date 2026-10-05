@@ -396,6 +396,105 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       ) strict;
     `,
   },
+  {
+    // Recovery checkpoints (specification `01M44SZ5ZZ` §11). One row per
+    // checkpoint pass and one immutable part per graph it captured: the
+    // captured recovery-needed sequence and pinned revision, the provenance
+    // generation (never reused as live), the private recovery target, the
+    // export file's hash and size and the previous manifest the new one
+    // follows. Captured columns can never change and no checkpoint row is
+    // ever deleted (triggers); a part moves only from `captured` to
+    // `completed` (with the verified export and manifest commits) or to
+    // `abandoned` (with its reason). `graph_checkpoint` is each graph's worker
+    // state: its one in-flight checkpoint (ID, captured sequence, revision),
+    // retry time and safe failure reason, and its last recoverable
+    // checkpoint. Worker bookkeeping: none of it advances a recovery-needed
+    // sequence; only the completion transaction advances `covered`.
+    name: '0007-recovery-checkpoints',
+    sql: `
+      create table recovery_checkpoint (
+        checkpoint_id text primary key,
+        service_id text not null,
+        export_schema integer not null,
+        created_at text not null,
+        completed_at text
+      ) strict;
+      create table recovery_checkpoint_part (
+        checkpoint_id text not null references recovery_checkpoint (checkpoint_id),
+        graph_id text not null,
+        captured_sequence integer not null check (captured_sequence >= 0),
+        revision text not null,
+        provenance_generation text not null,
+        format integer not null,
+        recovery_repository_id text not null,
+        recovery_ref text not null,
+        previous_manifest text,
+        export_sha256 text not null check (length(export_sha256) = 64),
+        export_bytes integer not null check (export_bytes > 0),
+        phase text not null check (phase in ('captured', 'completed', 'abandoned')),
+        reason text,
+        export_commit text,
+        manifest_commit text,
+        finished_at text,
+        primary key (checkpoint_id, graph_id),
+        check ((phase = 'completed') = (manifest_commit is not null and export_commit is not null)),
+        check ((phase = 'abandoned') = (reason is not null)),
+        check ((phase = 'captured') = (finished_at is null))
+      ) strict;
+      create trigger recovery_checkpoint_part_immutable before update of
+        checkpoint_id, graph_id, captured_sequence, revision, provenance_generation, format, recovery_repository_id,
+        recovery_ref, previous_manifest, export_sha256, export_bytes
+      on recovery_checkpoint_part
+      begin
+        select raise(abort, 'a captured checkpoint part is immutable');
+      end;
+      create trigger recovery_checkpoint_part_settled before update on recovery_checkpoint_part
+      when old.phase <> 'captured'
+      begin
+        select raise(abort, 'a settled checkpoint part is immutable');
+      end;
+      create trigger recovery_checkpoint_part_kept before delete on recovery_checkpoint_part
+      begin
+        select raise(abort, 'checkpoint history is never deleted');
+      end;
+      create trigger recovery_checkpoint_immutable before update of checkpoint_id, service_id, export_schema, created_at
+      on recovery_checkpoint
+      begin
+        select raise(abort, 'a checkpoint is immutable');
+      end;
+      create trigger recovery_checkpoint_kept before delete on recovery_checkpoint
+      begin
+        select raise(abort, 'checkpoint history is never deleted');
+      end;
+      create table graph_checkpoint (
+        graph_id text primary key,
+        inflight_checkpoint_id text,
+        inflight_sequence integer,
+        inflight_revision text,
+        failures integer not null default 0 check (failures >= 0),
+        retry_at text,
+        failure_reason text,
+        last_attempt_at text,
+        last_checkpoint_id text,
+        last_sequence integer,
+        last_revision text,
+        last_manifest_commit text,
+        last_completed_at text,
+        foreign key (inflight_checkpoint_id, graph_id) references recovery_checkpoint_part (checkpoint_id, graph_id),
+        foreign key (last_checkpoint_id, graph_id) references recovery_checkpoint_part (checkpoint_id, graph_id),
+        check ((inflight_checkpoint_id is null) = (inflight_sequence is null)),
+        check ((inflight_checkpoint_id is null) = (inflight_revision is null)),
+        check ((last_checkpoint_id is null) = (last_manifest_commit is null))
+      ) strict;
+    `,
+    // A restored service is a new authority: a checkpoint the former one had
+    // in flight is not resumed by it. Completed history is kept as it was.
+    onRestore(db: Database): void {
+      const at = now();
+      db.query("update recovery_checkpoint_part set phase = 'abandoned', reason = 'restore', finished_at = ? where phase = 'captured'").run(at);
+      db.run('update graph_checkpoint set inflight_checkpoint_id = null, inflight_sequence = null, inflight_revision = null');
+    },
+  },
 ];
 
 /**

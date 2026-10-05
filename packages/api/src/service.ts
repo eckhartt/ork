@@ -14,6 +14,7 @@ import { GraphService, SERVED_OPERATIONS } from './graphService.js';
 import type { GitHubConnector } from './github.js';
 import { DEFAULT_INGRESS_LIMITS, startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
 import { Publisher, type PublicationClock, type PublicationConfig, type PublicationHooks, type PublicationLogRecord } from './publication.js';
+import { Checkpointer, type CheckpointHooks, type CheckpointLogRecord } from './checkpoint.js';
 import { GraphRegistry } from './registry.js';
 import { reconcileOperations, type GraphRecovery, type RecoveryFaults } from './recovery.js';
 import type { PeerCredentials } from './peer.js';
@@ -41,7 +42,12 @@ import { serviceReport } from './health.js';
  * After everything is admitted, the publisher scans every durable
  * publication target and resumes what is outstanding (`publication.ts`);
  * graph finalizations wake it. Stop halts it first and lets a running
- * attempt finish before the write lanes and ownership close.
+ * attempt finish before the write lanes and ownership close. The
+ * checkpointer does the same for recovery checkpoints over the same
+ * transport and connector credentials (`checkpoint.ts`): it resumes any
+ * in-flight checkpoint and outstanding recovery-needed sequence at start,
+ * holds the write lanes only for its short capture barrier, and stops
+ * beside the publisher.
  */
 
 export interface ApiServiceOptions extends StartOptions {
@@ -99,6 +105,16 @@ export interface ApiServiceOptions extends StartOptions {
     /** The whole-attempt deadline; default `ATTEMPT_DEADLINE_MS`. */
     attemptDeadlineMs?: number;
   };
+  /** Recovery checkpoints over the publication transport and credentials: test control and diagnostics. */
+  checkpoints?: {
+    hooks?: CheckpointHooks;
+    log?: (record: CheckpointLogRecord) => void;
+    /** The durable scan period; default `CHECKPOINT_SCAN_MS`; 0 disables it. */
+    scanMs?: number;
+    /** One pass's upload deadline; default `CHECKPOINT_DEADLINE_MS`. */
+    deadlineMs?: number;
+    barrierWaitMs?: number;
+  };
 }
 
 /** Whether, and how, the hosted connector is served — from configuration and state, never from a request's shape. */
@@ -128,6 +144,8 @@ export interface ApiService {
   readonly registry: GraphRegistry;
   readonly graphs: GraphService;
   readonly publisher: Publisher;
+  /** Automatic private recovery checkpoints (`checkpoint.ts`). */
+  readonly checkpointer: Checkpointer;
   readonly capabilities: Capabilities;
   readonly admin: AdminIpc;
   readonly http: HttpIngress;
@@ -223,7 +241,23 @@ export async function startApiService(
       log: publication?.log,
       attemptDeadlineMs: publication?.attemptDeadlineMs,
     });
-    const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults, publication: publisher });
+    let lanes: GraphService | null = null;
+    const checkpointer = new Checkpointer({
+      managed,
+      config: publication === undefined ? null : { transport: publication.transport, credentials: publication.credentials },
+      lanes: {
+        hold: (graphIds, waitMs) => lanes!.hold(graphIds, waitMs),
+        writeAdmission: (graphId) => lanes!.writeAdmission(graphId),
+      },
+      clock: publication?.clock,
+      hooks: options.checkpoints?.hooks,
+      log: options.checkpoints?.log,
+      scanMs: options.checkpoints?.scanMs,
+      deadlineMs: options.checkpoints?.deadlineMs,
+      barrierWaitMs: options.checkpoints?.barrierWaitMs,
+    });
+    const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults, publication: publisher, recovery: checkpointer });
+    lanes = graphs;
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
     const admission = new AdmissionController({ ...DEFAULT_INGRESS_LIMITS, ...options.http?.limits });
     // The OAuth connector: configured, validated, and over an admitted OAuth state — or not served.
@@ -317,6 +351,7 @@ export async function startApiService(
       registry,
       graphs,
       publisher,
+      checkpointer,
       capabilities,
       admin: adminIpc,
       http: ingress,
@@ -338,6 +373,7 @@ export async function startApiService(
         stopping ??= (async () => {
           if (timer !== null) clearInterval(timer);
           await publisher.stop();
+          await checkpointer.stop();
           await reconciling;
           // Close write admission and let queued and committing work settle before anything else closes.
           await graphs.close();
@@ -351,6 +387,7 @@ export async function startApiService(
     };
     statusOf = () => serviceStatus(service, stopping !== null);
     publisher.start();
+    checkpointer.start();
     return { diagnosis: managed.diagnosis(), service };
   } catch (err) {
     await connector?.stop();
@@ -372,11 +409,17 @@ export async function startApiService(
 export function serviceStatus(service: ApiService, stopping = false): Record<string, unknown> {
   const build = artifactBuild();
   const publication: Record<string, unknown> = {};
+  const recovery: Record<string, unknown> = {};
   for (const graphId of Object.keys(service.managed.diagnosis().graphs)) {
     try {
       publication[graphId] = service.publisher.status(graphId);
     } catch (err) {
       publication[graphId] = { state: 'unavailable', code: (err as { code?: string }).code ?? 'ORK_UNAVAILABLE' };
+    }
+    try {
+      recovery[graphId] = service.checkpointer.status(graphId);
+    } catch (err) {
+      recovery[graphId] = { state: 'unavailable', code: (err as { code?: string }).code ?? 'ORK_UNAVAILABLE' };
     }
   }
   return {
@@ -391,5 +434,6 @@ export function serviceStatus(service: ApiService, stopping = false): Record<str
     recovery: service.recovery,
     connector: service.connectorStatus(),
     publication,
+    checkpoints: recovery,
   };
 }

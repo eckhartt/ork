@@ -16,6 +16,7 @@ import { GraphAuthority, GraphRefusal, nodeView, type AuthorityFaults, type Writ
 import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { PublicationStatus } from './publication.js';
+import type { RecoveryStatus } from './checkpoint.js';
 import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
 import { CLAIM_WRITES, claimInfoOf } from './claims.js';
 
@@ -109,6 +110,11 @@ export interface GraphServiceOptions {
     wake(graphId: string, how: 'commit' | 'sync'): void;
     status(graphId: string): PublicationStatus;
   };
+  /** Recovery checkpoint wakes and status (`checkpoint.ts`). Absent: obligations are still durable; status reports none. */
+  recovery?: {
+    wake(graphId: string, how: 'commit' | 'sync'): void;
+    status(graphId: string): RecoveryStatus;
+  };
 }
 
 export class GraphService {
@@ -128,11 +134,22 @@ export class GraphService {
     let authority = this.authorities.get(graphId);
     if (authority === undefined) {
       if (this.closed) throw new OrkError('the service is stopping', 'ORK_UNAVAILABLE');
-      const publication = this.options.publication;
+      const { publication, recovery } = this.options;
       authority = new GraphAuthority({
         graphId,
         ...this.options,
-        ...(publication === undefined ? {} : { onFinalized: (id: string, how: 'commit' | 'sync') => publication.wake(id, how) }),
+        ...(publication === undefined && recovery === undefined
+          ? {}
+          : {
+              onFinalized: (id: string, how: 'commit' | 'sync') => {
+                // Each wake is an optimization; one failing never stops the other.
+                try {
+                  publication?.wake(id, how);
+                } finally {
+                  recovery?.wake(id, how);
+                }
+              },
+            }),
       });
       this.authorities.set(graphId, authority);
     }
@@ -150,7 +167,8 @@ export class GraphService {
     if (SERVED_WRITES.has(name)) {
       const digest = requestDigest(graphId, name, input);
       const answer = await authority.write({ principal, operation: name as WriteName, args, digest });
-      const result = name === 'sync' ? { ...answer.result, publication: this.publicationStatus(graphId) } : answer.result;
+      const result =
+        name === 'sync' ? { ...answer.result, publication: this.publicationStatus(graphId), recovery: this.recoveryStatus(graphId) } : answer.result;
       return { result, graphId, generation: answer.generation, revision: answer.revision, receipt: answer.receipt };
     }
     // Reads: one immutable snapshot, labelled with the generation and the revision it is.
@@ -190,6 +208,56 @@ export class GraphService {
     } catch {
       return { state: 'unavailable' };
     }
+  }
+
+  /** Recovery checkpoint status now, or unavailable: accepted, published and recoverable are reported separately. */
+  private recoveryStatus(graphId: string): RecoveryStatus | { state: 'unavailable' } {
+    try {
+      return this.options.recovery?.status(graphId) ?? { state: 'unavailable' };
+    } catch {
+      return { state: 'unavailable' };
+    }
+  }
+
+  /**
+   * The recovery checkpoint barrier's lanes: hold each named graph's write
+   * lane once its queued work has settled. A lane not held within `waitMs`
+   * is left out of this barrier and released as soon as it is reached.
+   */
+  async hold(graphIds: readonly string[], waitMs: number): Promise<{ held: string[]; release(): void }> {
+    const releases: Array<() => void> = [];
+    let open = true;
+    const held: string[] = [];
+    const waits = graphIds.map(async (graphId) => {
+      let authority: GraphAuthority;
+      try {
+        authority = this.authority(graphId);
+      } catch {
+        return;
+      }
+      const release = await authority.hold();
+      if (!open) {
+        release();
+        return;
+      }
+      releases.push(release);
+      held.push(graphId);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.all(waits), new Promise<void>((resolve) => (timer = setTimeout(resolve, waitMs)))]);
+    clearTimeout(timer);
+    open = false;
+    return {
+      held: [...held].sort(),
+      release: () => {
+        for (const r of releases.splice(0)) r();
+      },
+    };
+  }
+
+  /** Why a graph's writes are closed for reconciliation (not merely stopping), or null. */
+  writeAdmission(graphId: string): string | null {
+    return this.authorities.get(graphId)?.writeAdmission ?? null;
   }
 
   /** `operationStatus`: the receipt, to any currently authorized reader of the graph. Never a resubmission. */

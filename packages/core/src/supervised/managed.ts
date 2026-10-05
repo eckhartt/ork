@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
 import { isUlid } from '../ids.js';
@@ -537,7 +537,29 @@ export function publicationArgs(
   };
   const { target } = request;
   if (typeof target?.ref !== 'string' || !PUBLICATION_REF.test(target.ref)) refuse('the ref must be a configured refs/heads/ branch');
-  const transport = target.transport;
+  const { url, env, base } = remoteOf(target, request.credential, identity, refuse);
+  if (request.kind === 'inspect') return { args: [...base, 'ls-remote', '--refs', url, target.ref], env, url };
+  if (request.kind !== 'push') return refuse('the request must be inspect or push');
+  if (typeof request.revision !== 'string' || !FULL_COMMIT.test(request.revision)) refuse('push names one full commit ID');
+  return {
+    args: [...base, 'push', '--porcelain', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', url, `${request.revision}:${target.ref}`],
+    env,
+    url,
+  };
+}
+
+/**
+ * The validated remote of a publication or checkpoint child: its URL, built
+ * here from the trusted transport and repository; its private credential
+ * environment; and the enforced plus transport configuration it runs with.
+ */
+function remoteOf(
+  target: { transport: PublicationTransport; repository: string },
+  credential: PublicationCredential | undefined,
+  identity: ManagedGitIdentity,
+  refuse: (why: string) => never,
+): { url: string; env: NodeJS.ProcessEnv; base: string[] } {
+  const transport = target?.transport;
   let url: string;
   if (transport?.scheme === 'https') {
     if (typeof transport.host !== 'string' || !PUBLICATION_HOST.test(transport.host)) refuse('the configured host is not a host name');
@@ -565,8 +587,8 @@ export function publicationArgs(
     return refuse('the transport must be https or file');
   }
   const env: NodeJS.ProcessEnv = {};
-  if (request.credential !== undefined) {
-    const { username, secret } = request.credential;
+  if (credential !== undefined) {
+    const { username, secret } = credential;
     if (!CREDENTIAL_USER.test(username ?? '') || !CREDENTIAL_SECRET.test(secret ?? '')) refuse('the credential is malformed');
     if (transport.scheme === 'https') {
       // Environment-supplied configuration, scoped to the one configured host: not on the command line, not in a URL.
@@ -575,15 +597,151 @@ export function publicationArgs(
       env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`${username}:${secret}`).toString('base64')}`;
     }
   }
-  const base = [...enforcedConfig(identity), ...publicationConfig(transport)];
-  if (request.kind === 'inspect') return { args: [...base, 'ls-remote', '--refs', url, target.ref], env, url };
-  if (request.kind !== 'push') return refuse('the request must be inspect or push');
-  if (typeof request.revision !== 'string' || !FULL_COMMIT.test(request.revision)) refuse('push names one full commit ID');
-  return {
-    args: [...base, 'push', '--porcelain', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', url, `${request.revision}:${target.ref}`],
-    env,
-    url,
+  return { url, env, base: [...enforcedConfig(identity), ...publicationConfig(transport)] };
+}
+
+// ── recovery checkpoints ────────────────────────────────────────────────
+
+/**
+ * The recovery checkpoint worker's own supervised capability (specification
+ * `01M44SZ5ZZ` §11): pin a captured graph revision under a create-only local
+ * checkpoint ref, store the service-written export and manifest files as
+ * blobs, build their commits with a fixed date, and inspect and push the
+ * immutable checkpoint refs and the configured private recovery branch.
+ *
+ * A closed set of fixed invocations built here from validated values: refs
+ * are only `refs/ork-recovery/checkpoints/<checkpoint ID>/…` (local:
+ * `graph`, `export`, `manifest`; remote: `<graph ID>/graph|export|manifest`)
+ * and the configured `refs/heads/…` recovery branch; files only the graph's
+ * own owner-only `checkpoints/<checkpoint ID>.export.json|manifest.json`;
+ * the URL comes from the trusted transport and the repository the connector
+ * named, the credential only through the child's environment. Never a
+ * caller URL, path, refspec, `+`, `--force`, deletion or wildcard: a local
+ * pin is created against the all-zero old value and never moves, and a
+ * remote ref is only ever created or fast-forwarded by a plain push.
+ */
+export type CheckpointRequest =
+  /** This checkpoint's local pins: `for-each-ref` under its prefix. */
+  | { kind: 'local-refs'; checkpointId: string }
+  /** Create `refs/ork-recovery/checkpoints/<checkpoint ID>/<name>` at one full object ID; never moves an existing ref. */
+  | { kind: 'pin'; checkpointId: string; name: 'graph' | 'export' | 'manifest'; revision: string }
+  /** `hash-object -w` of one service-written checkpoint file: its blob ID. */
+  | { kind: 'store-file'; file: string }
+  /** A commit of `export.json` (and `manifest.json`) blobs, with a fixed date and an optional parent: its commit ID. */
+  | {
+      kind: 'commit';
+      checkpointId: string;
+      entries: Array<{ name: 'export.json' | 'manifest.json'; blob: string }>;
+      parent?: string;
+      message: string;
+      date: string;
+    }
+  /** `ls-remote --refs` of named checkpoint refs and the recovery branch. */
+  | { kind: 'inspect'; target: CheckpointTarget; refs: string[]; credential?: PublicationCredential }
+  /** One atomic plain push of full object IDs to named checkpoint refs and the recovery branch. */
+  | { kind: 'push'; target: CheckpointTarget; updates: Array<{ revision: string; ref: string }>; credential?: PublicationCredential };
+
+/** The private recovery repository: the configured transport and the repository the connector named. */
+export interface CheckpointTarget {
+  transport: PublicationTransport;
+  /** `https`: `owner/name`. `file`: one directory name under the fixture root. */
+  repository: string;
+}
+
+const CHECKPOINT_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+/** A remote checkpoint ref: per checkpoint, per graph, one of three artifacts. */
+const CHECKPOINT_REMOTE_REF = /^refs\/ork-recovery\/checkpoints\/[0-7][0-9A-HJKMNP-TV-Z]{25}\/[0-7][0-9A-HJKMNP-TV-Z]{25}\/(?:graph|export|manifest)$/;
+const CHECKPOINT_FILE = /^([0-7][0-9A-HJKMNP-TV-Z]{25})\.(?:export|manifest)\.json$/;
+const CHECKPOINT_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+
+/** The directory checkpoint files live in: the graph root's own, beside `repo/`. */
+export function checkpointDirectory(graphRoot: string): string {
+  return join(graphRoot, 'checkpoints');
+}
+
+/**
+ * Check one checkpoint request and return the invocations its children run
+ * (several only for `commit`, through a private index file), each with any
+ * extra environment. Throws `ORK_GIT_REFUSED`.
+ */
+export function checkpointArgs(
+  request: CheckpointRequest,
+  graphRoot: string,
+  identity: ManagedGitIdentity,
+): Array<{ args: string[]; env: NodeJS.ProcessEnv; remote: boolean }> {
+  const refuse = (why: string): never => {
+    throw new OrkError(`managed git refused checkpoint: ${why}`, ORK_GIT_REFUSED);
   };
+  const id = (value: unknown): string => (typeof value === 'string' && CHECKPOINT_ID.test(value) ? value : refuse('a checkpoint ID is one ULID'));
+  const full = (rev: unknown): string => (typeof rev === 'string' && FULL_COMMIT.test(rev) ? rev : refuse('a revision is one full object ID'));
+  const remoteRef = (ref: unknown): string =>
+    typeof ref === 'string' && (CHECKPOINT_REMOTE_REF.test(ref) || PUBLICATION_REF.test(ref)) ? ref : refuse(`ref ${String(ref)} is not a checkpoint ref or a refs/heads/ recovery branch`);
+  const local = [...enforcedConfig(identity)];
+  switch (request?.kind) {
+    case 'local-refs':
+      return [{ args: [...local, 'for-each-ref', '--format=%(refname) %(objectname)', `refs/ork-recovery/checkpoints/${id(request.checkpointId)}/`], env: {}, remote: false }];
+    case 'pin': {
+      if (!['graph', 'export', 'manifest'].includes(request.name)) refuse('a pin is graph, export or manifest');
+      const revision = full(request.revision);
+      const ref = `refs/ork-recovery/checkpoints/${id(request.checkpointId)}/${request.name}`;
+      return [{ args: [...local, 'update-ref', '--no-deref', ref, revision, '0'.repeat(revision.length)], env: {}, remote: false }];
+    }
+    case 'store-file': {
+      const dir = checkpointDirectory(graphRoot);
+      const file = request.file;
+      if (typeof file !== 'string' || resolve(file) !== file || dirname(file) !== dir || !CHECKPOINT_FILE.test(basename(file))) {
+        refuse('the file must be the graph\'s own checkpoints/<checkpoint ID>.export.json or .manifest.json');
+      }
+      try {
+        const d = lstatSync(dir);
+        const f = lstatSync(file);
+        if (!d.isDirectory() || (d.mode & 0o077) !== 0 || !f.isFile() || (f.mode & 0o077) !== 0) refuse('the checkpoint directory and file must be owner-only plain entries');
+      } catch (err) {
+        if (err instanceof OrkError) throw err;
+        refuse('the checkpoint file is not there');
+      }
+      return [{ args: [...local, 'hash-object', '-w', '--no-filters', '-t', 'blob', '--', file], env: {}, remote: false }];
+    }
+    case 'commit': {
+      const cp = id(request.checkpointId);
+      const entries = Array.isArray(request.entries) ? request.entries : refuse('a commit names its entries');
+      const names = entries.map((e) => e?.name);
+      if (entries.length === 0 || entries.length > 2 || new Set(names).size !== names.length || !names.every((n) => n === 'export.json' || n === 'manifest.json')) {
+        refuse('a checkpoint commit holds export.json and optionally manifest.json');
+      }
+      if (typeof request.message !== 'string' || request.message.length === 0 || request.message.length > 4096 || request.message.includes('\0')) refuse('a commit message is plain text');
+      if (typeof request.date !== 'string' || !CHECKPOINT_DATE.test(request.date)) refuse('a commit date is an ISO 8601 UTC time');
+      const index = join(checkpointDirectory(graphRoot), `${cp}.index`);
+      const env = { GIT_INDEX_FILE: index };
+      const dated = { GIT_AUTHOR_DATE: request.date, GIT_COMMITTER_DATE: request.date };
+      return [
+        { args: [...local, 'read-tree', '--empty'], env, remote: false },
+        ...entries.map((e) => ({ args: [...local, 'update-index', '--add', '--cacheinfo', `100644,${full(e.blob)},${e.name}`], env, remote: false })),
+        { args: [...local, 'write-tree'], env, remote: false },
+        // The tree ID the previous step printed is appended by `ManagedGraph.checkpoint`.
+        { args: [...local, 'commit-tree', ...(request.parent === undefined ? [] : ['-p', full(request.parent)]), '-m', request.message], env: dated, remote: false },
+      ];
+    }
+    case 'inspect': {
+      const refs = Array.isArray(request.refs) && request.refs.length > 0 && request.refs.length <= 8 ? request.refs.map(remoteRef) : refuse('inspect names 1 to 8 refs');
+      const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
+      return [{ args: [...base, 'ls-remote', '--refs', url, ...refs], env, remote: true }];
+    }
+    case 'push': {
+      const updates = Array.isArray(request.updates) && request.updates.length > 0 && request.updates.length <= 4 ? request.updates : refuse('a push names 1 to 4 updates');
+      const refspecs = updates.map((u) => `${full(u?.revision)}:${remoteRef(u?.ref)}`);
+      const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
+      return [
+        {
+          args: [...base, 'push', '--porcelain', '--atomic', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', url, ...refspecs],
+          env,
+          remote: true,
+        },
+      ];
+    }
+    default:
+      return refuse('unknown checkpoint request');
+  }
 }
 
 // ── initial history import ──────────────────────────────────────────────
@@ -876,6 +1034,12 @@ export interface ManagedGraph {
    * Never reachable through `spawn`.
    */
   importHistory(request: ImportRequest): Promise<GitResult>;
+  /**
+   * The recovery checkpoint worker's own supervised capability
+   * (`checkpointArgs`). Never reachable through `spawn`. An aborted `signal`
+   * stops a remote child, as publication's does.
+   */
+  checkpoint(request: CheckpointRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
   /** Close this graph's admission with a reason; nothing further starts. */
@@ -1204,6 +1368,24 @@ class ManagedGraphImpl implements ManagedGraph {
   async importHistory(request: ImportRequest): Promise<GitResult> {
     const args = importArgs(request, this.input.root, DATA_BRANCH);
     return this.internal(this.repository, args);
+  }
+
+  async checkpoint(request: CheckpointRequest, options: { signal?: AbortSignal } = {}): Promise<GitResult> {
+    const steps = checkpointArgs(request, this.input.root, this.input.identity);
+    let tree: string | null = null;
+    let last: GitResult = { code: 0, stdout: '', stderr: '' };
+    for (const [i, step] of steps.entries()) {
+      // A commit's last step names the tree its previous step wrote.
+      const args = request.kind === 'commit' && i === steps.length - 1 ? [...step.args.slice(0, step.args.indexOf('commit-tree') + 1), tree!, ...step.args.slice(step.args.indexOf('commit-tree') + 1)] : step.args;
+      last = await this.run(this.repository, () => args, true, step.env, step.remote ? options.signal : undefined);
+      if (last.code !== 0) break;
+      if (request.kind === 'commit' && args.includes('write-tree')) {
+        tree = last.stdout.trim();
+        if (!FULL_COMMIT.test(tree)) return { code: 1, stdout: '', stderr: 'write-tree did not name a tree' };
+      }
+    }
+    if (request.kind === 'commit') rmSync(join(checkpointDirectory(this.input.root), `${request.checkpointId}.index`), { force: true });
+    return last;
   }
 
   holders(): HolderScan {

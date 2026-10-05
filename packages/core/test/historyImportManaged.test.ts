@@ -110,7 +110,8 @@ describe.skipIf(!READY)('service migration 0006-history-import', () => {
     const roots = { home: join(base, 'home'), hostState: join(base, 'hs') };
     mkdirSync(roots.home, { mode: 0o700 });
     mkdirSync(roots.hostState, { mode: 0o700 });
-    const OLDER = SERVICE_MIGRATIONS.filter((m) => m.name !== '0006-history-import');
+    // Every migration before 0006: later ones (0007 checkpoints) follow it in the same maintenance run.
+    const OLDER = SERVICE_MIGRATIONS.slice(0, SERVICE_MIGRATIONS.findIndex((m) => m.name === '0006-history-import'));
     initializeManagedService({ ...roots, migrations: OLDER });
     const { service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY, migrations: OLDER });
     service!.metadata.transact((db) => {
@@ -141,7 +142,8 @@ describe.skipIf(!READY)('service migration 0006-history-import', () => {
     const migrated = migrateInMaintenance(roots, {
       expect: { incarnation: inspected.database!.incarnation, sequence: inspected.database!.sequence, digest: inspected.database!.digest },
     });
-    expect(migrated.applied).toEqual(['0006-history-import']);
+    expect(migrated.applied).toEqual(SERVICE_MIGRATIONS.slice(OLDER.length).map((m) => m.name));
+    expect(migrated.applied[0]).toBe('0006-history-import');
     expect(read('select * from graph_registration')).toEqual(before);
 
     const again = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });

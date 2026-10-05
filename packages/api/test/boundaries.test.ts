@@ -63,6 +63,7 @@ describe('the API server package', () => {
         'adminIpc.ts',
         'admission.ts',
         'authority.ts',
+        'checkpoint.ts',
         'claims.ts',
         'connector.ts',
         'credentials.ts',
@@ -124,6 +125,23 @@ describe('the API server package', () => {
     expect(source).not.toMatch(/--force|force:|mirror|--delete|\bpull\b|rebase|'fetch'|reset|checkout|update-ref|\+refs/);
     // Sync takes no remote, ref or branch argument: the contract's whole argument set is the accepted revision.
     expect(Object.keys(OPERATIONS.sync.args).sort()).toEqual(['expectGeneration', 'operationId', 'revision']);
+  });
+
+  it('checkpoints only through the managed graph\'s own checkpoint capability: no force, pull, fetch, OAuth state or caller remote', () => {
+    const source = code(join(SRC, 'checkpoint.ts'));
+    expect(imports(join(SRC, 'checkpoint.ts')).filter((s) => /supervised|child_process|daemon|protocol|oauth|providerStore/.test(s))).toEqual([]);
+    // The constrained checkpoint invocations, built by core from validated values; nothing else reaches Git or a remote.
+    expect([...new Set([...source.matchAll(/kind: '(local-refs|pin|store-file|commit|inspect|push)'/g)].map((m) => m[1]))].sort()).toEqual([
+      'commit',
+      'inspect',
+      'local-refs',
+      'pin',
+      'push',
+      'store-file',
+    ]);
+    expect(source).not.toMatch(/\.publication\(|\.spawn\(|--force|force:|mirror|--delete|\bpull\b|rebase|'fetch'|update-ref|\+refs|oauth_/);
+    // The export reads the one hash column only to refuse an export that contains one.
+    expect([...source.matchAll(/secret_hash/g)]).toHaveLength(2);
   });
 
   it('the health listener reads no file, key, request body or administrator interface, and reports codes, never messages', () => {

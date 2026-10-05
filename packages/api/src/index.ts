@@ -45,6 +45,7 @@ export * from './journal.js';
 export * from './authority.js';
 export * from './graphService.js';
 export * from './publication.js';
+export * from './checkpoint.js';
 export * from './health.js';
 export * from './serve.js';
 export * from './service.js';
