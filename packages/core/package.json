@@ -14,6 +14,10 @@
       "types": "./dist/browser.d.ts",
       "default": "./dist/browser.js"
     },
+    "./remote": {
+      "types": "./dist/remote.d.ts",
+      "default": "./dist/remote.js"
+    },
     "./preflight": {
       "types": "./dist/preflight.d.ts",
       "default": "./dist/preflight.js"

@@ -105,3 +105,77 @@ describe('the @ork/core/types entry', () => {
     expect(foreignImports(root).filter((line) => line.includes("'node:"))).not.toEqual([]);
   });
 });
+
+/**
+ * `src/remote.ts` is the `@ork/core/remote` entry — RemoteContract, the
+ * canonical version encodings and the shared query adapter. The specification
+ * requires it browser-safe with no filesystem or OrkStore dependency, and the
+ * ticket requires that imports from it "cannot reach filesystem/store or
+ * daemon execution modules". The same walker, the same rule: siblings only.
+ */
+describe('the @ork/core/remote entry', () => {
+  const closure = closureFrom('remote.ts');
+
+  it('reaches nothing outside its own siblings', () => {
+    expect(foreignImports(closure)).toEqual([]);
+  });
+
+  it('never reaches the store, Git, the service, the host or the daemon', () => {
+    // Belt and braces beside the pinned list below: the modules that own a
+    // filesystem, a subprocess or a service lifecycle, named outright. The
+    // daemon is a different package, so reaching it would need a package
+    // import — which the rule above already forbids — or a relative path out
+    // of this source tree, which this catches.
+    const modules = modulesIn(closure);
+    for (const forbidden of [
+      'store.ts',
+      'client.ts',
+      'git.ts',
+      'gitObjects.ts',
+      'queue.ts',
+      'service.ts',
+      'host.ts',
+      'descriptors.ts',
+      'artifact.ts',
+      'migrate.ts',
+      'recovery.ts',
+      'operationMarker.ts',
+      'ids.ts',
+      'config.ts',
+      'taxonomy.ts',
+    ]) {
+      expect(modules, `the remote entry reaches ${forbidden}`).not.toContain(forbidden);
+    }
+    expect(modules.filter((file) => file.startsWith('..'))).toEqual([]);
+  });
+
+  it('is exactly the contract modules plus the browser-safe model they read', () => {
+    // Pinned: a module joining the remote surface is a deliberate act.
+    expect(modulesIn(closure)).toEqual([
+      // Canonical body and its longhand SHA-256 — `object-v1:` hashes with it.
+      'body.ts',
+      'remote.ts',
+      'remote/canonical.ts',
+      'remote/capabilities.ts',
+      'remote/contract.ts',
+      'remote/fixtures.ts',
+      'remote/patterns.ts',
+      'remote/query.ts',
+      'remote/schema.ts',
+      'remote/versions.ts',
+      // The status predicates the adapter composes (takeability, hidden types).
+      'status.ts',
+      // OrkError and the protected claim keys.
+      'types.ts',
+    ]);
+  });
+
+  it('is a check with teeth — the server-side marker module fails it', () => {
+    // operationMarker shares the remote patterns but imports ids.ts, and ids.ts
+    // imports the `ulid` package: exactly the kind of edge that must not run
+    // the other way.
+    const marker = closureFrom('operationMarker.ts');
+    expect(modulesIn(marker)).toContain('remote/patterns.ts');
+    expect(foreignImports(marker)).toContain("ids.ts imports 'ulid'");
+  });
+});

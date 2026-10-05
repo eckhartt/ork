@@ -1,6 +1,7 @@
 import * as YAML from 'yaml';
 
 import { DEFAULT_CONFIG_YML } from './defaults.js';
+import { TYPE_NAME_RE } from './remote/patterns.js';
 import { OrkError } from './types.js';
 
 /**
@@ -32,7 +33,7 @@ import { OrkError } from './types.js';
  * skill markdown — so the set stays narrow enough that none of those three has
  * to quote it.
  */
-export const TYPE_NAME_RE = /^[a-z][a-z0-9-]*$/;
+export { TYPE_NAME_RE };
 
 /**
  * No line wrapping: the comments in this file are prose and wrap themselves,

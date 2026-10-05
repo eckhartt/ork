@@ -15,6 +15,12 @@
  */
 
 import { isUlid } from './ids.js';
+import {
+  MARKER_TOKEN_RE,
+  OPERATION_ID_RE,
+  OPERATION_NAME_RE,
+  REVISION_RE,
+} from './remote/patterns.js';
 import { OrkError } from './types.js';
 
 /** Bumped only if the trailer set changes meaning. */
@@ -60,11 +66,12 @@ const TRAILER = {
   auditTime: 'Ork-Audit-Time',
 } as const;
 
-export const OPERATION_ID_RE = /^[A-Za-z0-9_-]{16,128}$/;
-const OPERATION_NAME_RE = /^[a-z][A-Za-z0-9]{0,63}$/;
+// The identifier grammars are the remote contract's (`remote/patterns.ts`),
+// so a value the contract admits is one this marker can carry. Re-exported
+// under their existing names for the seam's callers.
+export { OPERATION_ID_RE, REVISION_RE };
 /** Actor, generation and digest: opaque, but one printable token each. */
-const TOKEN_RE = /^[A-Za-z0-9._:+/=-]{1,256}$/;
-export const REVISION_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const TOKEN_RE = MARKER_TOKEN_RE;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 /**

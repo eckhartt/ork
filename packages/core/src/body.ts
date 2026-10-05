@@ -94,7 +94,15 @@ const K = new Uint32Array([
 
 const rotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
 
-function sha256Hex(text: string): string {
+/**
+ * Lowercase-hex SHA-256 of the UTF-8 encoding of `text`.
+ *
+ * Exported for the remote contract's structural versions (`object-v1:`), which
+ * hash canonical JSON with this same function so the browser and the server
+ * compute one digest one way. Not a general-purpose crypto API: it is
+ * synchronous, unkeyed and sized for documents, not streams.
+ */
+export function sha256Hex(text: string): string {
   const message = new TextEncoder().encode(text);
   // One 0x80 byte, then zeros, then the 64-bit big-endian bit length.
   const blocks = Math.ceil((message.length + 9) / 64);

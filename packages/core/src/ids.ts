@@ -1,6 +1,8 @@
 import { ulid, decodeTime } from 'ulid';
+import { NODE_ID_RE } from './remote/patterns.js';
 
-const ULID_RE = /^[0-7][0-9ABCDEFGHJKMNPQRSTVWXYZ]{25}$/;
+/** The remote contract's node-ID grammar, so both sides accept the same IDs. */
+const ULID_RE = NODE_ID_RE;
 
 export function newUlid(): string {
   return ulid();
