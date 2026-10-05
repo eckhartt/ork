@@ -231,6 +231,72 @@ export function registerAdminCommands(program: Command): void {
     });
 
   registerOAuthCommands(admin, hostState);
+  registerOperatingCommands(admin, hostState);
+}
+
+/**
+ * `ork admin service status` — the running service's full diagnosis and
+ * readiness — and `ork admin publication status|resume <graphId>`: a
+ * graph's publication state, and the audited resume of a publication paused
+ * on divergence, once the administrator has reconciled it by hand
+ * (specification `01M44SZ5ZZ` §9, §11). Resume adopts nothing: the next
+ * attempt inspects the remote afresh and pauses again unless it is a
+ * fast-forward of the accepted history.
+ */
+function registerOperatingCommands(admin: Command, hostState: readonly [string, string]): void {
+  admin
+    .command('service')
+    .description('the running service')
+    .command('status')
+    .description('readiness, epoch, artifact/runtime identities and the full diagnosis; never a secret')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'service.status', {})) as {
+        readiness: { ready: boolean; state: string; reasons: string[] };
+        epoch: string;
+        build: { id: string; label: string };
+        git: string;
+        diagnosis: { graphs: Record<string, { state: string; generation: string; acceptedHead: string }> };
+      };
+      if (opts.json) {
+        printJson(result);
+        return;
+      }
+      const r = result.readiness;
+      process.stdout.write(
+        `${r.ready ? 'ready' : `not ready: ${r.state}${r.reasons.length ? ` (${r.reasons.join(', ')})` : ''}`}\n` +
+          `epoch ${result.epoch}, build ${result.build.id} (${result.build.label}), ${result.git}\n` +
+          Object.entries(result.diagnosis.graphs)
+            .map(([id, g]) => `${id}  ${g.state}  head ${g.acceptedHead.slice(0, 12)}\n`)
+            .join(''),
+      );
+    });
+
+  const publication = admin.command('publication').description("a graph's automatic publication to its configured GitHub ref");
+  for (const [verb, command, description] of [
+    ['status', 'publication.status', "the graph's publication state: accepted, target and verified published revisions"],
+    ['resume', 'publication.resume', 'resume a publication paused on divergence, after reconciling it by hand (audited)'],
+  ] as const) {
+    publication
+      .command(`${verb} <graphId>`)
+      .description(description)
+      .requiredOption(...hostState)
+      .option('--json', 'machine-readable output')
+      .action(async (graphId: string, opts: { hostState: string; json?: boolean }) => {
+        const result = (await call(opts, command, { graph: graphId })) as {
+          status: { state: string; ref: string | null; acceptedRevision: string | null; publishedRevision: string | null; reason?: string };
+        };
+        if (opts.json) printJson(result);
+        else {
+          const st = result.status;
+          process.stdout.write(
+            `${graphId}  ${st.state}${st.reason ? ` (${st.reason})` : ''}  ref ${st.ref ?? 'none'}  ` +
+              `accepted ${st.acceptedRevision?.slice(0, 12) ?? '-'}  published ${st.publishedRevision?.slice(0, 12) ?? '-'}\n`,
+          );
+        }
+      });
+  }
 }
 
 interface OAuthClientView {

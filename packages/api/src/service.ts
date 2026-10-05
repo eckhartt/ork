@@ -1,8 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { SERVER_MANIFEST_FORMAT } from '@ork/core';
+import { SERVER_MANIFEST_FORMAT, artifactBuild } from '@ork/core';
 import { buildCapabilities, type Capabilities } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME } from '@ork/core/service-admin';
 import { startManagedState, type Diagnosis, type ManagedStateService, type StartOptions } from '@ork/core/managed-state';
+import type { StopReport } from '@ork/core/supervised';
 import { Authorizer, RegisteredGraphDirectory } from './access.js';
 import { startAdminIpc, type AdminIpc, type AdminLogRecord } from './adminIpc.js';
 import { KeyStore } from './credentials.js';
@@ -19,6 +21,7 @@ import { AdmissionController } from './admission.js';
 import { startConnectorIngress, type ConnectorIngress, type ConnectorIngressOptions, type ConnectorLogRecord } from './connector.js';
 import type { McpLogRecord } from './mcp.js';
 import { OAuthStore, oauthConfig, type OAuthConfig } from './oauth.js';
+import { serviceReport } from './health.js';
 
 /**
  * The API service as one running thing: managed state (ownership, protected
@@ -89,7 +92,13 @@ export interface ApiServiceOptions extends StartOptions {
    * GitHub connector's private credentials. Absent: nothing publishes, obligations
    * are kept and status reports why.
    */
-  publication?: PublicationConfig & { clock?: PublicationClock; hooks?: PublicationHooks; log?: (record: PublicationLogRecord) => void };
+  publication?: PublicationConfig & {
+    clock?: PublicationClock;
+    hooks?: PublicationHooks;
+    log?: (record: PublicationLogRecord) => void;
+    /** The whole-attempt deadline; default `ATTEMPT_DEADLINE_MS`. */
+    attemptDeadlineMs?: number;
+  };
 }
 
 /** Whether, and how, the hosted connector is served — from configuration and state, never from a request's shape. */
@@ -103,6 +112,14 @@ export interface ConnectorStatus {
 }
 
 export interface ApiService {
+  /**
+   * This start's connection epoch: random, new on every start, never
+   * persisted (specification `01M44SZ5ZZ` §5, §7). An ordinary restart
+   * changes it; it never changes a graph's authority generation.
+   */
+  readonly epoch: string;
+  /** When this start admitted service, ISO 8601. */
+  readonly startedAt: string;
   readonly managed: ManagedStateService;
   readonly keys: KeyStore;
   readonly gate: AuthorizationGate;
@@ -125,7 +142,13 @@ export interface ApiService {
   readonly recovery: readonly GraphRecovery[];
   /** Suspend a graph's access through the gate, durably (an explicit administrator disconnect's effect). */
   suspendGraph(graphId: string, reason?: string): Promise<void>;
-  stop(): Promise<void>;
+  /**
+   * Graceful stop: publication cancelled, write admission closed and every
+   * queued and committing write settled, listeners and the administrator
+   * socket closed, then every runner and Git descendant drained before
+   * ownership is released. Answers what the drain found.
+   */
+  stop(): Promise<StopReport>;
 }
 
 /**
@@ -182,11 +205,13 @@ export async function startApiService(
       clock: publication?.clock,
       hooks: publication?.hooks,
       log: publication?.log,
+      attemptDeadlineMs: publication?.attemptDeadlineMs,
     });
     const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults, publication: publisher });
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
     const admission = new AdmissionController({ ...DEFAULT_INGRESS_LIMITS, ...options.http?.limits });
     // The OAuth connector: configured, validated, and over an admitted OAuth state — or not served.
+    let statusOf: (() => unknown) | null = null;
     let config: OAuthConfig | null = null;
     let oauth: OAuthStore | null = null;
     let notServing: string | undefined;
@@ -211,6 +236,8 @@ export async function startApiService(
       gate,
       registry,
       oauth,
+      publisher,
+      status: () => (statusOf === null ? { state: 'starting' } : statusOf()),
       log: options.adminLog,
       peer: options.adminPeer,
     });
@@ -247,7 +274,7 @@ export async function startApiService(
     const oauthStore = oauth;
     const connectorConfig = config;
     const adminIpc = admin;
-    let stopping: Promise<void> | null = null;
+    let stopping: Promise<StopReport> | null = null;
     const ingress = http;
     const interval = options.reconcileIntervalMs ?? 60_000;
     let reconciling: Promise<unknown> | null = null;
@@ -264,6 +291,8 @@ export async function startApiService(
         : null;
     timer?.unref();
     const service: ApiService = {
+      epoch: randomBytes(16).toString('hex'),
+      startedAt: new Date().toISOString(),
       managed,
       keys,
       gate,
@@ -299,11 +328,12 @@ export async function startApiService(
           await connectorIngress?.stop();
           await ingress.stop();
           await adminIpc.close();
-          await managed.stop();
+          return managed.stop();
         })();
         return stopping;
       },
     };
+    statusOf = () => serviceStatus(service, stopping !== null);
     publisher.start();
     return { diagnosis: managed.diagnosis(), service };
   } catch (err) {
@@ -313,4 +343,37 @@ export async function startApiService(
     await managed.stop();
     throw err;
   }
+}
+
+/**
+ * The administrator's full view of the running service (`service.status`):
+ * readiness, the start's epoch, the artifact and runtime identities, the
+ * whole diagnosis (states, reasons, holders, generations, accepted heads),
+ * what restart reconciliation decided, the connector's status and each
+ * graph's publication status. Owner-only, over the private socket; it holds
+ * no credential, token or secret.
+ */
+export function serviceStatus(service: ApiService, stopping = false): Record<string, unknown> {
+  const build = artifactBuild();
+  const publication: Record<string, unknown> = {};
+  for (const graphId of Object.keys(service.managed.diagnosis().graphs)) {
+    try {
+      publication[graphId] = service.publisher.status(graphId);
+    } catch (err) {
+      publication[graphId] = { state: 'unavailable', code: (err as { code?: string }).code ?? 'ORK_UNAVAILABLE' };
+    }
+  }
+  return {
+    readiness: serviceReport(service, build.id, stopping ? 'stopping' : undefined),
+    serviceId: service.managed.serviceId,
+    epoch: service.epoch,
+    startedAt: service.startedAt,
+    build,
+    runtime: { bun: typeof Bun === 'undefined' ? null : Bun.version, platform: process.platform, arch: process.arch },
+    git: service.managed.managed.gitVersion,
+    diagnosis: service.managed.diagnosis(),
+    recovery: service.recovery,
+    connector: service.connectorStatus(),
+    publication,
+  };
 }

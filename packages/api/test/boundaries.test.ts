@@ -68,6 +68,7 @@ describe('the API server package', () => {
         'gate.ts',
         'github.ts',
         'graphService.ts',
+        'health.ts',
         'http.ts',
         'index.ts',
         'journal.ts',
@@ -80,6 +81,7 @@ describe('the API server package', () => {
         'recovery.ts',
         'refusal.ts',
         'registry.ts',
+        'serve.ts',
         'service.ts',
       ].sort(),
     );
@@ -112,6 +114,22 @@ describe('the API server package', () => {
     expect(source).not.toMatch(/--force|force:|mirror|--delete|\bpull\b|rebase|'fetch'|reset|checkout|update-ref|\+refs/);
     // Sync takes no remote, ref or branch argument: the contract's whole argument set is the accepted revision.
     expect(Object.keys(OPERATIONS.sync.args).sort()).toEqual(['expectGeneration', 'operationId', 'revision']);
+  });
+
+  it('the health listener reads no file, key, request body or administrator interface, and reports codes, never messages', () => {
+    expect(imports(join(SRC, 'health.ts')).filter((s) => /adminIpc|service-admin|supervised|child_process|node:fs|bun:sqlite|credentials|oauth/.test(s))).toEqual([]);
+    const source = code(join(SRC, 'health.ts'));
+    expect(source).not.toMatch(/req\.(json|text|body|arrayBuffer|formData)|authorization|\.message\b/);
+  });
+
+  it('serve reads the App key only to hand it to the connector, and logs no key, configuration document or secret', () => {
+    const source = code(join(SRC, 'serve.ts'));
+    // One read of the key file, straight into the connector.
+    expect([...source.matchAll(/readFileSync\(config\.privateKeyFile/g)]).toHaveLength(1);
+    expect(source).toMatch(/new GitHubAppConnector\(\{ appId: config\.appId, privateKeyPem: pem/);
+    for (const line of source.split('\n').filter((l) => /\blog\(\{/.test(l))) expect(line).not.toMatch(/pem|privateKey|secret|token|config\b/i);
+    // The fixture transport is never a service configuration.
+    expect(source).not.toMatch(/scheme: 'file'/);
   });
 
   it('starts no process anywhere in the package', () => {

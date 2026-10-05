@@ -11,7 +11,8 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 | GraphService dispatch (`graphService.ts`), the per-graph GraphAuthority lane (`authority.ts`) and the operation journal (`journal.ts`) | |
 | HTTP ingress (`http.ts`), the shared refusal mapping (`refusal.ts`) and service composition (`service.ts`) | |
 | MCP adapter over the pinned SDK's streamable-HTTP transport (`mcp.ts`) | |
-| Stopped-service maintenance CLI (`main.ts`, `ork-api`) | |
+| The supervised process: configuration, health and readiness (`serve.ts`, `health.ts`) | |
+| The `ork-api` CLI: `serve`, `config check`, `artifact verify` and stopped-service maintenance (`main.ts`) | |
 
 Core never imports this package, and clients never need it.
 
@@ -124,11 +125,43 @@ Accepted graph history publishes automatically to the registration's configured 
   4. inspects the ref again to verify it.
 
   Only then does `publishedRevision` become the pinned target. Edits made meanwhile stay pending.
-- **Divergence pauses.** Any other remote head pauses that graph's publication, durably, with the remote head recorded: history the server lacks, a rewrite, or a race that leaves one of those. The service never fetches, pulls, rebases, adopts or forces. An administrator reconciles by hand and then calls `Publisher.resume`, which is audited. The next attempt inspects afresh.
+- **Divergence pauses.** Any other remote head pauses that graph's publication, durably, with the remote head recorded: history the server lacks, a rewrite, or a race that leaves one of those. The service never fetches, pulls, rebases, adopts or forces. An administrator reconciles by hand and then resumes it over the private socket (`ork admin publication resume <graphId>`, `Publisher.resume`), which is audited with the checked OS identity. The next attempt inspects afresh.
+- **Bounded.** A whole attempt has one deadline (`attemptDeadlineMs`, default two minutes): evidence, inspections, push and verification. At the deadline the connector call is abandoned, and the Git child is stopped with SIGTERM to its own process group, under the runner that keeps supervising and reaping it. The attempt is then a durable `deadline` failure on the ordinary backoff. `stop()` cancels a running attempt the same way but records nothing; the durable target resumes at the next start. A remote that trickles bytes can no longer hold a lane or the service's stop.
 - **Availability.** A provider timeout, rate limit, outage or transport failure only degrades publication; graph reads and writes go on. A negative App answer, or an authentication failure at the remote, is handed to the registry's authoritative check. Only that check can suspend the graph. A suspended graph's publication stays blocked, with its obligation kept, until an explicit reconnect.
 - **Constrained Git.** Core's `ManagedGraph.publication` builds both invocations from trusted configuration: production `https` to one host, or `file` fixture remotes under one root. The configured ref and the stable repository's current name complete each invocation. No caller URL, remote, refspec, `+`, force, mirror or delete is possible. The credential reaches the child only through its environment, never its arguments or a URL. The generic managed allowlist still refuses every transport verb.
 
-Not in this slice: recovery checkpoints and their status (`publicationStatus` is not advertised); the production GitHub App credential adapter; an administrator IPC command for resume.
+- **Production credentials.** `GitHubAppConnector` is also the production `PublicationCredentialSource`. Each attempt gets fresh evidence and an installation token for the stable repository, and only a contents-write grant counts. `serve` builds it from the configured owner-only App key file.
+
+Not in this slice: recovery checkpoints and their status (`publicationStatus` is not advertised); read-only clients' publication status.
+
+## Serving, health and packaging
+
+`ork-api serve --config <file>` runs the service as a supervised process (`serve.ts`); `deploy/README.md` is the operator's guide that ships in the artifact.
+
+- **Configuration.** One strict, owner-controlled JSON file. It names the home, the host state, Git by absolute path, the identity and the loopback listeners. It can also name the connector, the GitHub App (by the location of an owner-only key file) and HTTPS publication to one host. The `file` fixture transport cannot be configured, and the runner is always the artifact's own.
+- **Liveness is not readiness** (`health.ts`). A separate loopback listener answers:
+  - `GET /livez`: 200 while the process runs;
+  - `GET /readyz`: 200 only with ownership, admitted metadata, a working runner and every graph admitted with writes open.
+
+  Otherwise it answers 503 with a state (`maintenance`, `held-by-survivors`, `needs-recovery`, `stopping`) and safe codes only. Each start has a new random `epoch`; an ordinary restart keeps every graph's generation.
+- **Start never initializes, migrates or adopts.** A start that is not admitted leaves the process alive, not ready and holding nothing. Held by survivors, it retries on a bounded backoff and never takes over. Anything else waits for an operator.
+- **Stop** (SIGTERM). The steps, in order:
+  1. Readiness drops.
+  2. Publication is cancelled.
+  3. Write admission closes, and committing writes settle.
+  4. The listeners and the socket close.
+  5. Every runner and Git descendant drains.
+  6. Ownership is released.
+  7. The health listener closes last.
+- **Owner commands.** `ork admin service status` returns readiness, the epoch, the artifact, runtime and Git identities, and the full diagnosis. `ork admin publication status|resume <graphId>` reports and resumes a graph's publication.
+- **Packaging.** `bun scripts/package-headless.mjs --out <dir>` builds one artifact directory:
+  - `ork-build.json`;
+  - `artifact-manifest.json`, which records the source, the locked Bun, the Rust toolchain, both lockfiles, the bundled dependency closure and every file's hash;
+  - `api/ork-api.mjs`;
+  - `host/ork-service-host`, built from `native/service-host` without Tauri or WebKit;
+  - the `deploy/` examples.
+
+  The build is reproducible: its ID is derived from those inputs, and native paths are remapped. `ork-api artifact verify` re-hashes an installed copy. `serve` refuses a Bun other than the locked one (`ORK_RUNTIME_UNSUPPORTED`) or a missing runner (`ORK_RUNNER_UNAVAILABLE`).
 
 ## Paths must be canonical
 

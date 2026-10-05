@@ -48,6 +48,15 @@ import { advanceGraphRecoveryNeeded } from './registry.js';
  *    accepted head an edit made meanwhile, which stays pending. An attempt
  *    that did not verify is never recorded as published.
  *
+ * **Bounded.** A whole attempt — evidence, inspections, push and
+ * verification — has one deadline (`ATTEMPT_DEADLINE_MS` by default). At the
+ * deadline its connector request is abandoned and its Git child is stopped
+ * under the still-supervising runner, and the attempt is a durable
+ * `deadline` failure on the ordinary backoff: a remote that trickles bytes
+ * forever cannot hold a lane, or the service's stop, indefinitely. `stop()`
+ * cancels a running attempt the same way and records nothing: the target
+ * still differs from the published revision, so the next start resumes it.
+ *
  * Worker bookkeeping (failures, retry time, pause, timestamps) advances no
  * recovery-needed sequence; an administrator's resume is audited and does.
  */
@@ -58,6 +67,17 @@ export const RETRY_MIN_MS = 5_000;
 export const RETRY_MAX_MS = 300_000;
 /** Inspections after a rejected push before the attempt counts as failed. */
 const RACE_ROUNDS = 3;
+/** One attempt, end to end, unless configured otherwise. */
+export const ATTEMPT_DEADLINE_MS = 120_000;
+
+/** Why a running attempt was cut short. */
+type CancelReason = 'deadline' | 'stopping';
+
+class AttemptCancelled extends Error {
+  constructor(readonly reason: CancelReason) {
+    super(reason);
+  }
+}
 
 /** The backoff before retry number `failures` (1-based): 5 s, 10 s, 20 s, … capped at 5 min. */
 export function retryDelay(failures: number): number {
@@ -123,6 +143,12 @@ export interface PublisherOptions {
   hooks?: PublicationHooks;
   /** Diagnostics: one record per attempt outcome. Never a credential, URL or raw Git output. */
   log?: (record: PublicationLogRecord) => void;
+  /**
+   * The whole-attempt deadline in real time, default `ATTEMPT_DEADLINE_MS`.
+   * Not on `clock`: it bounds how long a real child and connector call may
+   * run, whatever the scheduling clock says.
+   */
+  attemptDeadlineMs?: number;
 }
 
 export type PauseReason = 'remote-ahead' | 'remote-divergent' | 'remote-unexpected';
@@ -133,7 +159,9 @@ export type AttemptOutcome =
   | { kind: 'published'; revision: string; pushed: boolean }
   | { kind: 'paused'; reason: PauseReason; remote: string }
   | { kind: 'failed'; reason: string; retryAt: string }
-  | { kind: 'blocked'; reason: string; retryAt?: string };
+  | { kind: 'blocked'; reason: string; retryAt?: string }
+  /** Stopped by `stop()`: nothing recorded; the durable target resumes at the next start. */
+  | { kind: 'cancelled'; reason: 'stopping' };
 
 export interface PublicationLogRecord {
   graphId: string;
@@ -222,6 +250,8 @@ interface Lane {
   timer: unknown;
   dueAt: number | null;
   running: Promise<AttemptOutcome> | null;
+  /** The running attempt's cancellation: its deadline, or `stop()`. */
+  abort: AbortController | null;
   again: boolean;
   /** When the oldest unpushed wake arrived: the coalescing window runs from it. */
   pendingSince: number | null;
@@ -240,6 +270,11 @@ export class Publisher {
     return this.options.managed.metadata;
   }
 
+  /** Whether a transport and connector credentials are configured at all. */
+  get configured(): boolean {
+    return this.options.config !== null;
+  }
+
   private row(graphId: string): Row | null {
     return this.metadata.read((db) => db.query<Row, [string]>(`${ROW} where e.graph_id = ?`).get(graphId));
   }
@@ -247,7 +282,7 @@ export class Publisher {
   private lane(graphId: string): Lane {
     let lane = this.lanes.get(graphId);
     if (lane === undefined) {
-      lane = { timer: null, dueAt: null, running: null, again: false, pendingSince: null };
+      lane = { timer: null, dueAt: null, running: null, abort: null, again: false, pendingSince: null };
       this.lanes.set(graphId, lane);
     }
     return lane;
@@ -326,9 +361,20 @@ export class Publisher {
     }
     lane.pendingSince = null;
     lane.again = false;
-    const run = this.attempt(graphId)
-      .catch((err): AttemptOutcome => this.fail(graphId, safeReason(err)))
+    const abort = new AbortController();
+    lane.abort = abort;
+    const deadline = realClock.setTimer(() => abort.abort('deadline' satisfies CancelReason), this.options.attemptDeadlineMs ?? ATTEMPT_DEADLINE_MS);
+    const run = this.attempt(graphId, abort.signal)
+      .catch((err): AttemptOutcome => {
+        if (err instanceof AttemptCancelled) {
+          if (err.reason === 'stopping') return this.note(graphId, { kind: 'cancelled', reason: 'stopping' });
+          return this.fail(graphId, 'deadline');
+        }
+        return this.fail(graphId, safeReason(err));
+      })
       .finally(() => {
+        realClock.clearTimer(deadline);
+        lane.abort = null;
         lane.running = null;
         this.afterAttempt(graphId, lane);
       });
@@ -362,7 +408,27 @@ export class Publisher {
 
   // ── one attempt ─────────────────────────────────────────────────────
 
-  private async attempt(graphId: string): Promise<AttemptOutcome> {
+  /** `work`, unless the attempt is cancelled first; then `AttemptCancelled`. Checked again after it settles. */
+  private async within<T>(signal: AbortSignal, work: Promise<T> | T): Promise<T> {
+    const cancelled = (): AttemptCancelled => new AttemptCancelled(signal.reason as CancelReason);
+    if (signal.aborted) throw cancelled();
+    let onAbort: (() => void) | null = null;
+    try {
+      const value = await Promise.race([
+        Promise.resolve(work),
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(cancelled());
+          signal.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+      if (signal.aborted) throw cancelled();
+      return value;
+    } finally {
+      if (onAbort !== null) signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  private async attempt(graphId: string, signal: AbortSignal): Promise<AttemptOutcome> {
     const row = this.row(graphId);
     if (row === null || row.target_revision === null || row.target_revision === row.published_revision) return { kind: 'idle' };
     if (row.publication_ref === null) return { kind: 'idle' };
@@ -372,7 +438,7 @@ export class Publisher {
     if (blocked !== null) return this.block(graphId, blocked, row);
     const config = this.options.config!;
 
-    const access = await config.credentials.access(row.repository_id!, row.installation_id!);
+    const access = await this.within(signal, config.credentials.access(row.repository_id!, row.installation_id!));
     if (access.kind === 'degraded') return this.fail(graphId, `provider-${access.reason}`, row);
     if (access.kind === 'not-granted') return this.lostAccess(graphId, row);
 
@@ -383,7 +449,7 @@ export class Publisher {
       return this.block(graphId, 'graph-unavailable', row);
     }
     // The pinned target must be this graph's own accepted history.
-    if (row.accepted_head === null || !(await this.isAncestor(graph, target, row.accepted_head))) {
+    if (row.accepted_head === null || !(await this.within(signal, this.isAncestor(graph, target, row.accepted_head)))) {
       return this.block(graphId, 'unverified-history', row);
     }
     const remoteTarget = {
@@ -395,28 +461,28 @@ export class Publisher {
 
     let pushed = false;
     for (let round = 0; round < RACE_ROUNDS; round += 1) {
-      const inspected = await this.inspect(graph, remoteTarget, credential);
+      const inspected = await this.within(signal, this.inspect(graph, remoteTarget, credential, signal));
       if (inspected.kind === 'failed') {
         if (inspected.reason === 'remote-auth') return this.lostAccess(graphId, row, 'remote-auth');
         return this.fail(graphId, inspected.reason, row);
       }
       const remote = inspected.kind === 'head' ? inspected.revision : null;
       if (remote === target) {
-        await this.options.hooks?.beforeRecord?.(graphId, target);
+        await this.within(signal, this.options.hooks?.beforeRecord?.(graphId, target));
         return this.recordPublished(graphId, row, target, pushed);
       }
       if (remote !== null) {
-        const decision = await this.relate(graph, remote, target, row.accepted_head);
+        const decision = await this.within(signal, this.relate(graph, remote, target, row.accepted_head));
         if (decision === 'published') {
           // Our own later accepted commit is already there: the pinned target is contained in it.
-          await this.options.hooks?.beforeRecord?.(graphId, target);
+          await this.within(signal, this.options.hooks?.beforeRecord?.(graphId, target));
           return this.recordPublished(graphId, row, target, pushed);
         }
         if (decision !== 'fast-forward') return this.pause(graphId, decision, remote, row);
       }
-      await this.options.hooks?.beforePush?.(graphId, target);
-      const result = await graph.publication({ kind: 'push', target: remoteTarget, revision: target, credential });
-      await this.options.hooks?.afterPush?.(graphId, target, result.code);
+      await this.within(signal, this.options.hooks?.beforePush?.(graphId, target));
+      const result = await this.within(signal, graph.publication({ kind: 'push', target: remoteTarget, revision: target, credential }, { signal }));
+      await this.within(signal, this.options.hooks?.afterPush?.(graphId, target, result.code));
       if (result.code === 0) {
         pushed = true;
         continue; // verify by inspecting again
@@ -435,8 +501,9 @@ export class Publisher {
     graph: ManagedGraph,
     target: PublicationRequest['target'],
     credential: PublicationCredential,
+    signal: AbortSignal,
   ): Promise<{ kind: 'absent' } | { kind: 'head'; revision: string } | { kind: 'failed'; reason: string }> {
-    const result = await graph.publication({ kind: 'inspect', target, credential });
+    const result = await graph.publication({ kind: 'inspect', target, credential }, { signal });
     if (result.code !== 0) return { kind: 'failed', reason: transportReason(result.stderr) };
     const lines = result.stdout.split('\n').filter((l) => l.length > 0);
     const exact = lines.filter((l) => l.endsWith(`\t${target.ref}`));
@@ -621,7 +688,12 @@ export class Publisher {
     }
   }
 
-  /** Stop scheduling and let a running attempt finish. */
+  /**
+   * Stop scheduling and cancel a running attempt: its connector request is
+   * abandoned and its Git child stopped under the runner, which still reaps
+   * it. Resolves once every attempt has ended; their children are drained
+   * with the graph when the service closes it.
+   */
   async stop(): Promise<void> {
     this.stopped = true;
     const running: Promise<unknown>[] = [];
@@ -629,6 +701,7 @@ export class Publisher {
       if (lane.timer !== null) this.clock.clearTimer(lane.timer);
       lane.timer = null;
       lane.dueAt = null;
+      lane.abort?.abort('stopping' satisfies CancelReason);
       if (lane.running !== null) running.push(lane.running.catch(() => undefined));
     }
     await Promise.all(running);

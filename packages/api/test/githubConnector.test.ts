@@ -334,3 +334,32 @@ describe.skipIf(!READY)('the REST connector driving a real registry', () => {
     expect(JSON.stringify(service.keys.audit())).not.toMatch(/ghs_/);
   });
 });
+
+describe('the App as publication’s credential source (the production PublicationCredentialSource)', () => {
+  it('a write grant gives fresh evidence and a short-lived installation token for that repository, as the publication child’s credential', async () => {
+    const access = await connector().access('5001', '11');
+    expect(access).toMatchObject({ kind: 'granted', owner: 'acme', name: 'plans', credential: { username: 'x-access-token' } });
+    const secret = (access as { credential: { secret: string } }).credential.secret;
+    expect(secret).toMatch(/^ghs_/);
+    expect(gh.tokens.get(secret)).toEqual({ installation: 11, valid: true });
+  });
+
+  it('read-only contents is not a grant; an unknown repository is not granted; a provider failure is degraded, never negative', async () => {
+    expect(await connector().access('9229', '12')).toEqual({ kind: 'not-granted', reason: 'insufficient-access' });
+    expect(await connector().access('7777', '11')).toMatchObject({ kind: 'not-granted' });
+    gh.faults.set('GET /installation/repositories', { status: 502 });
+    expect(await connector().access('5001', '11')).toEqual({ kind: 'degraded', reason: 'provider-error' });
+    gh.faults.clear();
+    gh.faults.set('POST /app/installations/11/access_tokens', { status: 503 });
+    expect(await connector().access('5001', '11')).toEqual({ kind: 'degraded', reason: 'provider-error' });
+  });
+
+  it('follows a transferred repository to its new installation', async () => {
+    const moved = gh.installations.get(11)!.repos.find((r) => r.id === 5001)!;
+    gh.installations.get(11)!.repos = gh.installations.get(11)!.repos.filter((r) => r.id !== 5001);
+    gh.installations.set(13, { permissions: { metadata: 'read', contents: 'write' }, repos: [{ ...moved, owner: 'newco' }] });
+    const access = await connector().access('5001', '11');
+    expect(access).toMatchObject({ kind: 'granted', owner: 'newco', name: 'plans' });
+    expect(gh.tokens.get((access as { credential: { secret: string } }).credential.secret)?.installation).toBe(13);
+  });
+});

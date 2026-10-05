@@ -1,5 +1,6 @@
 import { createPrivateKey, createSign, type KeyObject } from 'node:crypto';
 import { OrkError } from '@ork/core/types';
+import type { PublicationAccess, PublicationCredentialSource } from './publication.js';
 
 /**
  * The GitHub connector: stable repository identity and App access evidence
@@ -171,7 +172,7 @@ function toRepository(json: RepoJson): GitHubRepository | null {
  * The connector over GitHub's REST API, authenticating as the App (an RS256
  * JWT) and as each installation (a short-lived installation token).
  */
-export class GitHubAppConnector implements GitHubConnector {
+export class GitHubAppConnector implements GitHubConnector, PublicationCredentialSource {
   private readonly key: KeyObject;
   private readonly apiBase: string;
   private readonly timeoutMs: number;
@@ -353,6 +354,34 @@ export class GitHubAppConnector implements GitHubConnector {
       if (err instanceof Degraded) return { kind: 'degraded', reason: err.reason };
       throw err;
     }
+  }
+
+  /**
+   * Publication's credentials (`PublicationCredentialSource`): fresh evidence
+   * for the stable repository, then a short-lived installation token for it,
+   * handed to one publication child through its environment and nowhere
+   * else. Only contents write access is a grant; degraded evidence stays
+   * degraded and a negative answer is never manufactured from a failure.
+   */
+  async access(repositoryId: string, installationId: string): Promise<PublicationAccess> {
+    const evidence = await this.check(repositoryId, installationId);
+    if (evidence.kind === 'degraded') return { kind: 'degraded', reason: evidence.reason };
+    if (evidence.kind === 'not-granted') return { kind: 'not-granted', reason: evidence.reason };
+    if (evidence.grant.contents !== 'write') return { kind: 'not-granted', reason: 'insufficient-access' };
+    let token: Token | null;
+    try {
+      token = await this.installationToken(evidence.grant.installationId);
+    } catch (err) {
+      if (err instanceof Degraded) return { kind: 'degraded', reason: err.reason };
+      throw err;
+    }
+    if (token === null) return { kind: 'degraded', reason: 'token-unavailable' };
+    return {
+      kind: 'granted',
+      owner: evidence.repository.owner,
+      name: evidence.repository.name,
+      credential: { username: 'x-access-token', secret: token.token },
+    };
   }
 
   async resolve(selector: RepositorySelector): Promise<AccessEvidence> {

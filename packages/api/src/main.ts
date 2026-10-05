@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { Command } from 'commander';
+import { artifactBuild } from '@ork/core';
 import {
+  initializeManagedService,
   initializeOAuthState,
   inspectManagedState,
   inspectOAuthState,
@@ -9,10 +11,15 @@ import {
   replaceOAuthState,
   type MaintenanceReport,
 } from '@ork/core/managed-state';
+import { artifactIdentity, loadServeConfig, preStartRefusals, serve, verifyArtifact, type ServeLogRecord } from './serve.js';
 
 /**
- * `ork-api` — stopped-service maintenance for the API server
+ * `ork-api` — the headless API service and its stopped-service maintenance
  * (specification `01M44SZ5ZZ` §9).
+ *
+ * `serve` runs the service from a configuration file under a supervisor
+ * (systemd); `config check` validates one without starting anything;
+ * `artifact verify` re-hashes this packaged artifact against its manifest.
  *
  * These commands run with the service stopped: each takes both ownership
  * locks first and refuses, naming the holders, if anything still holds them.
@@ -26,7 +33,7 @@ import {
  */
 
 const program = new Command();
-program.name('ork-api').description('Ork API service maintenance (stopped service only)');
+program.name('ork-api').description('the Ork API service: serve, and maintenance of a stopped service');
 
 const maintenance = program.command('maintenance').description('inspect or migrate a stopped service');
 
@@ -105,6 +112,21 @@ maintenance
     },
   );
 
+maintenance
+  .command('init')
+  .description('create the service metadata in two empty private directories; ordinary start never does')
+  .requiredOption('--home <dir>', 'the service home: an existing, empty, owner-only directory (canonical absolute path)')
+  .requiredOption('--host-state <dir>', 'the protected host state: an existing, empty, owner-only directory outside the home')
+  .option('--json', 'machine-readable output')
+  .action((opts: { home: string; hostState: string; json?: boolean }) => {
+    try {
+      const report = initializeManagedService({ home: opts.home, hostState: opts.hostState });
+      out(report, !!opts.json, () => `initialized service ${report.serviceId}: incarnation ${report.incarnation} sequence ${report.sequence}\n`);
+    } catch (err) {
+      fail(err, !!opts.json);
+    }
+  });
+
 const oauth = maintenance.command('oauth').description("the OAuth connector's protected state (stopped service only)");
 
 const roots = (c: Command): Command =>
@@ -177,5 +199,91 @@ roots(
     fail(err, !!opts.json);
   }
 });
+
+program
+  .command('serve')
+  .description('run the service from its configuration; SIGTERM drains it gracefully')
+  .requiredOption('--config <file>', 'the configuration file (absolute path; owner-controlled)')
+  .action(async (opts: { config: string }) => {
+    let config;
+    try {
+      config = loadServeConfig(opts.config);
+    } catch (err) {
+      fail(err, false);
+    }
+    const write = (record: ServeLogRecord): void => {
+      process.stdout.write(`${JSON.stringify(record)}\n`);
+    };
+    let running;
+    try {
+      running = serve({ config, log: write });
+    } catch (err) {
+      fail(err, false);
+    }
+    let signalled = false;
+    const shutdown = (signal: string): void => {
+      if (signalled) return; // a stop is already draining; the supervisor's timeout is the backstop
+      signalled = true;
+      write({ at: new Date().toISOString(), source: 'serve', event: 'signal', signal });
+      void running.stop().then(
+        () => process.exit(0),
+        () => process.exit(1),
+      );
+    };
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGHUP', () => undefined);
+    await running.firstAttempt;
+  });
+
+program
+  .command('config')
+  .description('the service configuration')
+  .command('check')
+  .description('validate a configuration and this artifact without starting anything')
+  .requiredOption('--config <file>', 'the configuration file (absolute path)')
+  .option('--json', 'machine-readable output')
+  .action((opts: { config: string; json?: boolean }) => {
+    try {
+      const config = loadServeConfig(opts.config);
+      const identity = artifactIdentity();
+      const refusals = preStartRefusals(identity);
+      const report = {
+        ok: refusals.length === 0,
+        build: artifactBuild(),
+        packaged: identity.manifest !== null,
+        refusals,
+        config: { ...config, ...(config.github === undefined ? {} : { github: { ...config.github, privateKey: 'not read by check' } }) },
+      };
+      out(report, !!opts.json, () =>
+        `${report.ok ? 'ok' : 'not startable'}: build ${report.build.id}${report.packaged ? ' (packaged)' : ' (checkout)'}\n` +
+          refusals.map((r) => `  ${r.code}: ${r.message}\n`).join(''),
+      );
+      if (!report.ok) process.exit(1);
+    } catch (err) {
+      fail(err, !!opts.json);
+    }
+  });
+
+program
+  .command('artifact')
+  .description('this packaged artifact')
+  .command('verify')
+  .description("re-hash this artifact's files against its manifest")
+  .option('--json', 'machine-readable output')
+  .action((opts: { json?: boolean }) => {
+    try {
+      const identity = artifactIdentity();
+      if (identity.root === null || identity.manifest === null) {
+        throw Object.assign(new Error('this is not a packaged artifact: no artifact manifest beside its build manifest'), { code: 'ORK_NOT_FOUND' });
+      }
+      const problems = verifyArtifact(identity.root, identity.manifest);
+      const report = { ok: problems.length === 0, buildId: identity.manifest.buildId, root: identity.root, files: identity.manifest.files.length, problems };
+      out(report, !!opts.json, () => `${report.ok ? 'intact' : 'MODIFIED'}: ${report.files} files, build ${report.buildId}\n${problems.map((p) => `  ${p}\n`).join('')}`);
+      if (!report.ok) process.exit(1);
+    } catch (err) {
+      fail(err, !!opts.json);
+    }
+  });
 
 await program.parseAsync(process.argv);

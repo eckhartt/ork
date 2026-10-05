@@ -14,6 +14,7 @@ import { OrkError } from '@ork/core/types';
 import type { AdministratorIdentity, KeyStore } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { OAuthStore } from './oauth.js';
+import type { Publisher } from './publication.js';
 import { ORK_DUPLICATE_REGISTRATION, RegistryError, type GraphRegistry } from './registry.js';
 import { peerCredentials, type PeerCredentials } from './peer.js';
 
@@ -32,7 +33,11 @@ import { peerCredentials, type PeerCredentials } from './peer.js';
  * disconnect, reconnect, verify, list) and the OAuth connector's
  * administration — client registration and revocation, the owner's list of
  * pending authorization requests, approving (or denying) one exact request,
- * and grant listing and revocation — are served here. Import and
+ * and grant listing and revocation — are served here, with the service's
+ * own status (`service.status`: its full diagnosis, never a secret) and a
+ * graph's publication status and audited resume after an administrator
+ * reconciled a divergence by hand (`publication.status`,
+ * `publication.resume`). Import and
  * maintenance join this interface in their own slices; none of them is
  * reachable from HTTP or MCP. An approval code is returned only in this
  * interface's answer to `oauth.approve`; the connection log never records
@@ -59,6 +64,10 @@ export interface AdminIpcOptions {
   registry: GraphRegistry;
   /** The OAuth connector's store; absent or null when the connector is not configured. */
   oauth?: OAuthStore | null;
+  /** Graph publication: status, and the audited resume after a divergence pause. */
+  publisher?: Publisher | null;
+  /** The running service's full diagnosis, for `service.status`. */
+  status?: () => unknown;
   log?: (record: AdminLogRecord) => void;
   /** Test seam: stands in for the kernel's answer. */
   peer?: (fd: unknown) => PeerCredentials;
@@ -127,6 +136,7 @@ const AUDITED_GRAPH: Partial<Record<AdminCommand, string>> = {
   'graphs.activate': 'graph.activate',
   'graphs.disconnect': 'graph.disconnect',
   'graphs.reconnect': 'graph.reconnect',
+  'publication.resume': 'graph.publication.resume',
 };
 
 /** OAuth commands whose refusals are audited in the OAuth state. */
@@ -198,6 +208,19 @@ async function dispatch(
     case 'oauth.grants.list':
     case 'oauth.grants.revoke':
       return dispatchOAuth(options.oauth ?? null, admin, command, args);
+    case 'service.status':
+      onlyArgs(command, args, []);
+      if (options.status === undefined) throw new OrkError('this service reports no status', 'ORK_UNAVAILABLE');
+      return options.status();
+    case 'publication.status':
+    case 'publication.resume': {
+      onlyArgs(command, args, ['graph']);
+      const graph = graphArg(args);
+      if (graph === null) throw new OrkError(`${command} takes a graph ID`, 'ORK_VALIDATION');
+      const publisher = options.publisher ?? null;
+      if (publisher === null) throw new OrkError('this service has no publisher', 'ORK_UNAVAILABLE');
+      return command === 'publication.status' ? { status: publisher.status(graph) } : { status: publisher.resume(admin, graph) };
+    }
   }
 }
 

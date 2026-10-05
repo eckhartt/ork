@@ -6,8 +6,9 @@ import { OrkError } from './types.js';
  * entry (specification `01M44SZ5ZZ` §3, "Administrator commands").
  *
  * Key issue, list, revoke and rotate, repository registration, activation,
- * disconnect, reconnect and verification, and OAuth client, approval and
- * grant administration are served only on the service's private
+ * disconnect, reconnect and verification, OAuth client, approval and
+ * grant administration, the service's own status and publication resume
+ * are served only on the service's private
  * Unix socket, beside its protected host state, and only to a peer whose
  * kernel-reported identity is the configured service administrator. No HTTP
  * route, MCP tool, data key, OAuth token or GitHub grant reaches them.
@@ -52,6 +53,12 @@ export const ADMIN_COMMANDS = [
   'oauth.deny',
   'oauth.grants.list',
   'oauth.grants.revoke',
+  // Operating the running service (specification `01M44SZ5ZZ` §9, §11): its
+  // full diagnosis, and a graph's publication status or the audited resume
+  // after a divergence was reconciled by hand.
+  'service.status',
+  'publication.status',
+  'publication.resume',
 ] as const;
 export type AdminCommand = (typeof ADMIN_COMMANDS)[number];
 
