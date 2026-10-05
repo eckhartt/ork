@@ -40,8 +40,10 @@ export const HOME_LOCK_SLOT = 3;
 /**
  * Where the repository lock arrives: `<common>/ork/repo.lock`, `flock`ed by
  * the daemon itself through `bun:ffi` when it built the repository context
- * (`packages/daemon/src/repo/lock.ts`), and passed into each Git child that
- * runs against that repository.
+ * (`packages/core/src/supervised/lock.ts`, re-exported by the daemon's
+ * `repo/lock.ts`), and passed into each Git child that runs against that
+ * repository. The managed API service's per-graph lock arrives in the same
+ * slot.
  *
  * Optional in a way the home lock is not: a Git invocation made before any
  * repository context exists — resolving which checkout the caller means, say —
@@ -82,3 +84,38 @@ export const RUN_GIT_UNAVAILABLE = 125;
  * repository so that a lock could look free.
  */
 export const RUN_GIT_SURVIVORS = 'ork-run-git: survivors=';
+
+/**
+ * The slot of the runner's private status channel, and the flag naming it.
+ *
+ * A pipe the runner marks close-on-exec before Git exists, so Git and its
+ * descendants can neither write to it nor keep it open. It carries what the
+ * survivor ruling (`01M433BGE8`, §3) separates: Git's exit status the moment
+ * Git exits (`git-exit=`), each survivor Git left behind (`survivor`), and the
+ * end of the runner's lifetime (`drained`, then EOF). On Linux that lifetime
+ * is the whole subtree's: the runner is a child subreaper and waits for every
+ * orphan below Git before it exits.
+ *
+ * Slot 5 always, so the lock slots keep their numbers: a home-only invocation
+ * leaves slot 4 unopened rather than moving the channel down into it.
+ */
+export const RUN_GIT_STATUS_SLOT = 5;
+export const RUN_GIT_STATUS_FLAG = '--status-fd';
+
+/**
+ * The flag naming the Git executable by absolute path. The managed service
+ * always passes it; without it the runner runs `git` from the PATH it was
+ * given, which is the daemon's original behaviour.
+ */
+export const RUN_GIT_GIT_FLAG = '--git';
+
+/**
+ * What precedes the runner's boundary nonce on stdout and stderr.
+ *
+ * Git's descendants inherit Git's stdout and stderr, so neither stream ends
+ * when Git does. After reaping Git the runner writes this marker and a nonce
+ * of its own to both, and names the same nonce on the status channel: the
+ * bytes before the marker are Git's result, and nothing that inherited the
+ * pipes knows the nonce to forge one.
+ */
+export const RUN_GIT_BOUNDARY = 'ork-run-git-boundary:';

@@ -87,6 +87,33 @@ pub const RUN_GIT_UNAVAILABLE: i32 = 125;
 /// release" (specification `01M21RJYQP`, decision 3).
 pub const RUN_GIT_SURVIVORS: &str = "ork-run-git: survivors=";
 
+/// The slot of the runner's private status channel, where the caller asks for
+/// one with `--status-fd`.
+///
+/// A pipe only the runner holds: it is marked close-on-exec before Git is
+/// spawned, so neither Git nor anything Git starts can write to it, close it
+/// or keep it open. That is what lets it carry the two facts the survivor
+/// ruling (`01M433BGE8`, §3) separates — Git's exit status *the moment Git
+/// exits*, and the end of the runner's lifetime, which on Linux is the end of
+/// Git's whole subtree. Defined with the lock slots in `descriptors.ts`.
+pub const RUN_GIT_STATUS_SLOT: i32 = 5;
+
+/// What precedes the boundary nonce on stdout and stderr once Git has exited.
+///
+/// Git's descendants inherit Git's stdout and stderr, so Git exiting does not
+/// end either stream. The runner writes this marker and a nonce of its own
+/// making to both after reaping Git: every byte before it was written by Git
+/// (or by a descendant while Git still lived), and the status line names the
+/// same nonce so nothing that inherited the pipes can forge the boundary.
+pub const RUN_GIT_BOUNDARY: &str = "ork-run-git-boundary:";
+
+/// The Git options every supervised child runs with, ahead of the caller's
+/// own arguments (`01M433BGE8`, §2): automatic maintenance runs inside the
+/// command and its lock use ends with the command, instead of daemonizing out
+/// of the runner's process group while holding the inherited descriptors.
+pub const RUN_GIT_FORCED_OPTIONS: [&str; 4] =
+    ["-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"];
+
 /// How long a starter — winner or loser — waits for the elected owner to
 /// become ready before reporting what it observed. It never kills the owner.
 pub const STARTUP_WAIT: Duration = Duration::from_secs(10);
@@ -260,6 +287,14 @@ pub enum Command {
         repo_lock_fd: Option<i32>,
         /// Git's own arguments, verbatim, from after the `--`.
         args: Vec<String>,
+        /// The Git executable, by absolute path, where the caller names one.
+        /// Absent, `git` is found on the PATH the caller handed this runner —
+        /// the daemon's original behaviour, kept as it was.
+        git: Option<String>,
+        /// The slot of the private status channel, where the caller wants one
+        /// (`RUN_GIT_STATUS_SLOT`). Absent, the runner reports as it always
+        /// has: survivors on stderr, and nothing until it exits.
+        status_fd: Option<i32>,
     },
 }
 
@@ -274,6 +309,11 @@ pub struct RunGitPlan {
     /// the order they were named. Home first, repository second where present.
     pub slots: Vec<i32>,
     pub args: Vec<String>,
+    /// The Git executable: an absolute path, or `git` from the caller's PATH.
+    pub git: String,
+    /// The status channel's slot, where there is one. Not in `slots`: it is
+    /// the one descriptor that must *not* survive the exec into Git.
+    pub status_fd: Option<i32>,
 }
 
 /// Check a `run-git` before anything is spawned.
@@ -284,7 +324,7 @@ pub struct RunGitPlan {
 /// something anyway would produce a Git child that is not fenced by the thing
 /// the caller believes fences it.
 pub fn run_git_plan(command: &Command) -> Result<RunGitPlan, String> {
-    let Command::RunGit { cwd, home_lock_fd, repo_lock_fd, args } = command else {
+    let Command::RunGit { cwd, home_lock_fd, repo_lock_fd, args, git, status_fd } = command else {
         return Err("not a run-git".into());
     };
     if cwd.is_empty() {
@@ -310,7 +350,25 @@ pub fn run_git_plan(command: &Command) -> Result<RunGitPlan, String> {
             slots[0]
         ));
     }
-    Ok(RunGitPlan { cwd: cwd.clone(), slots, args: args.clone() })
+    if let Some(status) = status_fd {
+        if *status < 3 || slots.contains(status) {
+            return Err(format!(
+                "status slot {status} is stdio or a lock slot: the status channel is a descriptor \
+                 of its own, and it must not be one the git child inherits"
+            ));
+        }
+    }
+    let git = match git {
+        None => "git".to_string(),
+        Some(path) if Path::new(path).is_absolute() => path.clone(),
+        Some(path) => {
+            return Err(format!(
+                "--git wants an absolute path, got {path}: a git named relative to anything \
+                 is a git chosen by whoever controls that thing"
+            ))
+        }
+    };
+    Ok(RunGitPlan { cwd: cwd.clone(), slots, args: args.clone(), git, status_fd: *status_fd })
 }
 
 /// Argument parsing, kept pure. Unknown flags are refused rather than ignored:
@@ -397,6 +455,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut cwd = None;
             let mut home_lock_fd = None;
             let mut repo_lock_fd = None;
+            let mut git = None;
+            let mut status_fd = None;
             let mut git_args: Vec<String> = Vec::new();
             let mut separated = false;
             while let Some(flag) = rest.next() {
@@ -421,6 +481,14 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                                 .map_err(|_| format!("--repo-lock-fd wants a number, got {raw}"))?,
                         );
                     }
+                    "--git" => git = Some(want("--git", &mut rest)?),
+                    "--status-fd" => {
+                        let raw = want("--status-fd", &mut rest)?;
+                        status_fd = Some(
+                            raw.parse::<i32>()
+                                .map_err(|_| format!("--status-fd wants a number, got {raw}"))?,
+                        );
+                    }
                     other => return Err(format!("unknown option {other}")),
                 }
             }
@@ -436,13 +504,16 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 home_lock_fd,
                 repo_lock_fd,
                 args: git_args,
+                git,
+                status_fd,
             })
         }
         Some(other) => Err(format!("unknown command {other}")),
         None => Err("usage: ork-service-host start [--repo DIR] [--bun BIN] [--daemon JS] \
                      [--stop-sequence N] \
                      | status | force-stop [--grace-ms N] [--by WHO] | proc-start --pid N \
-                     | run-git --cwd DIR --home-lock-fd N [--repo-lock-fd N] -- GIT ARGS"
+                     | run-git --cwd DIR --home-lock-fd N [--repo-lock-fd N] [--git ABS] \
+                     [--status-fd N] -- GIT ARGS"
             .into()),
     }
 }
@@ -931,6 +1002,100 @@ impl Report {
     }
 }
 
+// ── run-git on Linux: the subtree, and who is in it ──────────────────────
+
+/// The fields of `/proc/<pid>/stat` that survivor reporting reads.
+///
+/// Pure, so the parse that every report and every identity depends on is held
+/// by `cargo test` without a process table: `comm` is whatever the process
+/// named itself, spaces and parentheses included, so the numeric fields are
+/// read **after the last `)`** and never by splitting the whole line
+/// (process-identity ruling `01M433BFZV`, §1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcStat {
+    pub pid: i32,
+    pub comm: String,
+    /// `R`, `S`, `D`, `Z`, … A zombie has exited: its descriptors, and so its
+    /// locks, closed when it did.
+    pub state: char,
+    pub ppid: i32,
+    /// Field 22: clock ticks since boot at which the process started.
+    pub start_ticks: u64,
+}
+
+/// Parse one `/proc/<pid>/stat`, or refuse: malformed is never guessed at.
+pub fn parse_proc_stat(text: &str) -> Option<ProcStat> {
+    let open = text.find(" (")?;
+    let close = text.rfind(')')?;
+    if close < open {
+        return None;
+    }
+    let pid = text[..open].trim().parse::<i32>().ok()?;
+    let comm = text[open + 2..close].to_string();
+    // After the `)`: field 3 (state) onwards, so field N is index N - 3.
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let state = rest.first()?.chars().next()?;
+    let ppid = rest.get(1)?.parse::<i32>().ok()?;
+    let start_ticks = rest.get(22 - 3)?.parse::<u64>().ok()?;
+    Some(ProcStat { pid, comm, state, ppid, start_ticks })
+}
+
+/// The Linux process identity token: boot, PID namespace of the reader, and
+/// start ticks — exact integers, no clock arithmetic (`01M433BFZV`, §1–§2).
+pub fn linux_identity(boot_id: &str, pid_ns: u64, start_ticks: u64) -> String {
+    format!("linux:{}:{pid_ns}:{start_ticks}", boot_id.trim())
+}
+
+/// Every live process below `root` in this table, nearest first.
+///
+/// This is the question the survivor ruling asks after Git exits (`01M433BGE8`
+/// §1): with the runner a child subreaper, an orphaned descendant — a `setsid`
+/// escapee included — is re-parented to the runner, so "the runner's subtree"
+/// is exactly the set of processes Git left behind. A process group cannot
+/// answer it, which is the defect the old Linux fallback had: once Git exits
+/// its orphans are no longer waitable through the group, and the count came
+/// back zero exactly when survivors existed. Zombies are left out: they have
+/// exited and hold nothing.
+pub fn subtree(root: i32, table: &[ProcStat]) -> Vec<ProcStat> {
+    let mut found: Vec<ProcStat> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for entry in table.iter().filter(|e| e.ppid == parent && e.pid != root) {
+            if found.iter().any(|f| f.pid == entry.pid) {
+                continue;
+            }
+            frontier.push(entry.pid);
+            if entry.state != 'Z' {
+                found.push(entry.clone());
+            }
+        }
+    }
+    found
+}
+
+/// A process name made safe for a one-line report: `comm` is chosen by the
+/// process, and a newline in it must not become a line of protocol.
+pub fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// The status-channel line written the moment Git exits.
+pub fn git_exit_line(code: i32, git_pid: u32, nonce: &str) -> String {
+    format!("git-exit={code} pid={git_pid} boundary={nonce}\n")
+}
+
+/// The status-channel line naming one survivor. `comm` is last because it is
+/// the one field that may contain spaces.
+pub fn survivor_line(entry: &ProcStat, identity: Option<&str>) -> String {
+    format!(
+        "survivor pid={} ppid={} identity={} comm={}\n",
+        entry.pid,
+        entry.ppid,
+        identity.unwrap_or("unavailable"),
+        printable(&entry.comm)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,6 +1448,8 @@ mod tests {
                 home_lock_fd: 3,
                 repo_lock_fd: Some(4),
                 args: run_git_args(&["commit", "-m", "--repo is a subject, not a flag"]),
+                git: None,
+                status_fd: None,
             }
         );
     }
@@ -1334,6 +1501,8 @@ mod tests {
             home_lock_fd: 2,
             repo_lock_fd: None,
             args: run_git_args(&["status"]),
+            git: None,
+            status_fd: None,
         })
         .expect_err("refused");
         assert!(stdio.contains("stdio"), "{stdio}");
@@ -1344,6 +1513,8 @@ mod tests {
             home_lock_fd: 3,
             repo_lock_fd: Some(3),
             args: run_git_args(&["status"]),
+            git: None,
+            status_fd: None,
         })
         .expect_err("refused");
         assert!(shared.contains("slot 3"), "{shared}");
@@ -1356,6 +1527,8 @@ mod tests {
             home_lock_fd: 3,
             repo_lock_fd: Some(4),
             args: vec![],
+            git: None,
+            status_fd: None,
         })
         .expect_err("refused");
         assert!(empty.contains("after --"), "{empty}");
@@ -1365,6 +1538,8 @@ mod tests {
             home_lock_fd: 3,
             repo_lock_fd: Some(4),
             args: run_git_args(&["status"]),
+            git: None,
+            status_fd: None,
         })
         .expect_err("refused");
         assert!(nowhere.contains("--cwd"), "{nowhere}");
@@ -1384,6 +1559,117 @@ mod tests {
         ]))
         .expect_err("refused");
         assert!(err.contains("--fence"), "{err}");
+    }
+
+    #[test]
+    fn run_git_takes_an_absolute_git_and_a_status_slot() {
+        let verb = parse_args(&run_git_args(&[
+            "run-git", "--cwd", "/w", "--home-lock-fd", "3", "--repo-lock-fd", "4", "--git",
+            "/opt/git/bin/git", "--status-fd", "5", "--", "status",
+        ]))
+        .expect("parses");
+        let plan = run_git_plan(&verb).expect("a plan");
+        assert_eq!(plan.git, "/opt/git/bin/git");
+        assert_eq!(plan.status_fd, Some(RUN_GIT_STATUS_SLOT));
+        // The status slot is not a lock slot: it must not reach Git.
+        assert_eq!(plan.slots, vec![HOME_LOCK_SLOT, REPO_LOCK_SLOT]);
+
+        // Without either, the daemon's original runner: PATH git, no channel.
+        let plain = run_git_plan(
+            &parse_args(&run_git_args(&["run-git", "--cwd", "/w", "--home-lock-fd", "3", "--", "status"]))
+                .expect("parses"),
+        )
+        .expect("a plan");
+        assert_eq!(plain.git, "git");
+        assert_eq!(plain.status_fd, None);
+    }
+
+    #[test]
+    fn run_git_refuses_a_relative_git_and_a_status_slot_that_is_a_lock() {
+        let relative = parse_args(&run_git_args(&[
+            "run-git", "--cwd", "/w", "--home-lock-fd", "3", "--git", "bin/git", "--", "status",
+        ]))
+        .and_then(|verb| run_git_plan(&verb))
+        .expect_err("refused");
+        assert!(relative.contains("absolute"), "{relative}");
+
+        for slot in ["1", "3", "4"] {
+            let shared = parse_args(&run_git_args(&[
+                "run-git", "--cwd", "/w", "--home-lock-fd", "3", "--repo-lock-fd", "4",
+                "--status-fd", slot, "--", "status",
+            ]))
+            .and_then(|verb| run_git_plan(&verb))
+            .expect_err("refused");
+            assert!(shared.contains("status slot"), "{shared}");
+        }
+    }
+
+    // ── /proc parsing, the subtree and process identity ────────────────
+
+    fn stat(pid: i32, comm: &str, state: char, ppid: i32, ticks: u64) -> String {
+        // Fields 3..=22 with the real positions: state, ppid, then 17 fillers,
+        // then starttime as field 22.
+        let fillers = (5..=21).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+        format!("{pid} ({comm}) {state} {ppid} {fillers} {ticks} 0 0\n")
+    }
+
+    #[test]
+    fn a_stat_line_is_read_after_the_last_parenthesis() {
+        let hostile = stat(41, "evil) R 1 (x", 'S', 7, 123_456);
+        let parsed = parse_proc_stat(&hostile).expect("parses");
+        assert_eq!(parsed.pid, 41);
+        assert_eq!(parsed.comm, "evil) R 1 (x");
+        assert_eq!(parsed.state, 'S');
+        assert_eq!(parsed.ppid, 7);
+        assert_eq!(parsed.start_ticks, 123_456);
+
+        let spaced = parse_proc_stat(&stat(9, "git maint", 'R', 1, 5)).expect("parses");
+        assert_eq!(spaced.comm, "git maint");
+
+        // Malformed refuses rather than guessing.
+        assert_eq!(parse_proc_stat("41 (git S 7"), None);
+        assert_eq!(parse_proc_stat("x (git) S 7 1 2"), None);
+        assert_eq!(parse_proc_stat("41 (git) S 7 1 2"), None);
+    }
+
+    #[test]
+    fn the_identity_token_is_boot_namespace_and_ticks() {
+        assert_eq!(
+            linux_identity("0f7a3c1e-1111-2222-3333-444455556666\n", 4026531836, 98765),
+            "linux:0f7a3c1e-1111-2222-3333-444455556666:4026531836:98765"
+        );
+    }
+
+    #[test]
+    fn the_subtree_is_every_live_descendant_and_no_zombie() {
+        let table: Vec<ProcStat> = [
+            stat(100, "runner", 'S', 1, 1),
+            stat(101, "git", 'Z', 100, 2),
+            // A setsid escapee, re-parented to the subreaper runner.
+            stat(102, "git-gc", 'S', 100, 3),
+            stat(103, "pack-objects", 'R', 102, 4),
+            stat(104, "exited", 'Z', 102, 5),
+            stat(200, "unrelated", 'S', 1, 6),
+            stat(201, "unrelated-child", 'S', 200, 7),
+        ]
+        .iter()
+        .map(|line| parse_proc_stat(line).expect("parses"))
+        .collect();
+        let mut pids: Vec<i32> = subtree(100, &table).iter().map(|e| e.pid).collect();
+        pids.sort();
+        assert_eq!(pids, vec![102, 103]);
+        assert!(subtree(200, &table).iter().all(|e| e.pid == 201));
+        assert!(subtree(999, &table).is_empty());
+    }
+
+    #[test]
+    fn protocol_lines_are_single_lines_whatever_comm_says() {
+        let entry = parse_proc_stat(&stat(7, "a\nb", 'S', 1, 3)).expect("parses");
+        let line = survivor_line(&entry, Some("linux:b:1:3"));
+        assert_eq!(line, "survivor pid=7 ppid=1 identity=linux:b:1:3 comm=a?b\n");
+        assert_eq!(line.matches('\n').count(), 1);
+        assert_eq!(git_exit_line(0, 42, "ab12"), "git-exit=0 pid=42 boundary=ab12\n");
+        assert_eq!(survivor_line(&entry, None), "survivor pid=7 ppid=1 identity=unavailable comm=a?b\n");
     }
 
     /// The slots are defined once, in TypeScript, and this is the Rust half.
@@ -1421,5 +1707,9 @@ mod tests {
         )));
         assert!(text.contains("export const HOME_LOCK_FLAG = '--home-lock-fd';"));
         assert!(text.contains("export const REPO_LOCK_FLAG = '--repo-lock-fd';"));
+        assert!(text.contains(&format!("export const RUN_GIT_STATUS_SLOT = {RUN_GIT_STATUS_SLOT};")));
+        assert!(text.contains("export const RUN_GIT_STATUS_FLAG = '--status-fd';"));
+        assert!(text.contains("export const RUN_GIT_GIT_FLAG = '--git';"));
+        assert!(text.contains(&format!("export const RUN_GIT_BOUNDARY = '{RUN_GIT_BOUNDARY}';")));
     }
 }

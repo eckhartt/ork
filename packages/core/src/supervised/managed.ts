@@ -1,0 +1,836 @@
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
+import { isUlid } from '../ids.js';
+import { OrkStore } from '../store.js';
+import { OrkError } from '../types.js';
+import { acquirePermanentLock, heldInThisProcess, type PermanentLock } from './lock.js';
+import { describeHolders, scanHolders, type HolderScan } from './procfs.js';
+import { supervisedRunner, type SupervisedRunner, type Supervision, type SurvivorRecord } from './runner.js';
+
+/**
+ * ManagedStore ownership and the supervised Git runner, as the additive API
+ * service uses them (specification `01M44SZ5ZZ` §1 module table, §9).
+ *
+ * The narrow interface between the service and every Git process it starts:
+ *
+ * - **Permanent locks.** An exclusive `flock` on `<home>/service.lock` for
+ *   the whole service, and one on `<home>/graphs/<graph>/graph.lock` per
+ *   open graph. Lock files are created once, never unlinked, never truncated,
+ *   never written and never explicitly unlocked: the descriptor is the lock,
+ *   and closing it is the only release. A held lock refuses with the holders
+ *   named from `/proc` (`ORK_SERVICE_HELD`, `ORK_REPO_HELD`) — never a wait,
+ *   never a timeout, never a takeover.
+ * - **Inherited ownership.** Every Git child runs under the native runner with
+ *   both descriptors inherited (slots 3 and 4), so Git and anything Git leaves
+ *   behind hold the same open file descriptions; the runner is a Linux child
+ *   subreaper and its lifetime is the whole subtree's.
+ * - **Fail-closed admission.** A runner that is absent, cannot run, or is
+ *   killed closes admission for the whole service (`ORK_ADMISSION_CLOSED`).
+ *   There is no direct-Git fallback anywhere in this module — it imports no
+ *   direct spawner at all (`test/supervised.test.ts` holds that by source).
+ * - **Constrained invocations.** Only allowlisted verbs, options and
+ *   positional shapes reach Git; every path argument must be one of this
+ *   graph's own service-owned paths; the environment is built from nothing,
+ *   with global/system configuration, user hooks, signing, credential helpers,
+ *   pagers, editors, replace objects and in-tree attributes (and so content
+ *   filters and `working-tree-encoding`) all switched off. Maintenance is a
+ *   method of its own, explicitly supervised, and no client-shaped invocation
+ *   can reach it.
+ * - **Drain, not kill.** `close()`/`stop()` close admission, wait for every
+ *   runner — and so every descendant — to exit, then report survivors and any
+ *   process still holding a lock before closing their own descriptors.
+ *
+ * What it deliberately does not do: no shared checkout registry, no
+ * repository incarnation handles, no daemon dispatcher, and no claim about
+ * physical continuity after descriptors close (§9; ext4 identity is
+ * separately owned). Protected-root enrollment, witness files and SQLite
+ * belong to the managed-state work; this module's root checks are only the
+ * minimum it needs to refuse an obviously foreign directory.
+ */
+
+/** The oldest Git the managed service runs (§9: the orphan-worktree path, and `GIT_ATTR_SOURCE`). */
+export const MANAGED_GIT_MINIMUM = { major: 2, minor: 42 } as const;
+
+/** The service home's lock is held by another owner or a survivor of one. */
+export const ORK_SERVICE_HELD = 'ORK_SERVICE_HELD';
+/** A graph's lock is held — by a survivor of this home, or anything else (ruling `01M433BGE8` §6). */
+export const ORK_REPO_HELD = 'ORK_REPO_HELD';
+/** The native runner is absent, not executable, failed, or was killed. */
+export const ORK_RUNNER_UNAVAILABLE = 'ORK_RUNNER_UNAVAILABLE';
+/** Admission is closed; no Git child is started. */
+export const ORK_ADMISSION_CLOSED = 'ORK_ADMISSION_CLOSED';
+/** An invocation outside the allowlist. */
+export const ORK_GIT_REFUSED = 'ORK_GIT_REFUSED';
+/** The configured Git is older than `MANAGED_GIT_MINIMUM`, or would not say. */
+export const ORK_GIT_UNSUPPORTED = 'ORK_GIT_UNSUPPORTED';
+/** The managed repository carries configuration or files this service never writes. */
+export const ORK_GIT_CONFIG = 'ORK_GIT_CONFIG';
+/** A service-owned root is missing, foreign, a symlink, or not owner-only. */
+export const ORK_MANAGED_ROOT = 'ORK_MANAGED_ROOT';
+
+/** A refusal that names who holds the lock. */
+export class OrkHeldError extends OrkError {
+  constructor(
+    message: string,
+    code: string,
+    readonly lockPath: string,
+    readonly holders: HolderScan,
+  ) {
+    super(message, code);
+    this.name = 'OrkHeldError';
+  }
+}
+
+/** The author/committer identity every managed commit carries. */
+export interface ManagedGitIdentity {
+  name: string;
+  email: string;
+}
+
+export interface ManagedServiceOptions {
+  /** The service home: absolute, existing, owner-only, this user's, no symlink. */
+  home: string;
+  /** The native runner (`ork-service-host`) by absolute path. Never PATH. */
+  runner: string;
+  /** The Git executable by absolute path. Never PATH. */
+  git: string;
+  identity: ManagedGitIdentity;
+}
+
+/** What a drain found: who Git left behind, and who still holds the lock. */
+export interface DrainReport {
+  /** Every survivor the runners named while this owner held the lock. */
+  survivors: SurvivorRecord[];
+  /** Processes other than this one holding the lock file after the drain. */
+  holders: HolderScan;
+}
+
+export interface StopReport {
+  graphs: Record<string, DrainReport>;
+  home: DrainReport;
+}
+
+/** Why admission closed, once it has. */
+export interface Admission {
+  open: boolean;
+  reason: string | null;
+}
+
+// ── the policy, pure ────────────────────────────────────────────────────
+
+/** The empty tree, by object format: what in-tree attributes are read from. */
+const EMPTY_TREE = {
+  sha1: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
+} as const;
+
+/**
+ * Configuration every managed Git child runs with, after anything else on its
+ * command line (the last `-c` wins). Each line closes one way a Git child
+ * could run something, reach somewhere or transform content the service did
+ * not decide on.
+ */
+export function enforcedConfig(identity: ManagedGitIdentity): string[] {
+  const pairs = [
+    'core.hooksPath=/dev/null', // no hook of any kind
+    'core.fsmonitor=false', // no fsmonitor hook process
+    'core.attributesFile=/dev/null', // no user attributes file
+    'core.excludesFile=/dev/null', // no user ignore file
+    'core.askPass=', // no askpass program
+    'credential.helper=', // empty resets the helper list: none runs
+    'protocol.allow=never', // no transport of any kind in this slice
+    'commit.gpgSign=false', // no signing command
+    'tag.gpgSign=false',
+    'log.showSignature=false', // no verification command
+    'core.autocrlf=false', // bytes in are bytes committed
+    'core.safecrlf=false',
+    'core.useReplaceRefs=false', // no replace-object indirection
+    'submodule.recurse=false',
+    'core.pager=cat',
+    'maintenance.autoDetach=false', // ruling 01M433BGE8 §2 (the runner adds these too)
+    'gc.autoDetach=false',
+    `user.name=${identity.name}`,
+    `user.email=${identity.email}`,
+  ];
+  return pairs.flatMap((pair) => ['-c', pair]);
+}
+
+/**
+ * The whole environment of a managed Git child, built from nothing.
+ *
+ * No inherited variable reaches Git: not HOME (so no `~/.gitconfig`), not
+ * XDG_CONFIG_HOME, not GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE, not
+ * GIT_EXEC_PATH, GIT_SSH*, GIT_ASKPASS, GIT_TRACE*, GIT_ALTERNATE_OBJECT_
+ * DIRECTORIES, GIT_CONFIG_PARAMETERS or anything a client could have set.
+ */
+export function managedEnv(input: {
+  git: string;
+  scratchHome: string;
+  identity: ManagedGitIdentity;
+  objectFormat?: 'sha1' | 'sha256';
+}): NodeJS.ProcessEnv {
+  return {
+    PATH: `${dirname(input.git)}:/usr/bin:/bin`,
+    HOME: input.scratchHome,
+    XDG_CONFIG_HOME: join(input.scratchHome, '.config'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
+    // In-tree `.gitattributes` are read from the empty tree, not the
+    // worktree or index: no `filter=`, `working-tree-encoding=`, `eol`,
+    // `ident` or diff driver from graph content ever applies (Git >= 2.40).
+    GIT_ATTR_SOURCE: EMPTY_TREE[input.objectFormat ?? 'sha1'],
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_PAGER: 'cat',
+    PAGER: 'cat',
+    GIT_EDITOR: 'false',
+    GIT_AUTHOR_NAME: input.identity.name,
+    GIT_AUTHOR_EMAIL: input.identity.email,
+    GIT_COMMITTER_NAME: input.identity.name,
+    GIT_COMMITTER_EMAIL: input.identity.email,
+    LC_ALL: 'C',
+    LANG: 'C',
+    TZ: 'UTC',
+  };
+}
+
+/** What a graph's invocations may name. */
+export interface InvocationScope {
+  /** Directories Git may run in: the repository and its data worktree. */
+  cwds: readonly string[];
+  /** Absolute paths that may appear as arguments: the data worktree. */
+  paths: readonly string[];
+}
+
+/** A revision, ref or `rev:path` the store names. Never an option, never a URL. */
+const REVISION = /^(?![-.\/])(?!.*(?:\/\/|\\|\s|\.\.\/|:\/\/))[A-Za-z0-9._\/^{}:@~+-]{1,400}$/;
+/** A pathspec after `--`: relative, inside the tree, no magic, no NUL. */
+const PATHSPEC = /^(?![\/:])(?!.*(?:^|\/)\.\.(?:\/|$))[^\0\n]{1,400}$/;
+const COUNT = /^\d{1,6}$/;
+
+type Flag = 'bare' | { value: RegExp };
+
+interface VerbRule {
+  flags: Record<string, Flag>;
+  /** Positional (non-option) arguments before any `--`. */
+  positional: 'none' | 'revision' | 'HEAD' | 'user.email';
+  /** Whether `--` and pathspecs may follow. */
+  pathspecs: boolean;
+}
+
+const bare: Flag = 'bare';
+
+/**
+ * Every verb a store needs, with every option it uses. Anything else —
+ * another verb, another option, a path, a URL, a remote, `-C`, `--git-dir`,
+ * `--exec-path`, `--output`, `--upload-pack` — refuses. `fetch`, `push`,
+ * `pull`, `clone`, `remote`, `config` writes, `branch` from a remote and the
+ * maintenance verbs are absent on purpose: publication is its own supervised
+ * operation, and maintenance is `ManagedGraph.maintain()`.
+ */
+const VERBS: Record<string, VerbRule> = {
+  'rev-parse': {
+    flags: {
+      '--show-toplevel': bare,
+      '--git-common-dir': bare,
+      '--verify': bare,
+      '--quiet': bare,
+      '--abbrev-ref': bare,
+      '--git-path': { value: /^[A-Za-z_-]{1,40}$/ },
+    },
+    positional: 'revision',
+    pathspecs: false,
+  },
+  'symbolic-ref': { flags: { '--short': bare, '-q': bare }, positional: 'HEAD', pathspecs: false },
+  'cat-file': { flags: { '-e': bare }, positional: 'revision', pathspecs: false },
+  status: {
+    flags: {
+      '--porcelain': bare,
+      '--porcelain=v1': bare,
+      '-z': bare,
+      '--untracked-files=all': bare,
+      '--ignored=matching': bare,
+    },
+    positional: 'none',
+    pathspecs: false,
+  },
+  'ls-files': { flags: { '-v': bare, '-z': bare }, positional: 'none', pathspecs: false },
+  add: { flags: { '-A': bare }, positional: 'none', pathspecs: true },
+  reset: { flags: { '--quiet': bare }, positional: 'none', pathspecs: true },
+  diff: { flags: { '--cached': bare, '--name-only': bare, '-z': bare }, positional: 'none', pathspecs: false },
+  'diff-tree': {
+    flags: { '--root': bare, '--no-commit-id': bare, '--name-only': bare, '-r': bare, '-z': bare },
+    positional: 'revision',
+    pathspecs: false,
+  },
+  'rev-list': { flags: { '--parents': bare, '-n1': bare }, positional: 'revision', pathspecs: false },
+  log: {
+    flags: {
+      '-1': bare,
+      '-n': { value: COUNT },
+      '--date=short': bare,
+      '--name-only': bare,
+      '--no-renames': bare,
+      '--reverse': bare,
+    },
+    positional: 'revision',
+    pathspecs: true,
+  },
+  commit: {
+    flags: {
+      '--quiet': bare,
+      '--no-verify': bare,
+      '--cleanup=verbatim': bare,
+      '-m': { value: /^[^\0]{0,65536}$/ },
+    },
+    positional: 'none',
+    pathspecs: false,
+  },
+  config: { flags: {}, positional: 'user.email', pathspecs: false },
+};
+
+/** `--format=` is the one option family with a free value; it reads, never runs. */
+const FORMAT = /^--format=[^\0\n]{0,200}$/;
+
+/** The `-c` pairs a store may put in front of a verb; all are superseded by `enforcedConfig`. */
+const CALLER_CONFIG = /^(?:core\.hooksPath=\/dev\/null|commit\.gpgSign=false|user\.name=[^\0\n]{0,200}|user\.email=[^\0\n]{0,200})$/;
+
+/**
+ * Check one invocation against the allowlist and return the arguments Git
+ * will actually see: the enforced configuration, then the verb and its
+ * arguments. Throws `ORK_GIT_REFUSED` naming what was refused.
+ */
+export function constrainArgs(
+  args: readonly string[],
+  cwd: string,
+  scope: InvocationScope,
+  identity: ManagedGitIdentity,
+): string[] {
+  const refuse = (why: string): never => {
+    throw new OrkError(`managed git refused ${JSON.stringify(args)}: ${why}`, ORK_GIT_REFUSED);
+  };
+  if (!isAbsolute(cwd) || !scope.cwds.includes(resolve(cwd))) {
+    refuse(`${cwd} is not one of this graph's own directories`);
+  }
+  let i = 0;
+  while (args[i] === '-c') {
+    const pair = args[i + 1];
+    if (pair === undefined || !CALLER_CONFIG.test(pair)) refuse(`configuration ${pair ?? '(missing)'}`);
+    i += 2;
+  }
+  const verb = args[i];
+  const rest = args.slice(i + 1);
+  if (verb === '--version' && rest.length === 0) return [...enforcedConfig(identity), '--version'];
+  if (verb === 'worktree') return [...enforcedConfig(identity), 'worktree', ...worktreeArgs(rest, scope, refuse)];
+  const rule = verb === undefined ? undefined : VERBS[verb];
+  if (rule === undefined) return refuse(`verb ${verb ?? '(none)'} is not allowlisted`);
+  const out: string[] = [];
+  let positionals = 0;
+  for (let j = 0; j < rest.length; j += 1) {
+    const arg = rest[j]!;
+    if (arg === '--') {
+      if (!rule.pathspecs) refuse(`${verb} takes no pathspecs`);
+      const specs = rest.slice(j + 1);
+      for (const spec of specs) if (!PATHSPEC.test(spec)) refuse(`pathspec ${JSON.stringify(spec)}`);
+      out.push('--', ...specs);
+      break;
+    }
+    const flag = rule.flags[arg];
+    if (flag === 'bare') {
+      out.push(arg);
+      continue;
+    }
+    if (flag !== undefined) {
+      const value = rest[j + 1];
+      if (value === undefined || !flag.value.test(value)) refuse(`value for ${arg}`);
+      out.push(arg, value!);
+      j += 1;
+      continue;
+    }
+    if (verb === 'log' && FORMAT.test(arg)) {
+      out.push(arg);
+      continue;
+    }
+    if (arg.startsWith('-')) refuse(`option ${arg}`);
+    positionals += 1;
+    const ok =
+      rule.positional === 'revision'
+        ? REVISION.test(arg)
+        : rule.positional === 'HEAD'
+          ? arg === 'HEAD'
+          : rule.positional === 'user.email'
+            ? arg === 'user.email' && positionals === 1
+            : false;
+    if (!ok) refuse(`argument ${JSON.stringify(arg)}`);
+    out.push(arg);
+  }
+  if (rule.positional === 'user.email' && positionals !== 1) refuse('config reads user.email only');
+  return [...enforcedConfig(identity), verb!, ...out];
+}
+
+/** `worktree prune | add --orphan -b B P | add P B | remove --force P`, P being this graph's worktree. */
+function worktreeArgs(
+  rest: readonly string[],
+  scope: InvocationScope,
+  refuse: (why: string) => never,
+): string[] {
+  const path = (p: string | undefined): string => {
+    if (p === undefined || !isAbsolute(p) || !scope.paths.includes(resolve(p))) {
+      return refuse(`worktree path ${p ?? '(missing)'} is not this graph's own`);
+    }
+    return p;
+  };
+  const branch = (b: string | undefined): string =>
+    b !== undefined && REVISION.test(b) && !b.includes(':') ? b : refuse(`branch ${b ?? '(missing)'}`);
+  const [sub, ...more] = rest;
+  if (sub === 'prune' && more.length === 0) return ['prune'];
+  if (sub === 'add' && more[0] === '--orphan' && more[1] === '-b' && more.length === 4) {
+    return ['add', '--orphan', '-b', branch(more[2]), path(more[3])];
+  }
+  if (sub === 'add' && more.length === 2) return ['add', path(more[0]), branch(more[1])];
+  if (sub === 'remove' && more[0] === '--force' && more.length === 2) return ['remove', '--force', path(more[1])];
+  return refuse(`worktree ${sub ?? ''} in this form`);
+}
+
+/** Configuration keys a managed repository may carry: what `git init` writes, nothing else. */
+const LOCAL_CONFIG = new Set([
+  'core.repositoryformatversion',
+  'core.filemode',
+  'core.bare',
+  'core.logallrefupdates',
+  'core.ignorecase',
+  'core.precomposeunicode',
+  'extensions.objectformat',
+]);
+
+/**
+ * Refuse a repository carrying configuration or files this service never
+ * writes: includes, filters, hooks paths, alternates, grafts, an attributes
+ * file in the repository, per-worktree config — anything an imported or
+ * tampered repository could use to run or redirect something.
+ */
+export function checkLocalConfig(listing: string, commonDir: string): 'sha1' | 'sha256' {
+  let format: 'sha1' | 'sha256' = 'sha1';
+  for (const entry of listing.split('\0')) {
+    if (entry === '') continue;
+    const newline = entry.indexOf('\n');
+    const key = (newline < 0 ? entry : entry.slice(0, newline)).toLowerCase();
+    const value = newline < 0 ? '' : entry.slice(newline + 1);
+    if (!LOCAL_CONFIG.has(key)) {
+      throw new OrkError(`the managed repository's configuration sets ${key}, which this service never writes`, ORK_GIT_CONFIG);
+    }
+    if (key === 'extensions.objectformat') {
+      if (value !== 'sha1' && value !== 'sha256') {
+        throw new OrkError(`unknown object format ${value}`, ORK_GIT_CONFIG);
+      }
+      format = value;
+    }
+  }
+  for (const file of ['info/attributes', 'objects/info/alternates', 'info/grafts', 'config.worktree']) {
+    if (existsSync(join(commonDir, file))) {
+      throw new OrkError(`the managed repository holds ${file}, which this service never writes`, ORK_GIT_CONFIG);
+    }
+  }
+  return format;
+}
+
+/** `git version 2.42.0` → whether it meets the managed minimum. */
+export function supportedGitVersion(text: string): boolean {
+  const version = /^git version (\d+)\.(\d+)/.exec(text.trim());
+  if (version === null) return false;
+  const [major, minor] = [Number(version[1]), Number(version[2])];
+  return major > MANAGED_GIT_MINIMUM.major || (major === MANAGED_GIT_MINIMUM.major && minor >= MANAGED_GIT_MINIMUM.minor);
+}
+
+// ── the service ─────────────────────────────────────────────────────────
+
+/** Refuse a root that is not an owner-only directory of this user's, reached without a symlink. */
+function checkRoot(path: string): void {
+  const fail = (why: string): never => {
+    throw new OrkError(`${path} ${why} — refusing it as a managed root`, ORK_MANAGED_ROOT);
+  };
+  if (!isAbsolute(path)) fail('is not absolute');
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch {
+    return fail('does not exist');
+  }
+  if (stats.isSymbolicLink() || !stats.isDirectory()) fail('is not a directory');
+  if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) fail('belongs to another user');
+  if ((stats.mode & 0o077) !== 0) fail('is readable or writable by others');
+  if (realpathSync(path) !== resolve(path)) fail('is reached through a symlink');
+}
+
+function checkExecutable(path: string, what: string): void {
+  if (!isAbsolute(path)) {
+    throw new OrkError(`the ${what} must be named by absolute path, not ${path}`, ORK_RUNNER_UNAVAILABLE);
+  }
+  try {
+    accessSync(path, constants.X_OK);
+  } catch (err) {
+    throw new OrkError(
+      `the ${what} ${path} cannot be executed (${(err as Error).message}) — no git child is started ` +
+        'without it, and none is started any other way',
+      ORK_RUNNER_UNAVAILABLE,
+    );
+  }
+}
+
+/** A refusal for a lock someone else holds, with the holders named. */
+function heldError(path: string, code: string, what: string): OrkHeldError {
+  const here = heldInThisProcess(path);
+  const scan = scanHolders(statOf(path), { exclude: [process.pid] });
+  const who = here !== null ? 'held by this process already' : describeHolders(scan);
+  return new OrkHeldError(
+    `${what} is owned elsewhere: ${path} is ${who}. no timeout breaks this — it frees when the last ` +
+      'holder exits',
+    code,
+    path,
+    scan,
+  );
+}
+
+function statOf(path: string): { dev: bigint; ino: bigint } {
+  const stats = statSync(path, { bigint: true });
+  return { dev: stats.dev, ino: stats.ino };
+}
+
+/** Holders of a lock file other than this process. */
+function othersHolding(lock: PermanentLock): HolderScan {
+  return scanHolders({ dev: lock.dev, ino: lock.ino }, { exclude: [process.pid] });
+}
+
+export interface ManagedService {
+  readonly home: string;
+  readonly admission: Admission;
+  /** Git's `--version` line, as the runner reported it at open. */
+  readonly gitVersion: string;
+  /** Open a graph's managed repository under its permanent lock. */
+  openGraph(graphId: string, options?: { create?: boolean }): Promise<ManagedGraph>;
+  /** Other processes holding the home lock right now. */
+  holders(): HolderScan;
+  /** Close admission, drain every graph and runner, then close the home lock. */
+  stop(): Promise<StopReport>;
+}
+
+export interface ManagedGraph {
+  readonly graphId: string;
+  /** The managed repository. */
+  readonly repository: string;
+  /** Its data worktree. */
+  readonly worktree: string;
+  readonly lockPath: string;
+  /** Every Git child this graph starts, constrained and supervised. */
+  readonly spawn: GitSpawn;
+  readonly seam: GitSeam;
+  readonly admission: Admission;
+  /** Runners still alive — Git, or something Git left behind. */
+  readonly live: number;
+  readonly survivors: readonly SurvivorRecord[];
+  /** Open (or, with `create`, initialize) the graph's OrkStore over this graph's seam. */
+  store(options?: { create?: boolean }): Promise<OrkStore>;
+  /** Explicit, supervised maintenance: `git maintenance run --task=gc --quiet`. */
+  maintain(): Promise<GitResult>;
+  /** Other processes holding this graph's lock right now. */
+  holders(): HolderScan;
+  /** Close admission, wait for every runner and descendant, report, release the lock. */
+  close(): Promise<DrainReport>;
+}
+
+/**
+ * Open the managed service: take the home lock, prove the runner and Git
+ * work through supervision, and return the interface every graph opens from.
+ *
+ * Refuses — and holds nothing afterwards — when the home lock is held
+ * (`ORK_SERVICE_HELD`, holders named), the runner is missing or cannot run
+ * Git (`ORK_RUNNER_UNAVAILABLE`), or Git is older than 2.42
+ * (`ORK_GIT_UNSUPPORTED`).
+ */
+export async function openManagedService(options: ManagedServiceOptions): Promise<ManagedService> {
+  const home = options.home;
+  checkRoot(home);
+  checkExecutable(options.runner, 'native runner');
+  checkExecutable(options.git, 'git executable');
+  const homeLockPath = join(home, 'service.lock');
+  const homeLock = acquirePermanentLock(homeLockPath, (path) =>
+    heldError(path, ORK_SERVICE_HELD, `the managed service home ${home}`),
+  );
+
+  // Service scratch, outside every graph's repository: Git's HOME (empty)
+  // and the template directory `git init` copies (empty, so no sample hooks,
+  // no `info/exclude`, no template config).
+  const scratch = join(home, 'git-env');
+  const scratchHome = join(scratch, 'home');
+  const template = join(scratch, 'template');
+  try {
+    for (const dir of [scratch, scratchHome, template]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      checkRoot(dir);
+    }
+    for (const dir of [scratchHome, template]) {
+      if (readdirSync(dir).length !== 0) {
+        throw new OrkError(`${dir} is not empty; the service never writes into it`, ORK_MANAGED_ROOT);
+      }
+    }
+  } catch (err) {
+    homeLock.release();
+    throw err;
+  }
+
+  const admission: Admission = { open: true, reason: null };
+  const graphs = new Map<string, ManagedGraphImpl>();
+  const close = (reason: string): void => {
+    if (!admission.open) return;
+    admission.open = false;
+    admission.reason = reason;
+    for (const graph of graphs.values()) graph.closeAdmission(reason);
+    homeRunner.closeAdmission();
+  };
+  const supervision = (): Supervision => ({
+    host: options.runner,
+    homeLockFd: homeLock.fd,
+    git: options.git,
+    onHostLost: (reason: string) => close(`runner unavailable: ${reason}`),
+    onRunnerKilled: (signal: string) =>
+      close(`a runner was killed by ${signal}; its git children are no longer supervised by this service`),
+  });
+  const homeRunner = supervisedRunner(supervision(), null);
+  const env = (format?: 'sha1' | 'sha256'): NodeJS.ProcessEnv =>
+    managedEnv({ git: options.git, scratchHome, identity: options.identity, objectFormat: format });
+
+  // The first supervised child: Git's version, through the runner, under the
+  // home lock. A runner that cannot do this much never admits anything.
+  let gitVersion: string;
+  try {
+    const probe = await homeRunner.spawn({ cwd: scratchHome, args: [...enforcedConfig(options.identity), '--version'], env: env() });
+    if (probe.code !== 0 || !admission.open) {
+      throw new OrkError(
+        `the native runner ${options.runner} could not run ${options.git}: ${admission.reason ?? (probe.stderr.trim() || `exit ${probe.code}`)}`,
+        ORK_RUNNER_UNAVAILABLE,
+      );
+    }
+    gitVersion = probe.stdout.trim();
+    if (!supportedGitVersion(gitVersion)) {
+      throw new OrkError(
+        `${options.git} reports '${gitVersion}'; the managed service needs Git ` +
+          `${MANAGED_GIT_MINIMUM.major}.${MANAGED_GIT_MINIMUM.minor} or newer`,
+        ORK_GIT_UNSUPPORTED,
+      );
+    }
+  } catch (err) {
+    close(`startup refused: ${(err as Error).message}`);
+    await homeRunner.settle();
+    homeLock.release();
+    throw err;
+  }
+
+  const service: ManagedService = {
+    home,
+    get admission(): Admission {
+      return { ...admission };
+    },
+    gitVersion,
+    async openGraph(graphId, openOptions = {}) {
+      if (!admission.open) throw new OrkError(`admission is closed: ${admission.reason}`, ORK_ADMISSION_CLOSED);
+      if (!isUlid(graphId)) throw new OrkError(`'${graphId}' is not a graph ID`, ORK_MANAGED_ROOT);
+      const root = join(home, 'graphs', graphId);
+      if (openOptions.create === true) mkdirSync(root, { recursive: true, mode: 0o700 });
+      checkRoot(join(home, 'graphs'));
+      checkRoot(root);
+      const lock = acquirePermanentLock(join(root, 'graph.lock'), (path) =>
+        heldError(path, ORK_REPO_HELD, `graph ${graphId}`),
+      );
+      const runner = supervisedRunner(supervision(), lock.fd);
+      try {
+        const graph = new ManagedGraphImpl({
+          graphId,
+          root,
+          lock,
+          runner,
+          env,
+          identity: options.identity,
+          template,
+          serviceAdmission: admission,
+          onClosed: () => graphs.delete(graphId),
+        });
+        await graph.prepare(openOptions.create === true);
+        graphs.set(graphId, graph);
+        return graph;
+      } catch (err) {
+        // Drain before letting go, as on every other path: a runner that ran
+        // a check still holds the lock until it has exited.
+        runner.closeAdmission();
+        await runner.settle();
+        lock.release();
+        throw err;
+      }
+    },
+    holders: () => othersHolding(homeLock),
+    async stop() {
+      close('the service is stopping');
+      const reports: Record<string, DrainReport> = {};
+      for (const [id, graph] of [...graphs]) reports[id] = await graph.close();
+      await homeRunner.settle();
+      const report: StopReport = {
+        graphs: reports,
+        home: { survivors: [...homeRunner.survivorRecords], holders: othersHolding(homeLock) },
+      };
+      homeLock.release();
+      return report;
+    },
+  };
+  return service;
+}
+
+class ManagedGraphImpl implements ManagedGraph {
+  readonly graphId: string;
+  readonly repository: string;
+  readonly worktree: string;
+  readonly lockPath: string;
+  readonly spawn: GitSpawn;
+  readonly seam: GitSeam;
+  private readonly own: Admission = { open: true, reason: null };
+  private format: 'sha1' | 'sha256' = 'sha1';
+  private readonly scope: InvocationScope;
+  private closing: Promise<DrainReport> | null = null;
+
+  constructor(
+    private readonly input: {
+      graphId: string;
+      root: string;
+      lock: PermanentLock;
+      runner: SupervisedRunner;
+      env: (format?: 'sha1' | 'sha256') => NodeJS.ProcessEnv;
+      identity: ManagedGitIdentity;
+      template: string;
+      serviceAdmission: Admission;
+      onClosed: () => void;
+    },
+  ) {
+    this.graphId = input.graphId;
+    this.repository = join(input.root, 'repo');
+    this.worktree = join(this.repository, '.git', 'ork', 'worktree');
+    this.lockPath = input.lock.path;
+    this.scope = { cwds: [this.repository, this.worktree], paths: [this.worktree] };
+    this.spawn = (invocation: GitInvocation) => this.run(invocation.cwd, () =>
+      constrainArgs(invocation.args, invocation.cwd, this.scope, input.identity),
+    );
+    this.seam = gitSeam(this.spawn);
+  }
+
+  get admission(): Admission {
+    if (!this.input.serviceAdmission.open) return { ...this.input.serviceAdmission };
+    return { ...this.own };
+  }
+
+  get live(): number {
+    return this.input.runner.live;
+  }
+
+  get survivors(): readonly SurvivorRecord[] {
+    return this.input.runner.survivorRecords;
+  }
+
+  closeAdmission(reason: string): void {
+    if (!this.own.open) return;
+    this.own.open = false;
+    this.own.reason = reason;
+    this.input.runner.closeAdmission();
+  }
+
+  /**
+   * Run one Git child, or refuse. Admission first, then the lock file must
+   * still be the inode this graph holds (a replaced or unlinked lock file
+   * closes admission), then the allowlist, then the runner.
+   */
+  private async run(cwd: string, argsFor: () => string[], internal = false): Promise<GitResult> {
+    const admission = this.admission;
+    if (!admission.open) {
+      throw new OrkError(`graph ${this.graphId}: admission is closed: ${admission.reason}`, ORK_ADMISSION_CLOSED);
+    }
+    let current: { dev: bigint; ino: bigint } | null = null;
+    try {
+      current = statOf(this.lockPath);
+    } catch {
+      current = null;
+    }
+    if (current === null || current.dev !== this.input.lock.dev || current.ino !== this.input.lock.ino) {
+      this.closeAdmission(`the lock file ${this.lockPath} no longer names the lock this graph holds`);
+      throw new OrkError(`graph ${this.graphId}: ${this.own.reason}`, ORK_ADMISSION_CLOSED);
+    }
+    if (!internal && !this.scope.cwds.includes(resolve(cwd))) {
+      throw new OrkError(`managed git refused cwd ${cwd}`, ORK_GIT_REFUSED);
+    }
+    const args = argsFor();
+    return this.input.runner.spawn({ cwd, args, env: this.input.env(this.format) });
+  }
+
+  /** An internal invocation: same runner, environment and configuration; not reachable by `spawn`. */
+  private async internal(cwd: string, args: string[]): Promise<GitResult> {
+    return this.run(cwd, () => [...enforcedConfig(this.input.identity), ...args], true);
+  }
+
+  /** Initialize the repository when asked to, then check what it carries. */
+  async prepare(create: boolean): Promise<void> {
+    if (!existsSync(join(this.repository, '.git'))) {
+      if (!create) {
+        throw new OrkError(`graph ${this.graphId} has no managed repository at ${this.repository}`, ORK_MANAGED_ROOT);
+      }
+      if (existsSync(this.repository) && readdirSync(this.repository).length !== 0) {
+        throw new OrkError(`${this.repository} exists and is not a repository; refusing to adopt it`, ORK_MANAGED_ROOT);
+      }
+      mkdirSync(this.repository, { recursive: true, mode: 0o700 });
+      const init = await this.internal(this.input.root, [
+        'init',
+        '--quiet',
+        `--template=${this.input.template}`,
+        '--initial-branch=main',
+        this.repository,
+      ]);
+      if (init.code !== 0) throw new OrkError(`git init failed: ${init.stderr.trim()}`, ORK_GIT_CONFIG);
+    }
+    checkRoot(this.repository);
+    const listing = await this.internal(this.repository, ['config', '--local', '--no-includes', '--list', '-z']);
+    if (listing.code !== 0) {
+      throw new OrkError(`could not read the managed repository's configuration: ${listing.stderr.trim()}`, ORK_GIT_CONFIG);
+    }
+    this.format = checkLocalConfig(listing.stdout, join(this.repository, '.git'));
+  }
+
+  async store(options: { create?: boolean } = {}): Promise<OrkStore> {
+    const opts = { spawnGit: this.spawn, worktreeDir: this.worktree };
+    return options.create === true ? OrkStore.init(this.repository, opts) : OrkStore.open(this.repository, opts);
+  }
+
+  async maintain(): Promise<GitResult> {
+    return this.internal(this.worktree, ['maintenance', 'run', '--task=gc', '--quiet']);
+  }
+
+  holders(): HolderScan {
+    return othersHolding(this.input.lock);
+  }
+
+  close(): Promise<DrainReport> {
+    if (this.closing === null) {
+      this.closing = (async () => {
+        this.closeAdmission('the graph is closing');
+        // Started work finishes: nothing is signalled, and the runner's
+        // lifetime is its whole subtree's.
+        await this.input.runner.settle();
+        const report: DrainReport = {
+          survivors: [...this.input.runner.survivorRecords],
+          holders: othersHolding(this.input.lock),
+        };
+        this.input.lock.release();
+        this.input.onClosed();
+        return report;
+      })();
+    }
+    return this.closing;
+  }
+}

@@ -301,7 +301,15 @@ beforeAll(async () => {
     join(bin, 'git'),
     [
       '#!/bin/sh',
-      'if [ -n "$ORK_STALL_DIR" ] && [ "$PWD" = "$ORK_STALL_DIR" ] && [ "$1" = "push" ]; then',
+      // The verb, past the `-c` pairs the supervised runner puts first
+      // (survivor ruling `01M433BGE8` §2 forbids detached auto-maintenance).
+      'verb=""; skip=0',
+      'for a in "$@"; do',
+      '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+      '  if [ "$a" = "-c" ]; then skip=1; continue; fi',
+      '  verb="$a"; break',
+      'done',
+      'if [ -n "$ORK_STALL_DIR" ] && [ "$PWD" = "$ORK_STALL_DIR" ] && [ "$verb" = "push" ]; then',
       '  echo "$$" > "$ORK_STALL_MARK"',
       '  while [ ! -e "$ORK_STALL_GATE" ]; do sleep 0.05; done',
       'fi',

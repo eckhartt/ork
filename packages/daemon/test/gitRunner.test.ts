@@ -49,6 +49,22 @@ const HOST = serviceHostPath();
 let box: string;
 let n = 0;
 
+/**
+ * The Git verb, past the `-c` pairs the runner puts first.
+ *
+ * The runner prepends `-c maintenance.autoDetach=false -c gc.autoDetach=false`
+ * to every Git child (survivor ruling `01M433BGE8` §2), so `$1` is no longer
+ * the verb; these scripts find it the way Git does, after the options.
+ */
+const VERB_OF_ARGS = [
+  'verb=""; skip=0',
+  'for a in "$@"; do',
+  '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+  '  if [ "$a" = "-c" ]; then skip=1; continue; fi',
+  '  verb="$a"; break',
+  'done',
+];
+
 /** A `git` that blocks until a file appears, and then does what it was asked. */
 async function blockingGit(name: string, gate: string): Promise<string> {
   const dir = join(box, `bin-${name}-${(n += 1)}`);
@@ -59,7 +75,8 @@ async function blockingGit(name: string, gate: string): Promise<string> {
     path,
     [
       '#!/bin/sh',
-      'if [ -n "$ORK_TEST_BLOCK" ] && [ "$1" = "$ORK_TEST_BLOCK" ]; then',
+      ...VERB_OF_ARGS,
+      'if [ -n "$ORK_TEST_BLOCK" ] && [ "$verb" = "$ORK_TEST_BLOCK" ]; then',
       '  echo "$$" > "$ORK_TEST_GIT_PID"',
       '  echo "$PPID" > "$ORK_TEST_HOST_PID"',
       `  while [ ! -e "${gate}" ]; do sleep 0.05; done`,
@@ -77,11 +94,12 @@ async function blockingGit(name: string, gate: string): Promise<string> {
 /**
  * A `git` that leaves something of its own behind and exits.
  *
- * The background subshell is re-parented away from the runner the moment its
- * parent exits, so it is no longer waitable there — but it keeps the runner's
- * process group and it keeps the lock descriptors it inherited. That is the
- * case the specification's "descendants that outlive Git are reaped or shown
- * to retain ownership before release" is about.
+ * The background subshell outlives Git holding the lock descriptors it
+ * inherited. On Linux the runner is a child subreaper, so the subshell is
+ * re-parented to the runner and waited for; on macOS it keeps the runner's
+ * process group and is reported. That is the case the specification's
+ * "descendants that outlive Git are reaped or shown to retain ownership
+ * before release" is about.
  */
 async function leavingGit(name: string, gate: string): Promise<string> {
   const dir = join(box, `bin-${name}-${(n += 1)}`);
@@ -91,7 +109,8 @@ async function leavingGit(name: string, gate: string): Promise<string> {
     path,
     [
       '#!/bin/sh',
-      'if [ -n "$ORK_TEST_BLOCK" ] && [ "$1" = "$ORK_TEST_BLOCK" ]; then',
+      ...VERB_OF_ARGS,
+      'if [ -n "$ORK_TEST_BLOCK" ] && [ "$verb" = "$ORK_TEST_BLOCK" ]; then',
       `  ( while [ ! -e "${gate}" ]; do sleep 0.05; done ) &`,
       '  exit 0',
       'fi',
@@ -293,14 +312,37 @@ describe.skipIf(HOST === null)('closing a context waits for its supervised child
           },
         })
         .catch(() => undefined);
-      // Git exited; something it started did not, and the runner says so
-      // rather than killing it. A writer that outlived git is still a writer.
-      expect(runner.survivors.length, JSON.stringify(runner.survivors)).toBeGreaterThan(0);
+      // Git exited and was answered; something it started did not, and the
+      // runner says so rather than killing it. A writer that outlived git is
+      // still a writer.
+      expect(await until(() => runner.survivors.length > 0), JSON.stringify(runner.survivors)).toBe(true);
       expect(runner.survivors[0]).toMatch(/^ork-run-git: survivors=/);
 
-      // Closing releases this context's descriptor, and the repository stays
-      // locked anyway — by the descendant's own inherited duplicate. That is
-      // ownership retained rather than a lock released under a live writer.
+      if (process.platform === 'linux') {
+        // The survivor ruling (`01M433BGE8` §1, §3): the runner adopted the
+        // descendant, names it, and lives until it exits — so the context's
+        // close, which settles the runner before releasing its descriptor,
+        // waits for it too. The lock is never released under a live writer.
+        expect(runner.survivorRecords.length).toBeGreaterThan(0);
+        expect(runner.survivorRecords[0]!.identity).toMatch(/^linux:/);
+        expect(runner.live).toBe(1);
+        let closed = false;
+        const closing = context.close().then(() => {
+          closed = true;
+        });
+        await new Promise((done) => setTimeout(done, 400));
+        expect(closed, 'the context closed under a live descendant').toBe(false);
+        expect(repoLockHeld(commonDir)).toBe(true);
+        writeFileSync(gate, 'go');
+        await closing;
+        expect(await until(() => !repoLockHeld(commonDir))).toBe(true);
+        return;
+      }
+
+      // macOS: no subreaper. Closing releases this context's descriptor, and
+      // the repository stays locked anyway — by the descendant's own inherited
+      // duplicate. Ownership retained rather than a lock released under a
+      // live writer.
       await context.close();
       expect(repoLockHeld(commonDir), 'the surviving descendant let the lock go').toBe(true);
 

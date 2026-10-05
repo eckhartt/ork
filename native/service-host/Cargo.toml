@@ -1,0 +1,36 @@
+# The native service host, built headless.
+#
+# The same `ork-service-host` program the desktop crate ships
+# (`app/src-tauri/src/bin/ork-service-host.rs` and `service_host.rs`, compiled
+# from those very files), with none of the desktop crate's Tauri/WebKit
+# dependency set: the host itself only ever needed libc and serde. This is the
+# build boundary a headless Linux service and its supervised Git runner use
+# (specification `01M44SZ5ZZ` §9: "No Tauri/WebKit dependency belongs on the
+# server"). The versions are pinned to exactly the ones `app/src-tauri/Cargo.lock`
+# already resolves, so both builds of one source compile against one set.
+#
+# Packaging, installers and distribution stay with the headless-artifact work;
+# this crate is only the compile boundary.
+[package]
+name = "ork-service-host-headless"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+# The pure half (`service_host.rs`), so `cargo test` here runs its unit tests
+# on Linux without the desktop crate's harness.
+path = "src/lib.rs"
+
+[[bin]]
+name = "ork-service-host"
+path = "../../app/src-tauri/src/bin/ork-service-host.rs"
+test = false
+
+[dependencies]
+libc = "=0.2.189"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+
+[profile.release]
+strip = true

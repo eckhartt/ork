@@ -31,7 +31,7 @@ mod service_host;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,9 +42,12 @@ use service_host::{
     home_socket, parse_args, plausible_start, run_git_plan, service_file, stop_patch,
     Command as Verb, ForceTarget, Observation, Report, ServiceDoc, FILE_MODE, FORCE_GRACE,
     FORCE_REAP, HOME_MODE, HOME_LOCK_SLOT, ORK_CONTROL_STORAGE, ORK_FORCE_IDENTITY,
-    ORK_INTENTIONAL_STOP, ORK_NO_HOME, ORK_SERVICE_HOST, POLL, RUN_GIT_SURVIVORS,
-    RUN_GIT_UNAVAILABLE, STARTUP_WAIT,
+    ORK_INTENTIONAL_STOP, ORK_NO_HOME, ORK_SERVICE_HOST, POLL, RUN_GIT_BOUNDARY,
+    RUN_GIT_FORCED_OPTIONS, RUN_GIT_SURVIVORS, RUN_GIT_UNAVAILABLE, STARTUP_WAIT,
 };
+use service_host::git_exit_line;
+#[cfg(target_os = "linux")]
+use service_host::{linux_identity, parse_proc_stat, subtree, survivor_line};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -730,37 +733,40 @@ fn wait_for_exit(home: &Path, pid: i32, within: Duration) -> bool {
 
 /// `run-git`: one Git child, with the caller's locks still open.
 ///
-/// The daemon spawns this for every Git process a repository context produces
-/// and hands down two descriptors: the home lock in slot 3 and, where the
-/// context owns one, the repository lock in slot 4. What happens here is four
-/// things, and the order of them is the contract:
+/// The daemon — and the managed API service — spawn this for every Git
+/// process and hand down two descriptors: the home lock in slot 3 and, where
+/// the caller owns one, the repository (graph) lock in slot 4. The order of
+/// what happens here is the contract:
 ///
 /// 1. **Prove the slots arrived.** `fstat` each named slot. A runner told it
 ///    holds a lock and holding nothing would run an unfenced Git child under a
-///    daemon that believes otherwise, so it refuses instead, with
-///    `RUN_GIT_UNAVAILABLE` — a status the daemon reads as host loss rather
+///    caller that believes otherwise, so it refuses instead, with
+///    `RUN_GIT_UNAVAILABLE` — a status the caller reads as runner loss rather
 ///    than as a Git failure.
-/// 2. **Clear `FD_CLOEXEC` on them**, so they survive the `exec` into Git. The
-///    spawning side clears it by `dup2`ing into the slot; this is belt and
-///    braces, and it costs one syscall each.
-/// 3. **Take a process group of our own.** The daemon was given a session at
-///    election, so a force-stop signals *its* group — and a `git commit`
-///    halfway through writing an index is the one thing that must not be torn
-///    in half by that. A group of our own means the daemon can be ended
-///    without ending the write it started, which is what leaves the locks held
-///    by a live writer instead of released by a dead one.
-/// 4. **Spawn Git and wait.** Not `exec`: this process stays to be the thing
-///    the daemon waits on, and to answer the question the specification asks
-///    about descendants once Git is gone.
+/// 2. **Clear `FD_CLOEXEC` on them**, so they survive the `exec` into Git —
+///    and **set** it on the status channel, the one descriptor Git must not
+///    inherit, so nothing below this runner can forge or hold it.
+/// 3. **Take a process group of our own**, so a signal aimed at the caller's
+///    group cannot tear a `git commit` in half.
+/// 4. **On Linux, become a child subreaper** (`PR_SET_CHILD_SUBREAPER`) before
+///    Git exists, so every orphan below Git — a `setsid` escapee included — is
+///    re-parented here and stays waitable (survivor ruling `01M433BGE8`, §1).
+///    Failing to is failing to supervise, and refuses like a missing slot.
+/// 5. **Spawn Git and wait for Git.** With `maintenance.autoDetach=false` and
+///    `gc.autoDetach=false` ahead of the caller's arguments (§2), so automatic
+///    maintenance runs inside the command rather than daemonizing.
+/// 6. **Report Git's result at Git's exit** (§3): the boundary marker on stdout
+///    and stderr, then `git-exit=` on the status channel. The caller answers
+///    its operation now; nothing below Git can hold the answer hostage.
+/// 7. **Then wait for the whole subtree** (Linux): name every survivor on the
+///    status channel and stderr — PID, process identity, `comm` — and
+///    `waitpid(-1)` until there are no children at all. This process's
+///    lifetime is the lifetime of everything that inherited the locks from it,
+///    and the caller's drain waits for exactly that.
 ///
-/// After Git exits, anything left in the group is *reported*, not killed. It
-/// holds duplicates of the same descriptors, so it holds the locks too — the
-/// specification allows "reaped or shown to retain ownership before release",
-/// and showing is the honest half: a writer that outlived Git is still a
-/// writer, and killing it would be this host deciding to corrupt a repository
-/// to make a lock look free.
-///
-/// There is no unlock anywhere in here, and no path is reopened.
+/// Nothing is killed: a writer that outlived Git is still a writer, and ending
+/// it would be this host deciding to corrupt a repository to make a lock look
+/// free. There is no unlock anywhere in here, and no path is reopened.
 fn run_git(verb: &Verb) -> i32 {
     let plan = match run_git_plan(verb) {
         Ok(plan) => plan,
@@ -791,28 +797,50 @@ fn run_git(verb: &Verb) -> i32 {
         }
     }
 
+    // The status channel: ours alone. Close-on-exec before Git exists, so the
+    // only writer it will ever have is this process.
+    let mut status: Option<File> = None;
+    if let Some(fd) = plan.status_fd {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0
+            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1
+        {
+            eprintln!(
+                "ork-service-host: status slot {fd} is not an open descriptor this runner can keep \
+                 to itself: {}",
+                std::io::Error::last_os_error()
+            );
+            return RUN_GIT_UNAVAILABLE;
+        }
+        status = Some(unsafe { File::from_raw_fd(fd) });
+    }
+
     // Our own process group, before the child exists, so the child is born
     // into it. Already being a group leader makes this fail harmlessly.
-    //
-    // A group of our own is what stops a signal aimed at the daemon's group
-    // from tearing a `git commit` in half. Force-stop signals the daemon's
-    // group deliberately; the whole point of this fence is that a write which
-    // has started finishes, and its locks stay held while it does.
     unsafe { libc::setpgid(0, 0) };
     let group = std::process::id() as i32;
 
-    // And this runner does not leave before Git does. "The host exits only
-    // after its supervised children settle": an ordinary termination signal
-    // must not turn a live writer into an orphan whose supervisor has already
-    // reported it finished. SIGKILL still ends this process, and the locks
-    // survive that in Git's own descriptors, which is the case the lifetime
-    // test kills its way through.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        eprintln!(
+            "ork-service-host: could not become a child subreaper ({}) — a descendant git left \
+             behind would escape supervision while holding the locks, so git was not run",
+            std::io::Error::last_os_error()
+        );
+        return RUN_GIT_UNAVAILABLE;
+    }
+
+    // And this runner does not leave before Git does: an ordinary termination
+    // signal must not turn a live writer into an orphan whose supervisor has
+    // already reported it finished. SIGKILL still ends this process, and the
+    // locks survive that in Git's own descriptors.
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         unsafe { libc::signal(signal as libc::c_int, libc::SIG_IGN) };
     }
 
-    let mut command = Command::new("git");
+    let mut command = Command::new(&plan.git);
     command
+        .args(RUN_GIT_FORCED_OPTIONS)
         .args(&plan.args)
         .current_dir(&plan.cwd)
         .stdin(Stdio::null())
@@ -833,37 +861,159 @@ fn run_git(verb: &Verb) -> i32 {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            eprintln!("ork-service-host: running git in {}: {err}", plan.cwd);
+            eprintln!("ork-service-host: running {} in {}: {err}", plan.git, plan.cwd);
             return RUN_GIT_UNAVAILABLE;
         }
     };
+    let git_pid = child.id();
 
-    let status = match child.wait() {
-        Ok(status) => status,
+    let exit = match child.wait() {
+        Ok(exit) => exit,
         Err(err) => {
             eprintln!("ork-service-host: waiting for git: {err}");
             return RUN_GIT_UNAVAILABLE;
         }
     };
-
-    // Git is gone. Is anything it started still here? Reaped first, so a
-    // zombie of our own is not mistaken for a live writer, then counted:
-    // reported, never signalled — see the header.
-    let survivors = group_survivors(group);
-    if survivors > 0 {
-        eprintln!("{RUN_GIT_SURVIVORS}{survivors} pgid={group} cwd={}", plan.cwd);
-    }
-
     use std::os::unix::process::ExitStatusExt;
-    match status.code() {
+    let code = match exit.code() {
         Some(code) => code,
         // Killed by a signal. 128+N is the shell's convention and what every
         // caller of a process already reads that way.
-        None => status.signal().map(|sig| 128 + sig).unwrap_or(RUN_GIT_UNAVAILABLE),
+        None => exit.signal().map(|sig| 128 + sig).unwrap_or(RUN_GIT_UNAVAILABLE),
+    };
+
+    // Git's result, now. Everything Git wrote happened before it exited, and
+    // so before these markers; a descendant still writing writes after them.
+    if let Some(channel) = status.as_mut() {
+        let nonce = boundary_nonce();
+        let marker = format!("{RUN_GIT_BOUNDARY}{nonce}\n");
+        let _ = std::io::stdout().write_all(marker.as_bytes());
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().write_all(marker.as_bytes());
+        let _ = channel.write_all(git_exit_line(code, git_pid, &nonce).as_bytes());
+        let _ = channel.flush();
+    }
+
+    settle_subtree(group, &plan.cwd, status.as_mut());
+    code
+}
+
+/// A nonce for the boundary marker, from the kernel's random source.
+///
+/// Never on a command line or in the environment, where something Git starts
+/// could read it and print a boundary of its own.
+fn boundary_nonce() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut random) = File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = random.read_exact(&mut bytes);
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// After Git: name what it left behind, then wait for every bit of it.
+///
+/// Linux only has the mechanism for this (the subreaper adopted every orphan
+/// below Git, so the runner's subtree is exactly the survivors). Each is named
+/// once with its process identity; then the runner waits until it has no
+/// children at all. The status channel ends with `drained`, and the runner's
+/// exit follows — the caller's `settle()` and drain wait for that exit.
+#[cfg(target_os = "linux")]
+fn settle_subtree(group: i32, cwd: &str, mut status: Option<&mut File>) {
+    let me = std::process::id() as i32;
+    let survivors = subtree(me, &proc_table());
+    if !survivors.is_empty() {
+        eprintln!("{RUN_GIT_SURVIVORS}{} pgid={group} cwd={cwd}", survivors.len());
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+        let namespace = std::fs::metadata("/proc/self/ns/pid").ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.ino()
+        });
+        for entry in &survivors {
+            let identity = match (&boot, namespace) {
+                (Some(boot), Some(ns)) => Some(linux_identity(boot, ns, entry.start_ticks)),
+                _ => None,
+            };
+            let line = survivor_line(entry, identity.as_deref());
+            eprint!("ork-run-git: {line}");
+            if let Some(channel) = status.as_mut() {
+                let _ = channel.write_all(line.as_bytes());
+                let _ = channel.flush();
+            }
+        }
+    }
+    let mut reaped = 0usize;
+    loop {
+        let mut wstatus: i32 = 0;
+        let rc = unsafe { libc::waitpid(-1, &mut wstatus, 0) };
+        if rc > 0 {
+            reaped += 1;
+            continue;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        // ECHILD: nothing below this runner is left.
+        break;
+    }
+    if let Some(channel) = status {
+        let _ = channel.write_all(format!("drained reaped={reaped}\n").as_bytes());
+        let _ = channel.flush();
     }
 }
 
-/// How many processes are in our group besides this one?
+/// Every process this user can see in `/proc`, parsed; unreadable entries
+/// (exited mid-scan, or another user's under `hidepid`) are skipped — the
+/// subtree below this runner is always this user's own and always readable.
+#[cfg(target_os = "linux")]
+fn proc_table() -> Vec<service_host::ProcStat> {
+    let mut table = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return table;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{name}/stat")) {
+            if let Some(parsed) = parse_proc_stat(&text) {
+                table.push(parsed);
+            }
+        }
+    }
+    table
+}
+
+/// macOS keeps the report it had: survivors in the runner's process group,
+/// counted through `KERN_PROC_PGRP`, then the runner exits. There is no
+/// subreaper there; naming holders through `proc_pidinfo` is the ruling's
+/// later macOS work, and until then they are reported unnamed.
+#[cfg(target_os = "macos")]
+fn settle_subtree(group: i32, cwd: &str, status: Option<&mut File>) {
+    let survivors = group_survivors(group);
+    if survivors > 0 {
+        eprintln!("{RUN_GIT_SURVIVORS}{survivors} pgid={group} cwd={cwd}");
+    }
+    if let Some(channel) = status {
+        let _ = channel.write_all(format!("drained reaped=0 unnamed={survivors}\n").as_bytes());
+        let _ = channel.flush();
+    }
+}
+
+/// Any other Unix: no verified way to see what Git left behind, so the report
+/// says it does not know rather than counting zero.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn settle_subtree(group: i32, cwd: &str, status: Option<&mut File>) {
+    eprintln!("{RUN_GIT_SURVIVORS}unknown pgid={group} cwd={cwd}");
+    if let Some(channel) = status {
+        let _ = channel.write_all(b"drained reaped=0 unnamed=unknown\n");
+        let _ = channel.flush();
+    }
+}
+
+/// How many processes are in our group besides this one? (macOS)
 ///
 /// A process a Git child started and left behind is re-parented away from us
 /// when Git exits, so it stops being waitable here — but it keeps its process
@@ -874,6 +1024,7 @@ fn run_git(verb: &Verb) -> i32 {
 ///
 /// Our own zombies are reaped first, so a child that has already exited is not
 /// counted as a live writer.
+#[cfg(target_os = "macos")]
 fn group_survivors(group: i32) -> usize {
     loop {
         let mut status: i32 = 0;
@@ -936,19 +1087,5 @@ fn sysctl_bytes(mib: &mut [i32; 4]) -> usize {
             continue;
         }
         return 0;
-    }
-}
-
-/// Every other platform: the waitable half only, which is all this can honestly
-/// claim without a per-platform process table read. macOS is the verified
-/// target (specification `01M21RJYQP`).
-#[cfg(not(target_os = "macos"))]
-fn group_members(group: i32) -> usize {
-    let mut status: i32 = 0;
-    // 0 means "there are children in this group and none has exited".
-    if unsafe { libc::waitpid(-group, &mut status, libc::WNOHANG) } == 0 {
-        2
-    } else {
-        1
     }
 }

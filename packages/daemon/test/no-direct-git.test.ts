@@ -26,6 +26,8 @@ import { describe, expect, it } from 'vitest';
  */
 
 const SRC = join(import.meta.dirname, '..', 'src');
+/** Where the shared lock and runner implementation now lives. */
+const CORE = join(import.meta.dirname, '..', '..', 'core', 'src');
 
 /** Every production source file of the daemon package, path-relative to src. */
 async function sources(): Promise<Array<{ file: string; text: string }>> {
@@ -104,7 +106,11 @@ describe('no daemon code spawns git outside the supervised runner', () => {
   });
 
   it('locates the native host through the artifact manifest, never PATH', async () => {
-    const runner = await readFile(join(SRC, 'repo', 'runner.ts'), 'utf8');
+    // The runner now lives in core and the daemon re-exports it (shared with
+    // the managed API service); the rule is held where the code is.
+    const shim = await readFile(join(SRC, 'repo', 'runner.ts'), 'utf8');
+    expect(shim).toMatch(/from '@ork\/core\/supervised'/);
+    const runner = await readFile(join(CORE, 'supervised', 'runner.ts'), 'utf8');
     expect(runner).toContain('serviceHostPath()');
     // No PATH search and no environment variable standing in for a build: the
     // executable is only ever the absolute path the manifest resolved, never
@@ -118,8 +124,16 @@ describe('no daemon code spawns git outside the supervised runner', () => {
   it('issues no explicit unlock anywhere on the lock path', async () => {
     // "never issue an explicit unlock while another writer can retain a
     // duplicate" — so there is no unlock at all, in either language's half.
-    for (const name of ['repo/lock.ts', 'repo/runner.ts', 'repo/context.ts']) {
-      const text = await readFile(join(SRC, ...name.split('/')), 'utf8');
+    const files = [
+      join(SRC, 'repo', 'lock.ts'),
+      join(SRC, 'repo', 'runner.ts'),
+      join(SRC, 'repo', 'context.ts'),
+      join(CORE, 'supervised', 'lock.ts'),
+      join(CORE, 'supervised', 'runner.ts'),
+      join(CORE, 'supervised', 'managed.ts'),
+    ];
+    for (const name of files) {
+      const text = await readFile(name, 'utf8');
       expect(text, `${name} names LOCK_UN`).not.toMatch(/LOCK_UN\b/);
     }
   });

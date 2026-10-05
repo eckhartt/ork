@@ -21,6 +21,10 @@
     "./preflight": {
       "types": "./dist/preflight.d.ts",
       "default": "./dist/preflight.js"
+    },
+    "./supervised": {
+      "types": "./dist/supervised.d.ts",
+      "default": "./dist/supervised.js"
     }
   },
   "engines": {
