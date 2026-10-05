@@ -1,9 +1,12 @@
 import type { Database } from 'bun:sqlite';
+import { isAbsolute, join } from 'node:path';
 import { newUlid } from '@ork/core';
 import { SERVER_AUTHORITY_CAPABILITY, SERVER_MANIFEST_FORMAT } from '@ork/core';
 import { canonicalJson } from '@ork/core/remote';
 import { ORK_RECOVERY_REQUIRED, type ManagedStateService } from '@ork/core/managed-state';
 import { OrkError } from '@ork/core/types';
+import { ImportError, ORK_IMPORT_MISMATCH, readCapture } from '@ork/core/history-import';
+import { populateImport, smokeDerivative, verifyImport, type SmokeReport, type VerificationReport } from './historyImport.js';
 import { recordAudit, type AdministratorIdentity, type KeyStore, type KeyTier } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import {
@@ -81,7 +84,7 @@ export interface RegistrationView {
   lifecycleReason: string | null;
   storage: 'reserved' | 'started' | 'enrolled';
   importId: string;
-  importMode: 'new-graph';
+  importMode: 'new-graph' | 'local-history';
   accessState: AccessState;
   accessReason: string | null;
   verificationHealth: VerificationHealth;
@@ -129,6 +132,42 @@ export interface ReconcileOutcome {
   changed: string[];
 }
 
+/** What `importHistory` reports beside the registration. */
+export interface ImportReport extends RegistrationReport {
+  manifestDigest: string;
+  verification: VerificationReport;
+  smoke: SmokeReport;
+  inactive: { lifecycle: 'verified'; activated: false; statement: string };
+}
+
+interface ImportRow {
+  graph_id: string;
+  import_id: string;
+  manifest_digest: string;
+  source_head: string;
+  bundle_sha256: string;
+  phase: 'bound' | 'copied' | 'enrolled' | 'verified';
+  imported_head: string | null;
+  candidate_head: string | null;
+  reason: string | null;
+  bound_at: string;
+  verified_at: string | null;
+}
+
+/** The non-secret provenance a binding records: source head, GitHub comparison, inventory digests. */
+function importSummary(capture: ReturnType<typeof readCapture>): Record<string, unknown> {
+  const m = capture.manifest;
+  return {
+    manifestDigest: capture.digest,
+    sourceHead: m.source.head,
+    graphFormat: m.source.graphFormat,
+    github: { head: m.github.head, relation: m.github.relation, localOnlyCommits: m.github.localOnlyCommits },
+    commits: m.history.commits,
+    objects: m.history.objects,
+    bundleSha256: m.bundle.sha256,
+  };
+}
+
 interface Row {
   graph_id: string;
   provider: 'github';
@@ -140,7 +179,7 @@ interface Row {
   lifecycle_reason: string | null;
   storage: 'reserved' | 'started' | 'enrolled';
   import_id: string;
-  import_mode: 'new-graph';
+  import_mode: 'new-graph' | 'local-history';
   verification_health: VerificationHealth;
   verification_reason: string | null;
   last_verified_at: string | null;
@@ -266,7 +305,7 @@ function parseRegister(args: Record<string, unknown>): RegisterArgs {
   strictArgs(args, ['repository', 'mode', 'importId', 'publicationRef', 'publishPublic', 'recoveryRepository', 'recoveryRef']);
   const mode = args.mode ?? 'new-graph';
   if (mode === 'local-history') {
-    throw new OrkError('initial local-history import is the import/cutover operation, not served by this service yet', 'ORK_CAPABILITY_UNSUPPORTED');
+    throw new OrkError('an initial local-history import is its own administrator operation (`importHistory`), with a captured manifest', 'ORK_VALIDATION');
   }
   if (mode !== 'new-graph') throw new OrkError('mode must be new-graph', 'ORK_VALIDATION');
   if (args.importId !== undefined && (typeof args.importId !== 'string' || !IMPORT_ID_RE.test(args.importId))) {
@@ -451,6 +490,11 @@ export class GraphRegistry {
         if (reserved.access_state === 'suspended') {
           throw new RegistryError(`graph ${reserved.graph_id} is suspended; it is restored only by reconnect`, 'ORK_GRAPH_SUSPENDED');
         }
+        if (reserved.import_mode !== 'new-graph') {
+          throw new RegistryError(`import ${args.importId} is a local-history import; it resumes only through importHistory with its own capture`, 'ORK_OBJECT_CONFLICT', {
+            graphId: reserved.graph_id,
+          });
+        }
       } else {
         // Fast duplicate refusal by what the administrator named — a stable ID,
         // or a current display name — before any provider call, so a suspended
@@ -613,6 +657,265 @@ export class GraphRegistry {
     });
   }
 
+  /**
+   * An initial local-history import (specification `01M44SZ5ZZ` §2, §10):
+   * reserve (or resume) a `local-history` registration for an explicitly
+   * selected repository, bind its import ID to one captured manifest, stage
+   * the captured history in the reserved graph's inactive managed store, and
+   * verify it exactly. Ends `verified` and inactive, or refuses leaving
+   * staging/needs-recovery with its reason and every file. It never
+   * activates: the source authority stays the original until a separately
+   * approved cutover.
+   *
+   * - A new request is refused as a duplicate for any repository already
+   *   registered (any mode, lifecycle or access state), and never imports
+   *   into an existing graph.
+   * - A resume names the import ID and the same capture: a different
+   *   manifest, a new-graph reservation, a verified/active or suspended
+   *   registration refuses. Reconnect never reaches here.
+   */
+  importHistory(admin: AdministratorIdentity, input: Record<string, unknown>): Promise<ImportReport> {
+    return this.exclusive(async () => {
+      strictArgs(input, ['repository', 'importId', 'capture', 'publicationRef', 'publishPublic']);
+      if (typeof input.capture !== 'string' || !isAbsolute(input.capture)) {
+        throw new OrkError('name the capture directory by absolute path', 'ORK_VALIDATION');
+      }
+      if (input.importId !== undefined && (typeof input.importId !== 'string' || !IMPORT_ID_RE.test(input.importId))) {
+        throw new OrkError('an import ID is the ULID a previous import reserved', 'ORK_VALIDATION');
+      }
+      if ((input.repository === undefined) === (input.importId === undefined)) {
+        throw new OrkError('name the repository for a new import, or the import ID to resume — not both', 'ORK_VALIDATION');
+      }
+      if (input.publishPublic !== undefined && typeof input.publishPublic !== 'boolean') throw new OrkError('publishPublic is true or false', 'ORK_VALIDATION');
+      const publicationRefArg = input.publicationRef === undefined ? null : checkRef(input.publicationRef, 'publicationRef');
+      if (input.importId !== undefined && publicationRefArg !== null) {
+        throw new OrkError('a resume keeps its reservation as reserved; the publication target is not changed by it', 'ORK_VALIDATION');
+      }
+      const capture = readCapture(input.capture);
+      const connector = this.connector();
+
+      let reserved: Row | null = null;
+      if (input.importId !== undefined) {
+        reserved = this.metadata.read((db) => db.query<Row, [string]>(`${ROW_SELECT} where r.import_id = ?`).get(input.importId as string));
+        if (reserved === null) throw new OrkError(`no registration reserved import ID ${input.importId}; a new import is not a retry`, 'ORK_NOT_FOUND');
+        if (reserved.import_mode !== 'local-history') {
+          throw new RegistryError(`import ${reserved.import_id} reserved a new graph; a history import never reuses it`, 'ORK_OBJECT_CONFLICT', { graphId: reserved.graph_id });
+        }
+        if (reserved.activated_at !== null || reserved.lifecycle === 'verified' || reserved.lifecycle === 'active') {
+          throw new RegistryError(`import ${reserved.import_id} is already ${reserved.lifecycle}; there is nothing to resume`, 'ORK_OBJECT_CONFLICT', { graphId: reserved.graph_id });
+        }
+        if (reserved.access_state === 'suspended') throw new RegistryError(`graph ${reserved.graph_id} is suspended; it is restored only by reconnect`, 'ORK_GRAPH_SUSPENDED');
+        const bound = this.importRow(reserved.graph_id)!;
+        if (bound.manifest_digest !== capture.digest) {
+          this.recordRefusal(admin, 'graph.import-history', ORK_IMPORT_MISMATCH, reserved.graph_id);
+          throw new RegistryError(
+            `import ${reserved.import_id} is bound to capture ${bound.manifest_digest.slice(0, 12)}, not ${capture.digest.slice(0, 12)}; a resume revalidates the same manifest and never imports another copy`,
+            ORK_IMPORT_MISMATCH,
+            { graphId: reserved.graph_id, importId: reserved.import_id, reason: 'manifest-mismatch' },
+          );
+        }
+      } else {
+        const selector = parseRepositorySelector(input.repository);
+        const existing = this.metadata.read((db) =>
+          'repositoryId' in selector
+            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ?`).get(selector.repositoryId)
+            : db
+                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?)`)
+                .get(selector.owner, selector.name),
+        );
+        if (existing !== null) throw this.duplicate(admin, existing, describeSelector(selector));
+      }
+
+      const selector: RepositorySelector = reserved === null ? parseRepositorySelector(input.repository) : { repositoryId: reserved.repository_id };
+      const evidence = await connector.resolve(selector);
+      if (evidence.kind !== 'granted') throw evidenceRefusal(evidence, 'importing history');
+      const repository = evidence.repository;
+      if (reserved !== null && repository.repositoryId !== reserved.repository_id) {
+        throw new RegistryError(`import ${reserved.import_id} reserved repository ${reserved.repository_id}, not ${repository.repositoryId}`, 'ORK_OBJECT_CONFLICT');
+      }
+      const publicationRef = publicationRefArg ?? reserved?.publication_ref ?? null;
+      if (lacksAccess(evidence, publicationRef !== null)) {
+        throw new RegistryError("the GitHub App's grant lacks the access this registration needs", 'ORK_SCOPE_DENIED');
+      }
+      if (publicationRefArg !== null && !repository.private && input.publishPublic !== true) {
+        throw new OrkError(`${repository.owner}/${repository.name} is public: graph publication to it requires explicit publishPublic`, 'ORK_VALIDATION');
+      }
+
+      let graphId: string;
+      let importId: string;
+      if (reserved === null) {
+        graphId = newUlid();
+        importId = newUlid();
+        const found: { duplicate: Row | null } = { duplicate: null };
+        this.metadata.transact((db) => {
+          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ?`).get(repository.repositoryId);
+          if (found.duplicate !== null) return;
+          const at = now();
+          db.query(
+            `insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle,
+               storage, import_id, import_mode, verification_health, last_verified_at, fork_of, publication_ref, registered_at)
+             values (?, 'github', ?, ?, ?, ?, 'staging', 'reserved', ?, 'local-history', 'healthy', ?, ?, ?, ?)`,
+          ).run(
+            graphId,
+            repository.repositoryId,
+            repository.owner,
+            repository.name,
+            evidence.grant.installationId,
+            importId,
+            at,
+            repository.fork ? repository.parentRepositoryId : null,
+            publicationRef,
+            at,
+          );
+          db.query("insert into graph_access (graph_id, access_state, reason, changed_at) values (?, 'connected', null, ?)").run(graphId, at);
+          db.query(
+            `insert into graph_import (graph_id, import_id, manifest_digest, source_head, bundle_sha256, phase, bound_at)
+             values (?, ?, ?, ?, ?, 'bound', ?)`,
+          ).run(graphId, importId, capture.digest, capture.manifest.source.head, capture.manifest.bundle.sha256, at);
+          event(db, graphId, 'reserved', { repositoryId: repository.repositoryId, importId, mode: 'local-history', owner: repository.owner, name: repository.name });
+          event(db, graphId, 'import-bound', importSummary(capture));
+          recordAudit(db, {
+            action: 'graph.reserve',
+            outcome: 'succeeded',
+            administrator: admin.label,
+            graphId,
+            detail: { repositoryId: repository.repositoryId, importId, mode: 'local-history', manifestDigest: capture.digest },
+          });
+          advanceGraphRecoveryNeeded(db, graphId);
+        });
+        if (found.duplicate !== null) throw this.duplicate(admin, found.duplicate, describeSelector(selector));
+      } else {
+        graphId = reserved.graph_id;
+        importId = reserved.import_id;
+        this.metadata.transact((db) => {
+          db.query(
+            `update graph_registration set display_owner = ?, display_name = ?, installation_id = ?, verification_health = 'healthy',
+               verification_reason = null, last_verified_at = ? where graph_id = ?`,
+          ).run(repository.owner, repository.name, evidence.grant.installationId, now(), graphId);
+          event(db, graphId, 'resumed', { importId, storage: reserved!.storage, manifestDigest: capture.digest });
+          advanceGraphRecoveryNeeded(db, graphId);
+        });
+      }
+      this.lastChecked.set(graphId, now());
+
+      // Storage: the captured history, staged and enrolled inactive.
+      const managed = this.options.managed;
+      let row = this.requireRow(graphId);
+      if (row.storage !== 'enrolled') {
+        if (row.storage === 'reserved') {
+          this.metadata.transact((db) => {
+            db.query("update graph_registration set storage = 'started' where graph_id = ?").run(graphId);
+            event(db, graphId, 'storage-started');
+          });
+        }
+        try {
+          await managed.enrollImportedGraph({
+            graphId,
+            populate: (graph, authority) =>
+              populateImport(graph, authority, {
+                importId,
+                manifest: capture.manifest,
+                sourceBundle: capture.bundlePath,
+                onCopied: (importedHead) =>
+                  this.metadata.transact((db) => {
+                    db.query("update graph_import set phase = 'copied', imported_head = ? where graph_id = ? and phase = 'bound'").run(importedHead, graphId);
+                  }),
+              }),
+            alongside: (db, enrolled) => {
+              db.query("update graph_registration set storage = 'enrolled', lifecycle = 'staging', lifecycle_reason = null where graph_id = ?").run(graphId);
+              db.query("update graph_import set phase = 'enrolled', imported_head = ?, candidate_head = ?, reason = null where graph_id = ?").run(
+                capture.manifest.source.head,
+                enrolled.acceptedHead,
+                graphId,
+              );
+              event(db, graphId, 'store-enrolled', { acceptedHead: enrolled.acceptedHead, importedHead: capture.manifest.source.head, format: SERVER_MANIFEST_FORMAT });
+              advanceGraphRecoveryNeeded(db, graphId);
+            },
+          });
+        } catch (err) {
+          this.importBlocked(graphId, 'staging', err);
+          throw new RegistryError(
+            `graph ${graphId}'s import staging did not complete (${(err as Error).message}); the reservation, its capture binding and everything on disk are kept — resume with importId ${importId} and the same capture`,
+            err instanceof ImportError ? err.code! : ORK_RECOVERY_REQUIRED,
+            { graphId, importId, reason: err instanceof ImportError ? err.reason : 'interrupted' },
+          );
+        }
+      }
+
+      // Verification of the inactive candidate, the smoke derivative, then the candidate again.
+      const candidate = this.importRow(graphId)!.candidate_head!;
+      let verification: VerificationReport;
+      let smoke: SmokeReport;
+      try {
+        const graph = managed.graph(graphId);
+        const authority = { serviceId: managed.serviceId, graphId };
+        const first = await verifyImport(graph, authority, { importId, manifest: capture.manifest, candidate });
+        smoke = await smokeDerivative(managed, join(managed.home, 'graphs', graphId), { importId, manifest: capture.manifest });
+        verification = await verifyImport(graph, authority, { importId, manifest: capture.manifest, candidate });
+        if (canonicalJson(first) !== canonicalJson(verification)) throw new ImportError('the candidate changed across the smoke test', ORK_IMPORT_MISMATCH, 'smoke-contamination');
+      } catch (err) {
+        this.importBlocked(graphId, 'verification', err);
+        throw new RegistryError(
+          `graph ${graphId}'s staged import did not verify: ${(err as Error).message}; it stays inactive with every file kept`,
+          err instanceof ImportError ? err.code! : ORK_RECOVERY_REQUIRED,
+          { graphId, importId, reason: err instanceof ImportError ? err.reason : 'interrupted' },
+        );
+      }
+      this.metadata.transact((db) => {
+        const at = now();
+        db.query("update graph_registration set lifecycle = 'verified', lifecycle_reason = null, verified_at = ? where graph_id = ?").run(at, graphId);
+        db.query("update graph_import set phase = 'verified', reason = null, verified_at = ? where graph_id = ?").run(at, graphId);
+        event(db, graphId, 'import-verified', {
+          candidateHead: candidate,
+          importedHead: capture.manifest.source.head,
+          commits: verification.objects.commits,
+          objects: verification.objects.objects,
+          smokeDerivative: smoke.derivativeId,
+        });
+        recordAudit(db, {
+          action: 'graph.import-history',
+          outcome: 'succeeded',
+          administrator: admin.label,
+          graphId,
+          detail: { repositoryId: repository.repositoryId, importId, manifestDigest: capture.digest, candidateHead: candidate },
+        });
+        advanceGraphRecoveryNeeded(db, graphId);
+      });
+      row = this.requireRow(graphId);
+      return {
+        ...this.report(row),
+        manifestDigest: capture.digest,
+        verification,
+        smoke,
+        inactive: {
+          lifecycle: 'verified',
+          activated: false,
+          statement:
+            'verified and inactive: the original source authority remains the graph\'s authority; activating imported history is the separately approved cutover and is not served by this command',
+        },
+      };
+    });
+  }
+
+  private importRow(graphId: string): ImportRow | null {
+    return this.metadata.read((db) => db.query<ImportRow, [string]>('select * from graph_import where graph_id = ?').get(graphId));
+  }
+
+  /** A staging or verification failure: needs-recovery with its reason, the binding and files kept. */
+  private importBlocked(graphId: string, stage: string, err: unknown): void {
+    const reason = err instanceof ImportError ? err.reason : 'interrupted';
+    try {
+      this.metadata.transact((db) => {
+        db.query("update graph_registration set lifecycle = 'needs-recovery', lifecycle_reason = ? where graph_id = ?").run(`${stage}: ${reason}`, graphId);
+        db.query('update graph_import set reason = ? where graph_id = ?').run(`${stage}: ${reason}`, graphId);
+        event(db, graphId, 'needs-recovery', { stage, reason, code: (err as OrkError).code ?? null });
+        advanceGraphRecoveryNeeded(db, graphId);
+      });
+    } catch {
+      // The metadata itself refused (maintenance): the reservation keeps its last durable phase.
+    }
+  }
+
   private needsRecovery(graphId: string, stage: string, err: unknown): void {
     try {
       this.metadata.transact((db) => {
@@ -641,6 +944,16 @@ export class GraphRegistry {
       if (row.access_state === 'suspended') throw new RegistryError(`graph ${graphId} is suspended`, 'ORK_GRAPH_SUSPENDED');
       if (row.lifecycle !== 'verified' || row.activated_at !== null) {
         throw new RegistryError(`graph ${graphId} is ${row.lifecycle}; only a verified graph with no previous authority activates`, 'ORK_OBJECT_CONFLICT');
+      }
+      if (row.import_mode === 'local-history') {
+        // The source authority still exists: activating imported history is the
+        // separately approved cutover (fence the former writer, route clients,
+        // fresh generation), never this command.
+        throw new RegistryError(
+          `graph ${graphId} holds imported history whose source authority is still the original; activation is the separately approved cutover, not served here`,
+          'ORK_CAPABILITY_UNSUPPORTED',
+          { graphId, importId: row.import_id },
+        );
       }
       const evidence = await this.connector().check(row.repository_id, row.installation_id);
       if (evidence.kind === 'not-granted') {

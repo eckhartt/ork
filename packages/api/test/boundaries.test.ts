@@ -23,7 +23,7 @@ const imports = (file: string): string[] =>
 const code = (file: string): string =>
   readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
 
-const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin'];
+const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin', '@ork/core/history-import'];
 
 describe('the API server package', () => {
   const files = readdirSync(SRC).filter((f) => f.endsWith('.ts'));
@@ -53,6 +53,7 @@ describe('the API server package', () => {
         'gate.ts',
         'github.ts',
         'graphService.ts',
+        'historyImport.ts',
         'http.ts',
         'index.ts',
         'journal.ts',
