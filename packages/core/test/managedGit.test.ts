@@ -234,6 +234,10 @@ describe('the managed invocation allowlist', () => {
       ['log', '-1', '--format=%B', 'a'.repeat(40)],
       ['log', '--format=%aI', '--name-only', '--no-renames'],
       ['log', '-n', '20', '--format=%H %aI %s'],
+      // The API's history pages: a count, an offset, a pinned revision, a node file.
+      ['log', '--format=%H %aI %s', '-n', '51', '--skip', '50', 'a'.repeat(40), '--', 'nodes/01ABC-x.md'],
+      // The API's artifact inventory: a whole committed tree, from the empty tree.
+      ['diff-tree', '-r', '-z', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', 'a'.repeat(40)],
       ['log', '--format=%h %ad %s', '--date=short', '--', 'nodes/01ABC-x.md'],
       ['log', '-1', '--format=%an <%ae> %cn <%ce> 100%%'],
       ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '--no-verify', '--cleanup=verbatim', '-m', 'node: create x', '-m', 'Ork-Operation: 1'],
@@ -274,6 +278,11 @@ describe('the managed invocation allowlist', () => {
       [['-c', 'filter.x.clean=evil', 'status']],
       [['-c', 'include.path=/tmp/x', 'status']],
       [['log', '--output=/tmp/x']],
+      [['log', '--skip=5']],
+      [['log', '--skip', '-1']],
+      [['log', '--skip', 'HEAD']],
+      [['log', '--skip', '1234567']],
+      [['log', '--skip']],
       [['log', '--format=%H', '--', '/etc/passwd']],
       // The signature placeholders run a verification program on signed history.
       [['log', '-1', '--format=%G?']],
