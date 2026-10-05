@@ -9,7 +9,6 @@ import {
   MIGRATION_RECORD_FILE,
   OrkStore,
   STATUS_CATEGORIES,
-  hiddenByDefaultTypes,
   migrateBranch,
   missingSeedTypes,
   parseConfig,
@@ -19,13 +18,11 @@ import {
   statusesOf,
   type AddTypesResult,
   type BodyConflictDetails,
-  type GraphSnapshot,
   type MigrationResult,
   type NodeSnapshot,
   type NodeStatus,
   type OrkClient,
   type OrkConfig,
-  type StatusCategory,
   type TetherResult,
   type TethersResult,
   type UntetherResult,
@@ -41,7 +38,9 @@ import {
   UnknownOutcomeError,
   cliIdentity,
 } from './socket-client.js';
-import { badge, fail, nodeJson, nodeLine, printJson, renderTree, shortId, walkTree } from './ui.js';
+import { evaluateSearch } from '@ork/core/remote';
+import { badge, fail, nodeJson, nodeLine, printJson, shortId } from './ui.js';
+import { checkFilters, runList, searchQueryFromFlags, type Filters } from './listing.js';
 import {
   forceStopService,
   refusalOf,
@@ -50,7 +49,7 @@ import {
   startService,
   stopService,
 } from './service.js';
-import { backlinksOf, frontierOf, parseSince, searchNodes, touchedSince } from './query.js';
+import { backlinksOf, frontierOf } from './query.js';
 import {
   migrationPruneCommand,
   migrationRecoverCommand,
@@ -166,94 +165,6 @@ async function bodyFromFlags(opts: {
   if (opts.stdin) return readStdin();
   if (opts.file) return readFile(opts.file, 'utf8');
   return opts.body;
-}
-
-interface Filters {
-  all?: boolean;
-  archived?: boolean;
-  hidden?: boolean;
-  type?: string;
-  status?: string;
-  category?: string;
-  since?: string;
-}
-
-/**
- * Shared listing filters, over the two default-visibility axes and the three
- * chosen ones.
- *
- * Archived is its own axis: hidden by default, included by `--all`, and asked
- * for on its own by `--archived` — which opens the gate it filters on, because
- * returning nothing to a caller who named the axis is a trap, not a semantic.
- *
- * Hidden-by-default types (`hiddenByDefault` in config — session records, out
- * of the box) are the other axis: out of default listings, back with
- * `--hidden` or `--all`. Naming a type opens this gate too, for the same
- * reason `--archived` opens its own — `--type session` asking for sessions
- * and being answered with nothing would be the same trap with a newer key.
- * The caller passes the hidden set resolved from config; a listing that
- * consults no config hides no types.
- *
- * `--status` matches the name the node carries and `--category` the category
- * that name maps to, so a cross-type question ("everything unfinished") is
- * answerable without knowing any type's vocabulary. Both come off the snapshot:
- * `derived.category` is resolved server-side against the config, so the CLI
- * never maps a name itself.
- */
-function visible(
-  nodes: NodeSnapshot[],
-  opts: Filters,
-  hiddenTypes: ReadonlySet<string> = new Set(),
-): NodeSnapshot[] {
-  const wantsArchived = !!opts.all || !!opts.archived;
-  const wantsHidden = !!opts.all || !!opts.hidden || !!opts.type;
-  // Parsed once for the walk, not once per node — and already validated by
-  // `checkFilters`, which is what turns a bad form into a usage error before
-  // any client work happens rather than into a throw halfway down a listing.
-  const since = opts.since === undefined ? null : parseSince(opts.since);
-  return nodes.filter(
-    (node) =>
-      (wantsArchived || !node.derived.archived) &&
-      (!opts.archived || node.derived.archived) &&
-      (wantsHidden || !hiddenTypes.has(node.fm.type)) &&
-      (!opts.type || node.fm.type === opts.type) &&
-      (!opts.status || node.fm.status === opts.status) &&
-      (!opts.category || node.derived.category === opts.category) &&
-      (since === null || touchedSince(node, since)),
-  );
-}
-
-/**
- * The two filter values that can be wrong in a way the graph cannot answer.
- *
- * `--category` is checked because the category set is closed and fixed by the
- * model: a name outside it is a typo, and silently matching nothing would hide
- * that. `--status` is deliberately NOT checked against the declared names — a
- * node carrying a status its type does not declare is a reported problem the
- * graph still loads, and refusing to filter for that name would make exactly
- * those nodes unfindable.
- *
- * `archived` is refused outright. It was a status before it became a flag, so
- * it is the one wrong answer a user is likely to have muscle memory for, and
- * every listing that used to answer it now has a flag of its own. The word is
- * spelled here rather than taken from core's transitional legacy table: this
- * guard outlives that table, which goes with the migration.
- */
-function checkFilters(opts: Filters): void {
-  if (opts.status === 'archived') {
-    throw new Error(
-      "'archived' is not a status — it is a flag now; use --archived (or --all to include archived nodes)",
-    );
-  }
-  if (opts.category && !STATUS_CATEGORIES.includes(opts.category as StatusCategory)) {
-    throw new Error(
-      `--category expects one of ${STATUS_CATEGORIES.join(' | ')}, got '${opts.category}'`,
-    );
-  }
-  // Parsed for its throw. `--since` has a closed grammar, so a form outside it
-  // is a typo, and a listing that silently matched nothing would read as an
-  // answer — the same argument that checks `--category` above.
-  if (opts.since !== undefined) parseSince(opts.since);
 }
 
 /**
@@ -696,38 +607,6 @@ program
 
 // ── reading ───────────────────────────────────────────────────────────
 
-/**
- * What a listing's default visibility kept off it, within the same walk.
- *
- * The canvas's honesty rule, kept on this surface too: a default that hides
- * must say what it hid, or the listing quietly stops being the graph. Counted
- * by running the identical walk with the default gates open — explicit
- * filters still applied, so `--type doc` never reports docs as "hidden" — and
- * diffing against what was shown. Grouped by why: the archived flag, or the
- * node's hidden-by-default type.
- */
-function hiddenFromListing(
-  snapshot: GraphSnapshot,
-  shown: Set<string>,
-  rootId: string | null,
-  maxDepth: number,
-  opts: Filters,
-  hiddenTypes: ReadonlySet<string>,
-): { count: number; reasons: Map<string, number> } {
-  const open = { ...snapshot, nodes: visible(snapshot.nodes, { ...opts, all: true }, hiddenTypes) };
-  const reasons = new Map<string, number>();
-  let count = 0;
-  for (const entry of walkTree(open, rootId, maxDepth)) {
-    if (shown.has(entry.node.fm.id)) continue;
-    count += 1;
-    // A node can be both archived and of a hidden type; the archived axis
-    // claims it, because it would be hidden even if the type were not.
-    const reason = entry.node.derived.archived ? 'archived' : entry.node.fm.type;
-    reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
-  }
-  return { count, reasons };
-}
-
 program
   .command('ls [ref]')
   .description('list children of a node (roots when omitted)')
@@ -742,56 +621,14 @@ program
   .option('--json', 'machine-readable output')
   .action(async (ref: string | undefined, opts: Record<string, unknown>) => {
     validated(!!opts.json, () => checkFilters(opts as Filters));
-    return withClient(!!opts.json, async ({ client, json }) => {
-      // The config joins the snapshot because default visibility is its call:
-      // which types leave default listings is a data-branch fact, resolved by
-      // the same shared helper the canvas engages its toggles from.
-      const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
-      const hiddenTypes = new Set(hiddenByDefaultTypes(info.config));
-      let rootId: string | null = null;
-      if (ref) rootId = (await client.resolve(ref)).fm.id;
-      // The listing root frames the question; it is never one of the answers,
-      // because walkTree lists descendants. Filtering it out would therefore
-      // print nothing rather than fewer rows: walkTree adopts orphans, so the
-      // root's children would re-parent onto the top level and the walk from
-      // the root would find an empty bucket. `ls <map> --category todo` — the
-      // obvious use — asks about children whose map is rarely todo itself.
-      const everyone = snapshot.nodes;
-      const root = everyone.find((node) => node.fm.id === rootId);
-      snapshot.nodes = visible(everyone, opts as Filters, hiddenTypes);
-      if (root && !snapshot.nodes.includes(root)) snapshot.nodes.push(root);
-      // Both output modes enumerate the same walk, so --tree means the same
-      // thing to a script as it does on a terminal.
-      const maxDepth = opts.tree ? Infinity : 0;
-      const listed = walkTree(snapshot, rootId, maxDepth);
-      const hidden = hiddenFromListing(
-        { ...snapshot, nodes: everyone },
-        new Set(listed.map((entry) => entry.node.fm.id)),
-        rootId,
-        maxDepth,
-        opts as Filters,
-        hiddenTypes,
-      );
-      if (json) {
-        printJson({
-          nodes: listed.map((entry) => nodeJson(entry.node)),
-          // The honest count, additively: what default visibility kept out of
-          // this very walk. A script that wants the nodes asks with the flags.
-          hidden: hidden.count,
-          problems: snapshot.problems,
-        });
-        return;
-      }
-      const lines = renderTree(snapshot, rootId, 0, maxDepth);
-      process.stdout.write(lines.length ? lines.join('\n') + '\n' : '(empty)\n');
-      if (hidden.count > 0) {
-        const parts = [...hidden.reasons].map(([reason, n]) => `${n} ${reason}`).join(', ');
-        process.stdout.write(`(${hidden.count} hidden — ${parts}; --all shows everything)\n`);
-      }
-      for (const problem of snapshot.problems) {
-        process.stderr.write(`warn: ${problem.file}: ${problem.message}\n`);
-      }
-    });
+    // The listing is the RemoteContract `list` query answered by the shared
+    // adapter over this client's snapshot — see `listing.ts`. What default
+    // visibility hides, how a named root anchors the walk, and how the hidden
+    // count is attributed are the adapter's, so a server answering `list`
+    // and this command cannot disagree.
+    return withClient(!!opts.json, async ({ client, json }) =>
+      runList(client, ref, opts as Filters & { tree?: boolean }, json),
+    );
   });
 
 program
@@ -1080,15 +917,14 @@ program
     return withClient(!!opts.json, async ({ client, json }) => {
       if (query.trim() === '') throw new Error('search needs a non-empty query');
       const snapshot = await client.snapshot();
-      // No hidden-type set is passed: search stays full-visibility on that
-      // axis. An explicit query is not a default listing — someone searching
-      // for the word a session record holds asked for that record, and a
-      // search that could not find it would be a search people stop using.
-      // (Archived keeps its own flags here: that axis predates this one and
-      // filters matches, not questions.) Backlinks answer everything for the
-      // same reason, and `ork show <ref>` always resolves.
-      snapshot.nodes = visible(snapshot.nodes, opts);
-      const hits = searchNodes(snapshot, query);
+      // The RemoteContract `search` query, answered by the shared adapter. It
+      // has no hidden-type gate: an explicit query is not a default listing —
+      // someone searching for the word a session record holds asked for that
+      // record, and a search that could not find it would be a search people
+      // stop using. (Archived keeps its own flags here: that axis predates
+      // this one and filters matches, not questions.) Backlinks answer
+      // everything for the same reason, and `ork show <ref>` always resolves.
+      const hits = evaluateSearch(snapshot, searchQueryFromFlags(query, opts));
       if (json) {
         printJson({
           query,
