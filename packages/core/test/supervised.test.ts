@@ -48,10 +48,15 @@ describe('the supervised entry stays off every other entry', () => {
   for (const entry of ['index.ts', 'remote.ts', 'browser.ts', 'preflight.ts']) {
     it(`${entry} reaches no supervised module and no bun:ffi`, () => {
       const closure = closureFrom(entry);
-      expect(modules(closure).filter((m) => m.startsWith('supervised'))).toEqual([]);
+      expect(modules(closure).filter((m) => m.startsWith('supervised') || m.startsWith('managedState'))).toEqual([]);
       expect(specifiers(closure)).not.toContain('bun:ffi');
     });
   }
+
+  it('the supervised primitives do not load managed state; managed state is its own entry over them', () => {
+    expect(modules(closureFrom('supervised.ts')).filter((m) => m.startsWith('managedState'))).toEqual([]);
+    expect(modules(closureFrom('managedState.ts'))).toContain(join('supervised', 'managed.ts'));
+  });
 
   it('is a check with teeth: the supervised entry itself reaches bun:ffi', () => {
     const closure = closureFrom('supervised.ts');

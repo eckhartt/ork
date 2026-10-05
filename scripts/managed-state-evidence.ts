@@ -22,7 +22,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initializeManagedService, startManagedState } from '../packages/core/src/supervised.js';
+import { initializeManagedService, startManagedState } from '../packages/core/src/managedState.js';
 
 const arg = (name: string): string => {
   const i = process.argv.indexOf(name);

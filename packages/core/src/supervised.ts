@@ -11,7 +11,8 @@
  * Consumers: the daemon (through its `repo/lock.ts` and `repo/runner.ts`
  * compatibility re-exports), the additive API service (through `managed.ts`),
  * the legacy restore command when it lands (stack follow-up F2), and the
- * managed service state built on them (`managedState.ts`).
+ * managed service state built on them (its own `@ork/core/managed-state`
+ * entry, `managedState.ts`).
  */
 export {
   acquirePermanentLock,
@@ -42,4 +43,3 @@ export {
   type ProcStat,
 } from './supervised/procfs.js';
 export * from './supervised/managed.js';
-export * from './managedState.js';

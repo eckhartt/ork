@@ -25,6 +25,10 @@
     "./supervised": {
       "types": "./dist/supervised.d.ts",
       "default": "./dist/supervised.js"
+    },
+    "./managed-state": {
+      "types": "./dist/managedState.d.ts",
+      "default": "./dist/managedState.js"
     }
   },
   "engines": {
