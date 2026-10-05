@@ -297,21 +297,90 @@ export function verifyArtifact(root: string, manifest: ArtifactManifest): string
   return problems;
 }
 
-/** Why this process cannot start the service at all, as safe codes; empty when it may try. */
-export function preStartRefusals(identity: { manifest: ArtifactManifest | null }): Array<{ code: string; message: string }> {
+/** What `preStartRefusals` reads about this process; injectable so every branch is testable on one host. */
+export interface StartProbe {
+  platform: string;
+  arch: string;
+  bun: string | null;
+  /** The native runner this artifact resolves to (`serviceHostPath`), or null. */
+  host: string | null;
+  /** SHA-256 and size of a file, or null when it cannot be read. */
+  digest: (path: string) => { sha256: string; size: number } | null;
+}
+
+const fileDigest = (path: string): { sha256: string; size: number } | null => {
+  try {
+    if (lstatSync(path).isSymbolicLink()) return null;
+    const bytes = readFileSync(path);
+    return { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+  } catch {
+    return null;
+  }
+};
+
+export const processProbe = (): StartProbe => ({
+  platform: process.platform,
+  arch: process.arch,
+  bun: typeof Bun === 'undefined' ? null : Bun.version,
+  host: serviceHostPath(),
+  digest: fileDigest,
+});
+
+/** The packaged runner's path inside an artifact set. */
+export const ARTIFACT_HOST = 'host/ork-service-host';
+
+/**
+ * Why this process cannot start the service at all, as safe codes; empty
+ * when it may try. Checked before every start attempt:
+ *
+ * - **Linux only**, packaged or from a checkout: survivor identity, lock
+ *   holders and the cancellation that bounds a publication attempt all read
+ *   `/proc`, and without it a deadline would silently stop nothing
+ *   (`ORK_RUNTIME_UNSUPPORTED`). The local CLI and daemon are unaffected.
+ * - A packaged artifact runs only on the runtime it is locked to.
+ * - A packaged artifact runs only **its own** native runner: the resolved
+ *   host must be the artifact's `host/ork-service-host`, and its bytes must
+ *   hash to the manifest's entry. A runnable host from another build — a
+ *   mixed or half-copied upgrade — refuses (`ORK_ARTIFACT_MISMATCH`) before
+ *   any lock is taken or Git is run.
+ */
+export function preStartRefusals(
+  identity: { root?: string | null; manifest: ArtifactManifest | null },
+  probe: StartProbe = processProbe(),
+): Array<{ code: string; message: string }> {
   const refusals: Array<{ code: string; message: string }> = [];
-  const bun = typeof Bun === 'undefined' ? null : Bun.version;
+  if (probe.platform !== 'linux') {
+    refusals.push({
+      code: 'ORK_RUNTIME_UNSUPPORTED',
+      message: `the API service runs on Linux only (its supervision and cancellation read /proc); this is ${probe.platform}-${probe.arch}`,
+    });
+  }
   if (identity.manifest !== null) {
     const want = identity.manifest.runtime;
-    if (bun !== want.bun || process.platform !== want.platform || process.arch !== want.arch) {
+    if (probe.bun !== want.bun || probe.platform !== want.platform || probe.arch !== want.arch) {
       refusals.push({
         code: 'ORK_RUNTIME_UNSUPPORTED',
-        message: `this artifact is locked to Bun ${want.bun} on ${want.platform}-${want.arch}; running Bun ${bun ?? 'none'} on ${process.platform}-${process.arch}`,
+        message: `this artifact is locked to Bun ${want.bun} on ${want.platform}-${want.arch}; running Bun ${probe.bun ?? 'none'} on ${probe.platform}-${probe.arch}`,
       });
     }
   }
-  if (serviceHostPath() === null) {
+  if (probe.host === null) {
     refusals.push({ code: 'ORK_RUNNER_UNAVAILABLE', message: "this artifact's native runner (host/ork-service-host) is missing or not executable" });
+  } else if (identity.manifest !== null) {
+    const entry = identity.manifest.files.find((f) => f.path === ARTIFACT_HOST);
+    const root = identity.root ?? null;
+    const actual = probe.digest(probe.host);
+    const problem =
+      entry === undefined
+        ? 'the artifact manifest lists no native runner'
+        : root === null || resolve(probe.host) !== resolve(root, ARTIFACT_HOST)
+          ? 'the native runner resolved is not this artifact\'s own host/ork-service-host'
+          : actual === null
+            ? 'the native runner could not be read to verify it'
+            : actual.sha256 !== entry.sha256 || actual.size !== entry.size
+              ? 'the native runner is not the one this artifact was built with (its hash differs from the manifest)'
+              : null;
+    if (problem !== null) refusals.push({ code: 'ORK_ARTIFACT_MISMATCH', message: problem });
   }
   return refusals;
 }

@@ -161,7 +161,11 @@ Not in this slice: recovery checkpoints and their status (`publicationStatus` is
   - `host/ork-service-host`, built from `native/service-host` without Tauri or WebKit;
   - the `deploy/` examples.
 
-  The build is reproducible: its ID is derived from those inputs, and native paths are remapped. `ork-api artifact verify` re-hashes an installed copy. `serve` refuses a Bun other than the locked one (`ORK_RUNTIME_UNSUPPORTED`) or a missing runner (`ORK_RUNNER_UNAVAILABLE`).
+  The build is reproducible: its ID is derived from those inputs, and native paths are remapped. `ork-api artifact verify` re-hashes an installed copy. Before every start attempt, `serve` refuses any of these:
+
+  - a Bun other than the locked one, or a platform other than Linux, even from a checkout (`ORK_RUNTIME_UNSUPPORTED`);
+  - a missing runner (`ORK_RUNNER_UNAVAILABLE`);
+  - a runner that is not the artifact's own `host/ork-service-host` with its manifest hash (`ORK_ARTIFACT_MISMATCH`).
 
 ## Paths must be canonical
 

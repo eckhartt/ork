@@ -21,8 +21,10 @@ import type { ApiService } from './service.js';
  * `ORK_REPO_HELD` — survivors), a newer schema (`ORK_SCHEMA_NEWER`), an
  * unsupported graph format (`ORK_GRAPH_FORMAT_UNSUPPORTED`), a witness or
  * state mismatch (`ORK_RECOVERY_REQUIRED`), an uninitialized home
- * (`ORK_NOT_INITIALIZED`), an unsupported runtime (`ORK_RUNTIME_UNSUPPORTED`),
- * or a graph whose writes closed on an uncertain outcome.
+ * (`ORK_NOT_INITIALIZED`), an unsupported runtime or a platform other than
+ * Linux (`ORK_RUNTIME_UNSUPPORTED`), a native runner that is not the
+ * packaged artifact's own (`ORK_ARTIFACT_MISMATCH`), or a graph whose writes
+ * closed on an uncertain outcome.
  *
  * **Epoch** is this start's random connection epoch: it changes on every
  * start and restart, and says nothing about any graph's authority

@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -297,6 +297,29 @@ describe.skipIf(!RUN)('a damaged or mismatched install refuses ready and runs no
     const verify = cli(broken, ['artifact', 'verify', '--json']);
     expect([verify.code, JSON.parse(verify.stdout).problems]).toEqual([1, ['host/ork-service-host: missing']]);
     expect(cli(broken, ['config', 'check', '--config', config]).code).toBe(1);
+  });
+
+  it('with a runnable native runner from another build (a mixed upgrade): not ready, nothing owned, no Git run', async () => {
+    // Still a working runner — one appended byte leaves the ELF runnable — but not the one this artifact was built with.
+    const mixed = variant((dir) => {
+      const host = join(dir, 'host/ork-service-host');
+      writeFileSync(host, Buffer.concat([readFileSync(host), Buffer.from([0])]));
+    });
+    expect(spawnSync(join(mixed, 'host/ork-service-host'), ['--help'], { encoding: 'utf8' }).error).toBeUndefined();
+    const { r, graphId } = await prepared();
+    const head = execFileSync(GIT!, ['-C', join(r.home, 'graphs', graphId, 'repo'), 'rev-parse', 'refs/heads/orchestrator'], { encoding: 'utf8' });
+    const s = await serveFrom(mixed, writeConfig(r));
+    const refused = await settled(s);
+    expect([refused.status, refused.body.state, refused.body.reasons, (await health(s, '/livez')).status]).toEqual([503, 'maintenance', ['ORK_ARTIFACT_MISMATCH'], 200]);
+    expect(s.lines.some((l) => l.event === 'started')).toBe(false);
+    expect(allLocksFree(r, graphId)).toBe(true);
+    expect(await sigterm(s)).toBe(0);
+    expect(execFileSync(GIT!, ['-C', join(r.home, 'graphs', graphId, 'repo'), 'rev-parse', 'refs/heads/orchestrator'], { encoding: 'utf8' })).toBe(head);
+    expect(cli(mixed, ['config', 'check', '--config', writeConfig(r)]).code).toBe(1);
+    // The unmodified artifact over the same home is ready: the refusal was the runner, not the home.
+    const own = await serveFrom(ARTIFACT!, writeConfig(r));
+    expect((await settled(own)).status).toBe(200);
+    expect(await sigterm(own)).toBe(0);
   });
 
   it('on a runtime other than the locked one: not ready', async () => {

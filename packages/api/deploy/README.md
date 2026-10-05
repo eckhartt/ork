@@ -40,7 +40,12 @@ bun /opt/ork-api/<build>/api/ork-api.mjs artifact verify          # every file a
 bun /opt/ork-api/<build>/api/ork-api.mjs config check --config …  # configuration, runtime, runner; starts nothing
 ```
 
-The runner is never configured. Each artifact uses its own `host/ork-service-host`, found through its own build manifest and never through PATH. If the runner is missing or not executable, the service is not ready (`ORK_RUNNER_UNAVAILABLE`) and runs no Git.
+The runner is never configured. Each artifact uses its own `host/ork-service-host`, found through its own build manifest and never through PATH. Before every start attempt, `serve` re-hashes that runner against `artifact-manifest.json`:
+
+- a missing or non-executable runner refuses with `ORK_RUNNER_UNAVAILABLE`;
+- a runner from another build, for example after a mixed or half-copied upgrade, refuses with `ORK_ARTIFACT_MISMATCH`.
+
+In both cases the service is not ready, takes no lock and runs no Git. `serve` also refuses any platform but Linux, from a checkout as well as from a package.
 
 ## Configuration
 
@@ -74,7 +79,7 @@ An ordinary start never initializes, migrates or adopts.
 
 | State | Typical codes | What to do |
 | --- | --- | --- |
-| `maintenance` | `ORK_NOT_INITIALIZED`, `ORK_SCHEMA_NEWER`, `ORK_RECOVERY_REQUIRED` (witness or state mismatch), `ORK_RUNNER_UNAVAILABLE`, `ORK_RUNTIME_UNSUPPORTED`, `ORK_GIT_UNSUPPORTED` | Stop the service and inspect (below). It never repairs itself. |
+| `maintenance` | `ORK_NOT_INITIALIZED`, `ORK_SCHEMA_NEWER`, `ORK_RECOVERY_REQUIRED` (witness or state mismatch), `ORK_RUNNER_UNAVAILABLE`, `ORK_ARTIFACT_MISMATCH` (the runner is not this artifact's own, by hash), `ORK_RUNTIME_UNSUPPORTED` (another Bun, or not Linux), `ORK_GIT_UNSUPPORTED` | Stop the service and inspect (below). It never repairs itself. |
 | `held-by-survivors` | `ORK_SERVICE_HELD`, `ORK_HOST_STATE_HELD`, `ORK_REPO_HELD` | A previous process, runner or Git descendant still holds ownership. The process retries on a bounded backoff (`heldRetry`) and starts when the last holder exits. It never takes over. |
 | `needs-recovery` | `ORK_RECOVERY_REQUIRED`, `ORK_GRAPH_FORMAT_UNSUPPORTED` | A graph is not admitted, or its writes closed on an uncertain outcome. Other graphs keep serving. Restart reconciliation, or graph maintenance, resolves it. |
 | `stopping` | `ORK_UNAVAILABLE` | A drain is in progress. |

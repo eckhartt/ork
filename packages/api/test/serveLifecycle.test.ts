@@ -7,8 +7,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { initializeManagedService, SERVICE_MIGRATIONS, type Migration } from '@ork/core/managed-state';
 import { ADMIN_SOCKET_NAME, adminRequest } from '@ork/core/service-admin';
 import {
+  ARTIFACT_HOST,
   GraphRefusal,
   parseServeConfig,
+  preStartRefusals,
+  type ArtifactManifest,
+  type StartProbe,
   serve,
   type AuthorityFaults,
   type HealthReport,
@@ -333,6 +337,49 @@ describe.skipIf(!READY)('graceful stop', () => {
     await again.firstAttempt;
     expect(again.service!.graphs.receipt(graphId, operationId).result).toMatchObject({ receipt: { state: 'committed' } });
     await again.stop();
+  });
+});
+
+describe('start refuses what it cannot verify, before any lock or Git', () => {
+  const HOST = { sha256: 'a'.repeat(64), size: 1000 };
+  const manifest = (files = [{ path: ARTIFACT_HOST, sha256: HOST.sha256, size: HOST.size, mode: '0755' }]): ArtifactManifest => ({
+    schema: 1,
+    artifact: 'ork-api-headless',
+    buildId: 'b',
+    runtime: { bun: '1.4.2', platform: 'linux', arch: 'x64' },
+    files,
+  });
+  const probe = (over: Partial<StartProbe> = {}): StartProbe => ({
+    platform: 'linux',
+    arch: 'x64',
+    bun: '1.4.2',
+    host: '/opt/ork-api/b/host/ork-service-host',
+    digest: () => HOST,
+    ...over,
+  });
+  const packaged = { root: '/opt/ork-api/b', manifest: manifest() };
+  const codes = (identity: Parameters<typeof preStartRefusals>[0], p: StartProbe) => preStartRefusals(identity, p).map((r) => r.code);
+
+  it('a packaged artifact with its own runner, hashing to its manifest, may start', () => {
+    expect(codes(packaged, probe())).toEqual([]);
+  });
+
+  it('a runnable runner from another build is a mismatch: different bytes, another path, unreadable, or unlisted', () => {
+    expect(codes(packaged, probe({ digest: () => ({ sha256: 'b'.repeat(64), size: HOST.size }) }))).toEqual(['ORK_ARTIFACT_MISMATCH']);
+    expect(codes(packaged, probe({ digest: () => ({ sha256: HOST.sha256, size: HOST.size + 1 }) }))).toEqual(['ORK_ARTIFACT_MISMATCH']);
+    expect(codes(packaged, probe({ host: '/opt/ork-api/other/host/ork-service-host' }))).toEqual(['ORK_ARTIFACT_MISMATCH']);
+    expect(codes(packaged, probe({ digest: () => null }))).toEqual(['ORK_ARTIFACT_MISMATCH']);
+    expect(codes({ root: packaged.root, manifest: manifest([]) }, probe())).toEqual(['ORK_ARTIFACT_MISMATCH']);
+    expect(codes({ root: null, manifest: manifest() }, probe())).toEqual(['ORK_ARTIFACT_MISMATCH']);
+  });
+
+  it('not Linux refuses, from a checkout as well as packaged; a checkout on Linux is not hashed (it has no manifest)', () => {
+    const checkout = { root: '/src/ork', manifest: null };
+    expect(codes(checkout, probe({ platform: 'darwin', arch: 'arm64' }))).toEqual(['ORK_RUNTIME_UNSUPPORTED']);
+    expect(codes(packaged, probe({ platform: 'darwin' }))).toEqual(['ORK_RUNTIME_UNSUPPORTED', 'ORK_RUNTIME_UNSUPPORTED']);
+    expect(codes(checkout, probe({ digest: () => null }))).toEqual([]);
+    expect(codes(checkout, probe({ host: null }))).toEqual(['ORK_RUNNER_UNAVAILABLE']);
+    expect(codes(packaged, probe({ bun: '1.4.3' }))).toEqual(['ORK_RUNTIME_UNSUPPORTED']);
   });
 });
 
