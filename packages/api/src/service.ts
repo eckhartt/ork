@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { SERVER_MANIFEST_FORMAT, artifactBuild } from '@ork/core';
-import { buildCapabilities, type Capabilities } from '@ork/core/remote';
+import { OPERATIONS, buildCapabilities, type Capabilities, type OperationSpec, type PreconditionFamily } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME } from '@ork/core/service-admin';
 import { startManagedState, type Diagnosis, type ManagedStateService, type StartOptions } from '@ork/core/managed-state';
 import type { StopReport } from '@ork/core/supervised';
@@ -154,17 +154,30 @@ export interface ApiService {
 /**
  * What this build serves, and nothing more: the service reads, receipt
  * lookup, the graph read catalogue but the held `list` and `context`, the
- * `create`/`setBody` writes and the `sync` catch-up request, with body-v1
- * preconditions, durable receipts and revision-bound history cursors.
+ * `create`/`setBody` writes, the `sync` catch-up request and the claim and
+ * close-out operations, with the precondition families those operations
+ * name, durable receipts and revision-bound history cursors.
  * The optional `publicationStatus` feature is not advertised: it promises
  * recoverable-checkpoint status as well, which this build does not report.
  */
+/**
+ * The precondition families the served operations name in RemoteContract —
+ * `body-v1` for `setBody`, `object-v1` for `forceRelease` — derived rather
+ * than listed, so a client negotiating any served operation is never refused
+ * a family this service does in fact compare.
+ */
+export function servedPreconditions(): PreconditionFamily[] {
+  const families = new Set<PreconditionFamily>();
+  for (const name of SERVED_OPERATIONS) for (const family of (OPERATIONS[name] as OperationSpec).preconditions) families.add(family);
+  return [...families].sort();
+}
+
 export function serviceCapabilities(serviceId: string, limits?: { requestBytes?: number }): Capabilities {
   return buildCapabilities({
     serviceId,
     graphFormats: [SERVER_MANIFEST_FORMAT],
     operations: [...SERVED_OPERATIONS],
-    preconditions: ['body-v1'],
+    preconditions: servedPreconditions(),
     receipts: true,
     snapshotStream: false,
     // History reads page on revision-bound cursors (`reads.ts`).

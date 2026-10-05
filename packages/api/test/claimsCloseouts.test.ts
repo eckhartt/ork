@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { CLOSEOUT_MIN_CHARS, parseNodeFile, parseOperationMarker, serviceHostPath } from '@ork/core';
 import { initializeManagedService } from '@ork/core/managed-state';
-import { ABSENT_OBJECT_VERSION, parseEnvelope } from '@ork/core/remote';
+import { ABSENT_OBJECT_VERSION, RemoteClient, RemoteError, negotiate, parseCapabilities, parseEnvelope, type RemoteFetch } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/service-admin';
 import {
   SERVED_OPERATIONS,
@@ -184,6 +184,16 @@ const audits = (f: Fixture, operationId: string): Array<Record<string, any>> =>
     db.query("select action, outcome, actor_id, error_code, detail from audit_event where detail like ? order by position").all(`%${operationId}%`),
   ) as Array<Record<string, any>>;
 
+/** RemoteClient over the service's real HTTP ingress: an `https://` origin carried to the loopback listener, nothing else changed. */
+const ORIGIN = 'https://ork.fixture.invalid';
+function remoteClient(f: Fixture, token = f.writer.token): RemoteClient {
+  const toLoopback: RemoteFetch = async (url, init) => {
+    if (!url.startsWith(`${ORIGIN}/`)) throw new Error(`the fixture only carries ${ORIGIN}`);
+    return fetch(`${f.service.http.url}${url.slice(ORIGIN.length)}`, init);
+  };
+  return new RemoteClient({ origin: ORIGIN, serviceId: f.service.managed.serviceId, credential: async () => token, fetch: toLoopback });
+}
+
 const SUMMARY = '## What changed\n- Claimed, built and reviewed the fixture slice end to end.\n## Open questions\n- none';
 
 // ── the suite ─────────────────────────────────────────────────────────
@@ -208,6 +218,47 @@ describe.skipIf(!READY)('claims and close-outs over HTTP and MCP', () => {
     const tools = (listed.json.result.tools as Array<{ name: string }>).map((t) => t.name);
     expect(tools).toEqual(expect.arrayContaining(['ork_claim_info', 'ork_claim', 'ork_release', 'ork_force_release', 'ork_closeout']));
     expect(tools.filter((t) => /tether|session|pty|agent|shell|atc/.test(t))).toEqual([]);
+  });
+
+  it('RemoteClient negotiates every claim and close-out operation, including force-release\'s object-v1 precondition, and round-trips them', async () => {
+    const client = remoteClient(f);
+    const caps = parseCapabilities(await client.capabilities(), 'strict');
+    // Every precondition family a served operation names is advertised: force-release compares an object-v1 claim version.
+    expect(caps.preconditions).toEqual(['body-v1', 'object-v1']);
+    for (const name of ['claimInfo', 'claim', 'release', 'forceRelease', 'closeout'] as const) {
+      expect(negotiate(caps, { operations: [name] }), name).toMatchObject({ ok: true });
+    }
+    // The regression: a service advertising body-v1 alone is refused force-release before anything is sent.
+    expect(negotiate({ ...caps, preconditions: ['body-v1'] }, { operations: ['forceRelease'] })).toMatchObject({
+      ok: false,
+      error: { code: 'ORK_CAPABILITY_UNSUPPORTED', details: { missing: { preconditions: ['object-v1'] } } },
+    });
+
+    const node = (await client.write<{ nodeId: string }>(f.graphId, 'create', { ...writeArgs(f), type: 'feature', title: 'Remote client claim' })).result.nodeId;
+    const held = await client.write<{ owner: string; token: string }>(f.graphId, 'claim', { ...writeArgs(f), nodeId: node, owner: 'remote-client' });
+    expect(held.result.owner).toBe('remote-client');
+    const inspected = await client.read<{ claim: { owner: string; token: string }; claimVersion: string }>(f.graphId, 'claimInfo', { nodeId: node });
+    expect(inspected.result.claim).toEqual({ owner: 'remote-client', token: held.result.token });
+    // A stale inspection is a definite refusal through the client, with nothing written.
+    const head = headOf(f);
+    const stale = await client.write(f.graphId, 'forceRelease', { ...writeArgs(f), nodeId: node, expectClaimVersion: ABSENT_OBJECT_VERSION }).catch((err) => err);
+    expect(stale).toBeInstanceOf(RemoteError);
+    expect(stale).toMatchObject({ code: 'ORK_OBJECT_CONFLICT', outcome: 'rejected' });
+    expect(headOf(f)).toBe(head);
+    const forced = await client.write<{ forced: boolean; claimVersion: string }>(f.graphId, 'forceRelease', {
+      ...writeArgs(f),
+      nodeId: node,
+      expectClaimVersion: inspected.result.claimVersion,
+    });
+    expect(forced.result).toMatchObject({ forced: true, claimVersion: ABSENT_OBJECT_VERSION });
+    expect(forced.receipt).toMatchObject({ state: 'committed', changed: true, affectedIds: [node] });
+    expect((await client.read<{ claim: unknown }>(f.graphId, 'claimInfo', { nodeId: node })).result.claim).toBeNull();
+    // Claim again, release by token, and close out — all negotiated and committed through the client.
+    const again = await client.write<{ token: string }>(f.graphId, 'claim', { ...writeArgs(f), nodeId: node, owner: 'remote-client' });
+    expect((await client.write(f.graphId, 'release', { ...writeArgs(f), nodeId: node, token: again.result.token })).receipt.state).toBe('committed');
+    const closed = await client.write<{ nodeId: string; type: string }>(f.graphId, 'closeout', { ...writeArgs(f), parentId: node, markdown: SUMMARY });
+    expect(closed.result.type).toBe('session');
+    expect(closed.receipt.affectedIds).toEqual([closed.result.nodeId]);
   });
 
   it('two acquisitions under one equal label, one per transport, race to exactly one winner', async () => {
