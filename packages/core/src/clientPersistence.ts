@@ -17,3 +17,6 @@ export {
   type DurableFaults,
 } from './clientPersistence/durable.js';
 export * from './clientPersistence/store.js';
+export * from './clientPersistence/drafts.js';
+export * from './clientPersistence/draftStore.js';
+export * from './clientPersistence/draftSaver.js';

@@ -77,7 +77,6 @@ import {
   failRemote,
   openRemote,
   registerRemote,
-  remoteBody,
   remoteCreate,
   remoteInfo,
   remoteShow,
@@ -86,6 +85,7 @@ import {
   selectRoute,
   type Route,
 } from './remote.js';
+import { registerDrafts, remoteBodyWithDrafts } from './drafts.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -1455,7 +1455,9 @@ program
     if (route.kind === 'remote') {
       try {
         const body = await bodyFromFlags({ stdin: opts.stdin, file: opts.file, body: opts.text });
-        return await remoteBody(openRemote(route), ref, body, {
+        // Online it is the remote body path; unreachable before anything is
+        // sent, a replacement with a recorded base becomes a local draft.
+        return await remoteBodyWithDrafts(route, ref, body, {
           json: !!opts.json,
           ...(opts.expectBodyVersion === undefined ? {} : { expectBodyVersion: opts.expectBodyVersion }),
           ...(opts.operationId === undefined ? {} : { operationId: opts.operationId }),
@@ -2064,6 +2066,7 @@ registerDeviceState(program);
 // ── remote graphs ─────────────────────────────────────────────────────
 
 registerRemote(program, { checkout: () => checkoutFor(program.opts<{ repo?: string }>().repo) });
+registerDrafts(program, { route: orkRoute });
 
 // ── sessions ──────────────────────────────────────────────────────────
 
