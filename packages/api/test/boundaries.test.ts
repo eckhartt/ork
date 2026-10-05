@@ -29,6 +29,9 @@ const MCP_SDK_ENTRIES = [
   '@modelcontextprotocol/sdk/types.js',
 ];
 
+/** The pinned OAuth provider, reachable from the OAuth store and its storage adapter alone. */
+const OAUTH_PROVIDER_ENTRIES = ['better-auth', 'better-auth/api', '@better-auth/oauth-provider'];
+
 const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin'];
 
 describe('the API server package', () => {
@@ -44,6 +47,8 @@ describe('the API server package', () => {
           spec === 'bun:sqlite' ||
           spec === 'commander' ||
           (file === 'mcp.ts' && MCP_SDK_ENTRIES.includes(spec)) ||
+          (file === 'oauth.ts' && OAUTH_PROVIDER_ENTRIES.includes(spec)) ||
+          (file === 'providerStore.ts' && spec === 'better-auth/adapters') ||
           CORE_ENTRIES.includes(spec);
         expect(ok, `${file}: ${spec}`).toBe(true);
       }
@@ -69,6 +74,7 @@ describe('the API server package', () => {
         'mcp.ts',
         'oauth.ts',
         'peer.ts',
+        'providerStore.ts',
         'recovery.ts',
         'refusal.ts',
         'registry.ts',

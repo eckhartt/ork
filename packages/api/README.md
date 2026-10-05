@@ -31,22 +31,58 @@ What this package serves today: authenticated `GET /v1/capabilities` and `GET /v
 
 ## OAuth connector
 
-Ork's own OAuth authorization server and the MCP resource it protects (`oauth.ts`, `connector.ts`; ticket `01M44WQYCK`). Nothing is shared with ATC or GitHub: no client, token, database, scope or secret of theirs is read or reused. Configured by `ApiServiceOptions.connector` with an issuer (an external HTTPS origin; an `http://` loopback origin with a port for development only) and the resource `<issuer>/mcp`. The connector listens on loopback, behind the tunnel, only when that configuration validates **and** the protected OAuth state is admitted. `connectorStatus()` reports `not-configured`, `unavailable` (with a reason) or `serving`; `hosted` is true only while serving with an external HTTPS issuer.
+Ork's own OAuth authorization server and the MCP resource it protects (`oauth.ts`, `providerStore.ts`, `connector.ts`; ticket `01M44WQYCK`). The provider is the pinned `better-auth` 1.7.7 OAuth 2.1 provider (`@better-auth/oauth-provider` 1.7.7), the library family of the approved ATC delivery pattern. It runs over Ork's protected OAuth state, with Ork's request-bound owner approval, Ork grants and the Ork cutoff around it. Nothing is shared with ATC or GitHub: no client, token, database, scope or secret of theirs is read or reused.
+
+Configured by `ApiServiceOptions.connector`:
+
+- an issuer: an external HTTPS origin, or for development only an `http://` loopback origin with a port;
+- the resource `<issuer>/mcp`.
+
+The connector listens on loopback, behind the tunnel, only when that configuration validates **and** the protected OAuth state is admitted. `connectorStatus()` reports `not-configured`, `unavailable` (with a reason) or `serving`; `hosted` is true only while serving with an external HTTPS issuer.
 
 | Route | |
 | --- | --- |
-| `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 8414 / RFC 9728 metadata. No registration endpoint. |
-| `GET /oauth/authorize` | Validates client, exact redirect, S256 challenge, resource and scopes; shows the request's login page. |
-| `POST /oauth/login`, `POST /oauth/consent` | The owner's approval code for that exact request, then read, read/write (if requested) or deny. |
-| `POST /oauth/token` | Code exchange and refresh rotation; public clients only. |
+| `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 8414 / RFC 9728 metadata for exactly the routes below. There is no registration, introspection or revocation endpoint. |
+| `GET /oauth2/authorize` | Ork checks the request first: exact client and redirect, resource, scopes, S256 PKCE and the pending bounds. It then goes to the provider, which redirects to the login page with its signed request. |
+| `GET /oauth/login`, `POST /oauth/login` | The signed request becomes a pending request. The owner's approval code signs the browser in to that request alone. |
+| `POST /oauth/consent` | Read, read/write (if requested) or deny. The choice goes to the provider's consent, which returns the client redirect with the code. |
+| `POST /oauth2/token` | The provider's code exchange and refresh rotation, behind Ork's grant check. |
 | `/mcp` | The MCP adapter with the OAuth carrier. |
 
-- **Clients** are registered only by the administrator (`ork admin oauth clients register <name> --redirect <uri>…`), with exact redirect URIs. There is no dynamic registration. A client has one stable actor across all its grants.
-- **Approval.** A valid authorization request is held pending in memory for ten minutes, bound by an HMAC under a per-process key; a restart invalidates every pending request. The owner lists them (`ork admin oauth pending`: request ID, client, full redirect, resource, scopes, expiry) and approves one (`ork admin oauth approve <requestId>`), which prints a single-use approval code for that request only. It is stored only as a hash in memory, never logged and never in a backup. Entering it on that request's page creates an owner session bound to that request alone. Mismatch, replay, denial (`ork admin oauth deny`, or Deny on the consent page), five wrong codes, expiry and restart all refuse.
-- **Grants.** Consent writes the Ork grant (client, actor, tier, scopes, issuer, resource) and the single-use code in one protected transaction, so the grant is durable before any token exists. `ork:read` is read; `ork:read ork:write` is read/write; write without read is refused. The consent page states that access covers all current and future registered repositories and grants no administration or execution.
-- **Tokens.** Access tokens last one hour; codes ten minutes; refresh tokens thirty days from their issue, renewed by each rotation. A refresh token is used once: a rotated one presented again is a replay, refused, and revokes its whole family, with zero grace. A replayed code revokes what it issued. A refresh never changes scope; more scope needs a new approved grant.
-- **The cutoff.** Every MCP request, every delivery and every write's final committing transition check the carrier (the access token: unrevoked, unexpired, this issuer and resource) and the grant (unrevoked, client unrevoked, same tier and actor). `ork admin oauth grants revoke <grantId>` (or `clients revoke`) is one protected transaction inside the authorization gate. A write queued behind it is rejected with no graph write; one that crossed its committing transition first finishes and is audited, but is not delivered. Token rows are cleaned up afterwards; the cutoff never depends on that.
-- **Protected OAuth state.** `oauth.db` in the home, with its own witness (`oauth.witness.json`), incarnation, sequence and ledger (`0001-oauth-state`). It holds only SHA-256 hashes of codes and tokens, and is bound to the service ID and the service database's incarnation. A witness or database failure closes OAuth admission: carriers answer 503 and OAuth administration refuses, while named keys and graphs carry on. After a mismatch, or a verified restore of the service database, the operator runs `ork-api maintenance oauth inspect`, then `ork-api maintenance oauth replace --reason …`. That sets the old files aside, never deleting them, and creates a fresh empty state, so connectors are registered and approved again. `ork-api maintenance oauth init` creates the state the first time. Administrative outcomes are audited in the OAuth state, in the same transaction, and mirrored into the service audit trail with its recovery obligation. No token, code or hash enters a recovery export.
+Nothing else of the provider is reachable: consent, continue, registration, client and consent management, introspection, revocation, user info, administrative and session routes all answer 404. A forwarded request carries no cookie, authorization header or in-process key.
+
+- **Provider settings.**
+  - Dynamic and unauthenticated registration are off.
+  - The JWT plugin is disabled, so tokens are opaque (256 random bits).
+  - Codes and tokens are stored only as SHA-256 hashes (`storeTokens.hash`).
+  - `refreshTokenReuseInterval: 0`.
+  - Redirects must match exactly, with no loopback port leeway.
+  - Each client is bound to the resource (`enforcePerClientResources`).
+  - Lifetimes: access one hour, codes and signed requests ten minutes, refresh tokens thirty days from issue (so from each rotation).
+  - The provider's signing secret is random per process: a restart invalidates every pending request and approval.
+- **Storage** (`providerStore.ts`) is a better-auth adapter over the protected OAuth database. Each provider row is one canonical JSON document in `provider_record`, and each provider write is one protected transaction. A mutation that would match nothing never opens a transaction, so unknown codes or tokens cost reads only. Session values are hashed too.
+- **Clients** are registered only by the administrator (`ork admin oauth clients register <name> --redirect <uri>…`). Registration goes through the provider's server-only administrative call. Each client is public and PKCE-only, and gets a stable Ork actor in the same protected transaction.
+- **Approval.** The owner lists pending requests (`ork admin oauth pending`: request ID, client, full redirect, resource, scopes, expiry) and approves one (`ork admin oauth approve <requestId>`).
+  - Approving prints a single-use approval code for that request only. The code is held only as a hash in memory, and is never logged or stored.
+  - Mismatch, replay, denial, five wrong codes, expiry and restart all refuse.
+  - At most 32 requests are pending at once, and at most 4 per client.
+- **Grants.** The provider's consent row carries the new Ork grant's ID as its reference. The Ork grant (client, actor, tier, scopes, issuer, resource, request) is written in that same protected transaction, before any code exists.
+  - `ork:read` is read; `ork:read ork:write` is read/write; `offline_access` asks for refresh tokens. Write without read is refused.
+  - A token is created only under a live grant: this is checked inside the transaction that creates it, and again before the token endpoint forwards.
+- **Replay.** A replayed code revokes what it issued. A replayed refresh token is refused and the provider deletes the client's refresh family, with zero grace.
+- **The cutoff.** Every MCP request, every delivery and every write's final committing transition check the carrier and the grant.
+  - The carrier is the access token's stored hash: unexpired, for this resource.
+  - The grant must be unrevoked, from an unrevoked client, with the same tier, actor, issuer and resource.
+  - `ork admin oauth grants revoke <grantId>` (or `clients revoke`) is one protected transaction inside the authorization gate. A write queued behind it is rejected with no graph write. One that crossed its committing transition first finishes and is audited, but is not delivered.
+  - The provider's tokens are deleted afterwards; the cutoff never depends on that.
+- **Bounds.** Every OAuth route is admitted through the shared admission controller and a service-wide fixed window: token endpoint 60/min, browser routes 60/min by default. Beyond that it answers `429` with `Retry-After`. The provider's own IP-keyed limiter is off, because behind the tunnel every caller has one address.
+- **Protected OAuth state.** `oauth.db` in the home, with its own witness, incarnation, sequence and ledger (`0001-oauth-state`). It is bound to the service ID and the service database's incarnation.
+  - A witness or database failure closes OAuth admission: carriers answer 503 and OAuth administration refuses, while named keys and graphs carry on.
+  - Recovery is `ork-api maintenance oauth inspect`, then one of:
+    - `oauth reenroll --expect-…` when the witness vouches for the state (it leads by one never-acknowledged transaction, or the file observation drifted). Clients and grants are kept.
+    - `oauth replace --reason …` for a mismatch or after a verified restore of the service database. It sets the old files aside, never deleting them, and starts a fresh empty state, so connectors are registered and approved again.
+  - `oauth init` creates the state the first time.
+- **Audit.** Outcomes are audited in the OAuth state in the same transaction, and copied into the service audit trail with its recovery obligation through a durable outbox: a watermark plus an idempotent copy keyed by OAuth audit position. A copy that failed completes exactly once on a later pass. No token, code or hash enters a recovery export.
 - **Audience.** An OAuth access token never authenticates the HTTP v1 API, and a named key never authenticates the connector.
 
 ## Graph edits and receipts

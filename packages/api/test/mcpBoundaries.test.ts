@@ -68,14 +68,36 @@ describe('the MCP adapter', () => {
     expect(code('mcp.ts')).not.toMatch(/hosted: true/);
   });
 
-  it('the OAuth connector reuses nothing of ATC or GitHub, registers no client dynamically, and reaches no file, process or graph store', () => {
-    for (const file of ['oauth.ts', 'connector.ts']) {
+  it('the OAuth connector is the pinned provider: no ATC, GitHub, file, process or graph-store reach, and no dynamic registration', () => {
+    for (const file of ['oauth.ts', 'connector.ts', 'providerStore.ts']) {
       const found = imports(file);
-      expect(found.filter((s) => /github|atc|registry|journal|authority|graphService|supervised|child_process|node:fs|bun:ffi|daemon|protocol|pty|better-auth/.test(s)), file).toEqual([]);
+      expect(found.filter((s) => /github|atc|registry|journal|authority|graphService|supervised|child_process|node:fs|bun:ffi|daemon|protocol|pty/.test(s)), file).toEqual([]);
       expect(code(file), file).not.toMatch(/Bun\.spawn|spawnSync|execFile|\bspawn\(|readFileSync|writeFileSync|GITHUB|ATC_|process\.env/);
     }
-    expect(code('connector.ts')).not.toMatch(/registration_endpoint|'\/register'/);
-    expect(imports('connector.ts').filter((s) => s.startsWith('@modelcontextprotocol/'))).toEqual([]);
-    expect(imports('oauth.ts').filter((s) => s.startsWith('@modelcontextprotocol/'))).toEqual([]);
+    // The provider is the pinned better-auth OAuth provider, imported by the OAuth store and its adapter only.
+    expect(imports('oauth.ts').filter((s) => /better-auth/.test(s)).sort()).toEqual(['@better-auth/oauth-provider', 'better-auth', 'better-auth/api']);
+    expect(imports('providerStore.ts').filter((s) => /better-auth/.test(s))).toEqual(['better-auth/adapters']);
+    expect(imports('connector.ts').filter((s) => /better-auth|@modelcontextprotocol\//.test(s))).toEqual([]);
+    const pins = JSON.parse(readFileSync(join(SRC, '../package.json'), 'utf8')).dependencies;
+    expect([pins['better-auth'], pins['@better-auth/oauth-provider']]).toEqual(['1.7.7', '1.7.7']);
+    // Its options: no dynamic or unauthenticated registration, zero refresh reuse, hashed tokens, telemetry and logging off.
+    const oauth = code('oauth.ts');
+    for (const setting of [
+      'allowDynamicClientRegistration: false',
+      'allowUnauthenticatedClientRegistration: false',
+      'refreshTokenReuseInterval: 0',
+      'disableJwtPlugin: true',
+      'telemetry: { enabled: false }',
+      'logger: { disabled: true }',
+      'enforcePerClientResources: true',
+    ]) {
+      expect(oauth, setting).toContain(setting);
+    }
+    // The connector forwards exactly two provider routes.
+    expect([...code('connector.ts').matchAll(/oauth\.forward\(\s*new Request\(`\$\{config\.issuer\}(\/oauth2\/[a-z]+)/g)].map((m) => m[1]).sort()).toEqual([
+      '/oauth2/authorize',
+      '/oauth2/token',
+    ]);
+    expect(code('connector.ts')).not.toMatch(/registration_endpoint|introspection_endpoint|revocation_endpoint/);
   });
 });

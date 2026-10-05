@@ -5,6 +5,7 @@ import {
   inspectManagedState,
   inspectOAuthState,
   migrateInMaintenance,
+  reenrollOAuthValidated,
   replaceOAuthState,
   type MaintenanceReport,
 } from '@ork/core/managed-state';
@@ -133,6 +134,8 @@ roots(oauth.command('inspect').description('how the OAuth state stands against i
         () =>
           `classification: ${report.classification}${report.enrolled ? '' : ' (not enrolled)'}\n` +
           `bound to this service database: ${report.boundToService === null ? 'n/a' : report.boundToService ? 'yes' : 'no — replace it'}\n` +
+          `permits: ${report.permits}\n` +
+          (report.database === null ? '' : `database: incarnation ${report.database.incarnation} sequence ${report.database.sequence} digest ${report.database.digest}\n`) +
           (report.databaseFileDrift.length > 0 ? `drift: ${report.databaseFileDrift.join('; ')}\n` : ''),
       );
     } catch (err) {
@@ -140,6 +143,26 @@ roots(oauth.command('inspect').description('how the OAuth state stands against i
     }
   },
 );
+
+roots(
+  oauth
+    .command('reenroll')
+    .description('re-establish the witness over the OAuth state you inspected, when its witness vouches for it; clients and grants are kept')
+    .requiredOption('--expect-incarnation <hex>', 'the OAuth database incarnation inspection reported')
+    .requiredOption('--expect-sequence <n>', 'the OAuth database sequence inspection reported')
+    .requiredOption('--expect-digest <hex>', 'the OAuth database digest inspection reported'),
+).action((opts: { home: string; hostState: string; expectIncarnation: string; expectSequence: string; expectDigest: string; json?: boolean }) => {
+  try {
+    if (!/^\d+$/.test(opts.expectSequence)) throw Object.assign(new Error('--expect-sequence must be a whole number'), { code: 'ORK_VALIDATION' });
+    const report = reenrollOAuthValidated(
+      { home: opts.home, hostState: opts.hostState },
+      { incarnation: opts.expectIncarnation, sequence: Number(opts.expectSequence), digest: opts.expectDigest },
+    );
+    out(report, !!opts.json, () => `OAuth state re-enrolled: ${report.classification}, sequence ${report.database?.sequence}\n`);
+  } catch (err) {
+    fail(err, !!opts.json);
+  }
+});
 
 roots(
   oauth

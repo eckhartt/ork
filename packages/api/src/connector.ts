@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
 import { OrkError } from '@ork/core/types';
-import type { AdmissionController } from './admission.js';
 import { boundedBody, DEFAULT_INGRESS_LIMITS, LOOPBACK, type IngressLimits } from './http.js';
 import {
   backstopBodyBytes,
@@ -10,32 +9,44 @@ import {
   type McpLogRecord,
   type PrincipalCarrier,
 } from './mcp.js';
-import { OAUTH_SCOPES, OAuthProtocolError, type OAuthConfig, type OAuthStore, type PendingView } from './oauth.js';
+import { AdmissionController } from './admission.js';
+import { OAuthProtocolError, PROVIDER_SCOPES, type OAuthConfig, type OAuthStore, type PendingView } from './oauth.js';
 
 /**
  * The hosted connector ingress (specification `01M44SZ5ZZ` §3, §4; ticket
- * `01M44WQYCK`): Ork's own OAuth authorization server and the MCP resource
- * it protects, on one loopback listener behind the HTTPS tunnel.
+ * `01M44WQYCK`): Ork's OAuth authorization server — the pinned provider
+ * behind an explicit allowlist — and the MCP resource it protects, on one
+ * loopback listener behind the HTTPS tunnel.
  *
  * | Route | What it is |
  * | --- | --- |
- * | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata: code flow, S256, public clients, `ork:read`/`ork:write`; no registration endpoint |
+ * | `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata for exactly the endpoints below: code flow, S256, public clients, `ork:read`/`ork:write`/`offline_access`; no registration, introspection or revocation endpoint |
  * | `GET /.well-known/oauth-protected-resource[/mcp]` | RFC 9728 metadata for the `/mcp` resource |
- * | `GET /oauth/authorize` | validates the request and shows its login page |
- * | `POST /oauth/login` | the owner's approval code for that exact request |
- * | `POST /oauth/consent` | read, read/write (if requested) or deny, under that request's owner session |
- * | `POST /oauth/token` | code exchange and refresh rotation |
- * | `/mcp` | the MCP adapter, with the OAuth carrier |
+ * | `GET /oauth2/authorize` | Ork's checks (exact client and redirect, resource, scopes, PKCE, pending bound), then the provider's authorization endpoint, which sends the browser to the login page with its signed request |
+ * | `GET /oauth/login` | The signed request becomes a pending request; the page asks for the owner's approval code |
+ * | `POST /oauth/login` | The approval code for that exact request; signs the browser in to it alone and shows the consent page |
+ * | `POST /oauth/consent` | read, read/write (if requested) or deny, under that request's owner session; passed to the provider's consent, which returns the client redirect with the code |
+ * | `POST /oauth2/token` | The provider's token endpoint: code exchange and refresh rotation |
+ * | `/mcp` | The MCP adapter, with the OAuth carrier |
  *
- * There is no `/register`: clients are registered by the administrator
- * only. The pages are connector protocol, not a management dashboard: they
- * show the request and take one code and one choice.
+ * Nothing else of the provider is reachable: its consent, continue,
+ * registration, client and consent management, introspection, revocation,
+ * user-info and administrative endpoints answer 404 here, and a forwarded
+ * request carries no cookie, authorization header or in-process key. Clients
+ * are registered by the administrator only. The pages are connector
+ * protocol, not a management dashboard.
+ *
+ * **Bounds.** Every OAuth route is admitted through the service's shared
+ * admission controller (in-flight bound) and through a fixed-window rate
+ * limit — one window for the unauthenticated token endpoint, one for the
+ * browser routes — counted service-wide, because behind the tunnel every
+ * caller has the same address. Over the limit is `429` with `Retry-After`.
  *
  * Every request must name an allowed Host (the issuer's, or the bound
- * loopback authority). Browser posts must come from the issuer's own Origin;
- * the token endpoint accepts no Origin or a configured one; `null` never.
- * Logs carry the route template, status and a fixed outcome label — never a
- * query string, form field, cookie, code, token or header.
+ * loopback authority). Browser posts must come from the issuer's own
+ * Origin; the token endpoint accepts no Origin or a configured one; `null`
+ * never. Logs carry the route template, status and a fixed outcome label —
+ * never a query string, form field, cookie, code, token or header.
  */
 
 export const ORK_SESSION_COOKIE = 'ork_oauth_session';
@@ -61,8 +72,48 @@ export interface ConnectorIngressOptions extends Omit<McpIngressOptions, 'carrie
   /** Further Origins allowed to call the token endpoint and MCP (e.g. a browser-based client). */
   allowedOrigins?: readonly string[];
   admission?: AdmissionController;
+  /** Fixed-window rate limits, service-wide; defaults `DEFAULT_RATE_LIMITS`. */
+  rateLimits?: Partial<ConnectorRateLimits>;
   log?: (record: ConnectorLogRecord) => void;
   mcpLog?: (record: McpLogRecord) => void;
+}
+
+export interface RateLimit {
+  /** Requests admitted per window. */
+  max: number;
+  windowMs: number;
+}
+
+export interface ConnectorRateLimits {
+  /** The unauthenticated token endpoint. */
+  token: RateLimit;
+  /** The browser routes: authorize, login and consent. */
+  browser: RateLimit;
+}
+
+export const DEFAULT_RATE_LIMITS: Readonly<ConnectorRateLimits> = Object.freeze({
+  token: { max: 60, windowMs: 60_000 },
+  browser: { max: 60, windowMs: 60_000 },
+});
+
+/** A fixed-window counter on the wall clock. */
+export class FixedWindowLimiter {
+  private windowStart = 0;
+  private used = 0;
+
+  constructor(readonly limit: RateLimit) {}
+
+  /** Take one request, or answer how many milliseconds until the window reopens. */
+  take(): { ok: true } | { ok: false; retryAfterMs: number } {
+    const now = Date.now();
+    if (now - this.windowStart >= this.limit.windowMs) {
+      this.windowStart = now;
+      this.used = 0;
+    }
+    if (this.used >= this.limit.max) return { ok: false, retryAfterMs: this.windowStart + this.limit.windowMs - now };
+    this.used += 1;
+    return { ok: true };
+  }
 }
 
 export interface ConnectorIngress {
@@ -228,37 +279,41 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
 
   const asMetadata = {
     issuer: config.issuer,
-    authorization_endpoint: `${config.issuer}/oauth/authorize`,
-    token_endpoint: `${config.issuer}/oauth/token`,
+    authorization_endpoint: `${config.issuer}/oauth2/authorize`,
+    token_endpoint: `${config.issuer}/oauth2/token`,
     response_types_supported: ['code'],
     response_modes_supported: ['query'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
-    scopes_supported: [...OAUTH_SCOPES],
+    scopes_supported: [...PROVIDER_SCOPES],
     authorization_response_iss_parameter_supported: true,
   };
   const prMetadata = {
     resource: config.resource,
     authorization_servers: [config.issuer],
-    scopes_supported: [...OAUTH_SCOPES],
+    scopes_supported: [...PROVIDER_SCOPES],
     bearer_methods_supported: ['header'],
     resource_name: 'Ork graph',
   };
 
-  const form = async (req: Request): Promise<URLSearchParams> => {
+  const admission = options.admission ?? new AdmissionController(limits);
+  const rates: ConnectorRateLimits = { ...DEFAULT_RATE_LIMITS, ...options.rateLimits };
+  const tokenLimiter = new FixedWindowLimiter(rates.token);
+  const browserLimiter = new FixedWindowLimiter(rates.browser);
+
+  const formText = async (req: Request): Promise<string> => {
     const type = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
     if (type !== 'application/x-www-form-urlencoded') throw new RouteRefusal(415, 'unsupported-media-type');
     const declared = req.headers.get('content-length');
     if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > 16 * 1024)) throw new RouteRefusal(413, 'ORK_LIMIT');
-    let text: string;
     try {
-      text = await boundedBody(req, 16 * 1024);
+      return await boundedBody(req, 16 * 1024);
     } catch {
       throw new RouteRefusal(413, 'ORK_LIMIT');
     }
-    return new URLSearchParams(text);
   };
+  const form = async (req: Request): Promise<URLSearchParams> => new URLSearchParams(await formText(req));
 
   /** A browser post must come from the issuer's own page. */
   const sameOrigin = (req: Request): void => {
@@ -268,6 +323,28 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
   const sessionCookie = (value: string): string =>
     `${ORK_SESSION_COOKIE}=${value}; Path=/oauth; HttpOnly; SameSite=Strict; Max-Age=600${issuer.protocol === 'https:' ? '; Secure' : ''}`;
   const clearCookie = `${ORK_SESSION_COOKIE}=; Path=/oauth; HttpOnly; SameSite=Strict; Max-Age=0${issuer.protocol === 'https:' ? '; Secure' : ''}`;
+
+  /** A provider answer as the connector passes it on: status, body and only the headers that describe them. */
+  const passOn = async (res: Response): Promise<Response> => {
+    const headers = new Headers({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' });
+    for (const name of ['content-type', 'location', 'www-authenticate', 'pragma']) {
+      const value = res.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    return new Response(res.status === 204 || res.status === 302 || res.status === 303 ? null : await res.arrayBuffer(), { status: res.status, headers });
+  };
+
+  const limited = (limiter: FixedWindowLimiter, json: boolean): Response | null => {
+    const taken = limiter.take();
+    if (taken.ok) return null;
+    const retry = String(Math.max(1, Math.ceil(taken.retryAfterMs / 1000)));
+    return json
+      ? jsonResponse(429, { error: 'temporarily_unavailable', error_description: 'too many requests' }, { 'retry-after': retry })
+      : new Response(errorPage(429, 'Too many requests; try again shortly.').body, {
+          status: 429,
+          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'retry-after': retry },
+        });
+  };
 
   const oauthRoute = async (req: Request, path: string, url: URL): Promise<{ route: string; response: Response; code?: string }> => {
     const method = req.method;
@@ -279,33 +356,52 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
       if (method !== 'GET' || url.search !== '') throw new RouteRefusal(400, 'ORK_BAD_REQUEST');
       return { route: '/.well-known/oauth-protected-resource', response: jsonResponse(200, prMetadata) };
     }
-    if (path === '/oauth/authorize') {
+    if (path === '/oauth2/authorize') {
       const route = path;
       if (method !== 'GET') throw new RouteRefusal(405, 'ORK_BAD_REQUEST');
+      const busy = limited(browserLimiter, false);
+      if (busy !== null) return { route, response: busy, code: 'rate-limited' };
       if (!oauth.available) return { route, response: errorPage(503, 'The Ork connector is unavailable.'), code: 'ORK_UNAVAILABLE' };
-      const outcome = oauth.authorize(url.searchParams);
-      if (outcome.ok) return { route, response: loginPage(outcome.pending, outcome.handle) };
-      if (!outcome.redirect) return { route, response: errorPage(400, `This authorization request was refused: ${outcome.description}.`), code: outcome.error };
-      return {
-        route,
-        response: redirectTo(outcome.redirectUri, {
-          error: outcome.error,
-          error_description: outcome.description,
-          ...(outcome.state === null ? {} : { state: outcome.state }),
-          iss: config.issuer,
-        }),
-        code: outcome.error,
-      };
+      const gate = oauth.authorizeGate(url.searchParams);
+      if (!gate.ok && !gate.redirect) return { route, response: errorPage(400, `This authorization request was refused: ${gate.description}.`), code: gate.error };
+      if (!gate.ok) {
+        return {
+          route,
+          response: redirectTo(gate.redirectUri, {
+            error: gate.error,
+            error_description: gate.description,
+            ...(gate.state === null ? {} : { state: gate.state }),
+            iss: config.issuer,
+          }),
+          code: gate.error,
+        };
+      }
+      // The provider sees the request alone: no cookie, no authorization, no in-process key.
+      const forwarded = await oauth.forward(new Request(`${config.issuer}/oauth2/authorize${url.search}`, { method: 'GET', headers: { accept: 'text/html' } }));
+      return { route, response: await passOn(forwarded), ...(forwarded.status >= 400 ? { code: `provider-${forwarded.status}` } : {}) };
+    }
+    if (path === '/oauth/login' && method === 'GET') {
+      const route = path;
+      const busy = limited(browserLimiter, false);
+      if (busy !== null) return { route, response: busy, code: 'rate-limited' };
+      if (!oauth.available) return { route, response: errorPage(503, 'The Ork connector is unavailable.'), code: 'ORK_UNAVAILABLE' };
+      const request = await oauth.loginRequest(url.search.slice(1));
+      if (request === null) {
+        return { route, response: errorPage(400, 'This authorization request is not pending (expired, finished, altered, or from before a restart).'), code: 'invalid_request' };
+      }
+      return { route, response: loginPage(request.pending, request.handle) };
     }
     if (path === '/oauth/login') {
       const route = path;
       if (method !== 'POST') throw new RouteRefusal(405, 'ORK_BAD_REQUEST');
       if (url.search !== '') throw new RouteRefusal(400, 'ORK_BAD_REQUEST');
       sameOrigin(req);
+      const busy = limited(browserLimiter, false);
+      if (busy !== null) return { route, response: busy, code: 'rate-limited' };
       const body = await form(req);
       const handle = body.get('request');
       try {
-        const signed = oauth.signIn(handle, body.get('approval_code'));
+        const signed = await oauth.signIn(handle, body.get('approval_code'));
         const res = consentPage(signed.pending, handle!, signed.csrf, new URL(signed.pending.redirectUri).origin);
         const headers = new Headers(res.headers);
         headers.append('set-cookie', sessionCookie(signed.session));
@@ -322,12 +418,15 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
       if (method !== 'POST') throw new RouteRefusal(405, 'ORK_BAD_REQUEST');
       if (url.search !== '') throw new RouteRefusal(400, 'ORK_BAD_REQUEST');
       sameOrigin(req);
+      const busy = limited(browserLimiter, false);
+      if (busy !== null) return { route, response: busy, code: 'rate-limited' };
       const body = await form(req);
       try {
-        const outcome = oauth.consent(body.get('request'), cookieOf(req, ORK_SESSION_COOKIE), body.get('csrf'), body.get('decision'));
-        const res = redirectTo(outcome.redirectUri, outcome.params);
+        const location = await oauth.consent(body.get('request'), cookieOf(req, ORK_SESSION_COOKIE), body.get('csrf'), body.get('decision'));
+        const res = new Response(null, { status: 303, headers: { location, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
         res.headers.append('set-cookie', clearCookie);
-        return { route, response: res, ...(outcome.params.error === undefined ? {} : { code: outcome.params.error }) };
+        const error = new URL(location).searchParams.get('error');
+        return { route, response: res, ...(error === null ? {} : { code: error }) };
       } catch (err) {
         if (err instanceof OAuthProtocolError) {
           return { route, response: errorPage(err.status, `Consent refused: ${err.description}.`), code: err.error };
@@ -335,32 +434,50 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
         throw err;
       }
     }
-    if (path === '/oauth/token') {
+    if (path === '/oauth2/token') {
       const route = path;
       if (method !== 'POST') throw new RouteRefusal(405, 'ORK_BAD_REQUEST');
       if (url.search !== '') throw new RouteRefusal(400, 'ORK_BAD_REQUEST');
       const origin = req.headers.get('origin');
       if (origin !== null && origin !== config.issuer && !extraOrigins.has(origin)) throw new RouteRefusal(403, 'origin-not-allowed');
+      const busy = limited(tokenLimiter, true);
+      if (busy !== null) return { route, response: busy, code: 'rate-limited' };
       if (!oauth.available) return { route, response: jsonResponse(503, { error: 'temporarily_unavailable' }), code: 'temporarily_unavailable' };
-      let body: URLSearchParams;
+      let text: string;
       try {
-        body = await form(req);
+        text = await formText(req);
       } catch (err) {
         if (err instanceof RouteRefusal) return { route, response: jsonResponse(400, { error: 'invalid_request' }), code: 'invalid_request' };
         throw err;
       }
+      const gate = oauth.tokenGate(new URLSearchParams(text));
+      if (!gate.ok) return { route, response: jsonResponse(400, { error: gate.error, error_description: gate.description }), code: gate.error };
+      let answered: Response;
       try {
-        return { route, response: jsonResponse(200, await oauth.token(body)) };
-      } catch (err) {
-        if (err instanceof OAuthProtocolError) {
-          return {
-            route,
-            response: jsonResponse(err.status, { error: err.error, error_description: err.description }),
-            code: err.error,
-          };
-        }
+        answered = await oauth.forward(
+          new Request(`${config.issuer}/oauth2/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+            body: text,
+          }),
+        );
+      } catch {
         return { route, response: jsonResponse(503, { error: 'temporarily_unavailable' }), code: 'temporarily_unavailable' };
       }
+      if (answered.status >= 500 || !oauth.available) {
+        return { route, response: jsonResponse(503, { error: 'temporarily_unavailable' }), code: 'temporarily_unavailable' };
+      }
+      const response = await passOn(answered);
+      let code: string | undefined;
+      if (answered.status !== 200) {
+        try {
+          const error = (JSON.parse(await response.clone().text()) as { error?: unknown }).error;
+          code = typeof error === 'string' && /^[a-z_]{1,40}$/.test(error) ? error : `provider-${answered.status}`;
+        } catch {
+          code = `provider-${answered.status}`;
+        }
+      }
+      return { route, response, ...(code === undefined ? {} : { code }) };
     }
     throw new RouteRefusal(404, 'ORK_NOT_FOUND');
   };
@@ -381,9 +498,20 @@ export function startConnectorIngress(options: ConnectorIngressOptions): Connect
         if (!allowedHosts.has(host)) throw new RouteRefusal(400, 'host-not-allowed');
         if (req.headers.get('origin') === 'null') throw new RouteRefusal(403, 'origin-not-allowed');
         if (url.hash !== '' || req.url.includes('#')) throw new RouteRefusal(400, 'ORK_BAD_REQUEST');
-        const answered = await oauthRoute(req, url.pathname, url);
-        route = answered.route;
-        outcome = answered;
+        // Every OAuth route counts against the service's shared in-flight bound.
+        let ticket;
+        try {
+          ticket = admission.enter();
+        } catch {
+          throw new RouteRefusal(429, 'ORK_LIMIT');
+        }
+        try {
+          const answered = await oauthRoute(req, url.pathname, url);
+          route = answered.route;
+          outcome = answered;
+        } finally {
+          ticket.leave();
+        }
       } catch (err) {
         const refusal = err instanceof RouteRefusal ? err : new RouteRefusal(503, 'ORK_UNAVAILABLE');
         outcome = { response: jsonResponse(refusal.status, { error: refusal.code }), code: refusal.code };

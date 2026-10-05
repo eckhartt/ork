@@ -6,14 +6,23 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Database } from 'bun:sqlite';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { UnauthorizedError, type OAuthClientProvider } from '@modelcontextprotocol/sdk/client/auth.js';
 import type { OAuthClientInformationMixed, OAuthClientMetadata, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { bodyVersion, serviceHostPath } from '@ork/core';
-import { initializeManagedService, initializeOAuthState, inspectOAuthState, protectedStateDigest, replaceOAuthState, restoreVerified, OAUTH_DB } from '@ork/core/managed-state';
+import {
+  initializeManagedService,
+  initializeOAuthState,
+  inspectOAuthState,
+  protectedStateDigest,
+  reenrollOAuthValidated,
+  replaceOAuthState,
+  restoreVerified,
+  OAUTH_DB,
+} from '@ork/core/managed-state';
 import { parseEnvelope } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/service-admin';
 import {
@@ -21,6 +30,7 @@ import {
   CODE_TTL_MS,
   GateControl,
   MAX_PENDING,
+  MAX_PENDING_PER_CLIENT,
   MCP_PATH,
   REFRESH_TOKEN_TTL_MS,
   namedKeyCarrier,
@@ -71,12 +81,21 @@ const running: ApiService[] = [];
 
 beforeAll(async () => {
   box = await mkdtemp(join(tmpdir(), 'ork-oauth-'));
+  // The wall clock is the test's: the provider and Ork both read Date; expiry is reached by moving it.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.parse('2026-10-06T00:00:00Z'));
 });
 
 afterAll(async () => {
   for (const s of running) await s.stop().catch(() => {});
+  vi.useRealTimers();
   await rm(box, { recursive: true, force: true });
 });
+
+/** Move the wall clock forward. */
+const advance = (ms: number): void => {
+  vi.setSystemTime(Date.now() + ms);
+};
 
 async function freePort(): Promise<number> {
   const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
@@ -97,7 +116,6 @@ interface Fixture {
   options: ApiServiceOptions;
   service: ApiService;
   issuer: string;
-  clock: { t: number };
   control: GateControl;
   graphId: string;
   generation: string;
@@ -114,6 +132,8 @@ interface FixtureOptions {
   limits?: { maxInFlight?: number; maxInFlightPerPrincipal?: number };
   issuer?: (port: number) => string;
   oauthFaults?: ApiServiceOptions['oauthFaults'];
+  rateLimits?: NonNullable<ApiServiceOptions['connector']>['rateLimits'];
+  serviceFaults?: ApiServiceOptions['faults'];
 }
 
 async function fixture(opts: FixtureOptions = {}): Promise<Fixture> {
@@ -127,7 +147,6 @@ async function fixture(opts: FixtureOptions = {}): Promise<Fixture> {
   if (opts.initOAuth !== false) initializeOAuthState(roots);
   const port = await freePort();
   const issuer = opts.issuer?.(port) ?? `http://127.0.0.1:${port}`;
-  const clock = { t: Date.parse('2026-10-06T00:00:00Z') };
   const control = new GateControl();
   const logs: Logs = { admin: [], http: [], connector: [], mcp: [] };
   const options: ApiServiceOptions = {
@@ -142,10 +161,11 @@ async function fixture(opts: FixtureOptions = {}): Promise<Fixture> {
     httpLog: (r) => logs.http.push(r),
     adminLog: (r) => logs.admin.push(r),
     oauthFaults: opts.oauthFaults,
+    faults: opts.serviceFaults,
     connector: {
       issuer,
       port,
-      now: () => clock.t,
+      rateLimits: opts.rateLimits ?? { token: { max: 10_000, windowMs: 60_000 }, browser: { max: 10_000, windowMs: 60_000 } },
       skipTokenCleanup: opts.skipTokenCleanup,
       log: (r) => logs.connector.push(r),
       mcpLog: (r) => logs.mcp.push(r),
@@ -161,7 +181,7 @@ async function fixture(opts: FixtureOptions = {}): Promise<Fixture> {
   const reader = (await admin('keys.issue', { name: 'reader', tier: 'read' })) as IssuedKey;
   let client = { clientId: '', actorId: '' };
   if (service!.connector !== null) client = await admin('oauth.clients.register', { name: 'xoji', redirectUris: [REDIRECT, OTHER_REDIRECT] });
-  return { roots, options, service: service!, issuer, clock, control, graphId: reg.registration.graphId, generation: act.generation, writer, reader, client, logs, admin };
+  return { roots, options, service: service!, issuer, control, graphId: reg.registration.graphId, generation: act.generation, writer, reader, client, logs, admin };
 }
 
 async function restart(f: Fixture, change: (o: ApiServiceOptions) => ApiServiceOptions = (o) => o): Promise<Fixture> {
@@ -212,7 +232,7 @@ interface AuthorizeParams {
 }
 
 function authorizeUrl(f: Fixture, params: AuthorizeParams): string {
-  const url = new URL(`${f.issuer}/oauth/authorize`);
+  const url = new URL(`${f.issuer}/oauth2/authorize`);
   for (const [k, v] of Object.entries(params)) if (v !== undefined) url.searchParams.set(k, v);
   return url.toString();
 }
@@ -223,22 +243,31 @@ const defaults = (f: Fixture, challenge: string, extra: AuthorizeParams = {}): A
   response_type: 'code',
   code_challenge: challenge,
   code_challenge_method: 'S256',
-  scope: 'ork:read ork:write',
+  scope: 'ork:read ork:write offline_access',
   resource: `${f.issuer}/mcp`,
   state: 'client-state-1',
   ...extra,
 });
 
-const handleIn = (html: string): string => /name="request" value="([^"]+)"/.exec(html)![1]!;
-const csrfIn = (html: string): string => /name="csrf" value="([^"]+)"/.exec(html)![1]!;
-const requestIdOf = (handle: string): string => handle.slice(0, handle.indexOf('.'));
+const unescapeHtml = (text: string): string => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+const handleIn = (html: string): string => unescapeHtml(/name="request" value="([^"]+)"/.exec(html)![1]!);
+const csrfIn = (html: string): string => unescapeHtml(/name="csrf" value="([^"]+)"/.exec(html)![1]!);
+const requestIdIn = (html: string): string => /req-[0-9a-f]{16}/.exec(html)![0];
 
-/** The browser opens the authorization URL: the request's login page, and its handle. */
-async function open(f: Fixture, url: string): Promise<{ reply: Reply; handle: string; requestId: string }> {
-  const reply = await send(url);
+/**
+ * The browser opens the authorization URL: Ork's checks pass, the provider
+ * redirects to Ork's login page with its signed request, and the browser
+ * follows — the request's login page, its handle and request ID.
+ */
+async function open(f: Fixture, url: string): Promise<{ reply: Reply; handle: string; requestId: string; loginUrl: string }> {
+  const first = await send(url);
+  expect(first.status, first.text).toBe(302);
+  const loginUrl = first.headers.get('location')!;
+  expect(loginUrl.startsWith(`${f.issuer}/oauth/login?`), loginUrl).toBe(true);
+  expect(first.headers.get('set-cookie')).toBeNull();
+  const reply = await send(loginUrl);
   expect(reply.status, reply.text).toBe(200);
-  const handle = handleIn(reply.text);
-  return { reply, handle, requestId: requestIdOf(handle) };
+  return { reply, handle: handleIn(reply.text), requestId: requestIdIn(reply.text), loginUrl };
 }
 
 const form = (fields: Record<string, string>): RequestInit => ({
@@ -265,7 +294,7 @@ async function consent(f: Fixture, handle: string, cookie: string | null, csrf: 
 }
 
 async function token(f: Fixture, fields: Record<string, string>): Promise<Reply> {
-  return send(`${f.issuer}/oauth/token`, form(fields));
+  return send(`${f.issuer}/oauth2/token`, form(fields));
 }
 
 /** The whole owner-approved flow: authorize, approve over IPC, sign in, consent, exchange. */
@@ -284,8 +313,9 @@ async function authorizeAll(
   const code = location.searchParams.get('code')!;
   const exchanged = await token(f, { grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: opts.redirect ?? REDIRECT, client_id: f.client.clientId, resource: `${f.issuer}/mcp` });
   expect(exchanged.status, exchanged.text).toBe(200);
-  const grants = await f.admin('oauth.grants.list');
-  const grantId = grants.grants.at(-1).grantId;
+  // The grant these tokens act under: the reference the provider stored on them.
+  const hash = createHash('sha256').update(exchanged.json.access_token).digest('hex');
+  const grantId = providerRows(f, 'oauthAccessToken').find((r) => r.token === hash)!.referenceId as string;
   return { access: exchanged.json.access_token, refresh: exchanged.json.refresh_token, grantId, tokens: exchanged.json };
 }
 
@@ -331,6 +361,9 @@ const journal = (f: Fixture, id: string): Record<string, any> | null =>
   f.service.managed.metadata.read((db) => db.query('select * from operation_journal where graph_id = ? and operation_id = ?').get(f.graphId, id)) as Record<string, any> | null;
 const oauthRows = (f: Fixture, table: string): Array<Record<string, any>> =>
   f.service.managed.oauth!.read((db) => db.query(`select * from ${table}`).all()) as Array<Record<string, any>>;
+/** The provider's rows of one model, as documents. */
+const providerRows = (f: Fixture, model: string): Array<Record<string, any>> =>
+  (f.service.managed.oauth!.read((db) => db.query('select doc from provider_record where model = ?').all(model)) as Array<{ doc: string }>).map((r) => JSON.parse(r.doc));
 
 /** Every byte a backup or a log could carry, for secret scans. */
 function everyStoredByte(f: Fixture): string {
@@ -352,21 +385,49 @@ describe.skipIf(!READY)('manual clients, exact redirects, S256 PKCE and resource
     const as = await send(`${f.issuer}/.well-known/oauth-authorization-server`);
     expect(as.json).toEqual({
       issuer: f.issuer,
-      authorization_endpoint: `${f.issuer}/oauth/authorize`,
-      token_endpoint: `${f.issuer}/oauth/token`,
+      authorization_endpoint: `${f.issuer}/oauth2/authorize`,
+      token_endpoint: `${f.issuer}/oauth2/token`,
       response_types_supported: ['code'],
       response_modes_supported: ['query'],
       grant_types_supported: ['authorization_code', 'refresh_token'],
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
-      scopes_supported: ['ork:read', 'ork:write'],
+      scopes_supported: ['ork:read', 'ork:write', 'offline_access'],
       authorization_response_iss_parameter_supported: true,
     });
     const pr = await send(`${f.issuer}/.well-known/oauth-protected-resource/mcp`);
-    expect(pr.json).toMatchObject({ resource: `${f.issuer}/mcp`, authorization_servers: [f.issuer], scopes_supported: ['ork:read', 'ork:write'] });
-    for (const path of ['/register', '/oauth/register', '/oauth/clients']) {
-      expect((await send(`${f.issuer}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"redirect_uris":["https://evil.example/cb"]}' })).status, path).toBe(404);
+    expect(pr.json).toMatchObject({ resource: `${f.issuer}/mcp`, authorization_servers: [f.issuer], scopes_supported: ['ork:read', 'ork:write', 'offline_access'] });
+    // Nothing of the provider but authorize and token is reachable: no registration, consent, continue,
+    // client or consent management, introspection, revocation, user info or administration.
+    for (const path of [
+      '/register',
+      '/oauth/register',
+      '/oauth2/register',
+      '/oauth2/consent',
+      '/oauth2/continue',
+      '/oauth2/introspect',
+      '/oauth2/revoke',
+      '/oauth2/userinfo',
+      '/oauth2/end-session',
+      '/oauth2/create-client',
+      '/oauth2/get-clients',
+      '/oauth2/public-client',
+      '/admin/oauth2/create-client',
+      '/admin/oauth2/resources',
+      '/sign-in/email',
+      '/get-session',
+      '/api/auth/oauth2/register',
+      '/.well-known/openid-configuration',
+    ]) {
+      const posted = await send(`${f.issuer}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: f.issuer, 'x-ork-internal': 'guess.ork-administrator' },
+        body: '{"redirect_uris":["https://evil.example/cb"],"accept":true}',
+      });
+      expect(posted.status, path).toBe(404);
+      expect((await send(`${f.issuer}${path}`)).status, path).toBe(404);
     }
+    expect((await f.admin('oauth.clients.list')).clients).toHaveLength(1);
     // An unauthenticated MCP call points the client at the resource metadata.
     const challenge = await rpc(f, null, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(challenge.status).toBe(401);
@@ -414,12 +475,36 @@ describe.skipIf(!READY)('manual clients, exact redirects, S256 PKCE and resource
     const repeated = await send(`${authorizeUrl(f, defaults(f, challenge))}&scope=ork:read`);
     expect(repeated.status).toBe(400);
     expect((await f.admin('oauth.pending')).pending).toEqual([]);
-    // Unauthenticated requests cannot hold unbounded state: at the cap, more are turned away until some expire.
-    for (let i = 0; i < MAX_PENDING; i += 1) expect((await send(authorizeUrl(f, defaults(f, challenge)))).status).toBe(200);
-    const full = await send(authorizeUrl(f, defaults(f, challenge)));
-    expect([full.status, new URL(full.headers.get('location')!).searchParams.get('error')]).toEqual([303, 'temporarily_unavailable']);
-    f.clock.t += 10 * 60 * 1000;
-    expect((await send(authorizeUrl(f, defaults(f, challenge)))).status).toBe(200);
+    // A prompt or request object is not part of this flow.
+    const prompted = await send(authorizeUrl(f, { ...defaults(f, challenge), prompt: 'none' } as never));
+    expect(new URL(prompted.headers.get('location')!).searchParams.get('error')).toBe('invalid_request');
+    // Unauthenticated requests cannot hold unbounded state. One public client ID holds at most its share…
+    const refused = async (clientId: string): Promise<void> => {
+      const full = await send(authorizeUrl(f, defaults(f, pkce().challenge, { client_id: clientId })));
+      expect([full.status, new URL(full.headers.get('location')!).searchParams.get('error')]).toEqual([303, 'temporarily_unavailable']);
+    };
+    for (let i = 0; i < MAX_PENDING_PER_CLIENT; i += 1) await open(f, authorizeUrl(f, defaults(f, pkce().challenge)));
+    await refused(f.client.clientId);
+    // …so other clients still get in, up to the service-wide bound.
+    const others: string[] = [];
+    for (let c = 1; c * MAX_PENDING_PER_CLIENT < MAX_PENDING; c += 1) {
+      others.push((await f.admin('oauth.clients.register', { name: `client-${c}`, redirectUris: [REDIRECT] })).clientId);
+    }
+    for (const clientId of others) for (let i = 0; i < MAX_PENDING_PER_CLIENT; i += 1) await open(f, authorizeUrl(f, defaults(f, pkce().challenge, { client_id: clientId })));
+    expect((await f.admin('oauth.pending')).pending).toHaveLength(MAX_PENDING);
+    const late = (await f.admin('oauth.clients.register', { name: 'late-client', redirectUris: [REDIRECT] })).clientId;
+    await refused(late);
+    advance(10 * 60 * 1000);
+    await open(f, authorizeUrl(f, defaults(f, challenge, { client_id: late })));
+    // Unknown codes and refresh tokens, however many, cost reads only: the OAuth state's sequence does not move.
+    const before = f.service.managed.oauth!.expected.sequence;
+    for (let i = 0; i < 25; i += 1) {
+      const code = await token(f, { grant_type: 'authorization_code', code: b64url(randomBytes(32)), code_verifier: b64url(randomBytes(32)), redirect_uri: REDIRECT, client_id: f.client.clientId });
+      expect(code.json.access_token).toBeUndefined();
+      const refresh = await token(f, { grant_type: 'refresh_token', refresh_token: b64url(randomBytes(32)), client_id: f.client.clientId });
+      expect(refresh.json.access_token).toBeUndefined();
+    }
+    expect(f.service.managed.oauth!.expected.sequence).toBe(before);
   });
 });
 
@@ -440,9 +525,9 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
         clientName: 'xoji',
         redirectUri: REDIRECT,
         resource: `${f.issuer}/mcp`,
-        scopes: ['ork:read', 'ork:write'],
-        createdAt: new Date(f.clock.t).toISOString(),
-        expiresAt: new Date(f.clock.t + 10 * 60 * 1000).toISOString(),
+        scopes: ['ork:read', 'ork:write', 'offline_access'],
+        createdAt: new Date(Date.now()).toISOString(),
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
         state: 'awaiting-approval',
       },
     ]);
@@ -468,10 +553,15 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     const b = await open(f, authorizeUrl(f, defaults(f, pkce().challenge, { state: 'b' })));
     const codeA = (await f.admin('oauth.approve', { request: a.requestId })).approvalCode;
     const codeB = (await f.admin('oauth.approve', { request: b.requestId })).approvalCode;
-    // Mismatch: A's code on B's page, and a forged handle.
+    // Mismatch: A's code on B's page; a signed request altered, or carrying another request's signature.
     expect((await login(f, b.handle, codeA)).reply.status).toBe(403);
-    expect((await login(f, `${b.requestId}.${'x'.repeat(43)}`, codeB)).reply.status).toBe(400);
-    expect((await login(f, `${a.requestId}.${b.handle.split('.')[1]}`, codeA)).reply.status).toBe(400);
+    const altered = new URLSearchParams(b.handle);
+    altered.set('scope', 'ork:read');
+    expect((await login(f, altered.toString(), codeB)).reply.status).toBe(400);
+    const swapped = new URLSearchParams(a.handle);
+    swapped.set('sig', new URLSearchParams(b.handle).get('sig')!);
+    expect((await login(f, swapped.toString(), codeA)).reply.status).toBe(400);
+    expect((await send(`${f.issuer}/oauth/login?${altered}`)).status).toBe(400);
     // A from another origin, or with no Origin, refuses before anything is checked.
     const crossSite = await send(`${f.issuer}/oauth/login`, { ...form({ request: a.handle, approval_code: codeA }), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.example' } });
     expect(crossSite.status).toBe(403);
@@ -487,7 +577,7 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     // Denial in the consent page: access_denied back to the client, no grant.
     const denied = await consent(f, a.handle, signedA.cookie, signedA.csrf!, 'deny');
     expect(denied.status).toBe(303);
-    expect(Object.fromEntries(new URL(denied.headers.get('location')!).searchParams)).toEqual({ error: 'access_denied', state: 'a', iss: f.issuer });
+    expect(Object.fromEntries(new URL(denied.headers.get('location')!).searchParams)).toMatchObject({ error: 'access_denied', state: 'a', iss: f.issuer });
     expect((await consent(f, a.handle, signedA.cookie, signedA.csrf!, 'read')).status).toBe(400);
     // Owner denial over IPC.
     const c = await open(f, authorizeUrl(f, defaults(f, pkce().challenge)));
@@ -502,7 +592,7 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     // Expiry: ten minutes, by the clock.
     const e = await open(f, authorizeUrl(f, defaults(f, pkce().challenge)));
     const codeE = (await f.admin('oauth.approve', { request: e.requestId })).approvalCode;
-    f.clock.t += 10 * 60 * 1000;
+    advance(10 * 60 * 1000);
     expect((await login(f, e.handle, codeE)).reply.status).toBe(400);
     await expect(f.admin('oauth.approve', { request: e.requestId })).rejects.toMatchObject({ code: 'ORK_NOT_FOUND' });
     // Restart: every pending request and approval is gone.
@@ -538,63 +628,71 @@ describe.skipIf(!READY)('codes, tokens and lifetimes: single use, PKCE, exact re
     const exchange = (code: string, verifier: string, extra: Record<string, string> = {}) =>
       token(f, { grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: REDIRECT, client_id: f.client.clientId, ...extra });
 
+    // The provider's own refusals (its codes, recorded as it answers them); each leaves the code spent.
     for (const [label, extra, expected] of [
-      ['wrong verifier', { code_verifier: b64url(randomBytes(32)) }, 'invalid_grant'],
-      ['wrong redirect', { redirect_uri: OTHER_REDIRECT }, 'invalid_grant'],
-      ['other client', { client_id: other.clientId }, 'invalid_grant'],
-      ['wrong audience', { resource: 'https://atc.example/mcp' }, 'invalid_target'],
-      ['unknown client', { client_id: `orkc-${'1'.repeat(32)}` }, 'invalid_client'],
+      ['wrong verifier', { code_verifier: b64url(randomBytes(32)) }, ['invalid_request', 'invalid_grant']],
+      ['wrong redirect', { redirect_uri: OTHER_REDIRECT }, ['invalid_request', 'invalid_grant']],
+      ['other client', { client_id: other.clientId }, ['invalid_request', 'invalid_grant', 'invalid_client']],
+      ['wrong audience', { resource: 'https://atc.example/mcp' }, ['invalid_target']],
+      ['unknown client', { client_id: `orkc-${'1'.repeat(32)}` }, ['invalid_client', 'invalid_request', 'invalid_grant']],
     ] as const) {
       const { code, verifier } = await codeFor();
       const reply = await exchange(code, verifier, extra);
-      expect([reply.status === 401 ? 401 : 400, reply.json.error], label).toEqual([expected === 'invalid_client' ? 401 : 400, expected]);
-      // Whatever the outcome, a presented code is gone (unless refused before it was looked up).
-      if (expected === 'invalid_grant') expect((await exchange(code, verifier)).json.error, label).toBe('invalid_grant');
+      expect(reply.status, `${label}: ${reply.text}`).toBeGreaterThanOrEqual(400);
+      expect(reply.status, label).toBeLessThan(500);
+      expect(expected as readonly string[], `${label}: ${reply.text}`).toContain(reply.json.error);
+      expect(reply.json.access_token, label).toBeUndefined();
+      // The code cannot be used afterwards, even correctly.
+      expect((await exchange(code, verifier)).json.access_token, label).toBeUndefined();
     }
     const late = await codeFor();
-    f.clock.t += CODE_TTL_MS;
-    expect((await exchange(late.code, late.verifier)).json).toMatchObject({ error: 'invalid_grant', error_description: 'the authorization code has expired' });
+    advance(CODE_TTL_MS + 1000);
+    expect((await exchange(late.code, late.verifier)).json).toMatchObject({ error: 'invalid_grant' });
 
     const good = await codeFor();
     const first = await exchange(good.code, good.verifier);
     expect(first.status).toBe(200);
-    expect(first.json).toMatchObject({ token_type: 'Bearer', expires_in: 3600, scope: 'ork:read ork:write' });
+    expect(first.json).toMatchObject({ token_type: 'Bearer', expires_in: 3600, scope: 'ork:read ork:write offline_access' });
+    // Opaque, 256-bit, stored only as a SHA-256 hash.
+    expect(first.json.access_token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(first.json.refresh_token).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(first.headers.get('cache-control')).toBe('no-store');
     expect((await tool(f, first.json.access_token, 'ork_list_graphs', {})).env.ok).toBe(true);
     // Replay: refused, and everything that code issued is revoked at once.
     expect((await exchange(good.code, good.verifier)).json.error).toBe('invalid_grant');
     expect((await rpc(f, first.json.access_token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
     expect((await token(f, { grant_type: 'refresh_token', refresh_token: first.json.refresh_token, client_id: f.client.clientId })).json.error).toBe('invalid_grant');
-    expect(oauthRows(f, 'oauth_audit').map((r) => r.action)).toContain('oauth.code.replay');
+    expect(providerRows(f, 'oauthAccessToken').filter((r) => r.token === createHash('sha256').update(first.json.access_token).digest('hex'))).toEqual([]);
   });
 
   it('access lasts one hour; refresh rotates with zero reuse grace and slides thirty days from each rotation', async () => {
     const f = await fixture();
-    const t0 = f.clock.t;
+    const t0 = Date.now();
     const first = await authorizeAll(f);
     expect((await tool(f, first.access, 'ork_list_graphs', {})).env.ok).toBe(true);
-    f.clock.t = t0 + ACCESS_TOKEN_TTL_MS - 1;
+    vi.setSystemTime(t0 + ACCESS_TOKEN_TTL_MS - 1000);
     expect((await tool(f, first.access, 'ork_list_graphs', {})).env.ok).toBe(true);
-    f.clock.t = t0 + ACCESS_TOKEN_TTL_MS;
+    vi.setSystemTime(t0 + ACCESS_TOKEN_TTL_MS);
     expect((await rpc(f, first.access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
 
     // Day 29: rotate. The old refresh token is spent; the new one runs thirty days from now.
-    f.clock.t = t0 + 29 * 24 * 3600 * 1000;
+    vi.setSystemTime(t0 + 29 * 24 * 3600 * 1000);
     const rotated = await token(f, { grant_type: 'refresh_token', refresh_token: first.refresh, client_id: f.client.clientId, resource: `${f.issuer}/mcp` });
     expect(rotated.status, rotated.text).toBe(200);
     expect(rotated.json.refresh_token).not.toBe(first.refresh);
-    const rows = oauthRows(f, 'oauth_token').filter((r) => r.kind === 'refresh');
-    const newest = rows.find((r) => r.rotated_at === null)!;
-    expect(Date.parse(newest.expires_at)).toBe(f.clock.t + REFRESH_TOKEN_TTL_MS);
+    const rows = providerRows(f, 'oauthRefreshToken');
+    expect(rows.filter((r) => r.revoked == null)).toHaveLength(1);
+    const newest = rows.find((r) => r.revoked == null)!;
+    expect(Date.parse(newest.expiresAt)).toBe(Date.now() + REFRESH_TOKEN_TTL_MS);
     // Day 58: past the first refresh token's thirty days, inside the rotated one's.
-    f.clock.t = t0 + 58 * 24 * 3600 * 1000;
+    vi.setSystemTime(t0 + 58 * 24 * 3600 * 1000);
     const again = await token(f, { grant_type: 'refresh_token', refresh_token: rotated.json.refresh_token, client_id: f.client.clientId });
     expect(again.status, again.text).toBe(200);
+    expect((await tool(f, again.json.access_token, 'ork_list_graphs', {})).env.ok).toBe(true);
     // An unused refresh token expires thirty days after its issue.
-    f.clock.t += REFRESH_TOKEN_TTL_MS;
+    advance(REFRESH_TOKEN_TTL_MS + 1000);
     expect((await token(f, { grant_type: 'refresh_token', refresh_token: again.json.refresh_token, client_id: f.client.clientId })).json).toMatchObject({
       error: 'invalid_grant',
-      error_description: 'the refresh token has expired',
     });
   });
 
@@ -614,7 +712,7 @@ describe.skipIf(!READY)('codes, tokens and lifetimes: single use, PKCE, exact re
     const fresh = await authorizeAll(f);
     expect((await tool(f, fresh.access, 'ork_list_graphs', {})).env.ok).toBe(true);
     // Refresh never widens or changes scope; another client cannot use the token.
-    const read = await authorizeAll(f, { scope: 'ork:read', decision: 'read' });
+    const read = await authorizeAll(f, { scope: 'ork:read offline_access', decision: 'read' });
     expect((await token(f, { grant_type: 'refresh_token', refresh_token: read.refresh, client_id: f.client.clientId, scope: 'ork:read ork:write' })).json.error).toBe('invalid_scope');
     const other = await f.admin('oauth.clients.register', { name: 'other-client', redirectUris: [REDIRECT] });
     expect((await token(f, { grant_type: 'refresh_token', refresh_token: read.refresh, client_id: other.clientId })).json.error).toBe('invalid_grant');
@@ -633,8 +731,8 @@ describe.skipIf(!READY)('codes, tokens and lifetimes: single use, PKCE, exact re
     expect((await consent(f, page.handle, signed.cookie, signed.csrf!, 'read-write')).status).toBe(403);
     // Read and write requested, read chosen: a read grant.
     const read = await authorizeAll(f, { decision: 'read' });
-    expect(read.tokens.scope).toBe('ork:read');
-    expect((await f.admin('oauth.grants.list')).grants.at(-1)).toMatchObject({ tier: 'read', scopes: ['ork:read'] });
+    expect(read.tokens.scope).toBe('ork:read offline_access');
+    expect((await f.admin('oauth.grants.list')).grants.find((g: any) => g.grantId === read.grantId)).toMatchObject({ tier: 'read', scopes: ['ork:read'] });
     const head = headOf(f);
     const write = await tool(f, read.access, 'ork_create', createArgs(f));
     expect(write.env.error.code).toBe('ORK_SCOPE_DENIED');
@@ -702,7 +800,7 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
       response_type: 'code',
       code_challenge_method: 'S256',
       resource: `${f.issuer}/mcp`,
-      scope: 'ork:read ork:write',
+      scope: 'ork:read ork:write offline_access',
     });
     // The browser: the owner approves this exact request privately and consents to read/write.
     const page = await open(f, url.toString());
@@ -713,9 +811,11 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
     // The grant is durable before any tool call can be admitted.
     const [grant] = (await f.admin('oauth.grants.list')).grants;
     expect(grant).toMatchObject({ clientId: f.client.clientId, actorId: f.client.actorId, tier: 'read-write', revokedAt: null, issuer: f.issuer, resource: `${f.issuer}/mcp` });
-    expect(oauthRows(f, 'oauth_token')).toEqual([]);
+    expect(providerRows(f, 'oauthAccessToken')).toEqual([]);
+    expect(providerRows(f, 'oauthConsent')).toEqual([expect.objectContaining({ referenceId: grant.grantId, clientId: f.client.clientId })]);
     await transport.finishAuth(code);
-    expect(provider.saved?.access_token).toMatch(/^orkat1\./);
+    expect(provider.saved?.access_token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(provider.saved?.refresh_token).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     const client = await connect();
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
@@ -752,7 +852,9 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
     // A named key is not an OAuth carrier.
     expect((await rpc(f, f.writer.token, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
     // A token shaped like ours but not issued here.
-    expect((await rpc(f, `orkat1.01M46000000000000000000000.${b64url(randomBytes(32))}`, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
+    expect((await rpc(f, b64url(randomBytes(32)), { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
+    // Nor is a refresh token an access token.
+    expect((await rpc(f, (await authorizeAll(f)).refresh, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
     // Wrong issuer: the same state served under another issuer refuses every earlier token and grant.
     const port = await freePort();
     const g = await restart(f, (o) => ({ ...o, connector: { ...o.connector!, issuer: `http://127.0.0.1:${port}`, port } }));
@@ -771,7 +873,8 @@ describe.skipIf(!READY)('revoking the Ork grant cuts off unexpired carriers at t
     const revoked = await f.admin('oauth.grants.revoke', { grant: grantId });
     expect(revoked.grant).toMatchObject({ grantId, revokedReason: 'revoked' });
     // Cleanup never ran: every token row is still unrevoked and unexpired.
-    expect(oauthRows(f, 'oauth_token').every((r) => r.revoked_at === null)).toBe(true);
+    expect(providerRows(f, 'oauthAccessToken').map((r) => r.referenceId)).toEqual([grantId]);
+    expect(providerRows(f, 'oauthRefreshToken').every((r) => r.revoked == null)).toBe(true);
     const denied = await rpc(f, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect([denied.status, denied.json.error.data.code]).toEqual([401, 'ORK_UNAUTHENTICATED']);
     expect((await token(f, { grant_type: 'refresh_token', refresh_token: refresh, client_id: f.client.clientId })).json.error).toBe('invalid_grant');
@@ -782,7 +885,8 @@ describe.skipIf(!READY)('revoking the Ork grant cuts off unexpired carriers at t
     const g = await fixture();
     const second = await authorizeAll(g);
     await g.admin('oauth.grants.revoke', { grant: second.grantId });
-    expect(oauthRows(g, 'oauth_token').every((r) => r.revoked_reason === 'grant-revoked')).toBe(true);
+    expect(providerRows(g, 'oauthAccessToken').filter((r) => r.referenceId === second.grantId)).toEqual([]);
+    expect(providerRows(g, 'oauthRefreshToken').filter((r) => r.referenceId === second.grantId)).toEqual([]);
   });
 
   it('a write queued before the revocation is rejected without a graph write; one already committing finishes, audited, and is not delivered', async () => {
@@ -860,27 +964,26 @@ describe.skipIf(!READY)('tokens and codes are hash-stored in separate private OA
     const witness = JSON.parse(readFileSync(join(f.roots.hostState, 'witness', 'oauth.witness.json'), 'utf8'));
     expect(witness).toMatchObject({ kind: 'oauth', incarnation: f.service.managed.oauth!.expected.incarnation, committed: true });
     expect(witness.incarnation).not.toBe(f.service.managed.metadata.expected.incarnation);
-    for (const row of oauthRows(f, 'oauth_token')) expect(row.token_hash).toMatch(/^[0-9a-f]{64}$/);
-    for (const row of oauthRows(f, 'oauth_code')) expect(row.code_hash).toMatch(/^[0-9a-f]{64}$/);
+    for (const model of ['oauthAccessToken', 'oauthRefreshToken']) for (const row of providerRows(f, model)) expect(row.token).toMatch(/^[0-9a-f]{64}$/);
+    for (const row of providerRows(f, 'session')) expect(row.token).toMatch(/^[0-9a-f]{64}$/);
     const secrets = [access, refresh, tokens.access_token, rotated.json.access_token, rotated.json.refresh_token];
     const stored = everyStoredByte(f);
     const logged = everyLogLine(f);
     for (const secret of secrets) {
       expect(stored).not.toContain(secret);
-      expect(stored).not.toContain(secret.split('.')[2]);
-      expect(logged).not.toContain(secret.split('.')[2]);
+      expect(logged).not.toContain(secret);
     }
     // Nothing OAuth enters the service metadata a recovery export reads, beyond mirrored non-secret audit.
     const tables = f.service.managed.metadata.read((db) => db.query("select name from sqlite_master where type = 'table'").all()).map((r: any) => r.name);
     expect(tables.filter((t: string) => /oauth/.test(t))).toEqual([]);
-    expect(JSON.stringify(f.service.keys.recoveryRecords())).not.toMatch(/orkat1|orkrt1|orkac1/);
+    for (const secret of secrets) expect(JSON.stringify(f.service.keys.recoveryRecords())).not.toContain(secret);
     // Connector logs are route templates and codes, never a query, form or cookie.
-    expect(f.logs.connector.map((r) => r.route).every((r) => /^(\/\.well-known\/[a-z-]+|\/oauth\/(authorize|login|consent|token)|unmatched)$/.test(r))).toBe(true);
+    expect(f.logs.connector.map((r) => r.route).every((r) => /^(\/\.well-known\/[a-z-]+|\/oauth\/(login|consent)|\/oauth2\/(authorize|token)|unmatched)$/.test(r))).toBe(true);
     expect(logged).not.toContain('client-state-1');
     expect(logged).not.toContain('ork_oauth_session');
   });
 
-  it('a witness failure closes OAuth credential admission only; restart holds it in maintenance until it is replaced', async () => {
+  it('a witness failure closes OAuth credential admission only; restart holds it in maintenance until validated re-enrollment keeps every client and grant', async () => {
     let failing = false;
     const f = await fixture({
       oauthFaults: {
@@ -919,19 +1022,28 @@ describe.skipIf(!READY)('tokens and codes are hash-stored in separate private OA
     expect(restarted.service!.connector).toBeNull();
     expect(restarted.service!.connectorStatus()).toMatchObject({ state: 'unavailable' });
     await restarted.service!.stop();
-    // Inspect, then replace: the old files are kept aside and the fresh state has no clients or grants.
+    // The witness leads by one never-acknowledged transaction: the database is exactly the state before it.
     const inspected = inspectOAuthState(f.roots);
-    expect(['witness-leads', 'mismatch']).toContain(inspected.classification);
-    const replaced = replaceOAuthState({ ...f.roots, reason: 'witness failure in test' });
-    expect(replaced.superseded.length).toBeGreaterThanOrEqual(2);
-    for (const file of replaced.superseded) expect(readFileSync(file).length).toBeGreaterThan(0);
+    expect(inspected).toMatchObject({ classification: 'witness-leads', permits: 'reenroll', boundToService: true });
+    const found = inspected.database!;
+    // The operator names the state they validated; any other state refuses, changing nothing.
+    expect(() => reenrollOAuthValidated(f.roots, { incarnation: found.incarnation, sequence: found.sequence, digest: '0'.repeat(64) })).toThrow(
+      expect.objectContaining({ code: 'ORK_RECOVERY_REQUIRED' }),
+    );
+    const reenrolled = reenrollOAuthValidated(f.roots, { incarnation: found.incarnation, sequence: found.sequence, digest: found.digest });
+    expect(reenrolled).toMatchObject({ classification: 'consistent', permits: 'reenroll' });
+    expect(reenrolled.database!.incarnation).toBe(found.incarnation);
+    expect(reenrolled.database!.sequence).toBeGreaterThan(inspected.witness!.sequence);
     const fresh = await startApiService(f.options);
     running.push(fresh.service!);
     expect(fresh.diagnosis.oauth?.state).toBe('ready');
     expect(fresh.service!.connectorStatus().state).toBe('serving');
     const g = { ...f, service: fresh.service! };
-    expect((await g.admin('oauth.clients.list')).clients).toEqual([]);
-    expect((await rpc(g, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
+    // The same state: the client, the grant and its unexpired token all work again.
+    expect((await g.admin('oauth.clients.list')).clients.map((c: any) => c.clientId)).toEqual([f.client.clientId]);
+    expect((await g.admin('oauth.grants.list')).grants).toHaveLength(1);
+    expect((await tool(g, access, 'ork_list_graphs', {})).env.ok).toBe(true);
+    expect(oauthRows(g, 'oauth_audit').map((r) => r.action)).toContain('oauth.reenroll:witness-leads');
   });
 
   it('a write to the OAuth database by another connection closes its admission at the next check', async () => {
@@ -940,12 +1052,28 @@ describe.skipIf(!READY)('tokens and codes are hash-stored in separate private OA
     await f.admin('oauth.grants.revoke', { grant: grantId });
     // Someone un-revokes the grant behind the service's back.
     const rogue = new Database(join(f.roots.home, OAUTH_DB));
-    rogue.run('update oauth_grant set revoked_at = null, revoked_reason = null');
+    rogue.run('update ork_grant set revoked_at = null, revoked_reason = null');
     rogue.close();
     const reply = await rpc(f, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(reply.status).not.toBe(200);
     expect(f.service.managed.oauth!.admission.open).toBe(false);
     expect((await rpc(f, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json.error.data.code).toBe('ORK_UNAVAILABLE');
+      // At restart its state is not one the witness vouches for: re-enrollment refuses; only replacement remains,
+    // which keeps the old files aside and reissues authentication.
+    await f.service.stop();
+    const inspected = inspectOAuthState(f.roots);
+    expect(inspected).toMatchObject({ classification: 'mismatch', permits: 'replace' });
+    expect(() =>
+      reenrollOAuthValidated(f.roots, { incarnation: inspected.database!.incarnation, sequence: inspected.database!.sequence, digest: inspected.database!.digest }),
+    ).toThrow(expect.objectContaining({ code: 'ORK_RECOVERY_REQUIRED' }));
+    const replaced = replaceOAuthState({ ...f.roots, reason: 'out-of-band write in test' });
+    expect(replaced.superseded.length).toBeGreaterThanOrEqual(2);
+    for (const file of replaced.superseded) expect(readFileSync(file).length).toBeGreaterThan(0);
+    const fresh = await startApiService(f.options);
+    running.push(fresh.service!);
+    const g = { ...f, service: fresh.service! };
+    expect((await g.admin('oauth.clients.list')).clients).toEqual([]);
+    expect((await rpc(g, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
   });
 
   it('without an initialized OAuth state nothing is served and nothing is invented', async () => {
@@ -1024,7 +1152,7 @@ describe.skipIf(!READY)("the owner's commands: the built CLI over the private so
     const page = await open(f, authorizeUrl(f, defaults(f, pkce().challenge)));
     const pending = await run(CLI, ['admin', 'oauth', 'pending', '--host-state', f.roots.hostState]);
     expect(pending.code, pending.stderr).toBe(0);
-    for (const shown of [page.requestId, 'xoji', f.client.clientId, REDIRECT, `${f.issuer}/mcp`, 'ork:read ork:write', new Date(f.clock.t + 600_000).toISOString()]) {
+    for (const shown of [page.requestId, 'xoji', f.client.clientId, REDIRECT, `${f.issuer}/mcp`, 'ork:read ork:write', new Date(Date.now() + 600_000).toISOString()]) {
       expect(pending.stdout).toContain(shown);
     }
     const approved = await run(CLI, ['admin', 'oauth', 'approve', page.requestId, '--host-state', f.roots.hostState]);
@@ -1035,7 +1163,7 @@ describe.skipIf(!READY)("the owner's commands: the built CLI over the private so
     expect(listed.stdout).not.toContain(code);
     expect(everyLogLine(f)).not.toContain(code);
     // A data key is not administration, and the HTTP API has no OAuth route.
-    for (const path of ['/v1/oauth/approve', '/oauth/authorize']) {
+    for (const path of ['/v1/oauth/approve', '/oauth2/authorize', '/oauth/login']) {
       expect((await send(`${f.service.http.url}${path}`, { headers: { authorization: `Bearer ${f.writer.token}` } })).status).toBe(404);
     }
     const clients = await run(CLI, ['admin', 'oauth', 'clients', 'list', '--host-state', f.roots.hostState, '--json']);
@@ -1046,6 +1174,59 @@ describe.skipIf(!READY)("the owner's commands: the built CLI over the private so
     expect(JSON.parse(inspected.stdout)).toMatchObject({ enrolled: true, classification: 'consistent', boundToService: true });
     const again = await run(ORK_API, ['maintenance', 'oauth', 'init', '--home', f.roots.home, '--host-state', f.roots.hostState, '--json']);
     expect([again.code, JSON.parse(again.stdout).error.code]).toEqual([1, 'ORK_ALREADY_INITIALIZED']);
+  });
+});
+
+describe.skipIf(!READY)('the unauthenticated endpoints are rate-limited and bounded; the audit copy is a durable outbox', () => {
+  it('the token endpoint and the browser routes answer 429 with Retry-After past their window, and reopen after it', async () => {
+    const f = await fixture({ rateLimits: { token: { max: 3, windowMs: 60_000 }, browser: { max: 2, windowMs: 60_000 } } });
+    const bad = { grant_type: 'refresh_token', refresh_token: b64url(randomBytes(32)), client_id: f.client.clientId };
+    for (let i = 0; i < 3; i += 1) expect((await token(f, bad)).status).toBe(400);
+    const limited = await token(f, bad);
+    expect([limited.status, limited.json.error, limited.headers.get('retry-after')]).toEqual([429, 'temporarily_unavailable', '60']);
+    advance(30_000);
+    expect((await token(f, bad)).headers.get('retry-after')).toBe('30');
+    advance(30_000);
+    expect((await token(f, bad)).status).toBe(400);
+    // The browser routes share their own window.
+    const url = authorizeUrl(f, defaults(f, pkce().challenge));
+    const first = await send(url);
+    expect(first.status).toBe(302);
+    expect((await send(first.headers.get('location')!)).status).toBe(200);
+    const third = await send(url);
+    expect([third.status, third.headers.get('retry-after')]).toEqual([429, '60']);
+    expect(f.logs.connector.filter((r) => r.code === 'rate-limited').map((r) => r.route).sort()).toEqual(['/oauth2/authorize', '/oauth2/token', '/oauth2/token']);
+  });
+
+  it('an audit copy that fails is completed exactly once by a later pass, and the OAuth change it describes stands', async () => {
+    let failing = false;
+    const f = await fixture({
+      skipTokenCleanup: true,
+      serviceFaults: {
+        beforeWitness: () => {
+          if (failing) throw Object.assign(new Error('injected'), { code: 'EIO' });
+        },
+      },
+    });
+    const { access, grantId } = await authorizeAll(f);
+    const copies = (service: ApiService, action: string) => service.keys.audit().filter((a) => a.action === action);
+    expect(copies(f.service, 'oauth.grant.create')).toHaveLength(1);
+    failing = true;
+    const revoked = await f.admin('oauth.grants.revoke', { grant: grantId });
+    failing = false;
+    expect(revoked).toMatchObject({ auditMirrored: false, grant: { grantId, revokedReason: 'revoked' } });
+    // The revocation stands, with its own audit row in the OAuth state; the copy is pending.
+    expect((await rpc(f, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
+    expect(oauthRows(f, 'oauth_audit').filter((r) => r.action === 'oauth.grant.revoke')).toHaveLength(1);
+    expect(copies(f.service, 'oauth.grant.revoke')).toEqual([]);
+    // The next pass (here, a restart) completes it; further passes add nothing.
+    const g = await restart(f);
+    expect(copies(g.service, 'oauth.grant.revoke')).toEqual([expect.objectContaining({ credential_id: grantId, outcome: 'succeeded' })]);
+    const h = await restart(g);
+    expect(copies(h.service, 'oauth.grant.revoke')).toHaveLength(1);
+    expect(copies(h.service, 'oauth.grant.create')).toHaveLength(1);
+    const keys = h.service.keys.audit().map((a) => JSON.parse(a.detail as string).oauthAudit).filter(Boolean);
+    expect(new Set(keys).size).toBe(keys.length);
   });
 });
 

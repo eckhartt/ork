@@ -321,15 +321,24 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
 
 /**
  * The OAuth connector's private state (specification `01M44SZ5ZZ` §3, §9):
- * manually registered public clients, Ork grants (the provider-grant to
- * actor/tier/revocation mapping), single-use authorization codes and opaque
- * access/refresh tokens. A separate protected database — its own file in the
- * home, its own witness beside the service's, its own incarnation, sequence
- * and ledger — so a failure of either stops only its own credential
- * admission. Codes and tokens are stored only as SHA-256 hashes; the
- * administrator approval codes of pending authorizations are never stored
- * at all. Nothing here enters a recovery export: a restore reissues
- * connector authentication rather than restoring it.
+ * the pinned OAuth provider's records (clients, consents, authorization
+ * codes, opaque access and refresh tokens, its owner user and sessions) and
+ * Ork's own records beside them — each registered client's stable actor, the
+ * Ork grants (the provider-grant to actor/tier/revocation mapping) and the
+ * OAuth audit. A separate protected database — its own file in the home, its
+ * own witness beside the service's, its own incarnation, sequence and ledger
+ * — so a failure of either stops only its own credential admission.
+ *
+ * The provider's records are kept as one canonical JSON document per row in
+ * `provider_record`, keyed by model and ID, written only through the
+ * protected transaction of the API's provider adapter; codes and tokens in
+ * them are SHA-256 hashes, never the bearer values. Nothing here enters a
+ * recovery export: a restore reissues connector authentication rather than
+ * restoring it.
+ *
+ * `oauth_audit` is also an outbox: `oauth_identity.mirrored_position` is the
+ * last audit row copied into the service audit trail, so an outcome whose
+ * copy failed is copied later, exactly once.
  *
  * `oauth_identity` binds the state to the service ID and to the service
  * database incarnation it was created beside. A verified restore of the
@@ -340,7 +349,7 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
 export const OAUTH_KIND = 'oauth';
 export const OAUTH_DB = 'oauth.db';
 
-/** The OAuth state's own forward-only migrations, after the protocol's own. Never edit one; append. */
+/** The OAuth state's own forward-only migrations, after the protocol's own. Never edit one once shipped; append. */
 export const OAUTH_MIGRATIONS: readonly Migration[] = [
   {
     name: '0001-oauth-state',
@@ -350,9 +359,16 @@ export const OAUTH_MIGRATIONS: readonly Migration[] = [
         service_id text not null,
         service_incarnation text not null,
         created_at text not null,
-        created_by text not null
+        created_by text not null,
+        mirrored_position integer not null default 0 check (mirrored_position >= 0)
       ) strict;
-      create table oauth_client (
+      create table provider_record (
+        model text not null,
+        id text not null,
+        doc text not null,
+        primary key (model, id)
+      ) strict;
+      create table ork_client (
         client_id text primary key,
         actor_id text not null unique,
         label text not null unique,
@@ -362,47 +378,22 @@ export const OAUTH_MIGRATIONS: readonly Migration[] = [
         revoked_at text,
         revoked_by text
       ) strict;
-      create table oauth_grant (
+      create table ork_grant (
         grant_id text primary key,
-        client_id text not null references oauth_client (client_id),
+        client_id text not null references ork_client (client_id),
         actor_id text not null,
         tier text not null check (tier in ('read', 'read-write')),
         scopes text not null,
         issuer text not null,
         resource text not null,
         request_id text not null unique,
+        session_id text not null unique,
         approved_by text not null,
         granted_at text not null,
         revoked_at text,
         revoked_reason text,
         check ((revoked_at is null) = (revoked_reason is null))
       ) strict;
-      create table oauth_code (
-        code_hash text primary key check (length(code_hash) = 64),
-        grant_id text not null references oauth_grant (grant_id),
-        client_id text not null,
-        redirect_uri text not null,
-        code_challenge text not null,
-        issued_at text not null,
-        expires_at text not null,
-        consumed_at text
-      ) strict;
-      create table oauth_token (
-        token_id text primary key,
-        kind text not null check (kind in ('access', 'refresh')),
-        token_hash text not null unique check (length(token_hash) = 64),
-        grant_id text not null references oauth_grant (grant_id),
-        family_id text not null,
-        issued_at text not null,
-        expires_at text not null,
-        rotated_at text,
-        revoked_at text,
-        revoked_reason text,
-        check ((revoked_at is null) = (revoked_reason is null)),
-        check (kind = 'refresh' or rotated_at is null)
-      ) strict;
-      create index oauth_token_family on oauth_token (family_id);
-      create index oauth_token_grant on oauth_token (grant_id);
       create table oauth_audit (
         position integer primary key,
         at text not null,
@@ -2152,6 +2143,13 @@ export interface OAuthInspection {
   databaseFileDrift: string[];
   /** Whether the OAuth state belongs to the service database as it is now. */
   boundToService: boolean | null;
+  /**
+   * What recovery it permits: `reenroll` (its witness vouches for it and it
+   * belongs to this service database — `reenrollOAuthValidated`), `replace`
+   * (anything else — `replaceOAuthState`, reissuing authentication), or
+   * `none` when it is absent.
+   */
+  permits: 'reenroll' | 'replace' | 'none';
 }
 
 /** The service database as it stands now, which an OAuth state is bound to; it must be consistent with its witness. */
@@ -2236,7 +2234,7 @@ export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
     const witness = owned.witnessDir === null ? null : readWitness(owned.witnessDir, OAUTH_KIND);
     const path = join(layout.home, OAUTH_DB);
     if (enrolled === undefined && !present(path) && witness === null) {
-      return { enrolled: false, classification: 'absent', witness: null, database: null, databaseFileDrift: [], boundToService: null };
+      return { enrolled: false, classification: 'absent', witness: null, database: null, databaseFileDrift: [], boundToService: null, permits: 'none' };
     }
     let database: DatabaseState | null = null;
     let boundToService: boolean | null = null;
@@ -2258,7 +2256,10 @@ export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
     }
     let classification: MetadataClassification = classify(witness, database);
     if (present(path) && database === null) classification = 'foreign';
-    if (classification === 'consistent' && enrolled !== undefined && enrolled.incarnation !== database?.incarnation) classification = 'mismatch';
+    if ((classification === 'consistent' || classification === 'witness-leads') && enrolled !== undefined && enrolled.incarnation !== database?.incarnation) {
+      classification = 'mismatch';
+    }
+    const vouched = classification === 'consistent' || classification === 'witness-leads';
     return {
       enrolled: enrolled !== undefined,
       classification,
@@ -2266,6 +2267,7 @@ export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
       database,
       databaseFileDrift: enrolled !== undefined && present(path) ? observationDrift(enrolled.observation, observe(path)) : [],
       boundToService,
+      permits: vouched && enrolled !== undefined && boundToService === true ? 'reenroll' : 'replace',
     };
   } finally {
     owned.release();
@@ -2273,10 +2275,111 @@ export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
 }
 
 /**
+ * Re-establish the OAuth state's witness over a state that witness vouches
+ * for — the controlled recovery the specification asks for before any
+ * replacement (§9: "until the controlled recovery procedure
+ * validates/reconstructs its state"). Exactly as `reenrollValidated` does
+ * for the service metadata, and only in the same two cases: the database is
+ * exactly the witness's current state (its file observation drifted, or
+ * its enrollment entry must be refreshed), or exactly the state before an
+ * unconfirmed, never-acknowledged transaction (a crash or failed commit
+ * after the witness advanced — `witness-leads`). The operator names the
+ * state they validated, as `inspectOAuthState` reported it. A confirmed
+ * witness ahead, a foreign or missing database, or an OAuth state bound to
+ * another service database incarnation cannot be re-enrolled: those need
+ * `replaceOAuthState`, which reissues authentication. Clients and grants of
+ * a re-enrolled state keep working: it is the same state.
+ */
+export function reenrollOAuthValidated(
+  layout: ManagedStateLayout,
+  expect: { incarnation: string; sequence: number; digest: string },
+): OAuthInspection {
+  const owned = own(layout);
+  try {
+    consistentService(layout, owned);
+    const enrollment = readEnrollment(owned.hostDir)!;
+    const enrolled = enrollment.databases[OAUTH_KIND];
+    const witness = owned.witnessDir === null ? null : readWitness(owned.witnessDir, OAUTH_KIND);
+    const path = join(layout.home, OAUTH_DB);
+    if (enrolled === undefined || witness === null || owned.witnessDir === null || !present(path)) {
+      throw new OrkError('there is no enrolled OAuth state, witness and database to re-enroll; initialize or replace it instead', ORK_RECOVERY_REQUIRED);
+    }
+    const serviceIncarnation = inspectOwned(layout, owned).database!.incarnation;
+    const mainFile = retain(path, 'file', 'the OAuth database');
+    const db = openExisting(path);
+    let found: DatabaseState;
+    try {
+      db.run('pragma foreign_keys = on');
+      db.run('pragma synchronous = full');
+      db.run('begin immediate');
+      try {
+        found = readDatabaseState(db, OAUTH_KIND, OAUTH_MIGRATIONS);
+        const classification = classify(witness, found);
+        if (classification !== 'consistent' && classification !== 'witness-leads') {
+          throw new OrkError(
+            `the OAuth database is ${classification}: its state is not one the witness vouches for, so it cannot be re-enrolled; replace the OAuth state`,
+            ORK_RECOVERY_REQUIRED,
+          );
+        }
+        if (enrolled.incarnation !== found.incarnation) {
+          throw new OrkError('the OAuth database incarnation is not the enrolled one; replace the OAuth state', ORK_RECOVERY_REQUIRED);
+        }
+        const identity = db
+          .query<{ service_id: string; service_incarnation: string }, []>('select service_id, service_incarnation from oauth_identity')
+          .get();
+        if (identity === null || identity.service_id !== enrollment.serviceId || identity.service_incarnation !== serviceIncarnation) {
+          throw new OrkError('the OAuth state belongs to another service database incarnation; no grant survives that — replace it', ORK_RECOVERY_REQUIRED);
+        }
+        if (!sameState(found, expect)) {
+          throw new OrkError('the OAuth database is not in the state named for re-enrollment; inspect again and validate what is actually there', ORK_RECOVERY_REQUIRED);
+        }
+        db.query('insert into oauth_audit (at, action, outcome, administrator, detail) values (?, ?, ?, ?, ?)').run(
+          now(),
+          `oauth.reenroll:${classification}`,
+          'succeeded',
+          osActor(),
+          canonicalJson({ witnessSequence: witness.sequence, databaseSequence: found.sequence }),
+        );
+        const sequence = Math.max(witness.sequence, found.sequence) + 1;
+        db.query('update ork_database set sequence = ? where singleton = 1').run(sequence);
+        const next: Witness = {
+          format: WITNESS_FORMAT,
+          kind: OAUTH_KIND,
+          incarnation: found.incarnation,
+          sequence,
+          digest: protectedStateDigest(db, OAUTH_KIND),
+          schema: found.schema,
+          previous: { sequence: witness.sequence, digest: witness.digest },
+          committed: false,
+        };
+        writeWitness(owned.witnessDir, next);
+        mainFile.verify();
+        db.run('commit');
+        writeWitness(owned.witnessDir, { ...next, committed: true });
+      } catch (err) {
+        if (db.inTransaction) db.run('rollback');
+        throw err;
+      }
+    } finally {
+      db.close();
+      mainFile.close();
+    }
+    writeEnrollment(owned.hostDir, {
+      ...enrollment,
+      databases: { ...enrollment.databases, [OAUTH_KIND]: { file: OAUTH_DB, incarnation: found.incarnation, observation: observe(path) } },
+    });
+  } finally {
+    owned.release();
+  }
+  return inspectOAuthState(layout);
+}
+
+/**
  * Replace the OAuth state with a fresh, empty one, in stopped-service
- * maintenance — the recovery for an OAuth database that does not match its
- * witness, was interrupted between witness and commit, or no longer belongs
- * to the service database (a verified restore). Nothing is repaired by
+ * maintenance — the recovery for an OAuth database whose state its witness
+ * does not vouch for (a mismatch `reenrollOAuthValidated` refuses), a
+ * missing or foreign one, or one that no longer belongs to the service
+ * database (a verified restore). Nothing is repaired by
  * accepting what was found and nothing is deleted: the old database files
  * and witness are renamed aside. The new state has a new incarnation and no
  * clients, grants, codes or tokens, so every connector is registered and

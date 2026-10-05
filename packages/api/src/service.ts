@@ -15,7 +15,7 @@ import { GraphRegistry } from './registry.js';
 import { reconcileOperations, type GraphRecovery, type RecoveryFaults } from './recovery.js';
 import type { PeerCredentials } from './peer.js';
 import { AdmissionController } from './admission.js';
-import { startConnectorIngress, type ConnectorIngress, type ConnectorLogRecord } from './connector.js';
+import { startConnectorIngress, type ConnectorIngress, type ConnectorIngressOptions, type ConnectorLogRecord } from './connector.js';
 import type { McpLogRecord } from './mcp.js';
 import { OAuthStore, oauthConfig, type OAuthConfig } from './oauth.js';
 
@@ -71,8 +71,8 @@ export interface ApiServiceOptions extends StartOptions {
     allowedOrigins?: readonly string[];
     log?: (record: ConnectorLogRecord) => void;
     mcpLog?: (record: McpLogRecord) => void;
-    /** Test control: the OAuth clock. Production passes none. */
-    now?: () => number;
+    /** Fixed-window rate limits for the token endpoint and the browser routes; defaults `DEFAULT_RATE_LIMITS`. */
+    rateLimits?: ConnectorIngressOptions['rateLimits'];
     /** Test control: skip token cleanup after a grant revocation (the cutoff must not need it). */
     skipTokenCleanup?: boolean;
     /** Test control: awaited before an MCP answer's final recheck. */
@@ -173,10 +173,11 @@ export async function startApiService(
         metadata: managed.metadata,
         config,
         gate,
-        now: options.connector.now,
         skipTokenCleanup: options.connector.skipTokenCleanup,
       });
       authorizer.attachOAuth(oauth);
+      // Complete any audit copy an earlier run left undone.
+      oauth.reconcileAuditMirror();
       if (!oauth.available) notServing = managed.diagnosis().oauth?.reasons[0]?.message ?? 'the OAuth state is not initialized';
     }
     admin = await startAdminIpc({
@@ -212,6 +213,7 @@ export async function startApiService(
         graphs,
         admission,
         limits: options.http?.limits,
+        rateLimits: options.connector!.rateLimits,
         log: options.connector!.log,
         mcpLog: options.connector!.mcpLog,
         beforeRespond: options.connector!.beforeRespond,
