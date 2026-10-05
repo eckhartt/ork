@@ -1,6 +1,13 @@
 #!/usr/bin/env bun
 import { Command } from 'commander';
-import { inspectManagedState, migrateInMaintenance, type MaintenanceReport } from '@ork/core/managed-state';
+import {
+  initializeOAuthState,
+  inspectManagedState,
+  inspectOAuthState,
+  migrateInMaintenance,
+  replaceOAuthState,
+  type MaintenanceReport,
+} from '@ork/core/managed-state';
 
 /**
  * `ork-api` — stopped-service maintenance for the API server
@@ -11,7 +18,10 @@ import { inspectManagedState, migrateInMaintenance, type MaintenanceReport } fro
  * Paths are the canonical absolute paths the service was initialized with
  * (see this package's README); a symlinked or relocated root refuses.
  * Online key administration is `ork admin keys …`, through the running
- * service's private socket — not here.
+ * service's private socket — not here. The OAuth connector's protected state
+ * is created, inspected and replaced here (`maintenance oauth …`); its
+ * clients, approvals and grants are online administration
+ * (`ork admin oauth …`).
  */
 
 const program = new Command();
@@ -93,5 +103,56 @@ maintenance
       }
     },
   );
+
+const oauth = maintenance.command('oauth').description("the OAuth connector's protected state (stopped service only)");
+
+const roots = (c: Command): Command =>
+  c
+    .requiredOption('--home <dir>', 'the service home (canonical absolute path)')
+    .requiredOption('--host-state <dir>', 'the protected host state (canonical absolute path)')
+    .option('--json', 'machine-readable output');
+
+roots(oauth.command('init').description('create the OAuth state beside a consistent, stopped service; never adopts an existing one')).action(
+  (opts: { home: string; hostState: string; json?: boolean }) => {
+    try {
+      const report = initializeOAuthState({ home: opts.home, hostState: opts.hostState });
+      out(report, !!opts.json, () => `OAuth state initialized: incarnation ${report.incarnation} sequence ${report.sequence}\nwitness: ${report.witness}\n`);
+    } catch (err) {
+      fail(err, !!opts.json);
+    }
+  },
+);
+
+roots(oauth.command('inspect').description('how the OAuth state stands against its witness and this service database; changes nothing')).action(
+  (opts: { home: string; hostState: string; json?: boolean }) => {
+    try {
+      const report = inspectOAuthState({ home: opts.home, hostState: opts.hostState });
+      out(
+        report,
+        !!opts.json,
+        () =>
+          `classification: ${report.classification}${report.enrolled ? '' : ' (not enrolled)'}\n` +
+          `bound to this service database: ${report.boundToService === null ? 'n/a' : report.boundToService ? 'yes' : 'no — replace it'}\n` +
+          (report.databaseFileDrift.length > 0 ? `drift: ${report.databaseFileDrift.join('; ')}\n` : ''),
+      );
+    } catch (err) {
+      fail(err, !!opts.json);
+    }
+  },
+);
+
+roots(
+  oauth
+    .command('replace')
+    .description('set the OAuth state aside (kept, never deleted) and create a fresh, empty one: every connector is registered and approved again')
+    .requiredOption('--reason <text>', 'why it is replaced (recorded)'),
+).action((opts: { home: string; hostState: string; reason: string; json?: boolean }) => {
+  try {
+    const report = replaceOAuthState({ home: opts.home, hostState: opts.hostState, reason: opts.reason });
+    out(report, !!opts.json, () => `OAuth state replaced: incarnation ${report.incarnation}\nkept aside:\n${report.superseded.map((p) => `  ${p}`).join('\n')}\n`);
+  } catch (err) {
+    fail(err, !!opts.json);
+  }
+});
 
 await program.parseAsync(process.argv);

@@ -5,8 +5,11 @@ import { fail, printJson } from './ui.js';
 
 /**
  * `ork admin keys …` — the API service's named-key administration
- * (specification `01M44SZ5ZZ` §3) — and `ork admin graphs …`, its explicit
- * GitHub repository registration (§2).
+ * (specification `01M44SZ5ZZ` §3) — `ork admin graphs …`, its explicit
+ * GitHub repository registration (§2) — and `ork admin oauth …`, its OAuth
+ * connector: manual client registration, the owner's list of pending
+ * authorization requests, approving or denying one exact request, and
+ * grant revocation (§3).
  *
  * A thin client of the service's private administrator socket: the service
  * checks who is calling from the kernel, not from anything sent here, and
@@ -14,7 +17,8 @@ import { fail, printJson } from './ui.js';
  * no default, so a command never reaches a service it was not pointed at.
  *
  * `issue` and `rotate` print the new key's secret exactly once. It is never
- * shown again — not by `list`, not by the service's logs or audit.
+ * shown again — not by `list`, not by the service's logs or audit. Likewise
+ * `oauth approve` prints the one-time approval code for that request only.
  */
 
 interface KeyRecordView {
@@ -224,5 +228,155 @@ export function registerAdminCommands(program: Command): void {
             ? 'nothing to verify\n'
             : `${result.outcomes.map((o) => `${o.graphId}  ${o.evidence}${o.reason ? ` (${o.reason})` : ''}${o.changed.length ? `  changed: ${o.changed.join(', ')}` : ''}`).join('\n')}\n`,
         );
+    });
+
+  registerOAuthCommands(admin, hostState);
+}
+
+interface OAuthClientView {
+  clientId: string;
+  actorId: string;
+  name: string;
+  redirectUris: string[];
+  registeredAt: string;
+  revokedAt: string | null;
+}
+
+interface PendingRequestView {
+  requestId: string;
+  clientId: string;
+  clientName: string;
+  redirectUri: string;
+  resource: string;
+  scopes: string[];
+  createdAt: string;
+  expiresAt: string;
+  state: string;
+}
+
+interface OAuthGrantView {
+  grantId: string;
+  clientId: string;
+  clientName: string;
+  actorId: string;
+  tier: string;
+  grantedAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+}
+
+const clientLine = (c: OAuthClientView): string =>
+  `${c.name.padEnd(20)} ${c.clientId}  ${c.revokedAt === null ? 'active' : `revoked ${c.revokedAt}`}\n${c.redirectUris.map((u) => `    redirect ${u}`).join('\n')}`;
+
+const pendingBlock = (p: PendingRequestView): string =>
+  [
+    `${p.requestId}  ${p.state}`,
+    `    client    ${p.clientName} (${p.clientId})`,
+    `    redirect  ${p.redirectUri}`,
+    `    resource  ${p.resource}`,
+    `    scopes    ${p.scopes.join(' ')}`,
+    `    expires   ${p.expiresAt}`,
+  ].join('\n');
+
+const grantLine = (g: OAuthGrantView): string =>
+  `${g.grantId}  ${g.clientName.padEnd(16)} ${g.tier.padEnd(10)} ${g.revokedAt === null ? 'active' : `revoked (${g.revokedReason})`}`;
+
+function registerOAuthCommands(admin: Command, hostState: readonly [string, string]): void {
+  const oauth = admin.command('oauth').description("the OAuth connector: clients, the owner's approval of one exact request, and grants");
+  const clients = oauth.command('clients').description('manually registered public clients (no dynamic registration)');
+
+  clients
+    .command('register <name>')
+    .description('register a public client with its exact redirect URIs')
+    .requiredOption(...hostState)
+    .requiredOption('--redirect <uri...>', 'each exact redirect URI the client may use')
+    .option('--json', 'machine-readable output')
+    .action(async (name: string, opts: { hostState: string; redirect: string[]; json?: boolean }) => {
+      const client = (await call(opts, 'oauth.clients.register', { name, redirectUris: opts.redirect })) as OAuthClientView;
+      if (opts.json) printJson(client);
+      else process.stdout.write(`registered ${clientLine(client)}\n`);
+    });
+
+  clients
+    .command('list')
+    .description('every registered client, revoked ones included')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.clients.list', {})) as { clients: OAuthClientView[] };
+      if (opts.json) printJson(result);
+      else process.stdout.write(result.clients.length === 0 ? 'no clients\n' : `${result.clients.map(clientLine).join('\n')}\n`);
+    });
+
+  clients
+    .command('revoke <client>')
+    .description('revoke a client by ID or name, and every grant it holds')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (client: string, opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.clients.revoke', { client })) as { client: OAuthClientView; revokedGrants: string[] };
+      if (opts.json) printJson(result);
+      else process.stdout.write(`revoked ${clientLine(result.client)}\nrevoked grants: ${result.revokedGrants.length === 0 ? 'none' : result.revokedGrants.join(', ')}\n`);
+    });
+
+  oauth
+    .command('pending')
+    .description('authorization requests waiting for the owner, with client, redirect, resource, scopes and expiry')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.pending', {})) as { pending: PendingRequestView[] };
+      if (opts.json) printJson(result);
+      else process.stdout.write(result.pending.length === 0 ? 'no pending requests\n' : `${result.pending.map(pendingBlock).join('\n')}\n`);
+    });
+
+  oauth
+    .command('approve <requestId>')
+    .description("approve one exact pending request: prints its one-time approval code, for that request's login page only")
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (requestId: string, opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.approve', { request: requestId })) as { request: PendingRequestView; approvalCode: string; expiresAt: string };
+      if (opts.json) printJson(result);
+      else
+        process.stdout.write(
+          `${pendingBlock(result.request)}\n` +
+            `approval code — shown once, valid once, for this request only, until ${result.expiresAt}:\n${result.approvalCode}\n`,
+        );
+    });
+
+  oauth
+    .command('deny <requestId>')
+    .description('deny one pending request')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (requestId: string, opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.deny', { request: requestId })) as { request: PendingRequestView };
+      if (opts.json) printJson(result);
+      else process.stdout.write(`denied ${result.request.requestId}\n`);
+    });
+
+  const grants = oauth.command('grants').description("Ork grants: each connector authorization's actor, tier and revocation");
+
+  grants
+    .command('list')
+    .description('every grant, revoked ones included; never a token')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.grants.list', {})) as { grants: OAuthGrantView[] };
+      if (opts.json) printJson(result);
+      else process.stdout.write(result.grants.length === 0 ? 'no grants\n' : `${result.grants.map(grantLine).join('\n')}\n`);
+    });
+
+  grants
+    .command('revoke <grantId>')
+    .description('revoke a grant: every carrier it issued is refused from now on')
+    .requiredOption(...hostState)
+    .option('--json', 'machine-readable output')
+    .action(async (grantId: string, opts: { hostState: string; json?: boolean }) => {
+      const result = (await call(opts, 'oauth.grants.revoke', { grant: grantId })) as { grant: OAuthGrantView };
+      if (opts.json) printJson(result);
+      else process.stdout.write(`revoked ${grantLine(result.grant)}\n`);
     });
 }

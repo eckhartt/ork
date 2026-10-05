@@ -1,9 +1,10 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Database } from 'bun:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -995,6 +996,49 @@ describe.skipIf(!READY)('the OAuth state is initialized, inspected and replaced 
     const g = { ...f, service: fresh.service! };
     expect((await g.admin('oauth.grants.list')).grants).toEqual([]);
     expect((await rpc(g, access, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status).toBe(401);
+  });
+});
+
+describe.skipIf(!READY)("the owner's commands: the built CLI over the private socket, and stopped-service maintenance", () => {
+  const CLI = join(dirname(fileURLToPath(import.meta.url)), '../../cli/dist/main.js');
+  const ORK_API = join(dirname(fileURLToPath(import.meta.url)), '../dist/main.js');
+  const run = (entry: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> =>
+    new Promise((done) => {
+      execFile(
+        process.execPath,
+        [entry, ...args],
+        { env: { PATH: process.env.PATH ?? '', HOME: box, ORK_HOME: join(box, 'ork-home'), ORK_ATC_EVENTS_SOCKET: join(box, 'no-atc.sock') } },
+        (err, stdout, stderr) => done({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+      );
+    });
+
+  it('`ork admin oauth pending` shows the request; `approve` prints its code once; the code signs in that request only', async () => {
+    const f = await fixture();
+    const page = await open(f, authorizeUrl(f, defaults(f, pkce().challenge)));
+    const pending = await run(CLI, ['admin', 'oauth', 'pending', '--host-state', f.roots.hostState]);
+    expect(pending.code, pending.stderr).toBe(0);
+    for (const shown of [page.requestId, 'xoji', f.client.clientId, REDIRECT, `${f.issuer}/mcp`, 'ork:read ork:write', new Date(f.clock.t + 600_000).toISOString()]) {
+      expect(pending.stdout).toContain(shown);
+    }
+    const approved = await run(CLI, ['admin', 'oauth', 'approve', page.requestId, '--host-state', f.roots.hostState]);
+    expect(approved.code, approved.stderr).toBe(0);
+    const code = /^([0-9A-Z]{5}(?:-[0-9A-Z]{5}){3})$/m.exec(approved.stdout)![1]!;
+    expect((await login(f, page.handle, code)).reply.status).toBe(200);
+    const listed = await run(CLI, ['admin', 'oauth', 'pending', '--host-state', f.roots.hostState, '--json']);
+    expect(listed.stdout).not.toContain(code);
+    expect(everyLogLine(f)).not.toContain(code);
+    // A data key is not administration, and the HTTP API has no OAuth route.
+    for (const path of ['/v1/oauth/approve', '/oauth/authorize']) {
+      expect((await send(`${f.service.http.url}${path}`, { headers: { authorization: `Bearer ${f.writer.token}` } })).status).toBe(404);
+    }
+    const clients = await run(CLI, ['admin', 'oauth', 'clients', 'list', '--host-state', f.roots.hostState, '--json']);
+    expect(JSON.parse(clients.stdout).clients.map((c: any) => c.name)).toEqual(['xoji']);
+    await f.service.stop();
+    const inspected = await run(ORK_API, ['maintenance', 'oauth', 'inspect', '--home', f.roots.home, '--host-state', f.roots.hostState, '--json']);
+    expect(inspected.code, inspected.stderr).toBe(0);
+    expect(JSON.parse(inspected.stdout)).toMatchObject({ enrolled: true, classification: 'consistent', boundToService: true });
+    const again = await run(ORK_API, ['maintenance', 'oauth', 'init', '--home', f.roots.home, '--host-state', f.roots.hostState, '--json']);
+    expect([again.code, JSON.parse(again.stdout).error.code]).toEqual([1, 'ORK_ALREADY_INITIALIZED']);
   });
 });
 
