@@ -50,6 +50,24 @@ execFileSync(BUN, [join(root, 'scripts/bundle-resources.mjs')], {
   stdio: 'inherit',
 });
 
+/**
+ * The Git verb for a test-double `git`, past the `-c` pairs in front of it.
+ *
+ * The supervised runner prepends `-c maintenance.autoDetach=false -c
+ * gc.autoDetach=false` to every Git child (survivor ruling `01M433BGE8` §2),
+ * so `$1` is no longer the verb. A double that branched on `$1` would skip its
+ * blocking branch and run the real Git instead. Leaves the verb in `$verb`;
+ * the arguments themselves are untouched.
+ */
+const GIT_VERB_SH = [
+  'verb=""; skip=0',
+  'for a in "$@"; do',
+  '  if [ "$skip" = 1 ]; then skip=0; continue; fi',
+  '  if [ "$a" = "-c" ]; then skip=1; continue; fi',
+  '  verb="$a"; break',
+  'done',
+];
+
 let failures = 0;
 const check = (name, ok, detail) => {
   console.log(`${ok ? 'ok' : 'FAIL'} - ${name}${ok ? '' : `: ${detail}`}`);
@@ -2295,7 +2313,8 @@ try {
         join(bin, 'git'),
         [
           '#!/bin/sh',
-          'if [ "$1" = "status" ]; then',
+          ...GIT_VERB_SH,
+          'if [ "$verb" = "status" ]; then',
           '  echo "$$" > "' + gitPidFile + '"',
           '  while [ ! -e "' + gate + '" ]; do sleep 0.05; done',
           '  exit 0',
@@ -2459,7 +2478,8 @@ try {
         join(bin, 'git'),
         [
           '#!/bin/sh',
-          `if [ "$1" = "push" ] && [ -f "${stallConf}" ] && [ "$PWD" = "$(cat ${stallConf})" ]; then`,
+          ...GIT_VERB_SH,
+          `if [ "$verb" = "push" ] && [ -f "${stallConf}" ] && [ "$PWD" = "$(cat ${stallConf})" ]; then`,
           `  echo "$$" > "${stallMark}"`,
           `  while [ ! -e "${stallGate}" ]; do sleep 0.05; done`,
           'fi',
