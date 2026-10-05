@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1066,9 +1066,22 @@ describe.skipIf(!READY)('tokens and codes are hash-stored in separate private OA
     expect(() =>
       reenrollOAuthValidated(f.roots, { incarnation: inspected.database!.incarnation, sequence: inspected.database!.sequence, digest: inspected.database!.digest }),
     ).toThrow(expect.objectContaining({ code: 'ORK_RECOVERY_REQUIRED' }));
+    // Every file set aside is preserved byte for byte. The database and its witness are never empty; SQLite's
+    // -wal and -shm may legitimately be empty (a checkpointed WAL), and are preserved as they were.
+    const witnessPath = join(f.roots.hostState, 'witness', 'oauth.witness.json');
+    const before = new Map<string, Buffer>();
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const path = join(f.roots.home, `${OAUTH_DB}${suffix}`);
+      if (existsSync(path)) before.set(suffix, readFileSync(path));
+    }
+    before.set('witness', readFileSync(witnessPath));
+    expect(before.get('')!.length).toBeGreaterThan(0);
+    expect(before.get('witness')!.length).toBeGreaterThan(0);
     const replaced = replaceOAuthState({ ...f.roots, reason: 'out-of-band write in test' });
-    expect(replaced.superseded.length).toBeGreaterThanOrEqual(2);
-    for (const file of replaced.superseded) expect(readFileSync(file).length).toBeGreaterThan(0);
+    const origin = (file: string): string =>
+      file.includes('oauth.witness.superseded-') ? 'witness' : (['-wal', '-shm', '-journal'].find((suffix) => file.endsWith(suffix)) ?? '');
+    expect(replaced.superseded.map(origin).sort()).toEqual([...before.keys()].sort());
+    for (const file of replaced.superseded) expect(readFileSync(file).equals(before.get(origin(file))!), file).toBe(true);
     const fresh = await startApiService(f.options);
     running.push(fresh.service!);
     const g = { ...f, service: fresh.service! };
