@@ -80,7 +80,8 @@ export function ensurePrivateDir(dir: string): void {
 }
 
 /** Push a directory's entries to the disk. Unlike the service helper, a failure throws. */
-function fsyncDir(dir: string): void {
+function fsyncDir(dir: string, faults: DurableFaults = {}): void {
+  faults.fsyncDir?.(dir);
   const fd = openSync(dir, 'r');
   try {
     fsyncSync(fd);
@@ -98,6 +99,10 @@ export interface DurableFaults {
    * `offset` and answers how many bytes it wrote, as `writeSync` does.
    */
   write?: (fd: number, bytes: Uint8Array, offset: number) => number;
+  /** Called before the temp file's `fsync`; throwing stands in for a failed fsync. */
+  fsync?: (path: string) => void;
+  /** Called before the containing directory's `fsync`; throwing stands in for a failed one. */
+  fsyncDir?: (dir: string) => void;
 }
 
 /**
@@ -133,6 +138,7 @@ export function writePrivateDocument(path: string, text: string | Uint8Array, fa
     const fd = openSync(temp, 'wx', PRIVATE_FILE);
     try {
       writeAll(fd, typeof text === 'string' ? Buffer.from(text, 'utf8') : text, faults);
+      faults.fsync?.(path);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -151,7 +157,7 @@ export function writePrivateDocument(path: string, text: string | Uint8Array, fa
     );
   }
   try {
-    fsyncDir(dir);
+    fsyncDir(dir, faults);
   } catch (err) {
     // The rename happened, but its directory entry is not known to be on the
     // disk. That is not "saved": report it, and let the next read say what

@@ -486,7 +486,13 @@ export async function remoteBody(
   session: RemoteSession,
   ref: string,
   body: string | undefined,
-  opts: { expectBodyVersion?: string; operationId?: string; json: boolean },
+  opts: {
+    expectBodyVersion?: string;
+    operationId?: string;
+    json: boolean;
+    /** Told the node and generation after a body read, and after a committed replacement — never before it. */
+    onObserved?: (node: RemoteNode, generation: string | undefined) => void;
+  },
 ): Promise<void> {
   const label = { serviceId: session.selection.serviceId, graphId: session.selection.graphId };
   const answer = await session.client.resolve(session.selection.graphId, ref);
@@ -496,6 +502,7 @@ export async function remoteBody(
     if (opts.expectBodyVersion !== undefined) {
       fail('--expect-body-version is for a replacement; a read needs no precondition', opts.json, 'ORK_VALIDATION');
     }
+    opts.onObserved?.(node, answer.generation);
     if (opts.json) {
       printJson({ id: node.fm.id, body: node.body, bodyVersion: node.bodyVersion, ...label, generation: answer.generation, revision: answer.revision });
     } else process.stdout.write(node.body + (node.body.endsWith('\n') ? '' : '\n'));
@@ -514,6 +521,7 @@ export async function remoteBody(
       ...(opts.expectBodyVersion === undefined ? {} : { expectBodyVersion: opts.expectBodyVersion }),
     });
     const updated = await nodeAfter(session, written.result, node.fm.id);
+    opts.onObserved?.(updated, written.generation);
     const at = { ...label, generation: written.generation, revision: written.revision };
     if (opts.json) printJson({ ...remoteNodeJson(updated, at, true), operationId, receipt: written.receipt });
     else process.stdout.write(`${remoteNodeLine(updated)}\n`);
