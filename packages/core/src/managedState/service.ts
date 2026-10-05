@@ -317,6 +317,27 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       ) strict;
     `,
   },
+  {
+    // The publication worker's durable state beside each graph's target
+    // (specification `01M44SZ5ZZ` §11): consecutive failed attempts, the
+    // next retry time and a safe failure reason; an explicit divergence
+    // pause with the remote head that caused it, kept until an administrator
+    // resumes after manual reconciliation; and when the last attempt and the
+    // last verified publication happened. Worker bookkeeping: none of it
+    // advances a recovery-needed sequence.
+    name: '0005-publication-worker',
+    sql: `
+      alter table graph_publication add column failures integer not null default 0 check (failures >= 0);
+      alter table graph_publication add column retry_at text;
+      alter table graph_publication add column failure_reason text;
+      alter table graph_publication add column paused_reason text
+        check (paused_reason is null or paused_reason in ('remote-ahead', 'remote-divergent', 'remote-unexpected'));
+      alter table graph_publication add column paused_remote text;
+      alter table graph_publication add column paused_at text;
+      alter table graph_publication add column last_attempt_at text;
+      alter table graph_publication add column last_published_at text;
+    `,
+  },
 ];
 
 const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;
