@@ -31,4 +31,7 @@ export * from './adminIpc.js';
 export * from './http.js';
 export * from './github.js';
 export * from './registry.js';
+export * from './journal.js';
+export * from './authority.js';
+export * from './graphService.js';
 export * from './service.js';

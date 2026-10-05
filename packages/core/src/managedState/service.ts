@@ -269,6 +269,53 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       ) strict;
     `,
   },
+  {
+    // The durable operation journal and each graph's publication target
+    // (specification `01M44SZ5ZZ` §6, §11). One row per (graph, operation
+    // ID), kept for ever as the operation's tombstone: actor, the credential
+    // that reserved it and the one checked at the committing transition, the
+    // canonical request digest and generation, a create's reserved node ID
+    // (unique across the service), the starting revision captured at the
+    // committing transition, the phase and the terminal outcome. No request
+    // body is stored — the result descriptor names identities and versions.
+    // `graph_publication` holds the accepted revision publication must reach;
+    // it is set in the very transaction that finalizes an outcome.
+    name: '0004-operation-journal',
+    sql: `
+      create table operation_journal (
+        graph_id text not null,
+        operation_id text not null,
+        operation text not null,
+        actor_id text not null,
+        credential_id text not null,
+        committing_credential_id text,
+        request_digest text not null,
+        request_generation text not null,
+        reserved_node_id text unique,
+        starting_revision text,
+        phase text not null check (phase in ('reserved', 'committing', 'committed', 'rejected', 'unknown')),
+        changed integer check (changed in (0, 1)),
+        affected_ids text not null,
+        terminal_revision text,
+        result text,
+        error_code text,
+        reserved_at text not null,
+        committing_at text,
+        finished_at text,
+        primary key (graph_id, operation_id),
+        check (phase <> 'reserved' or starting_revision is null),
+        check (phase <> 'committing' or starting_revision is not null),
+        check ((phase = 'committed') = (changed is not null and terminal_revision is not null)),
+        check (phase <> 'committed' or error_code is null)
+      ) strict;
+      create table graph_publication (
+        graph_id text primary key,
+        target_revision text not null,
+        published_revision text,
+        changed_at text not null
+      ) strict;
+    `,
+  },
 ];
 
 const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;
@@ -593,8 +640,13 @@ export interface ManagedStateService {
    * a reused value. Ordinary restart never calls this.
    */
   renewGeneration(graphId: string, alongside?: (db: Database, generation: string) => void): string;
-  /** Advance a graph's accepted head, compare-and-set from the head it replaces. */
-  recordAcceptedHead(graphId: string, from: string, to: string): void;
+  /**
+   * Advance a graph's accepted head, compare-and-set from the head it
+   * replaces, in one protected transaction with `alongside` — so whatever
+   * the caller finalizes with the head (a receipt, its audit, publication
+   * and recovery obligations) commits with it or not at all.
+   */
+  recordAcceptedHead(graphId: string, from: string, to: string, alongside?: (db: Database) => void): void;
   /**
    * Per-graph maintenance for a graph that is not admitted: re-enroll its
    * store after validating that it carries exactly the enrolled accepted head
@@ -1030,7 +1082,7 @@ export async function startManagedState(
       if (state !== undefined) state.generation = generation;
       return generation;
     },
-    recordAcceptedHead(graphId, from, to) {
+    recordAcceptedHead(graphId, from, to, alongside) {
       metadata.transact((db) => {
         const changed = db
           .query('update graph_enrollment set accepted_head = ? where graph_id = ? and accepted_head = ?')
@@ -1038,6 +1090,7 @@ export async function startManagedState(
         if (changed !== 1) {
           throw new OrkError(`graph ${graphId}'s accepted head is not ${from.slice(0, 12)}; nothing recorded`, 'ORK_OBJECT_CONFLICT');
         }
+        alongside?.(db);
       });
       const state = graphState.get(graphId);
       if (state !== undefined) state.acceptedHead = to;

@@ -13,15 +13,19 @@ import {
   type ErrorCode,
   type OperationName,
   type OperationSpec,
+  type Receipt,
   OPERATION_ID_RE,
 } from '@ork/core/remote';
 import { OrkError } from '@ork/core/types';
 import type { Authorizer, GraphDirectory } from './access.js';
+import { GraphRefusal } from './authority.js';
 import type { AccessNeed, Principal } from './credentials.js';
+import type { GraphService } from './graphService.js';
 
 /**
- * HTTP ingress for the v1 contract: authenticated capabilities and graph
- * discovery, and nothing else yet (specification `01M44SZ5ZZ` §4).
+ * HTTP ingress for the v1 contract (specification `01M44SZ5ZZ` §4):
+ * authenticated capabilities and graph discovery, and the graph operations
+ * and receipt lookups GraphService serves.
  *
  * Bound to loopback only, behind the HTTPS tunnel. In order, every request:
  *
@@ -35,13 +39,17 @@ import type { AccessNeed, Principal } from './credentials.js';
  *    bound has room;
  * 4. is routed only among the contract's v1 routes. A graph operation route
  *    checks the catalogue tier (a read-only key cannot reach a write), the
- *    graph's availability and a bounded strict JSON body, and then refuses
- *    `ORK_CAPABILITY_UNSUPPORTED`: no graph operation is served by this slice,
- *    and none is dispatched. There is no administrator, filesystem, process
- *    or ATC route at all — a request for one is an unknown route;
+ *    graph's availability and a bounded strict JSON body, and is dispatched
+ *    to GraphService only if it serves that operation; any other catalogue
+ *    operation refuses `ORK_CAPABILITY_UNSUPPORTED`. There is no
+ *    administrator, filesystem, process or ATC route at all — a request for
+ *    one is an unknown route;
  * 5. rechecks the credential (and graph) immediately before its answer is
- *    delivered, so a key revoked while the answer was being prepared gets a
- *    refusal, not the data.
+ *    delivered — data, a receipt, a write's outcome or a refusal carrying
+ *    current content alike — so a key revoked or a graph suspended while the
+ *    answer was being prepared gets a refusal, not the data. A write that
+ *    crossed its cutoff stays committed and keeps its receipt; only its
+ *    delivery is refused.
  *
  * Answers are contract envelopes with fixed, safe messages: no server path,
  * no internal error text. The log receives one record per request — request
@@ -96,6 +104,8 @@ export interface HttpIngressOptions {
   authorizer: Authorizer;
   directory: GraphDirectory;
   capabilities: Capabilities;
+  /** The graph operations and receipts served. Absent: every graph operation is unsupported. */
+  graphs?: GraphService;
   limits?: Partial<IngressLimits>;
   log?: (record: IngressLogRecord) => void;
   /** Test control: awaited after the answer is prepared and before the final recheck. */
@@ -117,6 +127,10 @@ class Refusal extends Error {
     readonly code: ErrorCode,
     readonly reason: string,
     readonly limit: 'size' | 'admission' = 'size',
+    /** Contract-safe details: a field and reason, a body conflict's current text for an authorized caller. */
+    readonly details?: Record<string, unknown>,
+    /** A graph operation's envelope fields and receipt, when it has them. */
+    readonly graph?: { graphId: string; generation?: string; revision?: string; receipt?: Receipt },
   ) {
     super(reason);
   }
@@ -133,23 +147,63 @@ const SAFE_MESSAGE: Partial<Record<ErrorCode, string>> = {
   ORK_CAPABILITY_UNSUPPORTED: 'this service does not serve that operation',
   ORK_BAD_REQUEST: 'the request is malformed',
   ORK_VALIDATION: 'the request is invalid',
+  ORK_PRECONDITION_REQUIRED: 'the request must name its preconditions',
+  ORK_STALE_GENERATION: 'the authority generation has moved; refresh',
+  ORK_BODY_CONFLICT: 'the body has changed since it was read; nothing was written',
+  ORK_OBJECT_CONFLICT: 'the object has changed or is in use; nothing was written',
+  ORK_OPERATION_ID_REUSED: 'that operation ID names a different operation',
+  ORK_OPERATION_NOT_FOUND: 'no such operation is recorded for this graph',
+  ORK_FROZEN: 'the node does not accept that edit',
+  ORK_AMBIGUOUS: 'the ref matches more than one node',
+  ORK_CYCLE: 'the edit would form a cycle',
 };
 
 /** Map anything thrown to a refusal with a safe reason; unknown failures are unavailability. */
-function asRefusal(err: unknown): Refusal {
+function asRefusal(err: unknown, graphId?: string): Refusal {
   if (err instanceof Refusal) return err;
-  if (err instanceof OrkError && isErrorCode(err.code)) return new Refusal(err.code, err.code.toLowerCase());
+  if (err instanceof GraphRefusal) {
+    const code = isErrorCode(err.code) ? err.code : 'ORK_UNAVAILABLE';
+    const limit = code === 'ORK_LIMIT' && err.details?.limit === 'admission' ? 'admission' : 'size';
+    const { limit: _limit, ...details } = err.details ?? {};
+    const graph =
+      graphId === undefined
+        ? undefined
+        : {
+            graphId,
+            ...(err.receipt === undefined ? {} : { receipt: err.receipt }),
+            ...(err.at === undefined ? {} : { generation: err.at.generation, ...(err.at.revision === undefined ? {} : { revision: err.at.revision }) }),
+          };
+    return new Refusal(code, code.toLowerCase(), limit, Object.keys(details).length > 0 ? details : undefined, graph);
+  }
+  if (err instanceof OrkError && isErrorCode(err.code)) {
+    // A contract refusal names the field and why; nothing else from a caller is echoed.
+    const contract = (err as { details?: Record<string, unknown> }).details;
+    const details =
+      contract === undefined
+        ? undefined
+        : Object.fromEntries(Object.entries(contract).filter(([k, v]) => (k === 'field' || k === 'reason') && typeof v === 'string'));
+    return new Refusal(err.code, err.code.toLowerCase(), 'size', details !== undefined && Object.keys(details).length > 0 ? details : undefined);
+  }
   return new Refusal('ORK_UNAVAILABLE', 'internal');
 }
 
 const routeOf = (graph: boolean, kind: 'operation' | 'receipt'): string =>
   graph ? `${GRAPHS_ROUTE}/{graphId}/operations/{${kind === 'operation' ? 'operation' : 'operationId'}}` : 'unmatched';
 
+/** What a route answers: the result, and for a graph operation the envelope fields it describes. */
+interface Answer {
+  result: unknown;
+  graphId?: string;
+  generation?: string;
+  revision?: string;
+  receipt?: Receipt;
+}
+
 interface Routed {
   route: string;
   need: AccessNeed;
   graphId?: string;
-  answer: (principal: Principal) => Promise<unknown>;
+  answer: (principal: Principal, body: Record<string, unknown> | null) => Promise<Answer>;
 }
 
 /** Read a request body up to `limit` bytes; one byte more is a refusal, and the rest is never read. */
@@ -180,7 +234,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
   if (allowedOrigins.has('null')) throw new OrkError('the null origin is never allowed', 'ORK_VALIDATION');
   const external = new Set((options.allowedHosts ?? []).map((h) => h.toLowerCase()));
-  const { authorizer, directory, capabilities, serviceId } = options;
+  const { authorizer, directory, capabilities, serviceId, graphs } = options;
   let inFlight = 0;
   const perPrincipal = new Map<string, number>();
   let allowedHosts = new Set<string>();
@@ -212,7 +266,11 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
           ? 'too many requests in flight'
           : 'the request is too large'
         : (SAFE_MESSAGE[refusal.code] ?? 'the request was refused');
-    const body = failureEnvelope({ serviceId, error: { code: refusal.code, message, details: { reason: refusal.reason } } });
+    const body = failureEnvelope({
+      serviceId,
+      ...(refusal.graph ?? {}),
+      error: { code: refusal.code, message, details: { reason: refusal.reason, ...refusal.details } },
+    });
     return json(status, body, refusal.code === 'ORK_UNAUTHENTICATED' ? { 'www-authenticate': 'Bearer realm="ork"' } : {});
   };
 
@@ -220,11 +278,11 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
   const route = (method: string, path: string): Routed => {
     if (path === CAPABILITIES_ROUTE) {
       if (method !== 'GET') throw new Refusal('ORK_BAD_REQUEST', 'method');
-      return { route: CAPABILITIES_ROUTE, need: 'read', answer: async () => capabilities };
+      return { route: CAPABILITIES_ROUTE, need: 'read', answer: async () => ({ result: capabilities }) };
     }
     if (path === GRAPHS_ROUTE) {
       if (method !== 'GET') throw new Refusal('ORK_BAD_REQUEST', 'method');
-      return { route: GRAPHS_ROUTE, need: 'read', answer: async () => ({ graphs: directory.list() }) };
+      return { route: GRAPHS_ROUTE, need: 'read', answer: async () => ({ result: { graphs: directory.list() } }) };
     }
     const parts = path.split('/');
     // ['', 'v1', 'graphs', graphId, 'operations', name]
@@ -241,8 +299,9 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
           route: routeOf(true, 'operation'),
           need: op.tier,
           graphId,
-          answer: async () => {
-            throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+          answer: async (principal, body) => {
+            if (graphs === undefined || !graphs.serves(name)) throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+            return graphs.invoke(principal, graphId, name as OperationName, body);
           },
         };
       }
@@ -253,7 +312,8 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
           need: 'read',
           graphId,
           answer: async () => {
-            throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+            if (graphs === undefined || !graphs.serves('operationStatus')) throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+            return graphs.receipt(graphId, name);
           },
         };
       }
@@ -267,6 +327,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
     let credentialId: string | undefined;
     let principalKey: string | null = null;
     let admitted = false;
+    let delivery: { principal: Principal; routed: Routed } | null = null;
     try {
       const host = (req.headers.get('host') ?? '').toLowerCase();
       if (!allowedHosts.has(host)) throw new Refusal('ORK_BAD_REQUEST', 'host-not-allowed');
@@ -298,6 +359,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
       routeName = routed.route;
       authorizer.requireTier(principal, routed.need);
       if (routed.graphId !== undefined) authorizer.requireGraph(routed.graphId);
+      let body: Record<string, unknown> | null = null;
       if (req.method === 'GET') {
         if ((declared !== null && declared !== '0') || req.headers.has('transfer-encoding')) {
           throw new Refusal('ORK_BAD_REQUEST', 'body-not-accepted');
@@ -313,14 +375,30 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
         if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
           throw new Refusal('ORK_BAD_REQUEST', 'not-an-object');
         }
+        body = parsed as Record<string, unknown>;
       }
-      const result = await routed.answer(principal);
+      delivery = { principal, routed };
+      const answer = await routed.answer(principal, body);
       await options.beforeRespond?.({ route: routeName, principal });
       // Deliver only to a key that is still valid now, for a graph still available now.
       authorizer.recheck(principal, routed.need, routed.graphId);
-      return { response: json(200, successEnvelope({ serviceId, result })), route: routeName, credentialId };
+      const { receipt, ...fields } = answer;
+      return {
+        response: json(200, successEnvelope({ serviceId, ...fields, ...(receipt === undefined ? {} : { receipt }) })),
+        route: routeName,
+        credentialId,
+      };
     } catch (err) {
-      const refusal = asRefusal(err);
+      let refusal = asRefusal(err, delivery?.routed.graphId);
+      if (delivery !== null) {
+        // A refusal after dispatch may carry a receipt or current content: it too is delivered only under current access.
+        try {
+          if (refusal.graph !== undefined || refusal.details !== undefined) await options.beforeRespond?.({ route: routeName, principal: delivery.principal });
+          authorizer.recheck(delivery.principal, delivery.routed.need, delivery.routed.graphId);
+        } catch (denied) {
+          refusal = asRefusal(denied);
+        }
+      }
       return { response: refuse(refusal), route: routeName, credentialId, code: refusal.code };
     } finally {
       if (admitted) inFlight -= 1;

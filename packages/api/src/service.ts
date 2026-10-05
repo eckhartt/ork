@@ -6,7 +6,9 @@ import { startManagedState, type Diagnosis, type ManagedStateService, type Start
 import { Authorizer, RegisteredGraphDirectory } from './access.js';
 import { startAdminIpc, type AdminIpc, type AdminLogRecord } from './adminIpc.js';
 import { KeyStore } from './credentials.js';
+import type { AuthorityFaults } from './authority.js';
 import { AuthorizationGate, type GateHooks } from './gate.js';
+import { GraphService, SERVED_OPERATIONS } from './graphService.js';
 import type { GitHubConnector } from './github.js';
 import { startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
 import { GraphRegistry } from './registry.js';
@@ -16,7 +18,8 @@ import type { PeerCredentials } from './peer.js';
  * The API service as one running thing: managed state (ownership, protected
  * metadata, enrolled graphs), the key store over that metadata, one
  * authorization gate, the repository registry and its background access
- * reconciliation, the private administrator interface and the HTTP ingress. Ordinary start only: it never initializes; metadata that is not
+ * reconciliation, the graph service with one write lane per graph, the
+ * private administrator interface and the HTTP ingress. Ordinary start only: it never initializes; metadata that is not
  * admitted (maintenance, held) starts nothing and returns the diagnosis.
  */
 
@@ -37,6 +40,8 @@ export interface ApiServiceOptions extends StartOptions {
    * least once per minute"). 0 disables the timer (tests drive `reconcile`).
    */
   reconcileIntervalMs?: number;
+  /** Test control at the write lanes' fault boundaries. Production passes none. */
+  authorityFaults?: AuthorityFaults;
 }
 
 export interface ApiService {
@@ -46,6 +51,7 @@ export interface ApiService {
   readonly authorizer: Authorizer;
   readonly directory: RegisteredGraphDirectory;
   readonly registry: GraphRegistry;
+  readonly graphs: GraphService;
   readonly capabilities: Capabilities;
   readonly admin: AdminIpc;
   readonly http: HttpIngress;
@@ -54,13 +60,18 @@ export interface ApiService {
   stop(): Promise<void>;
 }
 
-/** What this slice serves, and nothing more: the two service reads. */
+/**
+ * What this build serves, and nothing more: the service reads, receipt
+ * lookup, `resolve`/`body` reads and the `create`/`setBody` writes, with
+ * body-v1 preconditions and durable receipts.
+ */
 export function serviceCapabilities(serviceId: string, limits?: { requestBytes?: number }): Capabilities {
   return buildCapabilities({
     serviceId,
     graphFormats: [SERVER_MANIFEST_FORMAT],
-    operations: ['capabilities', 'listGraphs'],
-    receipts: false,
+    operations: [...SERVED_OPERATIONS],
+    preconditions: ['body-v1'],
+    receipts: true,
     snapshotStream: false,
     ...(limits?.requestBytes === undefined ? {} : { limits: { requestBytes: limits.requestBytes } }),
   });
@@ -80,6 +91,7 @@ export async function startApiService(
     const directory = new RegisteredGraphDirectory(managed);
     const authorizer = new Authorizer(keys, directory, gate);
     const registry = new GraphRegistry({ managed, gate, keys, connector: options.github ?? null });
+    const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults });
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
     admin = await startAdminIpc({
       socketPath: join(options.hostState, ADMIN_SOCKET_NAME),
@@ -96,6 +108,7 @@ export async function startApiService(
       authorizer,
       directory,
       capabilities,
+      graphs,
       log: options.httpLog,
     });
     const adminIpc = admin;
@@ -122,6 +135,7 @@ export async function startApiService(
       authorizer,
       directory,
       registry,
+      graphs,
       capabilities,
       admin: adminIpc,
       http: ingress,
@@ -132,6 +146,8 @@ export async function startApiService(
         stopping ??= (async () => {
           if (timer !== null) clearInterval(timer);
           await reconciling;
+          // Close write admission and let queued and committing work settle before anything else closes.
+          await graphs.close();
           await ingress.stop();
           await adminIpc.close();
           await managed.stop();

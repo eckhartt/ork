@@ -8,12 +8,23 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 | Final authorization gate (`gate.ts`) | `@ork/core/managed-state`: bootstrap, protected metadata, migration ledger and maintenance |
 | Request-time authorization and discovery (`access.ts`) | `@ork/core/service-admin`: the administrator socket protocol and the client the `ork` CLI uses |
 | Kernel peer check (`peer.ts`) and the private administrator socket (`adminIpc.ts`) | |
+| GraphService dispatch (`graphService.ts`), the per-graph GraphAuthority lane (`authority.ts`) and the operation journal (`journal.ts`) | |
 | HTTP ingress (`http.ts`) and service composition (`service.ts`) | |
 | Stopped-service maintenance CLI (`main.ts`, `ork-api`) | |
 
 Core never imports this package, and clients never need it.
 
-What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`. Every catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED`, and none is dispatched. Graph reads and writes, receipts, streams, OAuth/MCP and registration are later slices. They plug into `Authorizer.finalCheck`, `AuthorizationGate.onAccessLost` and the administrator socket.
+What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. Streams, OAuth/MCP, the remaining operations and marker reconciliation at restart are later slices.
+
+## Graph edits and receipts
+
+- **Reads** answer from the graph's last immutable committed snapshot, labelled with the service, graph, generation and the revision it is. A read never touches the worktree, so it never returns a partially written file. A stale `expectGeneration` refuses with the current one.
+- **Every write** names `expectGeneration` and a client `operationId` (16–128 of `A-Za-z0-9_-`); `setBody` also names `expectBodyVersion`. A missing one refuses before anything is reserved.
+- **Reservation** is durable before the write is queued: the journal row holds actor, credential, the canonical request digest, the request generation and, for `create`, the node ID the commit will use. The same actor, digest and ID returns the existing outcome; anything else under that ID refuses `ORK_OPERATION_ID_REUSED`. Rotation keeps the actor. Any currently authorized reader can look a receipt up; that never lets them resubmit it.
+- **One lane per graph.** Generation and preconditions are checked against the lane-current snapshot, then rechecked with the credential, tier and graph availability inside the authorization gate. There, the starting revision is captured and the operation recorded as committing. Exactly one mutation follows, through the store's `server*` seam, with the operation marker in the content commit.
+- **Finalization** puts the receipt, its audit, the accepted head, the publication target and the recovery-needed sequence in one protected transaction. A no-op or rejection makes no commit and still finalizes its receipt, audit and recovery sequence.
+- **Uncertainty closes write admission.** An uncertain store outcome, or a commit or no-op whose finalization did not commit, answers `ORK_RECOVERY_REQUIRED` with an `unknown` receipt. Writes stay closed, across restart too, until reconciliation (a later slice). Nothing is retried, and no fresh ID is minted.
+- **Delivery rechecks access.** A body, receipt or write answer is delivered only if the key and graph are still valid at that moment. A write that already crossed its cutoff stays committed and keeps its receipt.
 
 ## Paths must be canonical
 

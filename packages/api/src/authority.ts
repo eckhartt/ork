@@ -1,0 +1,553 @@
+import {
+  OrkBodyConflictError,
+  SERVER_MANIFEST_FORMAT,
+  bodyVersion,
+  newUlid,
+  type CreateNodeInput,
+  type Graph,
+  type OrkNode,
+  type OrkStore,
+  type ServerMutationOptions,
+  type ServerMutationOutcome,
+} from '@ork/core';
+import { ORK_RECOVERY_REQUIRED, type ManagedStateService } from '@ork/core/managed-state';
+import { DEFAULT_LIMITS, canonicalBody, isErrorCode, nodeVersions, type ErrorCode, type Receipt } from '@ork/core/remote';
+import { OrkError } from '@ork/core/types';
+import type { Authorizer } from './access.js';
+import type { Principal } from './credentials.js';
+import type { AuthorizationGate } from './gate.js';
+import {
+  finalizeCommitted,
+  finalizeRejected,
+  insertReservation,
+  markCommitting,
+  markUnknown,
+  readJournal,
+  receiptOf,
+  unresolvedOperations,
+  type JournalRow,
+} from './journal.js';
+
+/**
+ * GraphAuthority — one registered graph's write admission, serialized
+ * transaction lane, immutable committed snapshot and managed-store adapter
+ * (specification `01M44SZ5ZZ` §1, §3, §5, §6).
+ *
+ * **Reads** use the last immutable committed snapshot: a graph loaded inside
+ * the lane while the worktree held exactly the accepted head, labelled with
+ * that revision. A read never touches the worktree, so it never sees a
+ * partially written file, and it may run while a write is in the lane.
+ *
+ * **Writes**, in order:
+ *
+ * 1. *Reservation* (outside the lane, synchronously, one protected
+ *    transaction): the (graph, operation ID) row with actor, credential,
+ *    canonical request digest, request generation and — for a create — a
+ *    freshly minted node ID that is unique across the service. The same ID
+ *    from the same actor with the same digest is the same operation: its
+ *    existing outcome is returned (awaited while this process still runs
+ *    it), never a second mutation. Any other actor or digest refuses
+ *    `ORK_OPERATION_ID_REUSED`.
+ * 2. *Lane validation*: generation and semantic preconditions against the
+ *    lane-current snapshot. A refusal is a rejected receipt.
+ * 3. *Committing transition* inside the authorization gate: credential, tier
+ *    and graph availability rechecked, generation and preconditions
+ *    rechecked, then the starting revision is captured from the current
+ *    committed head and recorded with the checked credential. A revocation or
+ *    suspension that entered the gate first rejects; one that comes after
+ *    waits, and this write may finish.
+ * 4. *Exactly one mutation* through the store's `server*` seam, which puts
+ *    the operation marker in the content commit and reads the outcome back.
+ * 5. *Finalization* in one protected transaction: receipt, audit, accepted
+ *    head, publication target and recovery-needed sequence together. Then
+ *    the snapshot moves.
+ *
+ * **Uncertainty closes write admission at once** and keeps it closed: an
+ * `uncertain` store outcome, or a commit (or no-op) whose finalization did
+ * not commit, latches this authority; the journal row stays committing or is
+ * marked unknown, so a restart finds it and keeps writes closed too. Nothing
+ * here retries, replays, or issues a fresh operation ID. Reconciliation is
+ * the receipt-recovery work, not this lane's.
+ *
+ * Only the store's `server*` methods are called. No legacy mutator, no
+ * daemon dispatcher, no process or ATC execution is reachable from here.
+ */
+
+/** Test control at the lane's fault boundaries. Production passes none. */
+export interface AuthorityFaults {
+  /** Awaited inside the lane after the committing transition, before the store mutation. */
+  beforeMutation?: (operationId: string) => void | Promise<void>;
+  /** Replace the store's outcome — e.g. report a commit that landed as uncertain. */
+  outcome?: (
+    operationId: string,
+    outcome: ServerMutationOutcome<OrkNode>,
+  ) => ServerMutationOutcome<OrkNode> | Promise<ServerMutationOutcome<OrkNode>>;
+}
+
+/** The immutable committed view reads are answered from. */
+export interface CommittedSnapshot {
+  readonly revision: string;
+  readonly graph: Graph;
+}
+
+/** A refusal with contract-safe details, and the receipt when the operation has one. */
+export class GraphRefusal extends OrkError {
+  constructor(
+    message: string,
+    code: ErrorCode,
+    readonly details?: Record<string, unknown>,
+    readonly receipt?: Receipt,
+    /** The generation and revision the refusal describes, when safely known. */
+    readonly at?: { generation: string; revision?: string },
+  ) {
+    super(message, code);
+  }
+}
+
+export type WriteName = 'create' | 'setBody' | 'sync';
+
+/** A write as GraphService prepared it: contract-validated arguments and their digest. */
+export interface PreparedWrite {
+  principal: Principal;
+  operation: WriteName;
+  args: Record<string, unknown>;
+  digest: string;
+}
+
+/** A write's answer. Refusals and unknown outcomes are thrown as `GraphRefusal`, with their receipt. */
+export interface WriteAnswer {
+  receipt: Receipt;
+  result: Record<string, unknown>;
+  generation: string;
+  revision: string;
+}
+
+export interface GraphAuthorityOptions {
+  graphId: string;
+  managed: ManagedStateService;
+  authorizer: Authorizer;
+  gate: AuthorizationGate;
+  faults?: AuthorityFaults;
+  queueLimit?: number;
+}
+
+/** Map anything thrown to a contract code; codes outside the contract are unavailability. */
+function contractCode(err: unknown): ErrorCode {
+  const code = (err as OrkError)?.code;
+  return isErrorCode(code) ? code : 'ORK_UNAVAILABLE';
+}
+
+/** Details a currently authorized reader may receive for a refusal: a body conflict's current text, a stale generation's current value. */
+function detailsOf(err: unknown): Record<string, unknown> | undefined {
+  if (err instanceof GraphRefusal) return err.details;
+  if (err instanceof OrkBodyConflictError) {
+    return { nodeId: err.id, body: err.body, bodyVersion: err.bodyVersion, expectBodyVersion: err.expected };
+  }
+  return undefined;
+}
+
+const unknownMessage = 'the outcome of this operation is unknown; it is held for reconciliation — never resubmit it under a new ID';
+
+export class GraphAuthority {
+  readonly graphId: string;
+  private tail: Promise<unknown> = Promise.resolve();
+  private queued = 0;
+  private store: OrkStore | null = null;
+  private current: CommittedSnapshot | null = null;
+  private loading: Promise<CommittedSnapshot> | null = null;
+  private writeClosed: string | null = null;
+  private closing = false;
+  /** Operations this process is running now, by operation ID. */
+  private readonly inFlight = new Map<string, Promise<WriteAnswer>>();
+
+  constructor(private readonly options: GraphAuthorityOptions) {
+    this.graphId = options.graphId;
+    const unresolved = options.managed.metadata.read((db) => unresolvedOperations(db, this.graphId));
+    if (unresolved.length > 0) {
+      this.writeClosed = `operation ${unresolved[0]!.operation_id} is ${unresolved[0]!.phase} and must be reconciled first`;
+    }
+  }
+
+  private get metadata() {
+    return this.options.managed.metadata;
+  }
+
+  /** Why writes are not admitted, or null. */
+  get writeAdmission(): string | null {
+    return this.closing ? 'the service is stopping' : this.writeClosed;
+  }
+
+  /** The current authority generation, read from the protected metadata. */
+  generation(): string {
+    return this.options.managed.generation(this.graphId);
+  }
+
+  /** One FIFO lane: `fn` runs after everything enqueued before it. */
+  private lane<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(fn, fn);
+    this.tail = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Closed for reconciliation is recovery; closed because the service is stopping is unavailability. */
+  private closedCode(): ErrorCode {
+    return this.writeClosed === null && this.closing ? 'ORK_UNAVAILABLE' : ORK_RECOVERY_REQUIRED;
+  }
+
+  private closeWrites(reason: string): void {
+    this.writeClosed ??= reason;
+  }
+
+  private async openStore(): Promise<OrkStore> {
+    if (this.store !== null) return this.store;
+    const graph = this.options.managed.graph(this.graphId);
+    const format = this.metadata.read((db) =>
+      Number(db.query<{ format: number | bigint }, [string]>('select format from graph_enrollment where graph_id = ?').get(this.graphId)?.format),
+    );
+    this.store = await graph.store(
+      format === SERVER_MANIFEST_FORMAT ? { serverAuthority: { serviceId: this.options.managed.serviceId, graphId: this.graphId } } : {},
+    );
+    return this.store;
+  }
+
+  /** The accepted head the metadata records: the revision the clean worktree holds when no write is mid-lane. */
+  private acceptedHead(): string {
+    const row = this.metadata.read((db) =>
+      db.query<{ accepted_head: string }, [string]>('select accepted_head from graph_enrollment where graph_id = ?').get(this.graphId),
+    );
+    if (row === null) throw new OrkError(`no graph ${this.graphId}`, 'ORK_GRAPH_NOT_FOUND');
+    return row.accepted_head;
+  }
+
+  /** Load the snapshot. Only ever called inside the lane, when the worktree is the accepted head. */
+  private async load(): Promise<CommittedSnapshot> {
+    const store = await this.openStore();
+    const revision = this.acceptedHead();
+    const graph = await store.load(true);
+    this.current = Object.freeze({ revision, graph });
+    return this.current;
+  }
+
+  /** The last immutable committed snapshot; the first one is loaded in the lane. */
+  async snapshot(): Promise<CommittedSnapshot> {
+    if (this.current !== null) return this.current;
+    this.loading ??= this.lane(() => (this.current !== null ? Promise.resolve(this.current) : this.load())).finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  // ── writes ────────────────────────────────────────────────────────────
+
+  /**
+   * Reserve and run one write. Resolves with the committed answer; throws a
+   * `GraphRefusal` carrying the receipt for a rejected or unknown outcome,
+   * or a plain refusal (no receipt) when nothing was reserved.
+   */
+  write(prepared: PreparedWrite): Promise<WriteAnswer> {
+    const { principal, operation, args, digest } = prepared;
+    const operationId = args.operationId as string;
+    const closed = this.writeAdmission;
+    // An existing operation is answered whatever the admission: it is a read of its outcome.
+    const existing = this.metadata.read((db) => readJournal(db, this.graphId, operationId));
+    if (existing !== null) return this.replay(existing, prepared);
+    if (closed !== null) {
+      throw new GraphRefusal(`graph ${this.graphId} is not admitting writes: ${closed}`, this.closedCode(), { reason: 'write-admission-closed' });
+    }
+    const limit = this.options.queueLimit ?? DEFAULT_LIMITS.queuedOperationsPerGraph;
+    if (this.queued >= limit) throw new GraphRefusal('too many operations are queued for this graph', 'ORK_LIMIT', { limit: 'admission' });
+
+    const reserved = this.metadata.transact((db) => {
+      const raced = readJournal(db, this.graphId, operationId);
+      if (raced !== null) return { row: raced, inserted: false };
+      insertReservation(db, {
+        graphId: this.graphId,
+        operationId,
+        operation,
+        actorId: principal.actorId,
+        credentialId: principal.credentialId,
+        requestDigest: digest,
+        requestGeneration: args.expectGeneration as string,
+        reservedNodeId: operation === 'create' ? newUlid() : null,
+      });
+      return { row: readJournal(db, this.graphId, operationId)!, inserted: true };
+    });
+    const row = reserved.row;
+    if (!reserved.inserted) return this.replay(row, prepared);
+    this.queued += 1;
+    const run = this.lane(() => this.run(row, prepared)).finally(() => {
+      this.queued -= 1;
+      this.inFlight.delete(operationId);
+    });
+    this.inFlight.set(operationId, run);
+    return run;
+  }
+
+  /** The same operation ID again: the same actor and digest get its outcome; anyone else is refused. */
+  private async replay(row: JournalRow, prepared: PreparedWrite): Promise<WriteAnswer> {
+    if (row.actor_id !== prepared.principal.actorId || row.request_digest !== prepared.digest || row.operation !== prepared.operation) {
+      throw new GraphRefusal(
+        `operation ID ${row.operation_id} names a different operation; choose a new ID for a new request`,
+        'ORK_OPERATION_ID_REUSED',
+      );
+    }
+    const running = this.inFlight.get(row.operation_id);
+    if (running !== undefined) return running;
+    return this.answerFromRow(row);
+  }
+
+  /** The outcome a journal row records, as a write answers it. */
+  private answerFromRow(row: JournalRow): WriteAnswer {
+    const receipt = receiptOf(row, this.inFlight.has(row.operation_id));
+    if (receipt.state === 'committed') {
+      return {
+        receipt,
+        result: JSON.parse(row.result ?? '{}') as Record<string, unknown>,
+        generation: row.request_generation,
+        revision: receipt.revision!,
+      };
+    }
+    if (receipt.state === 'rejected') {
+      const code = isErrorCode(receipt.errorCode) ? receipt.errorCode : 'ORK_UNAVAILABLE';
+      throw new GraphRefusal(`operation ${row.operation_id} was rejected (${code})`, code, undefined, receipt, {
+        generation: row.request_generation,
+      });
+    }
+    throw new GraphRefusal(unknownMessage, ORK_RECOVERY_REQUIRED, undefined, receipt, { generation: row.request_generation });
+  }
+
+  private reread(row: JournalRow): JournalRow {
+    return this.metadata.read((db) => readJournal(db, row.graph_id, row.operation_id))!;
+  }
+
+  /** Lane-current generation, then the operation's own preconditions against the snapshot. */
+  private check(prepared: PreparedWrite, row: JournalRow, snapshot: CommittedSnapshot): void {
+    const generation = this.generation();
+    if (prepared.args.expectGeneration !== generation) {
+      throw new GraphRefusal('the authority generation has moved; refresh and reconcile', 'ORK_STALE_GENERATION', {
+        currentGeneration: generation,
+      });
+    }
+    const { graph } = snapshot;
+    if (prepared.operation === 'setBody') {
+      const nodeId = prepared.args.nodeId as string;
+      const node = graph.get(nodeId);
+      if (node === undefined) throw new GraphRefusal(`no node ${nodeId}`, 'ORK_NOT_FOUND');
+      const current = bodyVersion(node.body);
+      if (current !== prepared.args.expectBodyVersion) {
+        throw new OrkBodyConflictError(nodeId, node.body, current, prepared.args.expectBodyVersion as string);
+      }
+    } else if (prepared.operation === 'create') {
+      const type = prepared.args.type as string;
+      const config = this.store!.config;
+      if (!Object.hasOwn(config.types, type)) throw new GraphRefusal(`no type ${type}`, 'ORK_VALIDATION', { field: 'type', reason: 'unknown type' });
+      // The operation layer's own refusal: generic create never authors an app-authored record.
+      if (config.types[type]!.humanAuthored === false) {
+        throw new GraphRefusal(`'${type}' records are app-authored; generic create will not author one`, 'ORK_VALIDATION', {
+          field: 'type',
+          reason: 'app-authored type',
+        });
+      }
+      if (row.reserved_node_id === null) throw new OrkError('a create has no reserved node ID', ORK_RECOVERY_REQUIRED);
+    }
+  }
+
+  /** Finalize rejected; if even that cannot be made durable, the answer is unknown. */
+  private reject(row: JournalRow, err: unknown, revision: string | null): never {
+    const code = contractCode(err);
+    try {
+      this.metadata.transact((db) => finalizeRejected(db, row, code, revision));
+    } catch {
+      throw new GraphRefusal(unknownMessage, ORK_RECOVERY_REQUIRED, undefined, receiptOf({ ...row, phase: 'unknown', error_code: ORK_RECOVERY_REQUIRED }, false), {
+        generation: row.request_generation,
+      });
+    }
+    const receipt = receiptOf(this.reread(row), false);
+    throw new GraphRefusal((err as Error)?.message ?? code, code, detailsOf(err), receipt, {
+      generation: row.request_generation,
+      ...(revision === null ? {} : { revision }),
+    });
+  }
+
+  /** Hold the outcome unknown: close writes first, then record it as far as the metadata allows. */
+  private holdUnknown(row: JournalRow, why: string): never {
+    this.closeWrites(`operation ${row.operation_id}: ${why}`);
+    try {
+      this.metadata.transact((db) => markUnknown(db, row, ORK_RECOVERY_REQUIRED));
+    } catch {
+      // The row stays committing: a restart still finds it unresolved.
+    }
+    throw new GraphRefusal(unknownMessage, ORK_RECOVERY_REQUIRED, { reason: 'outcome-unknown' }, receiptOf({ ...row, phase: 'unknown', error_code: ORK_RECOVERY_REQUIRED }, false), {
+      generation: row.request_generation,
+    });
+  }
+
+  private async run(reserved: JournalRow, prepared: PreparedWrite): Promise<WriteAnswer> {
+    const { principal } = prepared;
+    let row = reserved;
+    let snapshot: CommittedSnapshot | null = this.current;
+    try {
+      const closed = this.writeAdmission;
+      if (closed !== null) throw new GraphRefusal(`graph ${this.graphId} is not admitting writes: ${closed}`, this.closedCode());
+      snapshot = this.current ?? (await this.load());
+      this.check(prepared, row, snapshot);
+    } catch (err) {
+      return this.reject(row, err, snapshot?.revision ?? null);
+    }
+
+    // The committing transition, inside the authorization gate.
+    let starting: string | null = null;
+    try {
+      await this.options.gate.commitTransition(
+        row.operation_id,
+        () => {
+          this.options.authorizer.recheck(principal, 'write', this.graphId);
+          this.check(prepared, row, this.current!);
+        },
+        () => {
+          const head = this.current!.revision;
+          this.metadata.transact((db) => markCommitting(db, this.graphId, row.operation_id, head, principal.credentialId));
+          starting = head;
+        },
+      );
+    } catch (err) {
+      if (starting === null) return this.reject(this.reread(row), err, this.current!.revision);
+      // Recorded as committing, then the gate's own bookkeeping failed: nothing has run.
+    }
+    row = this.reread(row);
+    if (starting === null) return this.reject(row, new OrkError('the committing transition was not recorded', 'ORK_UNAVAILABLE'), this.current!.revision);
+    const base: string = starting;
+
+    if (prepared.operation === 'sync') return this.finishMetadataOnly(row, base);
+
+    // Exactly one mutation, through the server seam.
+    let outcome: ServerMutationOutcome<OrkNode>;
+    try {
+      await this.options.faults?.beforeMutation?.(row.operation_id);
+      const identity: ServerMutationOptions = {
+        operationId: row.operation_id,
+        operation: row.operation,
+        actorId: row.actor_id,
+        generation: row.request_generation,
+        requestDigest: row.request_digest,
+        expectRevision: base,
+      };
+      const store = this.store!;
+      if (prepared.operation === 'create') {
+        outcome = await store.serverCreateNode(row.reserved_node_id!, createInput(prepared.args), identity);
+      } else {
+        const a = prepared.args;
+        outcome = await store.serverSetBody(a.nodeId as string, a.body as string, a.expectBodyVersion as string, identity);
+      }
+      if (this.options.faults?.outcome !== undefined) outcome = await this.options.faults.outcome(row.operation_id, outcome);
+    } catch (err) {
+      return this.holdUnknown(row, `the mutation threw (${(err as Error)?.message ?? err})`);
+    }
+
+    switch (outcome.outcome) {
+      case 'precommit-failure':
+        return this.reject(row, outcome.error, outcome.revision ?? base);
+      case 'uncertain':
+        return this.holdUnknown(row, `the store could not establish the outcome: ${outcome.error.message}`);
+      case 'noop': {
+        if (outcome.revision !== base) return this.holdUnknown(row, `a no-op answered at ${outcome.revision}, not the starting ${base}`);
+        const result = describe(prepared.operation, outcome.result);
+        try {
+          this.metadata.transact((db) => finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }));
+        } catch (err) {
+          return this.holdUnknown(row, `the no-op's receipt was not made durable (${(err as Error).message})`);
+        }
+        return { receipt: receiptOf(this.reread(row), false), result: { ...result, node: nodeView(outcome.result) }, generation: row.request_generation, revision: base };
+      }
+      case 'committed': {
+        if (outcome.parentRevision !== base || outcome.marker.parentRevision !== base || outcome.marker.operationId !== row.operation_id) {
+          return this.holdUnknown(row, `the commit ${outcome.revision} is not on the starting revision ${base}`);
+        }
+        const result = describe(prepared.operation, outcome.result);
+        const affectedIds = outcome.marker.affectedIds;
+        try {
+          this.options.managed.recordAcceptedHead(this.graphId, base, outcome.revision, (db) =>
+            finalizeCommitted(db, row, { changed: true, revision: outcome.revision, affectedIds, result }),
+          );
+        } catch (err) {
+          return this.holdUnknown(row, `committed at ${outcome.revision} but not finalized (${(err as Error).message})`);
+        }
+        try {
+          await this.load();
+        } catch (err) {
+          // The outcome is durable; only the read view could not move. Writes wait for a reload that works.
+          this.closeWrites(`the committed snapshot could not be reloaded: ${(err as Error).message}`);
+        }
+        return {
+          receipt: receiptOf(this.reread(row), false),
+          result: { ...result, node: nodeView(outcome.result) },
+          generation: row.request_generation,
+          revision: outcome.revision,
+        };
+      }
+    }
+  }
+
+  /**
+   * A metadata-only outcome — the shape `sync` has: its receipt, audit,
+   * publication target at the accepted revision and recovery-needed sequence
+   * in one transaction; no graph commit and no event.
+   */
+  private finishMetadataOnly(row: JournalRow, base: string): WriteAnswer {
+    const result = { revision: base };
+    try {
+      this.metadata.transact((db) => finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }));
+    } catch (err) {
+      return this.holdUnknown(row, `the metadata-only outcome was not made durable (${(err as Error).message})`);
+    }
+    return { receipt: receiptOf(this.reread(row), false), result, generation: row.request_generation, revision: base };
+  }
+
+  // ── receipts ──────────────────────────────────────────────────────────
+
+  /** The receipt for an operation ID on this graph, or `ORK_OPERATION_NOT_FOUND`. A read: no resubmission. */
+  receipt(operationId: string): Receipt {
+    const row = this.metadata.read((db) => readJournal(db, this.graphId, operationId));
+    if (row === null) {
+      throw new GraphRefusal(
+        `no operation ${operationId} is recorded for this graph; that is not proof a lost request never ran across a restore`,
+        'ORK_OPERATION_NOT_FOUND',
+      );
+    }
+    return receiptOf(row, this.inFlight.has(operationId));
+  }
+
+  /** Stop admitting writes and let everything in the lane settle. */
+  async close(): Promise<void> {
+    this.closing = true;
+    await this.tail;
+  }
+}
+
+/** A create's store input from its contract arguments; null bindings mean "not set". */
+function createInput(args: Record<string, unknown>): CreateNodeInput {
+  const input: CreateNodeInput = { type: args.type as string, title: args.title as string };
+  if (args.body !== undefined) input.body = args.body as string;
+  if (args.status !== undefined) input.status = args.status as string;
+  if (args.parent !== undefined) input.parent = args.parent as string;
+  if (args.edges !== undefined) input.edges = args.edges as CreateNodeInput['edges'];
+  if (args.meta !== undefined) input.meta = args.meta as Record<string, unknown>;
+  if (args.bindings !== undefined) {
+    const bindings = Object.fromEntries(Object.entries(args.bindings as Record<string, unknown>).filter(([, v]) => v !== null));
+    if (Object.keys(bindings).length > 0) input.bindings = bindings as CreateNodeInput['bindings'];
+  }
+  return input;
+}
+
+/**
+ * A node as reads and write answers show it: its frontmatter, canonical body,
+ * bodyVersion and every structural version token. No file path.
+ */
+export function nodeView(node: OrkNode): Record<string, unknown> {
+  return { fm: node.fm, body: canonicalBody(node.body), bodyVersion: bodyVersion(node.body), versions: nodeVersions(node.fm) };
+}
+
+/** The result descriptor a journal keeps: identities and versions, never a body. */
+function describe(operation: WriteName, node: OrkNode): Record<string, unknown> {
+  return { nodeId: node.fm.id, bodyVersion: bodyVersion(node.body), ...(operation === 'create' ? { type: node.fm.type } : {}) };
+}

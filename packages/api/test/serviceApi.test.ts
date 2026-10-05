@@ -592,8 +592,8 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
       expect(env).toMatchObject({ ok: true, contractVersion: 1, serviceId: service.managed.serviceId });
       expect(env).not.toHaveProperty('graphId');
       const parsed = parseCapabilities((env as { result: unknown }).result);
-      expect(parsed.operations).toEqual(['capabilities', 'listGraphs']);
-      expect(parsed).toMatchObject({ receipts: false, snapshotStream: false, serviceId: service.managed.serviceId });
+      expect(parsed.operations).toEqual(['body', 'capabilities', 'create', 'listGraphs', 'operationStatus', 'resolve', 'setBody']);
+      expect(parsed).toMatchObject({ receipts: true, preconditions: ['body-v1'], snapshotStream: false, serviceId: service.managed.serviceId });
       expect(caps.headers['cache-control']).toBe('no-store');
 
       const graphs = await req(service, { path: '/v1/graphs', token: key.token });
@@ -657,7 +657,7 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
     expect(basic.status).toBe(401);
   });
 
-  it('data keys reach no administration, filesystem, execution or ATC route, and no graph operation is dispatched', async () => {
+  it('data keys reach no administration, filesystem, execution or ATC route, and no unserved graph operation is dispatched', async () => {
     const { roots, service } = await freshService();
     const ro = (await admin(roots, 'keys.issue', { name: 'reader', tier: 'read' })) as IssuedKey;
     const rw = (await admin(roots, 'keys.issue', { name: 'writer', tier: 'read-write' })) as IssuedKey;
@@ -667,15 +667,22 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
     const before = await head();
     const opId = randomBytes(12).toString('hex');
     const createBody = JSON.stringify({ expectGeneration: g.generation, operationId: opId, type: 'feature', title: 'x' });
+    const titleBody = JSON.stringify({
+      expectGeneration: g.generation,
+      operationId: opId,
+      nodeId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+      title: 'x',
+      expectVersion: `object-v1:${'0'.repeat(64)}`,
+    });
 
     // A read-only key cannot reach a write at all.
     const denied = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/create`, token: ro.token, body: createBody });
     expect([denied.status, denied.json.error.code]).toEqual([403, 'ORK_SCOPE_DENIED']);
-    // A read/write key reaches the route, and the slice serves no graph operation: nothing runs.
-    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/create`, token: rw.token, body: createBody });
+    // A read/write key reaches the route; an operation this build does not serve runs nothing and reserves nothing.
+    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/setTitle`, token: rw.token, body: titleBody });
     expect([unsupported.status, unsupported.json.error.code]).toEqual([409, 'ORK_CAPABILITY_UNSUPPORTED']);
     const receipt = await req(service, { path: `/v1/graphs/${g.graphId}/operations/${opId}`, token: rw.token });
-    expect(receipt.json.error.code).toBe('ORK_CAPABILITY_UNSUPPORTED');
+    expect([receipt.status, receipt.json.error.code]).toEqual([404, 'ORK_OPERATION_NOT_FOUND']);
 
     for (const [method, path] of [
       ['POST', '/v1/admin/keys'],

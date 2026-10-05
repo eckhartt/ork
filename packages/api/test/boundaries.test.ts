@@ -44,7 +44,22 @@ describe('the API server package', () => {
 
   it('holds the server modules; core no longer does', () => {
     expect(files.sort()).toEqual(
-      ['access.ts', 'adminIpc.ts', 'credentials.ts', 'gate.ts', 'github.ts', 'http.ts', 'index.ts', 'main.ts', 'peer.ts', 'registry.ts', 'service.ts'].sort(),
+      [
+        'access.ts',
+        'adminIpc.ts',
+        'authority.ts',
+        'credentials.ts',
+        'gate.ts',
+        'github.ts',
+        'graphService.ts',
+        'http.ts',
+        'index.ts',
+        'journal.ts',
+        'main.ts',
+        'peer.ts',
+        'registry.ts',
+        'service.ts',
+      ].sort(),
     );
     const core = resolve(SRC, '../../core/src');
     expect(readdirSync(core).filter((f) => /serviceApi|credentials|adminIpc|gate|http/.test(f))).toEqual([]);
@@ -54,6 +69,17 @@ describe('the API server package', () => {
     const http = imports(join(SRC, 'http.ts'));
     expect(http.filter((s) => /adminIpc|service-admin|managed-state|supervised|child_process|node:fs|bun:ffi|bun:sqlite/.test(s))).toEqual([]);
     expect(code(join(SRC, 'http.ts'))).not.toMatch(/Bun\.spawn|spawnSync|execFile|readFileSync|writeFileSync|\.issue\(|\.revoke\(|\.rotate\(/);
+  });
+
+  it('mutates a graph only through the store\'s server seam: no legacy mutator, sync, daemon dispatcher or execution module', () => {
+    const LEGACY = /\.(createNode|setBody|setTitle|setStatus|setParent|retype|addEdge|removeEdge|setBindings|setMeta|acquireClaim|releaseClaim|forceReleaseClaim|archive|restore|writeLayout|addTypes|adoptSeedTypes|sync|closeSession|writeAndCommit)\(/;
+    for (const file of ['authority.ts', 'graphService.ts', 'journal.ts', 'http.ts']) {
+      const source = code(join(SRC, file));
+      expect(source, file).not.toMatch(LEGACY);
+      expect(imports(join(SRC, file)).filter((s) => /daemon|protocol|pty|atc|supervised|child_process/.test(s)), file).toEqual([]);
+    }
+    // The only store mutations in the package are the definite-outcome server methods.
+    expect([...code(join(SRC, 'authority.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['load', 'serverCreateNode', 'serverSetBody']);
   });
 
   it('starts no process anywhere in the package', () => {
