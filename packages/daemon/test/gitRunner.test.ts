@@ -271,7 +271,10 @@ describe.skipIf(HOST === null)('closing a context waits for its supervised child
         })
         .catch(() => undefined);
       expect(await until(() => existsSync(join(box, `evict-git-${n}`)))).toBe(true);
-      expect(context.liveGitChildren).toBe(1);
+      // A runner is live until it has exited, which is a moment after its
+      // Git answered (survivor ruling `01M433BGE8` §3): the context's own
+      // earlier calls drain to zero, leaving only the blocked child.
+      expect(await until(() => context.liveGitChildren === 1)).toBe(true);
 
       // Eviction, as `01M21W83YT` will call it. It may not finish while a
       // child of this repository is still writing.
