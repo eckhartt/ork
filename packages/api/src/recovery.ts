@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { bodyVersion, parseNodeFile } from '@ork/core';
+import { bodyVersion, parseNodeFile, type NodeFrontmatter } from '@ork/core';
 import type { GraphDiagnosis, GraphRecoveryView, ManagedStateService, RecoveryCommit } from '@ork/core/managed-state';
 import {
   finalizeCommitted,
@@ -11,6 +11,7 @@ import {
   type JournalPhase,
   type JournalRow,
 } from './journal.js';
+import { describeClaimWrite, isClaimWrite } from './claims.js';
 
 /**
  * Restart reconciliation of interrupted operations (specification
@@ -198,11 +199,15 @@ async function decideAndRecord(
       try {
         const parsed = parseNodeFile(content);
         if (parsed.fm.id === commit.marker!.affectedIds[0]) {
-          result = {
-            nodeId: parsed.fm.id,
-            bodyVersion: bodyVersion(parsed.body),
-            ...(plan.row.operation === 'create' ? { type: parsed.fm.type } : {}),
-          };
+          const operation = plan.row.operation;
+          // A claim's token and a close-out's record come back from the committed node, as the live answer described them.
+          result = isClaimWrite(operation)
+            ? describeClaimWrite(operation, { fm: parsed.fm as unknown as NodeFrontmatter, body: parsed.body, file: commit.files[0]! })
+            : {
+                nodeId: parsed.fm.id,
+                bodyVersion: bodyVersion(parsed.body),
+                ...(operation === 'create' ? { type: parsed.fm.type } : {}),
+              };
         }
       } catch {
         result = null;
@@ -273,7 +278,7 @@ function markerMismatch(row: JournalRow, commit: RecoveryCommit): string | null 
   const reserved = row.reserved_node_id === null ? [] : [row.reserved_node_id];
   if (m.reservedIds.join(',') !== reserved.join(',')) return 'other reserved IDs';
   if (m.affectedIds.length !== 1) return 'more than one affected node';
-  if (row.operation === 'create' && m.affectedIds[0] !== row.reserved_node_id) return 'the created node is not the reserved one';
+  if (row.reserved_node_id !== null && m.affectedIds[0] !== row.reserved_node_id) return 'the created node is not the reserved one';
   const file = commit.files[0]!;
   if (!file.startsWith(`nodes/${m.affectedIds[0]}`) || !file.endsWith('.md')) return `the commit's file ${file} is not the affected node's`;
   return null;

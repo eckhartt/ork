@@ -45,6 +45,8 @@ const SAFE_MESSAGE: Partial<Record<ErrorCode, string>> = {
   ORK_BODY_CONFLICT: 'the body has changed since it was read; nothing was written',
   ORK_OBJECT_CONFLICT: 'the object has changed or is in use; nothing was written',
   ORK_OPERATION_ID_REUSED: 'that operation ID names a different operation',
+  ORK_CLAIM_CONFLICT: 'the node is already claimed; nothing was written',
+  ORK_CLAIM_TOKEN_MISMATCH: 'that is not the current claim token; nothing was written',
   ORK_OPERATION_NOT_FOUND: 'no such operation is recorded for this graph',
   ORK_FROZEN: 'the node does not accept that edit',
   ORK_AMBIGUOUS: 'the ref matches more than one node',

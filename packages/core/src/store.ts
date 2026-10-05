@@ -63,6 +63,7 @@ import {
   type ClaimState,
 } from './status.js';
 import { validateFrontmatter } from './validate.js';
+import { claimVersion } from './remote/versions.js';
 import {
   CLAIM_KEY,
   CLAIM_TOKEN_KEY,
@@ -156,6 +157,66 @@ function bodyReplacement(
     node.body = body;
   };
 }
+
+/**
+ * The claim rules, each applied to the node loaded inside one queued
+ * mutation. The local claim operations and the server seam apply these same
+ * rules, so the two paths cannot drift apart on who wins.
+ */
+
+/** Acquisition: only an unclaimed node, under a nonblank label and a token minted by the caller. */
+function claimAcquisition(id: string, label: string, token: string): (node: OrkNode) => void {
+  return (draft) => {
+    const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+    const current = claimOf(meta);
+    if (current.owner !== null) throw new OrkClaimConflictError(id, current.owner);
+    meta[CLAIM_KEY] = label;
+    meta[CLAIM_TOKEN_KEY] = token;
+    draft.fm.meta = meta;
+  };
+}
+
+/** Normal release: the current token, and only it, removes both claim fields. Reports the owner it released. */
+function claimRelease(id: string, token: string, released: (owner: string | null) => void): (node: OrkNode) => void {
+  return (draft) => {
+    const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+    const current = claimOf(meta);
+    // Absent, legacy-without-a-token, or simply not this claim: one
+    // refusal, because from the graph's side they are one fact — the
+    // token given is not the token of the claim that is there.
+    if (current.token === null || current.token !== token) {
+      throw new OrkClaimTokenMismatchError(id, current.owner);
+    }
+    released(current.owner);
+    delete meta[CLAIM_KEY];
+    delete meta[CLAIM_TOKEN_KEY];
+    draft.fm.meta = meta;
+  };
+}
+
+/** Force-release: both claim fields go, whoever held them. Reports the owner it broke. */
+function claimBreak(released: (owner: string | null) => void): (node: OrkNode) => void {
+  return (draft) => {
+    const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
+    released(claimOf(meta).owner);
+    delete meta[CLAIM_KEY];
+    delete meta[CLAIM_TOKEN_KEY];
+    draft.fm.meta = meta;
+  };
+}
+
+/** A claim's owner label as acquisition stores it; a blank one refuses. */
+function claimLabel(owner: string): string {
+  const label = typeof owner === 'string' ? owner.trim() : '';
+  if (label === '') throw new OrkError('a claim needs an owner label to hold it', 'ORK_VALIDATION');
+  return label;
+}
+
+/** The app-authored type a close-out is recorded as. */
+export const SESSION_TYPE = 'session';
+
+/** The fewest non-whitespace characters a close-out summary may carry — the sanctioned `session close` rule. */
+export const CLOSEOUT_MIN_CHARS = 40;
 
 interface PatchOptions {
   allowFrozen?: boolean;
@@ -1314,24 +1375,11 @@ export class OrkStore {
    * whose response was lost, the recovery is `readClaim`, never this.
    */
   async acquireClaim(id: string, owner: string): Promise<ClaimHold> {
-    const label = owner.trim();
-    if (label === '') {
-      throw new OrkError('a claim needs an owner label to hold it', 'ORK_VALIDATION');
-    }
+    const label = claimLabel(owner);
     const token = randomBytes(32).toString('hex');
-    const node = await this.patchNode(
-      id,
-      `node: claim ${id} → ${label}`,
-      (draft) => {
-        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
-        const current = claimOf(meta);
-        if (current.owner !== null) throw new OrkClaimConflictError(id, current.owner);
-        meta[CLAIM_KEY] = label;
-        meta[CLAIM_TOKEN_KEY] = token;
-        draft.fm.meta = meta;
-      },
-      { claim: true },
-    );
+    const node = await this.patchNode(id, `node: claim ${id} → ${label}`, claimAcquisition(id, label, token), {
+      claim: true,
+    });
     return { node, owner: label, token };
   }
 
@@ -1359,20 +1407,9 @@ export class OrkStore {
     const node = await this.patchNode(
       id,
       () => `node: release ${id}${owner === null ? '' : ` (${owner})`}`,
-      (draft) => {
-        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
-        const current = claimOf(meta);
-        // Absent, legacy-without-a-token, or simply not this claim: one
-        // refusal, because from the graph's side they are one fact — the
-        // token given is not the token of the claim that is there.
-        if (current.token === null || current.token !== token) {
-          throw new OrkClaimTokenMismatchError(id, current.owner);
-        }
-        owner = current.owner;
-        delete meta[CLAIM_KEY];
-        delete meta[CLAIM_TOKEN_KEY];
-        draft.fm.meta = meta;
-      },
+      claimRelease(id, token, (held) => {
+        owner = held;
+      }),
       { claim: true },
     );
     return { node, owner, forced: false };
@@ -1394,13 +1431,9 @@ export class OrkStore {
         owner === null
           ? `node: force-release ${id} (was unclaimed)`
           : `node: force-release ${id} (was ${owner})`,
-      (draft) => {
-        const meta: Record<string, unknown> = { ...(draft.fm.meta ?? {}) };
-        owner = claimOf(meta).owner;
-        delete meta[CLAIM_KEY];
-        delete meta[CLAIM_TOKEN_KEY];
-        draft.fm.meta = meta;
-      },
+      claimBreak((held) => {
+        owner = held;
+      }),
       { claim: true },
     );
     return { node, owner, forced: true };
@@ -1558,6 +1591,148 @@ export class OrkStore {
         // Compared canonically, so a hand-formatted file holding the same
         // body is not rewritten into a commit that changes nothing.
         unchanged: node.body === graph.get(id)?.body,
+      };
+    });
+  }
+
+  // ── server claims and close-outs (ticket `01M44WR77D`) ──────────────
+  //
+  // The local claim rules exactly (`claimAcquisition`, `claimRelease`,
+  // `claimBreak` through `preparePatch` with `claim: true`, so freeze and
+  // every other edit rule still hold) with a definite outcome. The token a
+  // server acquisition mints is graph data in the content commit: what a
+  // reconciler reads back after a lost answer, never a bearer credential.
+
+  /**
+   * Acquire the claim under a fresh token. One winner whatever the labels:
+   * the node must be unclaimed when this reaches the front of the queue.
+   */
+  async serverAcquireClaim(id: string, owner: string, op: ServerMutationOptions): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      const label = claimLabel(owner);
+      const token = randomBytes(32).toString('hex');
+      const node = this.preparePatch(graph, id, claimAcquisition(id, label, token), { claim: true });
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `node: claim ${id} → ${slugify(label)}`,
+        affectedIds: [id],
+        reservedIds: [],
+        result: node,
+      };
+    });
+  }
+
+  /** Normal release: the current token, compared inside the queue. */
+  async serverReleaseClaim(id: string, token: string, op: ServerMutationOptions): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      let owner: string | null = null;
+      const node = this.preparePatch(
+        graph,
+        id,
+        claimRelease(id, token, (held) => {
+          owner = held;
+        }),
+        { claim: true },
+      );
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `node: release ${id}${owner === null ? '' : ` (${slugify(owner)})`}`,
+        affectedIds: [id],
+        reservedIds: [],
+        result: node,
+      };
+    });
+  }
+
+  /**
+   * Force-release the claim the caller inspected, and only that one: its
+   * claim version is compared inside the queue, so a replacement claim taken
+   * since the inspection is never broken. An unclaimed node inspected as
+   * unclaimed is a no-op.
+   */
+  async serverForceReleaseClaim(
+    id: string,
+    expectClaimVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      const existing = graph.get(id);
+      if (existing === undefined) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+      if (claimVersion(existing.fm) !== expectClaimVersion) {
+        throw new OrkError(`the claim on ${id} is not the one inspected — nothing was released`, 'ORK_OBJECT_CONFLICT');
+      }
+      let owner: string | null = null;
+      const node = this.preparePatch(
+        graph,
+        id,
+        claimBreak((held) => {
+          owner = held;
+        }),
+        { claim: true },
+      );
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `node: force-release ${id} (${owner === null ? 'was unclaimed' : `was ${slugify(owner)}`})`,
+        affectedIds: [id],
+        reservedIds: [],
+        result: node,
+        unchanged: claimVersion(node.fm) === expectClaimVersion,
+      };
+    });
+  }
+
+  /**
+   * Write a session close-out record under a reserved ID — the sanctioned
+   * path, and the only one by which this store authors an app-authored
+   * record for the server. The rules are `ork session close`'s: a summary
+   * that is not blank, not the untouched `close.md` template and not too thin
+   * to be a durable artifact; the record is a `session` born at its type's
+   * done-category status, parented on an existing node of this graph.
+   * Generic creation still refuses the type (`serverCreateNode`).
+   */
+  async serverCloseout(
+    reservedId: string,
+    input: { parentId: string; markdown: string; title?: string },
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      if (!isUlid(reservedId)) {
+        throw new OrkError(`reserved node ID '${reservedId}' is not a ULID`, 'ORK_VALIDATION');
+      }
+      await this.refuseUsedReservation(graph, reservedId);
+      const parent = graph.get(input.parentId);
+      if (parent === undefined) throw new OrkError(`parent ${input.parentId} does not exist`, 'ORK_NOT_FOUND');
+      const rule = this.config.types[SESSION_TYPE];
+      if (rule === undefined || rule.humanAuthored !== false) {
+        throw new OrkError(`this graph declares no app-authored '${SESSION_TYPE}' type to record a close-out as`, 'ORK_VALIDATION');
+      }
+      const summary = typeof input.markdown === 'string' ? input.markdown.trim() : '';
+      if (summary === '') throw new OrkError('a close-out summary is required (blank refused)', 'ORK_VALIDATION');
+      const template = await this.readPrompt('close.md').catch(() => null);
+      if (template !== null && summary === template.trim()) {
+        throw new OrkError('the close-out summary is the untouched template — fill it in', 'ORK_VALIDATION');
+      }
+      if (summary.replace(/\s/g, '').length < CLOSEOUT_MIN_CHARS) {
+        throw new OrkError('the close-out summary is too thin to be a durable artifact — say what changed', 'ORK_VALIDATION');
+      }
+      const title = input.title === undefined ? `session: ${parent.fm.title}` : input.title.trim();
+      if (title === '') throw new OrkError('a close-out title cannot be blank', 'ORK_VALIDATION');
+      const status = statusesOf(SESSION_TYPE, this.config).find((s) => s.category === 'done')?.name;
+      const node = this.prepareCreate(
+        graph,
+        { type: SESSION_TYPE, title, ...(status === undefined ? {} : { status }), parent: parent.fm.id, body: summary },
+        reservedId,
+      );
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `session: close ${reservedId} for ${parent.fm.id}`,
+        affectedIds: [reservedId],
+        reservedIds: [reservedId],
+        result: node,
       };
     });
   }

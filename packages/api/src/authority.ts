@@ -29,6 +29,7 @@ import {
   type FinalizeFaults,
   type JournalRow,
 } from './journal.js';
+import { checkClaimWrite, describeClaimWrite, isClaimWrite, mutateClaimWrite, type ClaimWriteName } from './claims.js';
 
 /**
  * GraphAuthority — one registered graph's write admission, serialized
@@ -112,7 +113,7 @@ export class GraphRefusal extends OrkError {
   }
 }
 
-export type WriteName = 'create' | 'setBody' | 'sync';
+export type WriteName = 'create' | 'setBody' | 'sync' | ClaimWriteName;
 
 /** A write as GraphService prepared it: contract-validated arguments and their digest. */
 export interface PreparedWrite {
@@ -289,7 +290,7 @@ export class GraphAuthority {
         credentialId: principal.credentialId,
         requestDigest: digest,
         requestGeneration: args.expectGeneration as string,
-        reservedNodeId: operation === 'create' ? newUlid() : null,
+        reservedNodeId: operation === 'create' || operation === 'closeout' ? newUlid() : null,
       });
       return { row: readJournal(db, this.graphId, operationId)!, inserted: true };
     });
@@ -372,6 +373,8 @@ export class GraphAuthority {
         });
       }
       if (row.reserved_node_id === null) throw new OrkError('a create has no reserved node ID', ORK_RECOVERY_REQUIRED);
+    } else if (isClaimWrite(prepared.operation)) {
+      checkClaimWrite(prepared.operation, prepared.args, snapshot, row.reserved_node_id);
     }
   }
 
@@ -459,6 +462,8 @@ export class GraphAuthority {
       const store = this.store!;
       if (prepared.operation === 'create') {
         outcome = await store.serverCreateNode(row.reserved_node_id!, createInput(prepared.args), identity);
+      } else if (isClaimWrite(prepared.operation)) {
+        outcome = await mutateClaimWrite(store, prepared.operation, prepared.args, row.reserved_node_id, identity);
       } else {
         const a = prepared.args;
         outcome = await store.serverSetBody(a.nodeId as string, a.body as string, a.expectBodyVersion as string, identity);
@@ -608,5 +613,6 @@ export function nodeView(node: OrkNode): Record<string, unknown> {
 
 /** The result descriptor a journal keeps: identities and versions, never a body. */
 function describe(operation: WriteName, node: OrkNode): Record<string, unknown> {
+  if (isClaimWrite(operation)) return describeClaimWrite(operation, node);
   return { nodeId: node.fm.id, bodyVersion: bodyVersion(node.body), ...(operation === 'create' ? { type: node.fm.type } : {}) };
 }

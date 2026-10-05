@@ -251,7 +251,7 @@ describe.skipIf(!READY)('reads answer one committed revision', () => {
     const f = await fixture();
     const caps = parseCapabilities(strict(await http(f.service, '/v1/capabilities', f.reader.token)).result);
     expect(caps).toMatchObject({ receipts: true, preconditions: ['body-v1'] });
-    expect(caps.operations).toEqual(['activityLog', 'backlinks', 'body', 'capabilities', 'create', 'export', 'frontier', 'info', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'resolve', 'search', 'setBody', 'snapshot', 'sync']);
+    expect(caps.operations).toEqual(['activityLog', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'resolve', 'search', 'setBody', 'snapshot', 'sync']);
     expect(strict(await http(f.service, '/v1/graphs', f.reader.token)).result.graphs).toEqual([
       { graphId: f.graphId, displayName: 'acme/plans', availability: 'available' },
     ]);
@@ -812,7 +812,7 @@ describe.skipIf(!READY)('graph edits are not administration or execution; local 
       error: { code: 'ORK_VALIDATION', details: { reason: 'app-authored type' } },
       receipt: { state: 'rejected', errorCode: 'ORK_VALIDATION' },
     });
-    // Closeout, claims, sync and every unserved write are not dispatched; administration and execution have no route.
+    // A write without its arguments refuses before dispatch, served or not; administration and execution have no route.
     for (const name of ['closeout', 'claim', 'forceRelease', 'sync', 'writeLayout', 'addTypes']) {
       const reply = await http(f.service, op(f, name), f.writer.token, { body: {} });
       expect(reply.json.error.code, name).toMatch(/^ORK_(CAPABILITY_UNSUPPORTED|BAD_REQUEST|VALIDATION|PRECONDITION_REQUIRED)$/);

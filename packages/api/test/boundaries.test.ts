@@ -63,6 +63,7 @@ describe('the API server package', () => {
         'adminIpc.ts',
         'admission.ts',
         'authority.ts',
+        'claims.ts',
         'connector.ts',
         'credentials.ts',
         'gate.ts',
@@ -98,13 +99,20 @@ describe('the API server package', () => {
 
   it('mutates a graph only through the store\'s server seam: no legacy mutator, sync, daemon dispatcher or execution module', () => {
     const LEGACY = /\.(createNode|setBody|setTitle|setStatus|setParent|retype|addEdge|removeEdge|setBindings|setMeta|acquireClaim|releaseClaim|forceReleaseClaim|archive|restore|writeLayout|addTypes|adoptSeedTypes|sync|closeSession|writeAndCommit)\(/;
-    for (const file of ['authority.ts', 'graphService.ts', 'journal.ts', 'http.ts']) {
+    for (const file of ['authority.ts', 'claims.ts', 'graphService.ts', 'journal.ts', 'http.ts']) {
       const source = code(join(SRC, file));
       expect(source, file).not.toMatch(LEGACY);
       expect(imports(join(SRC, file)).filter((s) => /daemon|protocol|pty|atc|supervised|child_process/.test(s)), file).toEqual([]);
     }
     // The only store mutations in the package are the definite-outcome server methods.
     expect([...code(join(SRC, 'authority.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['load', 'serverCreateNode', 'serverSetBody']);
+    // Claims and close-outs reach the store only through their own definite-outcome server methods.
+    expect([...code(join(SRC, 'claims.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual([
+      'serverAcquireClaim',
+      'serverCloseout',
+      'serverForceReleaseClaim',
+      'serverReleaseClaim',
+    ]);
   });
 
   it('publishes only through the managed graph\'s own publication capability: no force, pull, rebase, fetch or caller remote', () => {

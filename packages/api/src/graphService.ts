@@ -17,6 +17,7 @@ import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { PublicationStatus } from './publication.js';
 import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
+import { CLAIM_WRITES, claimInfoOf } from './claims.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
@@ -28,9 +29,13 @@ import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
  * `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and
  * `readAsset` (`reads.ts`) — the two writes `create` and conditional
  * `setBody`, and the metadata-only `sync` catch-up request, through that
- * graph's `GraphAuthority`. `list` and `context` are held: `list` until its
- * named-root hidden-count semantics are ruled, `context` until it is defined
- * (ticket `01M44WR3DT`); neither is advertised or dispatched. A `sync` answer
+ * graph's `GraphAuthority`; and claim coordination and close-outs
+ * (`claims.ts`): `claimInfo` from the same snapshot, `claim`, conditional
+ * `release`, `forceRelease` of the inspected claim and the sanctioned
+ * `closeout` session record, as writes through the same lane. `list` and
+ * `context` are held: `list` until its named-root hidden-count semantics are
+ * ruled, `context` until it is defined (ticket `01M44WR3DT`); neither is
+ * advertised or dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
  * receipt, and the publisher's current status beside them — publication is
  * never implied by acceptance. Every other catalogue operation answers
@@ -65,9 +70,11 @@ export const SERVED_OPERATIONS = [
   'create',
   'setBody',
   'sync',
+  'claimInfo',
+  ...CLAIM_WRITES,
 ] as const satisfies readonly OperationName[];
 
-const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync']);
+const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...CLAIM_WRITES]);
 const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'info',
   'snapshot',
@@ -81,7 +88,7 @@ const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'readLayout',
   'readAsset',
 ]);
-const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body', ...CATALOGUE]);
+const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body', 'claimInfo', ...CATALOGUE]);
 
 /** A graph-scoped answer: the result and the committed revision it describes. */
 export interface GraphAnswer {
@@ -165,6 +172,8 @@ export class GraphService {
     let result: unknown;
     if (name === 'resolve') {
       result = { node: nodeView(snapshot.graph.get(resolveRef(snapshot, args.ref as string))!) };
+    } else if (name === 'claimInfo') {
+      result = claimInfoOf(snapshot, args.nodeId as string);
     } else {
       const node = snapshot.graph.get(args.nodeId as string);
       if (node === undefined) throw new GraphRefusal('no such node', 'ORK_NOT_FOUND');
