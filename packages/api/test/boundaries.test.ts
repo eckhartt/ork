@@ -8,7 +8,8 @@ import { describe, expect, it } from 'vitest';
  * The API server package's boundaries, held by source (specification
  * `01M44SZ5ZZ` §1, §4): it builds on core only through core's published
  * entries, and its HTTP ingress has no path to administration, files,
- * processes or the managed store.
+ * processes or the managed store. The pinned MCP SDK is reachable from the
+ * MCP adapter alone (its own boundaries: `test/mcpBoundaries.test.ts`).
  */
 
 const SRC = resolve(fileURLToPath(new URL('../src', import.meta.url)));
@@ -21,6 +22,12 @@ const imports = (file: string): string[] =>
   ].map((m) => m[1]!);
 const code = (file: string): string =>
   readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+const MCP_SDK_ENTRIES = [
+  '@modelcontextprotocol/sdk/server/index.js',
+  '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js',
+  '@modelcontextprotocol/sdk/types.js',
+];
 
 const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin'];
 
@@ -36,6 +43,7 @@ describe('the API server package', () => {
           spec === 'bun:ffi' ||
           spec === 'bun:sqlite' ||
           spec === 'commander' ||
+          (file === 'mcp.ts' && MCP_SDK_ENTRIES.includes(spec)) ||
           CORE_ENTRIES.includes(spec);
         expect(ok, `${file}: ${spec}`).toBe(true);
       }
@@ -56,7 +64,9 @@ describe('the API server package', () => {
         'index.ts',
         'journal.ts',
         'main.ts',
+        'mcp.ts',
         'peer.ts',
+        'refusal.ts',
         'registry.ts',
         'service.ts',
       ].sort(),

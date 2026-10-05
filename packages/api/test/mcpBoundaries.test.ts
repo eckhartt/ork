@@ -1,0 +1,59 @@
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * The MCP adapter's boundaries, held by source (specification `01M44SZ5ZZ`
+ * §1, §4, §12; ticket `01M44WQWSW`): it reaches the pinned SDK's server,
+ * web-standard streamable-HTTP transport and types and nothing else of it,
+ * dispatches tool calls only to GraphService, has no path to
+ * administration, files, processes, the daemon or ATC, and is not started
+ * by the production service — hosted MCP waits for the OAuth carrier.
+ */
+
+const SRC = resolve(fileURLToPath(new URL('../src', import.meta.url)));
+const IMPORTS = /\b(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g;
+const imports = (file: string): string[] =>
+  [
+    ...ts
+      .transpileModule(readFileSync(join(SRC, file), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
+      .outputText.matchAll(IMPORTS),
+  ].map((m) => m[1]!);
+const code = (file: string): string =>
+  readFileSync(join(SRC, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+const SDK = [
+  '@modelcontextprotocol/sdk/server/index.js',
+  '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js',
+  '@modelcontextprotocol/sdk/types.js',
+];
+
+describe('the MCP adapter', () => {
+  it('imports the SDK server, its web-standard transport and types only — no client, express, auth router or stdio', () => {
+    expect(imports('mcp.ts').filter((s) => s.startsWith('@modelcontextprotocol/')).sort()).toEqual([...SDK].sort());
+    expect(imports('refusal.ts').filter((s) => s.startsWith('@modelcontextprotocol/'))).toEqual([]);
+  });
+
+  it('imports no administrator, filesystem, process, daemon, ATC, registry, journal or managed-store module', () => {
+    for (const file of ['mcp.ts', 'refusal.ts']) {
+      const found = imports(file).filter((s) => !SDK.includes(s));
+      expect(found.filter((s) => /adminIpc|service-admin|managed-state|supervised|child_process|node:fs|bun:ffi|bun:sqlite|daemon|protocol|pty|atc|registry|journal|github/.test(s)), file).toEqual([]);
+      expect(code(file), file).not.toMatch(/Bun\.spawn|spawnSync|execFile|\bspawn\(|readFileSync|writeFileSync|\.issue\(|\.revoke\(|\.rotate\(|\.register\(|\.suspend\(|\.reconnect\(/);
+    }
+  });
+
+  it('dispatches tool calls to GraphService only, and mutates nothing itself', () => {
+    expect([...code('mcp.ts').matchAll(/graphs\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['invoke', 'receipt', 'serves']);
+    expect(code('mcp.ts')).not.toMatch(/\.(serverCreateNode|serverSetBody|createNode|setBody|write)\(/);
+    // No generic RPC: a tool resolves through the served-operation map, never a catalogue or daemon lookup by name.
+    expect(code('mcp.ts')).not.toMatch(/operationForTool|dispatch\(|CLIENT_OPS|DAEMON/);
+  });
+
+  it('is not started by the production service or the CLI: hosted MCP waits for OAuth', () => {
+    for (const file of ['service.ts', 'main.ts', 'http.ts']) {
+      expect(code(file), file).not.toMatch(/startMcpIngress|namedKeyCarrier|from '\.\/mcp\.js'/);
+    }
+  });
+});
