@@ -1,4 +1,4 @@
-import { OrkError } from '../types.js';
+import { OrkError } from '@ork/core/types';
 
 /**
  * The final authorization gate (specification `01M44SZ5ZZ` §3: "A short

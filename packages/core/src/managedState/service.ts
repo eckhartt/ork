@@ -1,8 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, constants, copyFileSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { canonicalJson } from '../remote/canonical.js';
 import { DATA_BRANCH, OrkStore } from '../store.js';
 import type { GitResult } from '../git.js';
@@ -23,6 +23,7 @@ import {
 import { describeHolders, scanHolders, type HolderScan } from '../supervised/procfs.js';
 import {
   checkPrivateDir,
+  DurableWriteError,
   observationDrift,
   observe,
   present,
@@ -49,6 +50,7 @@ import {
   type Migration,
   type TransactionFaults,
   type Witness,
+  ORK_WITNESS_WRITE,
 } from './protectedDb.js';
 import { Database as SqliteDatabase } from 'bun:sqlite';
 
@@ -1252,6 +1254,235 @@ export function restoreVerified(layout: ManagedStateLayout, input: { source: str
       },
     });
     return { ...inspectOwned(layout, owned), superseded };
+  } finally {
+    owned.release();
+  }
+}
+
+export interface MigrationReport extends MaintenanceReport {
+  /** The migrations applied, in ledger order. */
+  applied: string[];
+  /** The consistent backup taken first, and the state it was verified to hold. */
+  backup: { path: string; incarnation: string; sequence: number; digest: string; schema: string };
+}
+
+/** Test-only interruption points: the transaction protocol's, plus one after the backup. */
+export type MigrationFaults = TransactionFaults & { afterBackup?: () => void };
+
+/**
+ * Apply this build's missing service-metadata migrations, in stopped-service
+ * maintenance, after a consistent backup (specification `01M44SZ5ZZ` §9:
+ * "Apply known schema migrations in maintenance after a consistent backup;
+ * never downgrade or reset to get ready").
+ *
+ * Ordinary start never migrates: a database whose ledger is behind this
+ * build's reports maintenance. This is the explicit step that moves it
+ * forward, and it refuses unless every one of these holds:
+ *
+ * - both ownership locks are taken (the service is stopped, no survivor holds them);
+ * - the enrollment names this database's incarnation, and neither the home nor
+ *   the database file has drifted from its enrolled observation (re-enroll first);
+ * - the ledger is a known prefix of this build's migrations — behind, never
+ *   newer or foreign;
+ * - the witness vouches for the database's state: exactly its state, or the
+ *   state just before an unconfirmed, never-acknowledged transaction (an
+ *   earlier migration attempt that died between its witness and its commit);
+ * - the operator named that state (`expect`, as inspection reported it).
+ *
+ * Then, in order: a consistent backup (`VACUUM INTO`, owner-only, fsynced)
+ * whose logical state is verified equal to the named state; one SQLite
+ * transaction applying every missing migration with its ledger rows and a
+ * maintenance record, under the ordinary witness protocol — witness first,
+ * then commit, then confirmation. The database incarnation, every graph
+ * generation and every credential are preserved: a migration is not a
+ * restore. The sequence advances past every sequence the witness has named.
+ *
+ * A failure before the witness changes nothing but the backup. A crash or
+ * failure after it leaves an unconfirmed witness one migration ahead of an
+ * unmigrated database — start refuses, and this command may run again — or a
+ * committed migration whose witness matches it. Never a reset, never an
+ * adopted found state.
+ */
+export function migrateInMaintenance(
+  layout: ManagedStateLayout & { faults?: MigrationFaults },
+  input: { expect: { incarnation: string; sequence: number; digest: string }; backupDir?: string },
+): MigrationReport {
+  const migrations = layout.migrations ?? SERVICE_MIGRATIONS;
+  const faults = layout.faults ?? {};
+  const refuse = (message: string): never => {
+    throw new OrkError(message, ORK_RECOVERY_REQUIRED);
+  };
+  const owned = own(layout);
+  try {
+    const report = inspectOwned(layout, owned);
+    const { enrollment, witness, database } = report;
+    if (enrollment === null || owned.witnessDir === null || witness === null || database === null) {
+      return refuse('there is no enrollment, witness and database to migrate; initialize or restore instead');
+    }
+    if (database.ledger.verdict !== 'behind') {
+      return refuse(
+        database.ledger.verdict === 'current'
+          ? 'the service database already carries every migration this build knows; nothing to migrate'
+          : `the service database's ledger is ${database.ledger.verdict}; this build never downgrades or adopts it`,
+      );
+    }
+    if (report.homeDrift.length > 0 || report.databaseFileDrift.length > 0) {
+      return refuse(
+        `the service home or database file is not the enrolled one (${[...report.homeDrift, ...report.databaseFileDrift].join('; ')}); re-enroll it before migrating`,
+      );
+    }
+    if (enrollment.databases[SERVICE_KIND]?.incarnation !== database.incarnation) {
+      return refuse('the service database incarnation is not the enrolled one; only a verified restore adopts it');
+    }
+    const vouched =
+      (sameState(witness, database) && witness.schema === database.schema) ||
+      (!witness.committed &&
+        witness.previous !== null &&
+        witness.incarnation === database.incarnation &&
+        witness.previous.sequence === database.sequence &&
+        witness.previous.digest === database.digest);
+    if (!vouched) {
+      return refuse('the witness does not vouch for the service database\'s state; a verified restore is required, never a migration');
+    }
+    if (!sameState(database, input.expect)) {
+      return refuse('the service database is not in the state named for migration; inspect again and validate what is actually there');
+    }
+    const missing = database.ledger.missing;
+    const path = join(layout.home, SERVICE_DB);
+
+    // The consistent backup, verified before anything changes.
+    const backupDir = resolve(input.backupDir ?? layout.home);
+    checkPrivateDir(backupDir, 'the backup directory');
+    const backupPath = join(
+      backupDir,
+      `${SERVICE_DB}.backup-${database.schema}-seq${database.sequence}-${new Date().toISOString().replace(/[:.]/g, '-')}`,
+    );
+    // Created empty, exclusively and owner-only first: VACUUM INTO fills an
+    // empty file in place, so the backup is never readable by anyone else and
+    // never overwrites anything.
+    try {
+      closeSync(openSync(backupPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    } catch (err) {
+      return refuse(`the backup ${backupPath} could not be created; a backup is never overwritten: ${(err as Error).message}`);
+    }
+    const source = new SqliteDatabase(path, { readonly: true, safeIntegers: true, strict: true });
+    try {
+      source.query('vacuum into ?').run(backupPath);
+    } finally {
+      source.close();
+    }
+    const fd = openSync(backupPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const held = retain(backupDir, 'dir', 'the backup directory');
+    try {
+      held.sync();
+    } finally {
+      held.close();
+    }
+    const copy = new SqliteDatabase(backupPath, { readonly: true, safeIntegers: true, strict: true });
+    let copied: DatabaseState;
+    try {
+      copied = readDatabaseState(copy, SERVICE_KIND, migrations);
+    } finally {
+      copy.close();
+    }
+    if (!sameState(copied, database) || copied.schema !== database.schema) {
+      return refuse(`the backup ${backupPath} does not hold the database's state; nothing was migrated`);
+    }
+    faults.afterBackup?.();
+
+    const all = [PROTOCOL_MIGRATION, ...migrations];
+    const mainFile = retain(path, 'file', 'the service database');
+    const db = openExisting(path);
+    let next: Witness;
+    try {
+      db.run('pragma foreign_keys = on');
+      db.run('pragma synchronous = full');
+      db.run('pragma trusted_schema = off');
+      db.run('begin immediate');
+      try {
+        const now = readDatabaseState(db, SERVICE_KIND, migrations);
+        if (!sameState(now, input.expect) || now.ledger.verdict !== 'behind') {
+          throw new OrkError('the service database changed during migration', ORK_RECOVERY_REQUIRED);
+        }
+        for (const name of missing) {
+          const position = all.findIndex((m) => m.name === name);
+          const m = all[position]!;
+          db.run(m.sql);
+          db.query('insert into ork_migration_ledger (position, name, checksum, applied_at) values (?, ?, ?, ?)').run(
+            position,
+            m.name,
+            migrationChecksum(m),
+            new Date().toISOString(),
+          );
+        }
+        logMaintenance(db, 'migrate', {
+          from: now.schema,
+          applied: missing,
+          backup: basename(backupPath),
+          backupDigest: copied.digest,
+          witnessSequence: witness.sequence,
+          databaseSequence: now.sequence,
+        });
+        const sequence = Math.max(witness.sequence, now.sequence) + 1;
+        db.query('update ork_database set sequence = ? where singleton = 1').run(sequence);
+        next = {
+          format: WITNESS_FORMAT,
+          kind: SERVICE_KIND,
+          incarnation: now.incarnation,
+          sequence,
+          digest: protectedStateDigest(db, SERVICE_KIND),
+          schema: all.at(-1)!.name,
+          // The state this transaction was applied to, which the witness vouched for.
+          previous: { sequence: now.sequence, digest: now.digest },
+          committed: false,
+        };
+        faults.beforeWitness?.();
+      } catch (err) {
+        if (db.inTransaction) db.run('rollback');
+        throw err;
+      }
+      try {
+        writeWitness(owned.witnessDir, next, faults.witness);
+      } catch (err) {
+        if (db.inTransaction) db.run('rollback');
+        const advanced = !(err instanceof DurableWriteError) || err.stage === 'after-rename';
+        throw new OrkError(
+          `the witness could not be written, so the migration did not commit${advanced ? ' (the witness may lead by it; inspect, then migrate again)' : ''}: ${(err as Error).message}`,
+          advanced ? ORK_RECOVERY_REQUIRED : ORK_WITNESS_WRITE,
+        );
+      }
+      try {
+        faults.beforeCommit?.();
+        faults.commit?.();
+        mainFile.verify();
+        db.run('commit');
+      } catch (err) {
+        try {
+          if (db.inTransaction) db.run('rollback');
+        } catch {
+          // Uncertain either way: inspection decides.
+        }
+        throw new OrkError(
+          `the migration's commit failed or is uncertain after its witness was written; inspect before anything else: ${(err as Error).message}`,
+          ORK_RECOVERY_REQUIRED,
+        );
+      }
+      faults.afterCommit?.();
+      writeWitness(owned.witnessDir, { ...next, committed: true }, faults.confirm);
+    } finally {
+      db.close();
+      mainFile.close();
+    }
+    return {
+      ...inspectOwned(layout, owned),
+      applied: missing,
+      backup: { path: backupPath, incarnation: copied.incarnation, sequence: copied.sequence, digest: copied.digest, schema: copied.schema },
+    };
   } finally {
     owned.release();
   }

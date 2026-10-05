@@ -1,10 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { newUlid } from '../ids.js';
-import { canonicalJson } from '../remote/canonical.js';
-import { NODE_ID_RE } from '../remote/patterns.js';
-import type { ProtectedDatabase } from '../managedState/protectedDb.js';
-import { OrkError } from '../types.js';
+import { newUlid } from '@ork/core';
+import { canonicalJson, NODE_ID_RE } from '@ork/core/remote';
+import type { ProtectedDatabase } from '@ork/core/managed-state';
+import { OrkError } from '@ork/core/types';
 
 /**
  * Named keys: issue, list, revoke and rotate, authenticate, and the minimal

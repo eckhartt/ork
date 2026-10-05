@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { serviceHostPath } from '@ork/core';
 import { initializeManagedService } from '@ork/core/managed-state';
-import { startApiService, type ApiService } from '@ork/core/service-api';
+import { startApiService, type ApiService } from '../src/index.js';
 
 /**
  * `ork admin keys …` end to end: the built CLI as its own process, talking to
@@ -15,7 +15,7 @@ import { startApiService, type ApiService } from '@ork/core/service-api';
  * issuing command's output, and nowhere after.
  */
 
-const CLI = join(dirname(fileURLToPath(import.meta.url)), '../dist/main.js');
+const CLI = join(dirname(fileURLToPath(import.meta.url)), '../../cli/dist/main.js');
 const HOST = serviceHostPath();
 const GIT = process.env.ORK_MANAGED_TEST_GIT ?? null;
 const READY = process.platform === 'linux' && HOST !== null && GIT !== null;

@@ -1,0 +1,30 @@
+/**
+ * `@ork/api` — the centralized Ork API server package (specification
+ * `01M44SZ5ZZ` §1 module plan: GraphService, MetadataStore access,
+ * administrator commands and the HTTP/MCP adapters live here).
+ *
+ * This slice: named keys and their audit over the protected service
+ * metadata, the private administrator interface with its kernel-checked peer
+ * identity, the final authorization gate, request-time authorization and
+ * discovery, the HTTP ingress for capabilities and graph discovery, and the
+ * stopped-service maintenance commands (`ork-api`).
+ *
+ * What stays in `@ork/core`, and why: the shared primitives this server is
+ * built over and the contracts its clients speak — `@ork/core/remote` (the
+ * single RemoteContract owner), `@ork/core/managed-state` (bootstrap,
+ * protected metadata, its migration ledger and maintenance) and
+ * `@ork/core/service-admin` (the administrator socket protocol and client the
+ * `ork` CLI carries). Core never imports this package (core's
+ * `test/serviceAdmin.test.ts`, this package's `test/boundaries.test.ts`);
+ * clients never need it.
+ *
+ * Node/Bun-only: it binds libc through `bun:ffi` for the peer check and opens
+ * SQLite.
+ */
+export * from './credentials.js';
+export * from './gate.js';
+export * from './access.js';
+export * from './peer.js';
+export * from './adminIpc.js';
+export * from './http.js';
+export * from './service.js';

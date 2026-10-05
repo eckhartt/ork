@@ -1,8 +1,8 @@
 import { join } from 'node:path';
-import { MANIFEST_FORMAT } from '../defaults.js';
-import { buildCapabilities, type Capabilities } from '../remote.js';
-import { ADMIN_SOCKET_NAME } from '../serviceAdmin.js';
-import { startManagedState, type Diagnosis, type ManagedStateService, type StartOptions } from '../managedState/service.js';
+import { MANIFEST_FORMAT } from '@ork/core';
+import { buildCapabilities, type Capabilities } from '@ork/core/remote';
+import { ADMIN_SOCKET_NAME } from '@ork/core/service-admin';
+import { startManagedState, type Diagnosis, type ManagedStateService, type StartOptions } from '@ork/core/managed-state';
 import { Authorizer, EnrolledGraphDirectory } from './access.js';
 import { startAdminIpc, type AdminIpc, type AdminLogRecord } from './adminIpc.js';
 import { KeyStore } from './credentials.js';

@@ -13,9 +13,9 @@ import {
   type ErrorCode,
   type OperationName,
   type OperationSpec,
-} from '../remote.js';
-import { OPERATION_ID_RE } from '../remote/patterns.js';
-import { OrkError } from '../types.js';
+  OPERATION_ID_RE,
+} from '@ork/core/remote';
+import { OrkError } from '@ork/core/types';
 import type { Authorizer, GraphDirectory } from './access.js';
 import type { AccessNeed, Principal } from './credentials.js';
 

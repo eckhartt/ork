@@ -5,11 +5,10 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from '
 import { mkdtemp, rm } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serviceHostPath } from '../src/host.js';
+import { serviceHostPath } from '@ork/core';
 import {
   ORK_RECOVERY_REQUIRED,
   ProtectedDatabase,
@@ -21,9 +20,9 @@ import {
   protectedStateDigest,
   type Migration,
   type TransactionFaults,
-} from '../src/managedState.js';
-import { parseCapabilities, parseEnvelope, parseGraphList } from '../src/remote.js';
-import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '../src/serviceAdmin.js';
+} from '@ork/core/managed-state';
+import { parseCapabilities, parseEnvelope, parseGraphList } from '@ork/core/remote';
+import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/service-admin';
 import {
   GateControl,
   KeyStore,
@@ -38,11 +37,11 @@ import {
   type IngressLogRecord,
   type IssuedKey,
   type KeyRecord,
-} from '../src/serviceApi.js';
-import { OrkError } from '../src/types.js';
+} from '../src/index.js';
+import { OrkError } from '@ork/core/types';
 
 /**
- * Named keys and service discovery (ticket `01M44WQP7P`, specification
+ * Named keys and service discovery in the API server package (ticket `01M44WQP7P`, specification
  * `01M44SZ5ZZ` §3, §4, §9).
  *
  * Real things throughout: the protected SQLite metadata and its witness, a
@@ -58,8 +57,8 @@ const LINUX = process.platform === 'linux';
 const MODERN_GIT = process.env.ORK_MANAGED_TEST_GIT ?? null;
 const IDENTITY = { name: 'ork-test-service', email: 'service@ork.invalid' };
 const SERVICE_READY = LINUX && HOST !== null && MODERN_GIT !== null;
-const SERVICE_ADMIN_SRC = fileURLToPath(new URL('../src/serviceAdmin.ts', import.meta.url));
-const SRC = resolve(fileURLToPath(new URL('../src', import.meta.url)));
+/** The API package root: a child process resolves `@ork/core/service-admin` from here, as a client would. */
+const PACKAGE = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const ME = process.getuid!();
 
 /**
@@ -143,13 +142,13 @@ function adminFromChild(
   args: Record<string, unknown>,
 ): Promise<{ pid: number; ok: boolean; value: unknown }> {
   const script = `
-    import { adminRequest } from ${JSON.stringify(SERVICE_ADMIN_SRC)};
+    import { adminRequest } from '@ork/core/service-admin';
     adminRequest(${JSON.stringify(socketOf(roots))}, ${JSON.stringify(command)}, ${JSON.stringify(args)})
       .then((v) => process.stdout.write(JSON.stringify({ ok: true, value: v })))
       .catch((e) => process.stdout.write(JSON.stringify({ ok: false, value: { code: e.code, message: e.message } })));
   `;
   return new Promise((done, fail) => {
-    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const child = spawn(process.execPath, ['-e', script], { cwd: PACKAGE, stdio: ['ignore', 'pipe', 'inherit'] });
     let out = '';
     child.stdout.on('data', (c) => (out += c));
     child.on('error', fail);
@@ -943,72 +942,3 @@ describe.skipIf(!SERVICE_READY)('the final authorization gate', () => {
     expect(committing(service)).toEqual([]);
   });
 });
-
-describe('the graph list in the remote contract', () => {
-  const G = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
-  it('accepts an empty list and validated summaries, tolerating additive keys; refuses duplicates and malformed summaries', () => {
-    expect(parseGraphList({ graphs: [] })).toEqual({ graphs: [] });
-    expect(parseGraphList({ graphs: [{ graphId: G, displayName: 'ork', availability: 'available' }], next: 1 })).toEqual({
-      graphs: [{ graphId: G, displayName: 'ork', availability: 'available' }],
-    });
-    for (const bad of [null, [], {}, { graphs: {} }, { graphs: [{ graphId: G, displayName: 'ork', availability: 'unavailable' }] }]) {
-      expect(() => parseGraphList(bad), JSON.stringify(bad)).toThrow();
-    }
-    const one = { graphId: G, displayName: 'ork', availability: 'available' };
-    expect(() => parseGraphList({ graphs: [one, one] })).toThrow(/twice/);
-  });
-});
-
-// ── entry boundaries, held by source ────────────────────────────────────
-
-describe('the service-api entry stays off every other entry', () => {
-  const IMPORTS = /\b(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g;
-  const imports = (file: string): string[] =>
-    [
-      ...ts
-        .transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
-        .outputText.matchAll(IMPORTS),
-    ].map((m) => m[1]!);
-  function closure(entry: string): { modules: string[]; specifiers: string[] } {
-    const seen = new Map<string, string[]>();
-    const queue = [resolve(SRC, entry)];
-    while (queue.length > 0) {
-      const file = queue.pop()!;
-      if (seen.has(file)) continue;
-      const specs = imports(file);
-      seen.set(file, specs);
-      for (const s of specs) if (s.startsWith('.')) queue.push(resolve(dirname(file), s.replace(/\.js$/, '.ts')));
-    }
-    return { modules: [...seen.keys()].map((f) => relative(SRC, f)), specifiers: [...seen.values()].flat() };
-  }
-
-  for (const entry of ['index.ts', 'remote.ts', 'browser.ts', 'preflight.ts', 'supervised.ts', 'managedState.ts']) {
-    it(`${entry} reaches no service-api module`, () => {
-      expect(closure(entry).modules.filter((m) => m.startsWith('serviceApi') || m === 'serviceAdmin.ts')).toEqual([]);
-    });
-  }
-
-  it('the administrator client entry carries no SQLite, FFI or server module', () => {
-    const c = closure('serviceAdmin.ts');
-    expect(c.modules.filter((m) => m.startsWith('serviceApi') || m.startsWith('managedState') || m.startsWith('supervised'))).toEqual([]);
-    expect(c.specifiers).not.toContain('bun:ffi');
-    expect(c.specifiers).not.toContain('bun:sqlite');
-  });
-
-  it('the HTTP ingress imports no administrator, filesystem, process or managed-store module', () => {
-    const http = imports(join(SRC, 'serviceApi', 'http.ts'));
-    expect(http.filter((s) => /adminIpc|serviceAdmin|managedState|supervised|store|child_process|node:fs|bun:ffi/.test(s))).toEqual([]);
-    const code = readFileSync(join(SRC, 'serviceApi', 'http.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-    expect(code).not.toMatch(/Bun\.spawn|spawnSync|execFile|readFileSync|writeFileSync|\.issue\(|\.revoke\(|\.rotate\(/);
-  });
-
-  it('is a check with teeth: the service-api entry reaches bun:ffi and managed state', () => {
-    const c = closure('serviceApi.ts');
-    expect(c.specifiers).toContain('bun:ffi');
-    expect(c.modules).toContain(join('managedState', 'service.ts'));
-    expect(readdirSync(join(SRC, 'serviceApi')).sort()).toEqual(
-      ['access.ts', 'adminIpc.ts', 'credentials.ts', 'gate.ts', 'http.ts', 'peer.ts', 'service.ts'].sort(),
-    );
-  });
-});
-

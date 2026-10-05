@@ -1,0 +1,64 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * The API server package's boundaries, held by source (specification
+ * `01M44SZ5ZZ` §1, §4): it builds on core only through core's published
+ * entries, and its HTTP ingress has no path to administration, files,
+ * processes or the managed store.
+ */
+
+const SRC = resolve(fileURLToPath(new URL('../src', import.meta.url)));
+const IMPORTS = /\b(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g;
+const imports = (file: string): string[] =>
+  [
+    ...ts
+      .transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } })
+      .outputText.matchAll(IMPORTS),
+  ].map((m) => m[1]!);
+const code = (file: string): string =>
+  readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin'];
+
+describe('the API server package', () => {
+  const files = readdirSync(SRC).filter((f) => f.endsWith('.ts'));
+
+  it('reaches core only through its published entries, never a relative path into it', () => {
+    for (const file of files) {
+      for (const spec of imports(join(SRC, file))) {
+        const ok =
+          (spec.startsWith('./') && !spec.includes('..')) ||
+          spec.startsWith('node:') ||
+          spec === 'bun:ffi' ||
+          spec === 'bun:sqlite' ||
+          spec === 'commander' ||
+          CORE_ENTRIES.includes(spec);
+        expect(ok, `${file}: ${spec}`).toBe(true);
+      }
+    }
+  });
+
+  it('holds the server modules; core no longer does', () => {
+    expect(files.sort()).toEqual(
+      ['access.ts', 'adminIpc.ts', 'credentials.ts', 'gate.ts', 'http.ts', 'index.ts', 'main.ts', 'peer.ts', 'service.ts'].sort(),
+    );
+    const core = resolve(SRC, '../../core/src');
+    expect(readdirSync(core).filter((f) => /serviceApi|credentials|adminIpc|gate|http/.test(f))).toEqual([]);
+  });
+
+  it('the HTTP ingress imports no administrator, filesystem, process or managed-store module, and calls no key administration', () => {
+    const http = imports(join(SRC, 'http.ts'));
+    expect(http.filter((s) => /adminIpc|service-admin|managed-state|supervised|child_process|node:fs|bun:ffi|bun:sqlite/.test(s))).toEqual([]);
+    expect(code(join(SRC, 'http.ts'))).not.toMatch(/Bun\.spawn|spawnSync|execFile|readFileSync|writeFileSync|\.issue\(|\.revoke\(|\.rotate\(/);
+  });
+
+  it('starts no process anywhere in the package', () => {
+    for (const file of files) {
+      expect(code(join(SRC, file)), file).not.toMatch(/node:child_process|Bun\.spawn|\bexecFile\b|\bspawn\(/);
+    }
+  });
+});

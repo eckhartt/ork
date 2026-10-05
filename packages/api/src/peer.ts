@@ -1,5 +1,5 @@
 import { dlopen, FFIType, ptr, suffix } from 'bun:ffi';
-import { OrkError } from '../types.js';
+import { OrkError } from '@ork/core/types';
 
 /**
  * The OS identity of a Unix-socket peer, asked of the kernel (specification

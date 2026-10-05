@@ -1,0 +1,292 @@
+import { Database } from 'bun:sqlite';
+import { spawn } from 'node:child_process';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { serviceHostPath } from '../src/host.js';
+import {
+  ORK_RECOVERY_REQUIRED,
+  ORK_WITNESS_WRITE,
+  SERVICE_MIGRATIONS,
+  WITNESS_DIR,
+  initializeManagedService,
+  inspectManagedState,
+  migrateInMaintenance,
+  parseWitness,
+  protectedStateDigest,
+  startManagedState,
+  type ManagedStateLayout,
+  type Migration,
+  type MigrationFaults,
+} from '../src/managedState.js';
+
+/**
+ * The explicit maintenance migration (specification `01M44SZ5ZZ` §9: "Apply
+ * known schema migrations in maintenance after a consistent backup; never
+ * downgrade or reset to get ready").
+ *
+ * A home initialized by an earlier build is behind this build's ledger, and
+ * ordinary start refuses it into maintenance. `migrateInMaintenance` is the
+ * one step forward: stopped service, a verified consistent backup, then one
+ * witness-protected transaction. These cases use disposable homes only, the
+ * native runner and Git >= 2.42 for the graph that carries a generation, and
+ * a real SIGKILL inside each crash window.
+ */
+
+const HOST = serviceHostPath();
+const GIT = process.env.ORK_MANAGED_TEST_GIT ?? null;
+const READY = process.platform === 'linux' && HOST !== null && GIT !== null;
+const IDENTITY = { name: 'ork-test-service', email: 'service@ork.invalid' };
+const MANAGED_STATE = fileURLToPath(new URL('../src/managedState.ts', import.meta.url));
+
+/** The ledger an earlier build initialized with: the service identity only. */
+const OLDER = SERVICE_MIGRATIONS.slice(0, 1);
+/** A later build's ledger: this build's, plus one more migration. */
+const LATER_FIXTURE: Migration = {
+  name: '0003-fixture-later-build',
+  sql: 'create table fixture_later (id integer primary key) strict;',
+};
+const LATER = [...SERVICE_MIGRATIONS, LATER_FIXTURE];
+
+let box: string;
+let n = 0;
+
+beforeAll(async () => {
+  box = await mkdtemp(join(tmpdir(), 'ork-migrate-'));
+});
+afterAll(async () => {
+  await rm(box, { recursive: true, force: true });
+});
+
+function makeRoots(): { home: string; hostState: string } {
+  const base = join(box, `m${(n += 1)}`);
+  mkdirSync(base, { mode: 0o700 });
+  const roots = { home: join(base, 'home'), hostState: join(base, 'hs') };
+  mkdirSync(roots.home, { mode: 0o700 });
+  mkdirSync(roots.hostState, { mode: 0o700 });
+  return roots;
+}
+
+const dbPath = (roots: { home: string }): string => join(roots.home, 'service.db');
+const witnessOf = (roots: { hostState: string }) =>
+  parseWitness(readFileSync(join(roots.hostState, WITNESS_DIR, 'service.witness.json'), 'utf8'))!;
+
+function query<T>(roots: { home: string }, sql: string): T[] {
+  const db = new Database(dbPath(roots), { readonly: true });
+  try {
+    return db.query<T, []>(sql).all();
+  } finally {
+    db.close();
+  }
+}
+
+/** Inspect, and name the state inspection found — what an operator validates before migrating. */
+function inspected(layout: ManagedStateLayout) {
+  const r = inspectManagedState(layout);
+  return { report: r, expect: { incarnation: r.database!.incarnation, sequence: r.database!.sequence, digest: r.database!.digest } };
+}
+
+/** An older home with one enrolled graph, stopped. */
+async function olderHomeWithGraph() {
+  const roots = makeRoots();
+  initializeManagedService({ ...roots, migrations: OLDER });
+  const { service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY, migrations: OLDER });
+  const graph = await service!.enrollNewGraph();
+  await service!.stop();
+  return { roots, graph };
+}
+
+/** Run a migration in a child process that SIGKILLs itself at one fault point. */
+function migrateAndDie(roots: { home: string; hostState: string }, expect: unknown, point: keyof MigrationFaults): Promise<number | null> {
+  const script = `
+    import { migrateInMaintenance, SERVICE_MIGRATIONS } from ${JSON.stringify(MANAGED_STATE)};
+    migrateInMaintenance(
+      { ...${JSON.stringify(roots)}, migrations: SERVICE_MIGRATIONS, faults: { ${point}: () => process.kill(process.pid, 'SIGKILL') } },
+      { expect: ${JSON.stringify(expect)} },
+    );
+    process.stdout.write('survived');
+  `;
+  return new Promise((done) => {
+    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    child.on('close', (code, signal) => done(signal === 'SIGKILL' ? null : code));
+  });
+}
+
+describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
+  it('ordinary start refuses an older ledger; migration backs up, applies it, and preserves incarnation and generations', async () => {
+    const { roots, graph } = await olderHomeWithGraph();
+    const refused = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(refused.service).toBeNull();
+    expect(refused.diagnosis.state).toBe('maintenance');
+    expect(refused.diagnosis.reasons[0]!.message).toContain('0002-named-keys-audit');
+
+    const { report, expect: state } = inspected(roots);
+    expect(report.classification).toBe('schema-behind');
+    expect(report.permits).toBe('migrate-or-restore');
+    const before = witnessOf(roots);
+
+    const migrated = migrateInMaintenance(roots, { expect: state });
+    expect(migrated.applied).toEqual(['0002-named-keys-audit']);
+    expect(migrated.classification).toBe('consistent');
+    // The consistent backup holds exactly the inspected state, owner-only.
+    expect(migrated.backup).toMatchObject({ ...state, schema: '0001-service-identity' });
+    expect(lstatSync(migrated.backup.path).mode & 0o777).toBe(0o600);
+    const backup = new Database(migrated.backup.path, { readonly: true, safeIntegers: true, strict: true });
+    expect(protectedStateDigest(backup, 'service')).toBe(state.digest);
+    backup.close();
+    // Same incarnation, sequence past every witnessed one, witness confirmed.
+    const after = witnessOf(roots);
+    expect(after).toMatchObject({ incarnation: before.incarnation, committed: true, schema: '0002-named-keys-audit' });
+    expect(after.sequence).toBe(before.sequence + 1);
+    expect(after.previous).toEqual({ sequence: before.sequence, digest: before.digest });
+    expect(query<{ action: string }>(roots, "select action from maintenance_log where action = 'migrate'")).toHaveLength(1);
+
+    const { diagnosis, service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(diagnosis.reasons).toEqual([]);
+    expect(diagnosis.state).toBe('ready');
+    expect(service!.generation(graph.graphId)).toBe(graph.generation);
+    expect(diagnosis.graphs[graph.graphId]!.acceptedHead).toBe(graph.acceptedHead);
+    await service!.stop();
+  });
+
+  it('preserves every credential row across a later migration', async () => {
+    const roots = makeRoots();
+    initializeManagedService(roots);
+    const { service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    service!.metadata.transact((db) => {
+      db.run("insert into principal (actor_id, label, created_at) values ('01ARZ3NDEKTSV4RRFFQ69G5FAV', 'desktop', 't')");
+      db.run(
+        `insert into credential (credential_id, actor_id, tier, secret_hash, issued_at) values ('01ARZ3NDEKTSV4RRFFQ69G5FAW', '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'read-write', '${'a'.repeat(64)}', 't')`,
+      );
+    });
+    await service!.stop();
+    const credentials = query(roots, 'select * from credential');
+    const layout = { ...roots, migrations: LATER };
+    const migrated = migrateInMaintenance(layout, { expect: inspected(layout).expect });
+    expect(migrated.applied).toEqual(['0003-fixture-later-build']);
+    expect(query(roots, 'select * from credential')).toEqual(credentials);
+  });
+
+  it('refuses without changing anything when there is nothing to migrate, the state is not the inspected one, or the service is running', async () => {
+    const roots = makeRoots();
+    initializeManagedService(roots);
+    const current = inspected(roots);
+    expect(() => migrateInMaintenance(roots, { expect: current.expect })).toThrow(/nothing to migrate/);
+
+    const older = makeRoots();
+    initializeManagedService({ ...older, migrations: OLDER });
+    const { expect: state } = inspected(older);
+    expect(() => migrateInMaintenance(older, { expect: { ...state, sequence: state.sequence + 1 } })).toThrow(
+      expect.objectContaining({ code: ORK_RECOVERY_REQUIRED }),
+    );
+    // A backup directory that is not private refuses before anything is written.
+    const open = join(older.home, 'open');
+    mkdirSync(open, { mode: 0o755 });
+    chmodSync(open, 0o755);
+    expect(() => migrateInMaintenance(older, { expect: state, backupDir: open })).toThrow(expect.objectContaining({ code: 'ORK_MANAGED_ROOT' }));
+    // A running service holds the locks.
+    const { service } = await startManagedState({ ...older, runner: HOST!, git: GIT!, identity: IDENTITY, migrations: OLDER });
+    expect(() => migrateInMaintenance(older, { expect: state })).toThrow(expect.objectContaining({ code: 'ORK_HOST_STATE_HELD' }));
+    await service!.stop();
+    expect(readdirSync(older.home).filter((e) => e.includes('backup'))).toEqual([]);
+    expect(readdirSync(open)).toEqual([]);
+    expect(inspected(older).expect).toEqual(state);
+    // A newer ledger is never downgraded or migrated.
+    const newer = makeRoots();
+    initializeManagedService({ ...newer, migrations: LATER });
+    const n2 = inspectManagedState(newer);
+    expect(n2.classification).toBe('schema-newer');
+    expect(() =>
+      migrateInMaintenance(newer, { expect: { incarnation: n2.database!.incarnation, sequence: n2.database!.sequence, digest: n2.database!.digest } }),
+    ).toThrow(/never downgrades/);
+  });
+
+  it('a database behind an acknowledged witness transaction is a restore, never a migration', async () => {
+    const roots = makeRoots();
+    initializeManagedService({ ...roots, migrations: OLDER });
+    const { service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY, migrations: OLDER });
+    service!.metadata.transact((db) => {
+      db.run("insert into maintenance_log (at, actor, action, detail) values ('t', 'fixture', 'acknowledged', '{}')");
+    });
+    await service!.stop();
+    const acknowledged = witnessOf(roots);
+    expect(acknowledged.committed).toBe(true);
+    // The same file, put back to the state before that acknowledged transaction: an older copy in place.
+    const db = new Database(dbPath(roots), { readwrite: true });
+    db.run("delete from maintenance_log where action = 'acknowledged'");
+    db.query('update ork_database set sequence = ?').run(acknowledged.previous!.sequence);
+    db.close();
+    const { report, expect: state } = inspected(roots);
+    expect(state).toMatchObject({ sequence: acknowledged.previous!.sequence, digest: acknowledged.previous!.digest });
+    expect(report.classification).toBe('schema-behind');
+    expect(() => migrateInMaintenance(roots, { expect: state })).toThrow(/verified restore is required/);
+    expect(readdirSync(roots.home).filter((e) => e.includes('backup'))).toEqual([]);
+    expect(witnessOf(roots)).toEqual(acknowledged);
+  });
+
+  it('a witness that cannot be written commits nothing; a failed commit leaves maintenance that a rerun resolves', async () => {
+    const roots = makeRoots();
+    initializeManagedService({ ...roots, migrations: OLDER });
+    const { expect: state } = inspected(roots);
+    const failWitness: MigrationFaults = {
+      witness: {
+        beforeRename: () => {
+          throw new Error('disk full (injected)');
+        },
+      },
+    };
+    expect(() => migrateInMaintenance({ ...roots, faults: failWitness }, { expect: state })).toThrow(
+      expect.objectContaining({ code: ORK_WITNESS_WRITE }),
+    );
+    expect(inspected(roots).expect).toEqual(state);
+    expect(witnessOf(roots).committed).toBe(true);
+
+    const failCommit: MigrationFaults = {
+      commit: () => {
+        throw new Error('I/O error (injected)');
+      },
+    };
+    expect(() => migrateInMaintenance({ ...roots, faults: failCommit }, { expect: state })).toThrow(
+      expect.objectContaining({ code: ORK_RECOVERY_REQUIRED }),
+    );
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit', previous: { sequence: state.sequence, digest: state.digest } });
+    const start = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(start.diagnosis.state).toBe('maintenance');
+    const rerun = migrateInMaintenance(roots, { expect: inspected(roots).expect });
+    expect(rerun.classification).toBe('consistent');
+    expect(witnessOf(roots).sequence).toBeGreaterThan(state.sequence + 1);
+  });
+
+  it('a SIGKILL between witness and commit leaves maintenance and an unmigrated database; the rerun completes it', async () => {
+    const { roots, graph } = await olderHomeWithGraph();
+    const { expect: state } = inspected(roots);
+    expect(await migrateAndDie(roots, state, 'beforeCommit')).toBeNull();
+    expect(query<{ name: string }>(roots, 'select name from ork_migration_ledger').map((r) => r.name)).not.toContain('0002-named-keys-audit');
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit' });
+    const refused = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(refused.diagnosis.state).toBe('maintenance');
+    // A second crash in the same window is still recoverable.
+    expect(await migrateAndDie(roots, inspected(roots).expect, 'beforeCommit')).toBeNull();
+    const rerun = migrateInMaintenance(roots, { expect: inspected(roots).expect });
+    expect(rerun.applied).toEqual(['0002-named-keys-audit']);
+    const { diagnosis, service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(diagnosis.state).toBe('ready');
+    expect(service!.generation(graph.graphId)).toBe(graph.generation);
+    await service!.stop();
+  });
+
+  it('a SIGKILL after the commit, before the confirmation, starts ready on the migrated state', async () => {
+    const { roots, graph } = await olderHomeWithGraph();
+    const { expect: state } = inspected(roots);
+    expect(await migrateAndDie(roots, state, 'afterCommit')).toBeNull();
+    expect(witnessOf(roots)).toMatchObject({ committed: false, schema: '0002-named-keys-audit' });
+    const { diagnosis, service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    expect(diagnosis.reasons).toEqual([]);
+    expect(diagnosis.state).toBe('ready');
+    expect(service!.generation(graph.graphId)).toBe(graph.generation);
+    await service!.stop();
+  });
+});

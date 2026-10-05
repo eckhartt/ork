@@ -2,16 +2,15 @@ import { chmodSync, lstatSync, unlinkSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import { userInfo } from 'node:os';
-import { checkPrivateDir } from '../managedState/durable.js';
-import { ORK_RECOVERY_REQUIRED } from '../managedState/protectedDb.js';
+import { checkPrivateDir, ORK_RECOVERY_REQUIRED } from '@ork/core/managed-state';
 import {
   ADMIN_PROTOCOL_VERSION,
   ADMIN_REQUEST_LIMIT,
   isAdminCommand,
   type AdminCommand,
   type AdminResponse,
-} from '../serviceAdmin.js';
-import { OrkError } from '../types.js';
+} from '@ork/core/service-admin';
+import { OrkError } from '@ork/core/types';
 import type { AdministratorIdentity, KeyStore } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import { peerCredentials, type PeerCredentials } from './peer.js';

@@ -30,10 +30,6 @@
       "types": "./dist/managedState.d.ts",
       "default": "./dist/managedState.js"
     },
-    "./service-api": {
-      "types": "./dist/serviceApi.d.ts",
-      "default": "./dist/serviceApi.js"
-    },
     "./service-admin": {
       "types": "./dist/serviceAdmin.d.ts",
       "default": "./dist/serviceAdmin.js"

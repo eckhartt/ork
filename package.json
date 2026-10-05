@@ -10,12 +10,12 @@
     "bun": ">=1.4.2"
   },
   "scripts": {
-    "build": "bun scripts/build-manifest.mjs --ensure && tsc -b packages/core packages/cli packages/daemon",
+    "build": "bun scripts/build-manifest.mjs --ensure && tsc -b packages/core packages/cli packages/daemon packages/api",
     "bundle:resources": "bun scripts/bundle-resources.mjs",
     "smoke:resources": "bun scripts/smoke-resources.mjs",
-    "test": "bun --bun vitest run packages/core packages/cli packages/daemon",
+    "test": "bun --bun vitest run packages/core packages/cli packages/daemon packages/api",
     "test:app": "cd app && bun run test",
-    "clean": "tsc -b packages/core packages/cli packages/daemon --clean"
+    "clean": "tsc -b packages/core packages/cli packages/daemon packages/api --clean"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

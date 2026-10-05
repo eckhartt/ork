@@ -1,6 +1,6 @@
-import type { GraphSummary } from '../remote/contract.js';
-import type { ManagedStateService } from '../managedState/service.js';
-import { OrkError } from '../types.js';
+import type { GraphSummary } from '@ork/core/remote';
+import type { ManagedStateService } from '@ork/core/managed-state';
+import { OrkError } from '@ork/core/types';
 import { ORK_SCOPE_DENIED, tierSatisfies, type AccessNeed, type KeyStore, type Principal } from './credentials.js';
 import { AuthorizationGate, suspendedError } from './gate.js';
 

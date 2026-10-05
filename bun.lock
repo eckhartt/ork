@@ -47,6 +47,22 @@
         "vitest": "^3.0.0",
       },
     },
+    "packages/api": {
+      "name": "@ork/api",
+      "version": "0.2.0",
+      "bin": {
+        "ork-api": "./dist/main.js",
+      },
+      "dependencies": {
+        "@ork/core": "*",
+        "commander": "^12.1.0",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.4.0",
+        "typescript": "^5.6.0",
+        "vitest": "^3.0.0",
+      },
+    },
     "packages/cli": {
       "name": "@ork/cli",
       "version": "0.2.0",
@@ -295,6 +311,8 @@
     "@marijn/find-cluster-break": ["@marijn/find-cluster-break@1.0.4", "", {}, "sha512-Wy0V7+SGUjnF9/TkiM1hKVDPj7jKXduPNboMVtHTA8dySMURWqfg/JZ9E2Sq8JgSJmkl7k7Qe9FLeMSrSraWmQ=="],
 
     "@napi-rs/lzma-linux-x64-gnu": ["@napi-rs/lzma-linux-x64-gnu@1.5.1", "", { "os": "linux", "cpu": "x64" }, "sha512-oTXEIha4SsuXdTA4Iyskj0kpdx2yVXdhd75c2v3xGrHFfVMsbhTPZU/nMPL4sWKo4pBHm3aucLaqGlF696dTyQ=="],
+
+    "@ork/api": ["@ork/api@workspace:packages/api"],
 
     "@ork/app": ["@ork/app@workspace:app"],
 
