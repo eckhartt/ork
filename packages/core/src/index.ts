@@ -19,6 +19,7 @@ export * from './service.js';
 export * from './descriptors.js';
 export * from './git.js';
 export * from './queue.js';
+export * from './operationMarker.js';
 export * from './store.js';
 export * from './migrate.js';
 export * from './format.js';

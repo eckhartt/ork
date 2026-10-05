@@ -16,7 +16,16 @@ import {
 import { bodyVersion, canonicalBody } from './body.js';
 import { Graph } from './graph.js';
 import { WriteQueue } from './queue.js';
-import { newUlid, slugify } from './ids.js';
+import { isUlid, newUlid, slugify } from './ids.js';
+import {
+  assertOperationIdentity,
+  formatOperationMarker,
+  OPERATION_MARKER_VERSION,
+  parseOperationMarker,
+  REVISION_RE,
+  type OperationIdentity,
+  type OperationMarker,
+} from './operationMarker.js';
 import { parseNodeFile, serializeNodeFile } from './fm.js';
 import { parseConfig, type OrkConfig } from './config.js';
 import {
@@ -109,6 +118,166 @@ function assertClaimUnchanged(
       'ORK_VALIDATION',
     );
   }
+}
+
+/**
+ * The edit a conditional body save makes, as a patch: compare the version the
+ * caller read with the body loaded inside the queued mutation, then replace.
+ * The local save and the server seam apply this one rule.
+ */
+function bodyReplacement(
+  id: string,
+  body: string,
+  expectBodyVersion: string,
+): (node: OrkNode) => void {
+  return (node) => {
+    // `node.body` is the body as loaded a moment ago inside this mutation,
+    // canonical since `parseNodeFile` made it so. Comparing versions
+    // rather than text keeps one rule in one place.
+    const current = bodyVersion(node.body);
+    // Absent covers the wire as well as the type: RPC args arrive as an
+    // array, and a client that sends two of them is a client that named no
+    // precondition — which is the refusal, not a default.
+    if (typeof expectBodyVersion !== 'string' || expectBodyVersion === '') {
+      throw new OrkPreconditionRequiredError(id, current);
+    }
+    if (expectBodyVersion !== current) {
+      throw new OrkBodyConflictError(id, node.body, current, expectBodyVersion);
+    }
+    node.body = body;
+  };
+}
+
+interface PatchOptions {
+  allowFrozen?: boolean;
+  rewritesRecord?: boolean;
+  claim?: boolean;
+}
+
+/** What a server mutation names about itself, beyond its arguments. */
+export interface ServerMutationOptions extends OperationIdentity {
+  /**
+   * Refuse unless the data branch is still at this revision when the mutation
+   * reaches the front of the queue. Optional: the starting revision is always
+   * captured inside the queue and recorded in the marker either way.
+   */
+  expectRevision?: string;
+}
+
+/**
+ * The outcome of one server mutation — always one of four, never inferred
+ * from whether a method threw.
+ *
+ * Mapped onto receipt states (spec `01M44SZ5ZZ` §6): `committed` is
+ * committed/changed, `noop` is committed/unchanged, `precommit-failure` is
+ * rejected (no graph mutation, positively established), `uncertain` is
+ * unknown and blocks automatic resubmission.
+ */
+export type ServerMutationOutcome<T> =
+  | ServerCommitted<T>
+  | ServerNoop<T>
+  | ServerPrecommitFailure
+  | ServerUncertain;
+
+/** A content commit landed, verified by reading it back. */
+export interface ServerCommitted<T> {
+  outcome: 'committed';
+  changed: true;
+  result: T;
+  /** The content commit, which carries the marker. */
+  revision: string;
+  /** The revision it was made on — its one parent. */
+  parentRevision: string;
+  marker: OperationMarker;
+  /**
+   * Anything that went wrong after the commit landed: an error answer from a
+   * commit that nonetheless happened, a cache that could not be updated.
+   * Never a reason to doubt the commit, and never undone.
+   */
+  warnings: string[];
+}
+
+/** Every precondition held and the result is the graph as it already is. */
+export interface ServerNoop<T> {
+  outcome: 'noop';
+  changed: false;
+  result: T;
+  /** The unchanged revision. No commit was made. */
+  revision: string;
+}
+
+/** Refused, or failed, with no commit made — and the tree left as found. */
+export interface ServerPrecommitFailure {
+  outcome: 'precommit-failure';
+  error: OrkError;
+  /** The branch head, unchanged; null if even that could not be read. */
+  revision: string | null;
+}
+
+/**
+ * A commit may or may not have landed and the store could not tell which.
+ * Nothing was rolled back: the files are exactly as the failure left them,
+ * for reconciliation against the marker.
+ */
+export interface ServerUncertain {
+  outcome: 'uncertain';
+  error: OrkError;
+  /** The revision the commit would have been made on. */
+  parentRevision: string;
+  /** The head as last read after the attempt, when it could be read at all. */
+  observedRevision: string | null;
+}
+
+/** One commit as the branch has it, for reading a marker back. */
+export interface OperationCommit {
+  revision: string;
+  parents: string[];
+  files: string[];
+  marker: OperationMarker | null;
+}
+
+/** What a planned server mutation would write. */
+interface ServerPlan<T> {
+  file: string;
+  content: string;
+  subject: string;
+  affectedIds: string[];
+  reservedIds: string[];
+  result: T;
+  /**
+   * The edit leaves the graph as it already is, whatever the file's bytes
+   * look like — a canonical no-op. A file whose bytes would not change is
+   * one too.
+   */
+  unchanged?: boolean;
+}
+
+/** A server-path refusal that names a state the store will not touch. */
+function recoveryRequired(message: string): OrkError {
+  return new OrkError(message, 'ORK_RECOVERY_REQUIRED');
+}
+
+/** The marker read back is the marker that was written, field for field. */
+function sameMarker(a: OperationMarker, b: OperationMarker): boolean {
+  return (
+    a.version === b.version &&
+    a.operationId === b.operationId &&
+    a.operation === b.operation &&
+    a.actorId === b.actorId &&
+    a.generation === b.generation &&
+    a.requestDigest === b.requestDigest &&
+    a.auditTime === b.auditTime &&
+    a.parentRevision === b.parentRevision &&
+    a.affectedIds.join(',') === b.affectedIds.join(',') &&
+    a.reservedIds.join(',') === b.reservedIds.join(',')
+  );
+}
+
+function asOrkError(err: unknown, code: string, prefix: string): OrkError {
+  if (err instanceof OrkError) return err;
+  const wrapped = new OrkError(`${prefix}: ${(err as Error)?.message ?? String(err)}`, code);
+  (wrapped as { cause?: unknown }).cause = err;
+  return wrapped;
 }
 
 /** A claim just acquired: the node it is on, its owner, and its token. */
@@ -822,45 +991,54 @@ export class OrkStore {
   async createNode(input: CreateNodeInput): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
-      const raw: Record<string, unknown> = {
-        id: newUlid(),
-        type: input.type,
-        title: input.title,
-        // A node is born at its type's first-listed status: `todo` for a
-        // feature, `proposed` for a decision, `closed` for a session record
-        // that has no earlier state to be in.
-        status: input.status ?? defaultStatus(input.type, this.config),
-      };
-      if (input.parent) raw.parent = input.parent;
-      if (input.edges?.length) raw.edges = input.edges;
-      if (input.bindings && Object.keys(input.bindings).length) raw.bindings = input.bindings;
-      if (input.meta && Object.keys(input.meta).length) {
-        // A node cannot be born claimed: acquisition is its own operation, and
-        // a creation that could seed `claimed` would be one that skipped it.
-        refuseProtectedMeta(input.meta, 'create metadata');
-        raw.meta = input.meta;
-      }
-      const fm = validateFrontmatter(raw, this.config);
-      if (fm.parent && !graph.has(fm.parent)) {
-        throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
-      }
-      for (const edge of fm.edges ?? []) {
-        if (!graph.has(edge.to)) {
-          throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
-        }
-      }
-      const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
-      // Canonical here and not merely trimmed: what the reply carries has to
-      // be byte-identical to what a read of the file will return, or the
-      // version a caller computes from the reply is a version of nothing.
-      const node: OrkNode = { fm, body: canonicalBody(input.body ?? ''), file };
+      const node = this.prepareCreate(graph, input, newUlid());
       await this.writeAndCommit(
-        file,
+        node.file,
         serializeNodeFile(node.fm, node.body),
-        `node: create ${fm.id} ${slugify(fm.title)}`,
+        `node: create ${node.fm.id} ${slugify(node.fm.title)}`,
       );
       return node;
     });
+  }
+
+  /**
+   * Everything a creation checks, against the graph loaded inside its queued
+   * mutation, and the node it would write — shared by the local creation and
+   * the server's reserved one, so the two cannot drift apart on validation.
+   */
+  private prepareCreate(graph: Graph, input: CreateNodeInput, id: string): OrkNode {
+    const raw: Record<string, unknown> = {
+      id,
+      type: input.type,
+      title: input.title,
+      // A node is born at its type's first-listed status: `todo` for a
+      // feature, `proposed` for a decision, `closed` for a session record
+      // that has no earlier state to be in.
+      status: input.status ?? defaultStatus(input.type, this.config),
+    };
+    if (input.parent) raw.parent = input.parent;
+    if (input.edges?.length) raw.edges = input.edges;
+    if (input.bindings && Object.keys(input.bindings).length) raw.bindings = input.bindings;
+    if (input.meta && Object.keys(input.meta).length) {
+      // A node cannot be born claimed: acquisition is its own operation, and
+      // a creation that could seed `claimed` would be one that skipped it.
+      refuseProtectedMeta(input.meta, 'create metadata');
+      raw.meta = input.meta;
+    }
+    const fm = validateFrontmatter(raw, this.config);
+    if (fm.parent && !graph.has(fm.parent)) {
+      throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
+    }
+    for (const edge of fm.edges ?? []) {
+      if (!graph.has(edge.to)) {
+        throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
+      }
+    }
+    const file = `nodes/${fm.id}-${slugify(fm.title)}.md`;
+    // Canonical here and not merely trimmed: what the reply carries has to
+    // be byte-identical to what a read of the file will return, or the
+    // version a caller computes from the reply is a version of nothing.
+    return { fm, body: canonicalBody(input.body ?? ''), file };
   }
 
   private async patchNode(
@@ -868,53 +1046,11 @@ export class OrkStore {
     /** A function when the subject can only be written once the edit is known. */
     message: string | ((node: OrkNode) => string),
     apply: (node: OrkNode, graph: Graph) => void,
-    opts: { allowFrozen?: boolean; rewritesRecord?: boolean; claim?: boolean } = {},
+    opts: PatchOptions = {},
   ): Promise<OrkNode> {
     return this.mutate(async () => {
       const graph = await this.load(true);
-      const existing = graph.get(id);
-      if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
-      if (!opts.allowFrozen && this.frozen(existing)) {
-        throw new OrkFrozenError(id, existing.fm.type, existing.fm.status);
-      }
-      // setBody, setTitle and retype rewrite the record itself; status,
-      // archive, parent, meta, edges and bindings only move it around the
-      // graph, and stay open so triage can still file a session record away.
-      if (opts.rewritesRecord) {
-        this.refuseIfAppAuthored(id, existing.fm.type, 'the store will not rewrite one');
-      }
-
-      const draft: OrkNode = {
-        file: existing.file,
-        body: existing.body,
-        fm: JSON.parse(JSON.stringify(existing.fm)) as NodeFrontmatter,
-      };
-      apply(draft, graph);
-      // The claim fields, checked on the way out rather than on the way in:
-      // `opts.claim` is the only thing in this store allowed to have moved
-      // either of them, and everything else is held to what it read.
-      if (opts.claim !== true) assertClaimUnchanged(id, existing.fm.meta, draft.fm.meta);
-
-      const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
-      if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
-      // Retype into such a type is refused as well. An ordinary node written
-      // by hand and then given app-authored provenance is a forged record on
-      // its own, and it would reopen the rewrite the check above closes:
-      // retype out, edit the body, retype back.
-      if (opts.rewritesRecord) {
-        this.refuseIfAppAuthored(id, fm.type, 'the store will not turn a node into one');
-      }
-      if (fm.parent) {
-        if (!graph.has(fm.parent)) throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
-        if (graph.wouldCycle(id, fm.parent)) {
-          throw new OrkError(`parent ${fm.parent} would create a cycle`, 'ORK_CYCLE');
-        }
-      }
-      for (const edge of fm.edges ?? []) {
-        if (!graph.has(edge.to)) throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
-      }
-
-      const node: OrkNode = { file: existing.file, body: canonicalBody(draft.body), fm };
+      const node = this.preparePatch(graph, id, apply, opts);
       await this.writeAndCommit(
         node.file,
         serializeNodeFile(node.fm, node.body),
@@ -922,6 +1058,63 @@ export class OrkStore {
       );
       return node;
     });
+  }
+
+  /**
+   * Every rule an edit to an existing node is held to — existence, freeze,
+   * app-authored provenance, claim protection, validation, parent and edge
+   * targets — and the node it would write. Shared by the local path and the
+   * server seam, so both refuse exactly the same edits.
+   */
+  private preparePatch(
+    graph: Graph,
+    id: string,
+    apply: (node: OrkNode, graph: Graph) => void,
+    opts: PatchOptions,
+  ): OrkNode {
+    const existing = graph.get(id);
+    if (!existing) throw new OrkError(`no node ${id}`, 'ORK_NOT_FOUND');
+    if (!opts.allowFrozen && this.frozen(existing)) {
+      throw new OrkFrozenError(id, existing.fm.type, existing.fm.status);
+    }
+    // setBody, setTitle and retype rewrite the record itself; status,
+    // archive, parent, meta, edges and bindings only move it around the
+    // graph, and stay open so triage can still file a session record away.
+    if (opts.rewritesRecord) {
+      this.refuseIfAppAuthored(id, existing.fm.type, 'the store will not rewrite one');
+    }
+
+    const draft: OrkNode = {
+      file: existing.file,
+      body: existing.body,
+      fm: JSON.parse(JSON.stringify(existing.fm)) as NodeFrontmatter,
+    };
+    apply(draft, graph);
+    // The claim fields, checked on the way out rather than on the way in:
+    // `opts.claim` is the only thing in this store allowed to have moved
+    // either of them, and everything else is held to what it read.
+    if (opts.claim !== true) assertClaimUnchanged(id, existing.fm.meta, draft.fm.meta);
+
+    const fm = validateFrontmatter({ ...draft.fm } as Record<string, unknown>, this.config);
+    if (fm.id !== existing.fm.id) throw new OrkError('id is immutable', 'ORK_VALIDATION');
+    // Retype into such a type is refused as well. An ordinary node written
+    // by hand and then given app-authored provenance is a forged record on
+    // its own, and it would reopen the rewrite the check above closes:
+    // retype out, edit the body, retype back.
+    if (opts.rewritesRecord) {
+      this.refuseIfAppAuthored(id, fm.type, 'the store will not turn a node into one');
+    }
+    if (fm.parent) {
+      if (!graph.has(fm.parent)) throw new OrkError(`parent ${fm.parent} does not exist`, 'ORK_NOT_FOUND');
+      if (graph.wouldCycle(id, fm.parent)) {
+        throw new OrkError(`parent ${fm.parent} would create a cycle`, 'ORK_CYCLE');
+      }
+    }
+    for (const edge of fm.edges ?? []) {
+      if (!graph.has(edge.to)) throw new OrkError(`edge target ${edge.to} does not exist`, 'ORK_NOT_FOUND');
+    }
+
+    return { file: existing.file, body: canonicalBody(draft.body), fm };
   }
 
   async setStatus(id: string, status: NodeStatus): Promise<OrkNode> {
@@ -1170,27 +1363,9 @@ export class OrkStore {
    * leave behind is the version this caller read.
    */
   async setBody(id: string, body: string, expectBodyVersion: string): Promise<OrkNode> {
-    return this.patchNode(
-      id,
-      `node: body ${id}`,
-      (node) => {
-        // `node.body` is the body as loaded a moment ago inside this mutation,
-        // canonical since `parseNodeFile` made it so. Comparing versions
-        // rather than text keeps one rule in one place.
-        const current = bodyVersion(node.body);
-        // Absent covers the wire as well as the type: RPC args arrive as an
-        // array, and a client that sends two of them is a client that named no
-        // precondition — which is the refusal, not a default.
-        if (typeof expectBodyVersion !== 'string' || expectBodyVersion === '') {
-          throw new OrkPreconditionRequiredError(id, current);
-        }
-        if (expectBodyVersion !== current) {
-          throw new OrkBodyConflictError(id, node.body, current, expectBodyVersion);
-        }
-        node.body = body;
-      },
-      { rewritesRecord: true },
-    );
+    return this.patchNode(id, `node: body ${id}`, bodyReplacement(id, body, expectBodyVersion), {
+      rewritesRecord: true,
+    });
   }
 
   /**
@@ -1231,6 +1406,383 @@ export class OrkStore {
   /** Undoes an archive. The status was never touched, so it comes back intact. */
   async restore(id: string): Promise<OrkNode> {
     return this.setArchived(id, false);
+  }
+
+  // ── server mutation seam ────────────────────────────────────────────
+  //
+  // The additive path the API server writes through (spec `01M44SZ5ZZ`, §1
+  // and §6). Same queue, same validation (`prepareCreate`, `preparePatch`),
+  // and none of the local path's habits that a server cannot afford:
+  //
+  //   - The operation marker is part of the content commit itself. There is
+  //     no second commit, so a commit either carries its operation or is not
+  //     one of the server's.
+  //   - Unknown dirt is refused, not swept: no `add -A`, no residue cleanup.
+  //     Exactly one path is staged, and the index is checked to hold only it.
+  //   - The answer is read off the branch after the attempt, never inferred
+  //     from whether Git exited zero. A commit that landed is never rolled
+  //     back — not for an error answer, not for a cache that failed after it —
+  //     and an attempt the store cannot classify is reported uncertain with
+  //     every file left exactly where it was.
+  //
+  // The local methods above keep their own contract, unchanged.
+
+  /**
+   * Create a node under an ID the caller reserved beforehand.
+   *
+   * The reservation is used at most once: an ID already present on the
+   * branch — as a node, a node file or a file the loader could not read — is
+   * refused before anything is written, so neither a replay of this operation
+   * nor a different one can bring the same node into being twice.
+   *
+   * App-authored types are refused: generic creation does not author records
+   * (spec §4). Every other rule is the local creation's own.
+   */
+  async serverCreateNode(
+    reservedId: string,
+    input: CreateNodeInput,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      if (!isUlid(reservedId)) {
+        throw new OrkError(`reserved node ID '${reservedId}' is not a ULID`, 'ORK_VALIDATION');
+      }
+      await this.refuseUsedReservation(graph, reservedId);
+      if (Object.hasOwn(this.config.types, input.type)) {
+        this.refuseIfAppAuthored(reservedId, input.type, 'generic create will not author one');
+      }
+      const node = this.prepareCreate(graph, input, reservedId);
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `node: create ${reservedId} ${slugify(node.fm.title)}`,
+        affectedIds: [reservedId],
+        reservedIds: [reservedId],
+        result: node,
+      };
+    });
+  }
+
+  /**
+   * Replace a body, but only the body the caller read — the local conditional
+   * save's rule exactly, with a definite outcome. The same canonical body
+   * again is a `noop`: no commit, the unchanged revision.
+   */
+  async serverSetBody(
+    id: string,
+    body: string,
+    expectBodyVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      const node = this.preparePatch(graph, id, bodyReplacement(id, body, expectBodyVersion), {
+        rewritesRecord: true,
+      });
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: `node: body ${id}`,
+        affectedIds: [id],
+        reservedIds: [],
+        result: node,
+        // Compared canonically, so a hand-formatted file holding the same
+        // body is not rewritten into a commit that changes nothing.
+        unchanged: node.body === graph.get(id)?.body,
+      };
+    });
+  }
+
+  /**
+   * One commit as the branch has it — parents, files touched and the marker
+   * it carries, or null. What a caller verifies a committed outcome against,
+   * and what a reconciler reads after an uncertain one.
+   */
+  async readOperationMarker(revision: string): Promise<OperationCommit> {
+    if (typeof revision !== 'string' || !REVISION_RE.test(revision)) {
+      throw new OrkError(`'${revision}' is not a full commit ID`, 'ORK_VALIDATION');
+    }
+    const [self, ...parents] = (
+      await this.seam.git(this.dataDir, 'rev-list', '--parents', '-n1', `${revision}^{commit}`)
+    ).split(' ');
+    const message = await this.seam.git(this.dataDir, 'log', '-1', '--format=%B', self!);
+    const files = await this.seam.git(
+      this.dataDir,
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '--name-only',
+      '-r',
+      '-z',
+      self!,
+    );
+    return {
+      revision: self!,
+      parents,
+      files: files.split('\0').filter(Boolean),
+      marker: parseOperationMarker(message),
+    };
+  }
+
+  /**
+   * The server path's one commit sequence. Everything before the commit is
+   * definite and leaves the tree as found; everything after it is read back
+   * from the branch.
+   */
+  private async serverMutate<T>(
+    op: ServerMutationOptions,
+    plan: (graph: Graph) => Promise<ServerPlan<T>>,
+  ): Promise<ServerMutationOutcome<T>> {
+    return this.mutate(async () => {
+      let parent: string;
+      try {
+        parent = await this.branchHead();
+      } catch (err) {
+        return {
+          outcome: 'precommit-failure',
+          error: asOrkError(err, 'ORK_UNAVAILABLE', 'the data branch head could not be read'),
+          revision: null,
+        };
+      }
+
+      let planned: ServerPlan<T>;
+      let before: string | null;
+      try {
+        assertOperationIdentity(op);
+        if (op.expectRevision !== undefined) {
+          if (typeof op.expectRevision !== 'string' || !REVISION_RE.test(op.expectRevision)) {
+            throw new OrkError('expectRevision must be a full commit ID', 'ORK_VALIDATION');
+          }
+          if (op.expectRevision !== parent) {
+            throw new OrkError(
+              `the data branch is at ${parent}, not the expected ${op.expectRevision} — nothing was written`,
+              'ORK_OBJECT_CONFLICT',
+            );
+          }
+        }
+        await this.refuseUnknownDirt();
+        planned = await plan(await this.load(true));
+        before = await readFile(join(this.dataDir, planned.file), 'utf8').catch((err) => {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw err;
+        });
+      } catch (err) {
+        return {
+          outcome: 'precommit-failure',
+          error: asOrkError(err, 'ORK_UNAVAILABLE', 'refused before commit'),
+          revision: parent,
+        };
+      }
+
+      if (planned.unchanged === true || before === planned.content) {
+        return { outcome: 'noop', changed: false, result: planned.result, revision: parent };
+      }
+
+      const marker: OperationMarker = {
+        version: OPERATION_MARKER_VERSION,
+        operationId: op.operationId,
+        operation: op.operation,
+        actorId: op.actorId,
+        generation: op.generation,
+        requestDigest: op.requestDigest,
+        auditTime: op.auditTime ?? new Date().toISOString(),
+        parentRevision: parent,
+        affectedIds: planned.affectedIds,
+        reservedIds: planned.reservedIds,
+      };
+
+      try {
+        await writeFileAtomic(join(this.dataDir, planned.file), planned.content);
+        await this.seam.git(this.dataDir, 'add', '--', planned.file);
+        const staged = (await this.seam.git(this.dataDir, 'diff', '--cached', '--name-only', '-z'))
+          .split('\0')
+          .filter(Boolean);
+        if (staged.length !== 1 || staged[0] !== planned.file) {
+          throw recoveryRequired(`the index holds ${staged.join(', ')} rather than only ${planned.file}`);
+        }
+      } catch (err) {
+        return this.unwindUncommitted(
+          planned.file,
+          before,
+          parent,
+          asOrkError(err, 'ORK_COMMIT_FAILED', 'staging failed'),
+        );
+      }
+
+      let commitError: unknown = null;
+      try {
+        // No hook of any kind runs here — `--no-verify` alone would still run
+        // prepare-commit-msg, which can rewrite the marker, and post-commit,
+        // which can dirty the tree after the fact — and nothing signs.
+        await this.seam.git(
+          this.dataDir,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'commit.gpgSign=false',
+          ...this.identityFlags,
+          'commit',
+          '--quiet',
+          '--no-verify',
+          '--cleanup=verbatim',
+          '-m',
+          planned.subject,
+          '-m',
+          formatOperationMarker(marker),
+        );
+      } catch (err) {
+        commitError = err;
+      }
+
+      let observed: string | null = null;
+      try {
+        observed = await this.branchHead();
+      } catch {
+        // Unreadable: classified below as uncertain.
+      }
+
+      if (observed === parent) {
+        // The branch did not move, so no commit landed: the attempt is over
+        // and the tree goes back to exactly what it was before it.
+        const reason =
+          commitError ?? new Error('git commit reported success but the branch did not move');
+        return this.unwindUncommitted(
+          planned.file,
+          before,
+          parent,
+          asOrkError(reason, 'ORK_COMMIT_FAILED', 'the commit failed and the branch did not move'),
+        );
+      }
+
+      const uncertain = (why: string): ServerUncertain => {
+        this.cachedActivity = null;
+        const error = recoveryRequired(
+          `operation ${op.operationId}: ${why} — nothing was rolled back; reconcile against the marker`,
+        );
+        if (commitError !== null) (error as { cause?: unknown }).cause = commitError;
+        return { outcome: 'uncertain', error, parentRevision: parent, observedRevision: observed };
+      };
+      if (observed === null) return uncertain('the branch head could not be read after the commit attempt');
+
+      let landed: OperationCommit;
+      try {
+        landed = await this.readOperationMarker(observed);
+      } catch {
+        return uncertain(`the commit at ${observed} could not be read back`);
+      }
+      if (
+        landed.parents.length !== 1 ||
+        landed.parents[0] !== parent ||
+        landed.files.length !== 1 ||
+        landed.files[0] !== planned.file ||
+        landed.marker === null ||
+        !sameMarker(landed.marker, marker)
+      ) {
+        return uncertain(`the branch moved to ${observed}, which is not this operation's commit`);
+      }
+
+      // Committed. From here nothing may undo it: a failure is a warning.
+      const warnings: string[] = [];
+      if (commitError !== null) {
+        warnings.push(`the commit answered with an error but landed: ${(commitError as Error)?.message ?? commitError}`);
+      }
+      try {
+        await this.stampActivity(planned.file);
+      } catch (err) {
+        this.cachedActivity = null;
+        warnings.push(`recency cache update failed and was dropped: ${(err as Error)?.message ?? err}`);
+      }
+      return {
+        outcome: 'committed',
+        changed: true,
+        result: planned.result,
+        revision: observed,
+        parentRevision: parent,
+        marker: landed.marker,
+        warnings,
+      };
+    });
+  }
+
+  /** The data branch's own ref, resolved to a commit. */
+  private async branchHead(): Promise<string> {
+    return this.seam.git(this.dataDir, 'rev-parse', '--verify', `refs/heads/${this.branch}^{commit}`);
+  }
+
+  /**
+   * Put back the one file a server mutation wrote, before any commit landed.
+   * Safe because the tree was clean when the mutation started: the file's
+   * previous content is the committed content. If even this fails the
+   * outcome is still a definite precommit failure — no commit exists — and
+   * the residue is left for the next server write to refuse.
+   */
+  private async unwindUncommitted(
+    file: string,
+    before: string | null,
+    parent: string,
+    error: OrkError,
+  ): Promise<ServerPrecommitFailure> {
+    try {
+      const path = join(this.dataDir, file);
+      if (before === null) await rm(path, { force: true });
+      else await writeFileAtomic(path, before);
+      await this.seam.git(this.dataDir, 'reset', '--quiet', '--', file);
+    } catch (err) {
+      error.message += ` (and the uncommitted write could not be put back: ${(err as Error)?.message ?? err})`;
+    }
+    return { outcome: 'precommit-failure', error, revision: parent };
+  }
+
+  /**
+   * Refuse a reserved ID the branch already holds in any form — a loaded
+   * node, a node file by name, or a file the loader could not read.
+   */
+  private async refuseUsedReservation(graph: Graph, id: string): Promise<void> {
+    const entries = await readdir(join(this.dataDir, 'nodes')).catch(() => [] as string[]);
+    const named = entries.some((entry) => entry === `${id}.md` || entry.startsWith(`${id}-`));
+    const problem = graph.problems.some((p) => p.file.includes(id));
+    if (graph.has(id) || named || problem) {
+      throw new OrkError(`reserved node ID ${id} is already in use — nothing was written`, 'ORK_OBJECT_CONFLICT');
+    }
+  }
+
+  /**
+   * The managed-store rule: a server mutation starts from a tree that holds
+   * exactly the branch head, or it does not start. Untracked files, edits,
+   * staged entries, hidden index flags, an operation in progress or a
+   * detached worktree are all somebody else's state — refused and preserved
+   * for an operator, never swept into this operation's commit.
+   */
+  private async refuseUnknownDirt(): Promise<void> {
+    const symbolic = await this.seam.git(this.dataDir, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+    if (symbolic !== `refs/heads/${this.branch}`) {
+      throw recoveryRequired(
+        `the data worktree is not on refs/heads/${this.branch} — refusing, and leaving it as found`,
+      );
+    }
+    const dirty = (
+      await this.seam.git(this.dataDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+    )
+      .split('\0')
+      .filter((entry) => /^[ -~]{2} /.test(entry))
+      .map((entry) => entry.slice(3));
+    const hidden = (await this.seam.git(this.dataDir, 'ls-files', '-v', '-z'))
+      .split('\0')
+      .filter((entry) => /^[a-zSM] /.test(entry))
+      .map((entry) => entry.slice(2));
+    const inProgress: string[] = [];
+    const markers = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
+    const paths = (
+      await this.seam.git(this.dataDir, 'rev-parse', ...markers.flatMap((m) => ['--git-path', m]))
+    ).split('\n');
+    paths.forEach((path, i) => {
+      if (existsSync(isAbsolute(path) ? path : join(this.dataDir, path))) inProgress.push(markers[i]!);
+    });
+    const found = [...dirty, ...hidden.map((f) => `${f} (hidden index flag)`), ...inProgress];
+    if (found.length === 0) return;
+    throw recoveryRequired(
+      'the data worktree holds changes this operation did not make — refusing, and leaving them ' +
+        `for inspection: ${found.slice(0, 10).join(', ')}${found.length > 10 ? ', …' : ''}`,
+    );
   }
 
   // ── layout ──────────────────────────────────────────────────────────
