@@ -338,6 +338,64 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       alter table graph_publication add column last_published_at text;
     `,
   },
+  {
+    // The initial local-history import (specification `01M44SZ5ZZ` §2, §10).
+    // `graph_registration` is rebuilt, rows and columns unchanged, so that a
+    // registration's import mode may be `local-history`. `graph_import`
+    // binds a local-history registration's import ID to exactly one captured
+    // manifest (its canonical digest, source head and bundle hash): a resume
+    // under the same import ID revalidates against that binding, and a
+    // different capture is never imported under it. Its phase records how far
+    // staging got; the imported head is the captured data-branch head and the
+    // candidate head the one documented server-format conversion on top.
+    name: '0006-history-import',
+    sql: `
+      create table graph_registration_0006 (
+        graph_id text primary key,
+        provider text not null check (provider = 'github'),
+        repository_id text not null check (repository_id glob '[1-9]*' and repository_id not glob '*[^0-9]*' and length(repository_id) <= 20),
+        display_owner text not null,
+        display_name text not null,
+        installation_id text not null check (installation_id glob '[1-9]*' and installation_id not glob '*[^0-9]*'),
+        lifecycle text not null check (lifecycle in ('staging', 'verified', 'active', 'needs-recovery')),
+        lifecycle_reason text,
+        storage text not null check (storage in ('reserved', 'started', 'enrolled')),
+        import_id text not null unique,
+        import_mode text not null check (import_mode in ('new-graph', 'local-history')),
+        verification_health text not null check (verification_health in ('healthy', 'degraded')),
+        verification_reason text,
+        last_verified_at text,
+        fork_of text,
+        publication_ref text,
+        recovery_repository_id text,
+        recovery_ref text,
+        registered_at text not null,
+        verified_at text,
+        activated_at text,
+        unique (provider, repository_id),
+        check ((verification_health = 'degraded') = (verification_reason is not null)),
+        check ((recovery_repository_id is null) = (recovery_ref is null))
+      ) strict;
+      insert into graph_registration_0006 select * from graph_registration;
+      drop table graph_registration;
+      alter table graph_registration_0006 rename to graph_registration;
+      create table graph_import (
+        graph_id text primary key,
+        import_id text not null unique,
+        manifest_digest text not null,
+        source_head text not null,
+        bundle_sha256 text not null,
+        phase text not null check (phase in ('bound', 'copied', 'enrolled', 'verified')),
+        imported_head text,
+        candidate_head text,
+        reason text,
+        bound_at text not null,
+        verified_at text,
+        check (phase = 'bound' or imported_head is not null),
+        check (phase not in ('enrolled', 'verified') or candidate_head is not null)
+      ) strict;
+    `,
+  },
 ];
 
 const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;
@@ -650,6 +708,27 @@ export interface ManagedStateService {
    */
   enrollNewGraph(options?: EnrollNewGraphOptions): Promise<{ graphId: string; generation: string; acceptedHead: string; store: OrkStore }>;
   /**
+   * Stage and enroll a graph whose history comes from an initial import
+   * (specification `01M44SZ5ZZ` §10). Under the reserved graph ID's root and
+   * permanent lock, `populate` fills the graph's managed repository — created
+   * empty, or exactly as an interrupted attempt left it (validated, never
+   * deleted or replaced) — through that graph's own supervised seams, and
+   * returns the head to enroll. The data branch must then be at that head as
+   * this service's format-4 server-authority graph with a clean, attached
+   * worktree (every start-time check), and it is enrolled with a fresh
+   * generation in one protected transaction with `alongside`. Anything else
+   * throws, records nothing, and leaves every file for inspection.
+   */
+  enrollImportedGraph(options: EnrollImportedGraphOptions): Promise<{ graphId: string; generation: string; acceptedHead: string }>;
+  /**
+   * Open a disposable graph root that is never enrolled — an import's smoke
+   * derivative — under its own permanent lock, created fresh (refused if the
+   * root exists). The caller drains it with `close()`; whatever is left on
+   * disk afterwards is the caller's to discard, and a crash leaves it as an
+   * orphan, preserved like any other.
+   */
+  openDisposableGraph(graphId: string): Promise<ManagedGraph>;
+  /**
    * Run every start-time check on an admitted graph now — root, Git links,
    * data branch at the accepted head, format and identity, clean worktree —
    * and return the reasons it fails (empty: it checks).
@@ -767,6 +846,16 @@ export interface EnrollNewGraphOptions {
    * there is ever deleted; a failure leaves it for inspection.
    */
   resume?: boolean;
+  /** Changes made in the very protected transaction that enrolls the graph. */
+  alongside?: (db: Database, enrolled: { graphId: string; generation: string; acceptedHead: string }) => void;
+}
+
+/** How `enrollImportedGraph` stages its store. */
+export interface EnrollImportedGraphOptions {
+  /** The graph ID the registration reserved. */
+  graphId: string;
+  /** Fill the managed repository and return the head to enroll. */
+  populate: (graph: ManagedGraph, authority: ServerAuthority) => Promise<string>;
   /** Changes made in the very protected transaction that enrolls the graph. */
   alongside?: (db: Database, enrolled: { graphId: string; generation: string; acceptedHead: string }) => void;
 }
@@ -1150,6 +1239,65 @@ export async function startManagedState(
         await graph.close();
         throw err;
       }
+    },
+    async enrollImportedGraph(enroll) {
+      if (closedReason !== null || !metadata.admission.open) {
+        throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
+      }
+      const graphId = enroll.graphId;
+      if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(graphId)) throw new OrkError(`${graphId} is not a graph ID`, 'ORK_VALIDATION');
+      if (metadata.read((db) => db.query('select 1 from graph_enrollment where graph_id = ?').get(graphId)) !== null) {
+        throw new OrkError(`graph ${graphId} is already enrolled`, 'ORK_OBJECT_CONFLICT');
+      }
+      const root = join(options.home, 'graphs', graphId);
+      if (!present(root)) {
+        mkdirSync(root, { mode: 0o700 });
+        graphsDir.sync();
+      } else {
+        checkPrivateDir(root, `graph ${graphId}'s root`);
+      }
+      const authority: ServerAuthority = { serviceId, graphId };
+      const graph = await managed.openGraph(graphId, { create: true, boundary: graphBoundary(graphId) });
+      try {
+        const acceptedHead = await enroll.populate(graph, authority);
+        if (!REVISION_ID.test(acceptedHead)) throw new OrkError(`the import did not name a head to enroll`, ORK_RECOVERY_REQUIRED);
+        const reasons = await checkGraph(
+          graph,
+          { branch: DATA_BRANCH, accepted_head: acceptedHead, format: SERVER_MANIFEST_FORMAT, root_observation: null },
+          root,
+          authority,
+        );
+        if (reasons.length > 0) {
+          throw new OrkError(`graph ${graphId}'s staged import does not check: ${reasons.map((r) => r.message).join('; ')}`, ORK_RECOVERY_REQUIRED);
+        }
+        const generation = random256();
+        metadata.transact((db) => {
+          db.query(
+            'insert into graph_enrollment (graph_id, store_id, format, branch, accepted_head, generation, root_observation, enrolled_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
+          ).run(graphId, newStoreId(), SERVER_MANIFEST_FORMAT, DATA_BRANCH, acceptedHead, generation, canonicalJson(observe(root)), now());
+          enroll.alongside?.(db, { graphId, generation, acceptedHead });
+        });
+        admitted.set(graphId, graph);
+        graphState.set(graphId, { state: 'ready', reasons: [], holders: null, generation, acceptedHead });
+        return { graphId, generation, acceptedHead };
+      } catch (err) {
+        // Everything the attempt made stays, for inspection and an explicit resume.
+        await graph.close();
+        throw err;
+      }
+    },
+    async openDisposableGraph(graphId) {
+      if (closedReason !== null || !metadata.admission.open) {
+        throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
+      }
+      if (metadata.read((db) => db.query('select 1 from graph_enrollment where graph_id = ?').get(graphId)) !== null) {
+        throw new OrkError(`graph ${graphId} is enrolled; a disposable graph never is`, 'ORK_OBJECT_CONFLICT');
+      }
+      const root = join(options.home, 'graphs', graphId);
+      if (present(root)) throw new OrkError(`${root} already exists; never adopted`, ORK_MANAGED_ROOT);
+      mkdirSync(root, { mode: 0o700 });
+      graphsDir.sync();
+      return managed.openGraph(graphId, { create: true, boundary: rootBoundary });
     },
     async checkGraphNow(graphId) {
       const graph = service.graph(graphId);

@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, 
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
 import { isUlid } from '../ids.js';
-import { OrkStore } from '../store.js';
+import { DATA_BRANCH, OrkStore } from '../store.js';
 import type { ServerAuthority } from '../format.js';
 import { OrkError } from '../types.js';
 import { acquirePermanentLock, heldInThisProcess, type PermanentLock } from './lock.js';
@@ -584,6 +584,89 @@ export function publicationArgs(
   };
 }
 
+// ── initial history import ──────────────────────────────────────────────
+
+/**
+ * The initial history import's own supervised capability (specification
+ * `01M44SZ5ZZ` §9, §10): read a captured Git bundle that the service has
+ * already copied into the graph's own `imports/` directory, bring its objects
+ * into the managed repository, create its refs without moving any, and read
+ * back the inventory verification compares. A closed set of fixed
+ * invocations built here — no caller path, URL, remote, refspec or option.
+ * The bundle is a file of objects and refs: no source configuration, hook or
+ * alternates file can arrive through it, and the staged repository keeps the
+ * same configuration and link checks as every managed repository.
+ */
+export type ImportRequest =
+  | { kind: 'bundle-verify'; bundle: string }
+  | { kind: 'bundle-heads'; bundle: string }
+  | { kind: 'unbundle'; bundle: string }
+  /** Create a ref that does not exist yet (never moves one): an import provenance ref, or the data branch. */
+  | { kind: 'create-ref'; ref: string; revision: string }
+  | { kind: 'refs' }
+  | { kind: 'commits'; revisions: string[] }
+  | { kind: 'reachable'; revisions: string[] }
+  | { kind: 'sizes' }
+  | { kind: 'tree'; revision: string }
+  | { kind: 'fsck' };
+
+/** `refs/ork/import/<import ULID>/<source ref without refs/>`, for the graph refs a capture copies. */
+const IMPORT_REF = /^refs\/ork\/import\/[0-7][0-9A-HJKMNP-TV-Z]{25}\/(?:heads|ork|ork-recovery)\/(?!.*(?:\.\.|\/\/|@\{|\.lock(?:\/|$)))[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}(?<![./])$/;
+const IMPORT_BUNDLE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}\.bundle$/;
+
+/** Check one import request against the graph's own root and return the arguments its child runs. Throws `ORK_GIT_REFUSED`. */
+export function importArgs(request: ImportRequest, graphRoot: string, dataBranch: string): string[] {
+  const refuse = (why: string): never => {
+    throw new OrkError(`managed git refused import: ${why}`, ORK_GIT_REFUSED);
+  };
+  const full = (rev: unknown): string => (typeof rev === 'string' && FULL_COMMIT.test(rev) ? rev : refuse('a revision is one full object ID'));
+  const bundle = (path: unknown): string => {
+    const dir = join(graphRoot, 'imports');
+    if (typeof path !== 'string' || resolve(path) !== path || dirname(path) !== dir || !IMPORT_BUNDLE.test(basename(path))) {
+      return refuse('the bundle must be the graph\'s own imports/<import ID>.bundle');
+    }
+    try {
+      const d = lstatSync(dir);
+      const f = lstatSync(path);
+      if (!d.isDirectory() || (d.mode & 0o077) !== 0 || !f.isFile() || (f.mode & 0o077) !== 0) refuse('the import directory and bundle must be owner-only plain entries');
+    } catch (err) {
+      if (err instanceof OrkError) throw err;
+      refuse('the bundle is not there');
+    }
+    return path;
+  };
+  const revisions = (list: unknown): string[] =>
+    Array.isArray(list) && list.length > 0 && list.length <= 1000 ? list.map(full) : refuse('name 1 to 1000 revisions');
+  switch (request?.kind) {
+    case 'bundle-verify':
+      return ['bundle', 'verify', '--quiet', bundle(request.bundle)];
+    case 'bundle-heads':
+      return ['bundle', 'list-heads', bundle(request.bundle)];
+    case 'unbundle':
+      return ['bundle', 'unbundle', bundle(request.bundle)];
+    case 'create-ref': {
+      const ref = request.ref;
+      if (typeof ref !== 'string' || (!IMPORT_REF.test(ref) && ref !== `refs/heads/${dataBranch}`)) refuse(`ref ${String(ref)} is not an import ref or the data branch`);
+      const revision = full(request.revision);
+      return ['update-ref', '--no-deref', ref, revision, '0'.repeat(revision.length)];
+    }
+    case 'refs':
+      return ['for-each-ref', '--format=%(refname) %(objectname)'];
+    case 'commits':
+      return ['rev-list', '--parents', ...revisions(request.revisions)];
+    case 'reachable':
+      return ['rev-list', '--objects', '--no-object-names', ...revisions(request.revisions)];
+    case 'sizes':
+      return ['cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype) %(objectsize)'];
+    case 'tree':
+      return ['ls-tree', '-r', '-l', '-z', '--full-tree', full(request.revision)];
+    case 'fsck':
+      return ['fsck', '--full', '--no-dangling', '--no-progress'];
+    default:
+      return refuse('unknown import request');
+  }
+}
+
 /** Configuration keys a managed repository may carry: what `git init` writes, nothing else. */
 const LOCAL_CONFIG = new Set([
   'core.repositoryformatversion',
@@ -784,6 +867,11 @@ export interface ManagedGraph {
    * Never reachable through `spawn`.
    */
   publication(request: PublicationRequest): Promise<GitResult>;
+  /**
+   * The initial history import's own supervised capability (`importArgs`).
+   * Never reachable through `spawn`.
+   */
+  importHistory(request: ImportRequest): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
   /** Close this graph's admission with a reason; nothing further starts. */
@@ -1107,6 +1195,11 @@ class ManagedGraphImpl implements ManagedGraph {
   async publication(request: PublicationRequest): Promise<GitResult> {
     const invocation = publicationArgs(request, this.input.identity);
     return this.run(this.repository, () => invocation.args, true, invocation.env);
+  }
+
+  async importHistory(request: ImportRequest): Promise<GitResult> {
+    const args = importArgs(request, this.input.root, DATA_BRANCH);
+    return this.internal(this.repository, args);
   }
 
   holders(): HolderScan {
