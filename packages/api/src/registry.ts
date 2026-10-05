@@ -595,6 +595,10 @@ export class GraphRegistry {
         if (target.grant.contents !== 'write') throw new OrkError('the GitHub App needs contents write on the recovery target', 'ORK_SCOPE_DENIED');
         // The installation the App reaches the recovery repository through: checkpoints check access, and upload, through it.
         recovery = { repositoryId: target.repository.repositoryId, ref: args.recovery.ref, installationId: target.grant.installationId };
+        // Graph publication and recovery checkpoints would write one branch: refuse rather than let them collide.
+        if (recovery.repositoryId === repository.repositoryId && recovery.ref === publicationRef) {
+          throw new OrkError('the recovery ref cannot be the graph repository\'s own publication ref', 'ORK_VALIDATION');
+        }
       }
 
       // Reserve (or refresh the reservation) before any storage work.

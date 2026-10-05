@@ -621,9 +621,13 @@ function remoteOf(
  * every remote update carries a lease built here from its validated ref and
  * expected value — absent for an immutable checkpoint ref (create only),
  * the observed commit for the recovery branch (compare-and-swap) — so a ref
- * a racer wrote between inspection and push is refused, never moved.
- * The commit's private index file is the caller's to remove: this module
- * never unlinks.
+ * a racer wrote between inspection and push is refused, never moved. A
+ * `refs/heads/` update with an expected commit is also checked here, before
+ * the push, to be a fast-forward of it (`merge-base --is-ancestor` in the
+ * graph's own repository): the lease alone would let a matching branch be
+ * rewound to an unrelated commit, so the boundary does not rely on its
+ * caller for that. The commit's private index file is the caller's to
+ * remove: this module never unlinks.
  */
 export type CheckpointRequest =
   /** This checkpoint's local pins: `for-each-ref` under its prefix. */
@@ -682,7 +686,7 @@ export function checkpointArgs(
   request: CheckpointRequest,
   graphRoot: string,
   identity: ManagedGitIdentity,
-): Array<{ args: string[]; env: NodeJS.ProcessEnv; remote: boolean }> {
+): Array<{ args: string[]; env: NodeJS.ProcessEnv; remote: boolean; guard?: string }> {
   const refuse = (why: string): never => {
     throw new OrkError(`managed git refused checkpoint: ${why}`, ORK_GIT_REFUSED);
   };
@@ -749,8 +753,18 @@ export function checkpointArgs(
       if (!updates.every((u) => u.expect === null || (typeof u.expect === 'string' && FULL_COMMIT.test(u.expect)))) refuse('a lease expects absence or one full object ID');
       // The lease is built here, per validated ref: empty (absent) or one full object ID. Never a caller option.
       const leases = updates.map((u, i) => `--force-with-lease=${refs[i]}:${u.expect === null ? '' : full(u.expect)}`);
+      // A branch update with an expected commit must fast-forward it: proven locally before anything reaches the remote.
+      const ancestry = updates
+        .filter((u, i) => u.expect !== null && PUBLICATION_REF.test(refs[i]!))
+        .map((u) => ({
+          args: [...local, 'merge-base', '--is-ancestor', full(u.expect), full(u.revision)],
+          env: {},
+          remote: false,
+          guard: 'a recovery branch update must fast-forward its expected commit',
+        }));
       const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
       return [
+        ...ancestry,
         {
           args: [...base, 'push', '--porcelain', '--atomic', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', ...leases, url, ...refspecs],
           env,
@@ -1399,6 +1413,8 @@ class ManagedGraphImpl implements ManagedGraph {
       // A commit's last step names the tree its previous step wrote.
       const args = request.kind === 'commit' && i === steps.length - 1 ? [...step.args.slice(0, step.args.indexOf('commit-tree') + 1), tree!, ...step.args.slice(step.args.indexOf('commit-tree') + 1)] : step.args;
       last = await this.run(this.repository, () => args, true, step.env, step.remote ? options.signal : undefined);
+      // A guard that does not hold refuses the request; nothing after it runs.
+      if (step.guard !== undefined && last.code !== 0) throw new OrkError(`managed git refused checkpoint: ${step.guard}`, ORK_GIT_REFUSED);
       if (last.code !== 0) break;
       if (request.kind === 'commit' && args.includes('write-tree')) {
         tree = last.stdout.trim();

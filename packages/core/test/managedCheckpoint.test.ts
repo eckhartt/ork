@@ -73,7 +73,7 @@ describe('checkpointArgs', () => {
 
   it('reaches only the configured remote, with checkpoint refs and a refs/heads/ branch: leased atomic push, no force or deletion', () => {
     const PREV = 'b'.repeat(40);
-    const [push] = args({
+    const steps = args({
       kind: 'push',
       target,
       updates: [
@@ -81,6 +81,12 @@ describe('checkpointArgs', () => {
         { revision: REV, ref: 'refs/heads/ork-recovery', expect: PREV },
       ],
     });
+    // The branch update is first proven a fast-forward of its expected commit, locally; the immutable ref needs no such guard.
+    expect(steps).toHaveLength(2);
+    expect(words(steps[0]!.args)).toEqual(['merge-base', '--is-ancestor', PREV, REV]);
+    expect(steps[0]).toMatchObject({ remote: false, guard: expect.any(String) });
+    const push = steps[1];
+    expect(push!.guard).toBeUndefined();
     const w = words(push!.args);
     expect(w.slice(0, 1)).toEqual(['push']);
     expect(w).toContain('--atomic');
@@ -100,6 +106,8 @@ describe('checkpointArgs', () => {
     refused({ kind: 'push', target, updates: [{ revision: '', ref: GRAPH_REF, expect: null }] });
     refused({ kind: 'push', target: { ...target, repository: '../1002.git' }, updates: [{ revision: REV, ref: GRAPH_REF, expect: null }] });
     refused({ kind: 'push', target: { transport: { scheme: 'ssh', host: 'x' }, repository: 'a/b' }, updates: [{ revision: REV, ref: GRAPH_REF, expect: null }] });
+    // A branch created (expected absent) and immutable refs carry no ancestry guard: there is nothing to rewind.
+    expect(args({ kind: 'push', target, updates: [{ revision: REV, ref: 'refs/heads/ork-recovery', expect: null }] }).filter((x) => x.guard !== undefined)).toEqual([]);
     const [inspect] = args({ kind: 'inspect', target, refs: [GRAPH_REF] });
     expect(words(inspect!.args).slice(0, 2)).toEqual(['ls-remote', '--refs']);
     refused({ kind: 'inspect', target, refs: ['refs/*'] });

@@ -796,3 +796,55 @@ describe.skipIf(!READY)('review fixes: recovery installation, privacy at upload,
     await stop(f.service);
   });
 });
+
+describe.skipIf(!READY)('review delta: the runner boundary enforces fast-forward; registration refuses colliding targets', () => {
+  it('L1: the capability itself refuses a recovery branch update that matches its lease but rewinds to an unrelated commit', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    await create(f, a);
+    const last = await covered(f, a);
+    const branch = remoteRef(a.recoveryRemote, RECOVERY_REF)!;
+    expect(branch).toBe(last.manifestCommit);
+    const graph = f.service.managed.graph(a.graphId);
+    const target = { transport: { scheme: 'file' as const, root: f.remoteRoot }, repository: `${a.recoveryRepositoryId}.git` };
+    const credential = { username: 'x-access-token', secret: 'fixture-delta-token' };
+    // The graph's accepted head: present locally, unrelated to the manifest history. The lease matches the branch exactly.
+    const unrelated = acceptedOf(f, a);
+    await expect(
+      graph.checkpoint({ kind: 'push', target, credential, updates: [{ revision: unrelated, ref: RECOVERY_REF, expect: branch }] }),
+    ).rejects.toMatchObject({ code: 'ORK_GIT_REFUSED' });
+    // Rewinding to an older manifest (an ancestor, not a descendant) is refused the same way.
+    await create(f, a);
+    const next = await covered(f, a);
+    await expect(
+      graph.checkpoint({ kind: 'push', target, credential, updates: [{ revision: last.manifestCommit, ref: RECOVERY_REF, expect: next.manifestCommit }] }),
+    ).rejects.toMatchObject({ code: 'ORK_GIT_REFUSED' });
+    expect(remoteRef(a.recoveryRemote, RECOVERY_REF)).toBe(next.manifestCommit);
+    // An object the graph does not have cannot prove ancestry either.
+    await expect(
+      graph.checkpoint({ kind: 'push', target, credential, updates: [{ revision: next.manifestCommit, ref: RECOVERY_REF, expect: 'f'.repeat(40) }] }),
+    ).rejects.toMatchObject({ code: 'ORK_GIT_REFUSED' });
+    expect(remoteRef(a.recoveryRemote, RECOVERY_REF)).toBe(next.manifestCommit);
+    await stop(f.service);
+  });
+
+  it('L2: registration refuses a recovery target that is the graph repository\'s own publication ref; another ref there is allowed', async () => {
+    const f = await cpFixture();
+    f.gh.grant('7001', { repositoryId: '1007', owner: 'acme', name: 'solo', private: true });
+    f.gh.grant('7001', { repositoryId: '1008', owner: 'acme', name: 'solo-two', private: true });
+    const graphs = peek(f.roots, (db) => (db.query('select count(*) as n from graph_registration').get() as { n: number }).n);
+    await expect(
+      f.service.registry.register(ADMIN, { repository: 'acme/solo', publicationRef: 'refs/heads/ork-graph', recoveryRepository: 'acme/solo', recoveryRef: 'refs/heads/ork-graph' }),
+    ).rejects.toMatchObject({ code: 'ORK_VALIDATION' });
+    expect(peek(f.roots, (db) => (db.query('select count(*) as n from graph_registration').get() as { n: number }).n)).toBe(graphs);
+    // The same private repository under a distinct recovery ref does not collide.
+    const ok = await f.service.registry.register(ADMIN, {
+      repository: 'acme/solo-two',
+      publicationRef: 'refs/heads/ork-graph',
+      recoveryRepository: 'acme/solo-two',
+      recoveryRef: RECOVERY_REF,
+    });
+    expect(ok.registration.recovery).toEqual({ repositoryId: '1008', ref: RECOVERY_REF });
+    await stop(f.service);
+  });
+});
