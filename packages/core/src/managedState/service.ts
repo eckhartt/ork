@@ -1,0 +1,1208 @@
+import type { Database } from 'bun:sqlite';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, constants, copyFileSync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { canonicalJson } from '../remote/canonical.js';
+import { DATA_BRANCH, OrkStore } from '../store.js';
+import type { GitResult } from '../git.js';
+import { OrkError } from '../types.js';
+import { newUlid } from '../ids.js';
+import { acquirePermanentLock, heldInThisProcess, type PermanentLock } from '../supervised/lock.js';
+import {
+  checkGitLinks,
+  openManagedService,
+  OrkHeldError,
+  ORK_MANAGED_ROOT,
+  ORK_SERVICE_HELD,
+  type ManagedGraph,
+  type ManagedService,
+  type ManagedServiceOptions,
+  type StopReport,
+} from '../supervised/managed.js';
+import { describeHolders, scanHolders, type HolderScan } from '../supervised/procfs.js';
+import {
+  checkPrivateDir,
+  observationDrift,
+  observe,
+  present,
+  readPrivate,
+  replaceDurably,
+  retain,
+  type Observation,
+  type Retained,
+} from './durable.js';
+import {
+  ORK_ALREADY_INITIALIZED,
+  ORK_RECOVERY_REQUIRED,
+  ProtectedDatabase,
+  protectedStateDigest,
+  random256,
+  readDatabaseState,
+  readWitness,
+  sameState,
+  writeWitness,
+  WITNESS_FORMAT,
+  PROTOCOL_MIGRATION,
+  migrationChecksum,
+  type DatabaseState,
+  type Migration,
+  type TransactionFaults,
+  type Witness,
+} from './protectedDb.js';
+import { Database as SqliteDatabase } from 'bun:sqlite';
+
+/**
+ * Explicit bootstrap, ordinary start, restart diagnostics and controlled
+ * maintenance for a managed service home (specification `01M44SZ5ZZ` §9).
+ *
+ * Two private roots, deliberately separate:
+ *
+ * - The **service home** — the managed tree: `service.lock`, the service
+ *   metadata database `service.db`, `graphs/<graphId>/` (each with its
+ *   `graph.lock` and managed `repo/`) and the Git scratch `git-env/`.
+ * - The **host state** — independent protected state outside the replaceable
+ *   managed tree: `host.lock`, the enrollment record `enrollment.json` and
+ *   `witness/<kind>.witness.json` for each protected database. Copying or
+ *   restoring an older home does not bring an older witness with it.
+ *
+ * **Bootstrap** (`initializeManagedService`) is the only way metadata comes
+ * into existence. **Ordinary start** (`startManagedState`) never creates a
+ * database, witness, enrollment or graph, never applies a migration, and
+ * never adopts what it finds: it acquires ownership, validates the protected
+ * roots and enrollment, opens the service database against its witness, then
+ * checks every enrolled graph's lock, Git link state, format, accepted head
+ * and clean worktree. Its diagnosis is one of:
+ *
+ * - `ready` — metadata matches its witness and every enrolled graph checks;
+ * - `needs-recovery` — metadata is admitted, but at least one graph's
+ *   history, store or worktree is missing or unexpected; those graphs are
+ *   not admitted, the rest are;
+ * - `maintenance` — the service root or a protected database's identity or
+ *   state is uncertain; nothing is admitted;
+ * - `held-by-survivors` — a lock is still held by another process (named
+ *   from `/proc` where it can be, counted as uninspectable where not).
+ *
+ * **What stat values do not prove.** Enrollment records the home's and the
+ * database file's device, inode, birth time and mount, and a difference after
+ * restart refuses into maintenance. Equal values prove nothing: a same-stat
+ * replacement is caught only when the *state* differs from the witness (an
+ * older copy, a lost receipt, a resurrected credential), and an exact
+ * coherent copy of the whole expected state is not detectable by these
+ * values at all and is not promised to be. Deliberate copies, moves and
+ * restores are stopped-service maintenance (`reenrollValidated`,
+ * `restoreVerified`), never something a start adopts.
+ *
+ * **Maintenance never repairs by accepting what it found.** Re-enrollment
+ * requires the database to be in a state the witness vouches for — its
+ * current state, or the state just before an unacknowledged transaction —
+ * and the operator to name that state. Anything else needs a verified
+ * restore: a new database incarnation, fresh graph generations, and every
+ * migration's restore step (no usable credential survives). The superseded
+ * database is preserved beside it; nothing is deleted.
+ */
+
+export const HOST_LOCK = 'host.lock';
+export const ENROLLMENT_FILE = 'enrollment.json';
+export const WITNESS_DIR = 'witness';
+export const SERVICE_DB = 'service.db';
+export const SERVICE_KIND = 'service';
+const ENROLLMENT_FORMAT = 'ork-enrollment-v1';
+
+/** The service is not initialized, or its enrollment does not describe these roots. */
+export const ORK_NOT_INITIALIZED = 'ORK_NOT_INITIALIZED';
+/** The host-state lock is held by another process. */
+export const ORK_HOST_STATE_HELD = 'ORK_HOST_STATE_HELD';
+
+/** The service metadata's forward-only migrations, after the protocol's own. Never edit one; append. */
+export const SERVICE_MIGRATIONS: readonly Migration[] = [
+  {
+    name: '0001-service-identity',
+    sql: `
+      create table service_identity (
+        singleton integer primary key check (singleton = 1),
+        service_id text not null,
+        initialized_at text not null,
+        initialized_by text not null
+      ) strict;
+      create table graph_enrollment (
+        graph_id text primary key,
+        store_id text not null unique,
+        format integer not null,
+        branch text not null,
+        accepted_head text not null,
+        generation text not null,
+        root_observation text not null,
+        enrolled_at text not null
+      ) strict;
+      create table maintenance_log (
+        position integer primary key,
+        at text not null,
+        actor text not null,
+        action text not null,
+        detail text not null
+      ) strict;
+    `,
+    // A restored graph is a new authority: fresh generation, and its store is
+    // enrolled again (a new store ID) once it has been verified.
+    onRestore(db: Database): void {
+      const rows = db.query<{ graph_id: string }, []>('select graph_id from graph_enrollment').all();
+      for (const row of rows) {
+        db.query('update graph_enrollment set generation = ?, store_id = ? where graph_id = ?').run(
+          random256(),
+          newStoreId(),
+          row.graph_id,
+        );
+      }
+    },
+  },
+];
+
+const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;
+const newServiceId = (): string => `svc-${randomBytes(16).toString('hex')}`;
+const now = (): string => new Date().toISOString();
+
+/** The checked OS identity a maintenance record names — never a caller-supplied string. */
+export function osActor(): string {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  let name = '?';
+  try {
+    name = userInfo().username;
+  } catch {
+    // Unnamed uid.
+  }
+  return `${name} (uid ${uid})`;
+}
+
+function logMaintenance(db: Database, action: string, detail: unknown): void {
+  db.query('insert into maintenance_log (at, actor, action, detail) values (?, ?, ?, ?)').run(
+    now(),
+    osActor(),
+    action,
+    canonicalJson(detail),
+  );
+}
+
+// ── enrollment ──────────────────────────────────────────────────────────
+
+/** The host-state enrollment record. Non-secret. */
+export interface Enrollment {
+  format: typeof ENROLLMENT_FORMAT;
+  serviceId: string;
+  home: string;
+  hostState: string;
+  homeObservation: Observation;
+  databases: Record<string, { file: string; incarnation: string; observation: Observation }>;
+  enrolledAt: string;
+}
+
+function readEnrollment(hostState: Retained): Enrollment | null {
+  const path = join(hostState.path, ENROLLMENT_FILE);
+  if (!present(path)) return null;
+  let value: Enrollment;
+  try {
+    value = JSON.parse(readPrivate(path, 'the enrollment record')) as Enrollment;
+  } catch (err) {
+    throw new OrkError(`${path} is not an enrollment record this service wrote: ${(err as Error).message}`, ORK_NOT_INITIALIZED);
+  }
+  if (value?.format !== ENROLLMENT_FORMAT || typeof value.serviceId !== 'string' || typeof value.databases !== 'object') {
+    throw new OrkError(`${path} is not an enrollment record this service wrote`, ORK_NOT_INITIALIZED);
+  }
+  return value;
+}
+
+function writeEnrollment(hostState: Retained, enrollment: Enrollment): void {
+  replaceDurably(hostState, ENROLLMENT_FILE, `${canonicalJson(enrollment)}\n`);
+}
+
+export interface ManagedStateLayout {
+  /** The service home: the managed tree. */
+  home: string;
+  /** Protected host state, outside the home and not containing it. */
+  hostState: string;
+  /** This build's service migrations; defaults to `SERVICE_MIGRATIONS`. */
+  migrations?: readonly Migration[];
+}
+
+function checkLayout(layout: ManagedStateLayout): void {
+  const home = resolve(layout.home);
+  const host = resolve(layout.hostState);
+  checkPrivateDir(home, 'the service home');
+  checkPrivateDir(host, 'the host state');
+  const inside = (a: string, b: string): boolean => {
+    const rel = relative(b, a);
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  };
+  if (home === host || inside(home, host) || inside(host, home)) {
+    throw new OrkError(
+      `the host state ${host} and the service home ${home} must be separate roots, neither inside the other`,
+      ORK_MANAGED_ROOT,
+    );
+  }
+}
+
+/** The locks and held directories a maintenance or bootstrap operation works under. */
+interface Owned {
+  hostLock: PermanentLock;
+  homeLock: PermanentLock;
+  hostDir: Retained;
+  homeDir: Retained;
+  witnessDir: Retained | null;
+  release(): void;
+}
+
+function heldBy(path: string, code: string, what: string): OrkHeldError {
+  const here = heldInThisProcess(path);
+  const scan = scanHolders(statIds(path), { exclude: [process.pid] });
+  return new OrkHeldError(
+    `${what} is held: ${path} is ${here !== null ? 'held by this process already' : describeHolders(scan)}. ` +
+      'no timeout breaks this — it frees when the last holder exits',
+    code,
+    path,
+    scan,
+  );
+}
+
+function statIds(path: string): { dev: bigint; ino: bigint } {
+  const stats = retain(path, 'file', 'the lock file');
+  try {
+    return { dev: stats.dev, ino: stats.ino };
+  } finally {
+    stats.close();
+  }
+}
+
+/** Take the host-state lock, then the home lock, and hold both roots open. Offline operations only. */
+function own(layout: ManagedStateLayout): Owned {
+  checkLayout(layout);
+  const hostLock = acquirePermanentLock(join(layout.hostState, HOST_LOCK), (p) =>
+    heldBy(p, ORK_HOST_STATE_HELD, `the host state ${layout.hostState}`),
+  );
+  const held: Array<{ release?: () => void; close?: () => void }> = [hostLock];
+  try {
+    const homeLock = acquirePermanentLock(join(layout.home, 'service.lock'), (p) =>
+      heldBy(p, ORK_SERVICE_HELD, `the service home ${layout.home}`),
+    );
+    held.push(homeLock);
+    const hostDir = retain(layout.hostState, 'dir', 'the host state');
+    held.push(hostDir);
+    const homeDir = retain(layout.home, 'dir', 'the service home');
+    held.push(homeDir);
+    const witnessPath = join(layout.hostState, WITNESS_DIR);
+    let witnessDir: Retained | null = null;
+    if (present(witnessPath)) {
+      checkPrivateDir(witnessPath, 'the witness directory');
+      witnessDir = retain(witnessPath, 'dir', 'the witness directory');
+      held.push(witnessDir);
+    }
+    return {
+      hostLock,
+      homeLock,
+      hostDir,
+      homeDir,
+      witnessDir,
+      release(): void {
+        for (const h of held.reverse()) (h.close ?? h.release)!.call(h);
+      },
+    };
+  } catch (err) {
+    for (const h of held.reverse()) (h.close ?? h.release)!.call(h);
+    throw err;
+  }
+}
+
+// ── bootstrap ───────────────────────────────────────────────────────────
+
+export interface InitializeReport {
+  serviceId: string;
+  incarnation: string;
+  sequence: number;
+  digest: string;
+  witness: string;
+  enrollment: string;
+}
+
+/**
+ * Explicit administrator initialization. Both roots must already exist as
+ * private directories, and both must be empty: initialization never adopts
+ * an existing directory, database, witness or enrollment.
+ *
+ * Creates, in order: the witness directory; the service database with the
+ * full migration ledger, service identity, a fresh database incarnation at
+ * sequence 1 and its witness (witness first, then commit, as always); then
+ * the enrollment record. An interruption leaves what it made in place, and
+ * the next start reports maintenance — never a second automatic attempt.
+ */
+export function initializeManagedService(layout: ManagedStateLayout & { faults?: TransactionFaults }): InitializeReport {
+  checkLayout(layout);
+  for (const [root, what] of [
+    [layout.home, 'service home'],
+    [layout.hostState, 'host state'],
+  ] as const) {
+    const found = readdirSync(root).filter((e) => e !== 'service.lock' && e !== HOST_LOCK);
+    if (found.length > 0) {
+      throw new OrkError(
+        `the ${what} ${root} is not empty (${found.slice(0, 5).join(', ')}); initialization never adopts an existing directory`,
+        ORK_ALREADY_INITIALIZED,
+      );
+    }
+  }
+  const owned = own(layout);
+  try {
+    // Re-check under the locks: nothing appeared while they were taken.
+    const extra = [
+      ...readdirSync(layout.home).filter((e) => e !== 'service.lock'),
+      ...readdirSync(layout.hostState).filter((e) => e !== HOST_LOCK),
+    ];
+    if (extra.length > 0) throw new OrkError(`${extra.join(', ')} appeared during initialization`, ORK_ALREADY_INITIALIZED);
+    const witnessPath = join(layout.hostState, WITNESS_DIR);
+    mkdirSync(witnessPath, { mode: 0o700 });
+    owned.hostDir.sync();
+    const witnessDir = retain(witnessPath, 'dir', 'the witness directory');
+    try {
+      mkdirSync(join(layout.home, 'graphs'), { mode: 0o700 });
+      owned.homeDir.sync();
+      const serviceId = newServiceId();
+      const path = join(layout.home, SERVICE_DB);
+      const database = ProtectedDatabase.create(
+        {
+          kind: SERVICE_KIND,
+          path,
+          witnessDir,
+          migrations: layout.migrations ?? SERVICE_MIGRATIONS,
+          faults: layout.faults,
+        },
+        (db) => {
+          db.query('insert into service_identity (singleton, service_id, initialized_at, initialized_by) values (1, ?, ?, ?)').run(
+            serviceId,
+            now(),
+            osActor(),
+          );
+          logMaintenance(db, 'initialize', { serviceId });
+        },
+      );
+      const expected = database.expected;
+      const fileObservation = observe(path);
+      database.close();
+      owned.homeDir.sync();
+      writeEnrollment(owned.hostDir, {
+        format: ENROLLMENT_FORMAT,
+        serviceId,
+        home: resolve(layout.home),
+        hostState: resolve(layout.hostState),
+        homeObservation: observe(layout.home),
+        databases: { [SERVICE_KIND]: { file: SERVICE_DB, incarnation: expected.incarnation, observation: fileObservation } },
+        enrolledAt: now(),
+      });
+      return {
+        serviceId,
+        incarnation: expected.incarnation,
+        sequence: expected.sequence,
+        digest: expected.digest,
+        witness: join(witnessPath, `${SERVICE_KIND}.witness.json`),
+        enrollment: join(layout.hostState, ENROLLMENT_FILE),
+      };
+    } finally {
+      witnessDir.close();
+    }
+  } finally {
+    owned.release();
+  }
+}
+
+// ── ordinary start and diagnostics ──────────────────────────────────────
+
+export type RuntimeState = 'starting' | 'ready' | 'maintenance' | 'needs-recovery' | 'held-by-survivors';
+
+export interface Reason {
+  code: string;
+  message: string;
+}
+
+export interface GraphDiagnosis {
+  state: 'ready' | 'needs-recovery' | 'held-by-survivors';
+  reasons: Reason[];
+  /** Who holds the graph lock, when held. */
+  holders: HolderScan | null;
+  generation: string;
+  acceptedHead: string;
+}
+
+export interface Diagnosis {
+  state: Exclude<RuntimeState, 'starting'>;
+  reasons: Reason[];
+  /** Who holds the home or host-state lock, when held. */
+  holders: HolderScan | null;
+  graphs: Record<string, GraphDiagnosis>;
+  /** Directories under `graphs/` that are not enrolled: preserved, never opened or removed. */
+  orphans: string[];
+  /** Database state against witness, when read. */
+  metadata: { witness: Witness | null; database: DatabaseState | null } | null;
+}
+
+export interface StartOptions extends ManagedServiceOptions {
+  hostState: string;
+  migrations?: readonly Migration[];
+  faults?: TransactionFaults;
+}
+
+export interface ManagedStateService {
+  readonly serviceId: string;
+  readonly home: string;
+  readonly hostState: string;
+  /** The protected service metadata. */
+  readonly metadata: ProtectedDatabase;
+  readonly managed: ManagedService;
+  /** The current runtime state: a closed metadata admission is maintenance. */
+  readonly state: Exclude<RuntimeState, 'starting'>;
+  /** The diagnosis at start, with graph states kept current since. */
+  diagnosis(): Diagnosis;
+  /** An admitted graph, or a refusal naming its state. */
+  graph(graphId: string): ManagedGraph;
+  /** The graph's current authority generation (opaque, 256-bit). */
+  generation(graphId: string): string;
+  /**
+   * Create a disposable graph store and enroll it, with a fresh generation
+   * and its seeded head as the accepted head. Registration and import are
+   * later work; this is the enrollment primitive they will call.
+   */
+  enrollNewGraph(): Promise<{ graphId: string; generation: string; acceptedHead: string; store: OrkStore }>;
+  /** Advance a graph's accepted head, compare-and-set from the head it replaces. */
+  recordAcceptedHead(graphId: string, from: string, to: string): void;
+  /**
+   * Per-graph maintenance for a graph that is not admitted: re-enroll its
+   * store after validating that it carries exactly the enrolled accepted head
+   * with a clean worktree (`validated`), or — for a deliberately restored
+   * store whose head was verified out of band — enroll that head with a
+   * fresh generation (`verified-restore`).
+   */
+  reenrollGraph(
+    graphId: string,
+    how: { mode: 'validated' } | { mode: 'verified-restore'; verifiedHead: string },
+  ): Promise<GraphDiagnosis>;
+  /** Close admission, drain every graph and runner, close the database and every held descriptor. */
+  stop(): Promise<StopReport>;
+}
+
+interface GraphRow {
+  graph_id: string;
+  store_id: string;
+  format: bigint | number;
+  branch: string;
+  accepted_head: string;
+  generation: string;
+  root_observation: string;
+}
+
+const graphRows = (db: Database): GraphRow[] =>
+  db.query<GraphRow, []>('select * from graph_enrollment order by graph_id').all();
+
+/** One `git` call through the graph's supervised spawner. */
+async function git(graph: ManagedGraph, cwd: string, ...args: string[]): Promise<GitResult> {
+  // The managed spawner builds the child's whole environment itself.
+  return graph.spawn({ cwd, args, env: {} });
+}
+
+/** The checks one enrolled graph must pass at start or re-enrollment. Returns the reasons it fails. */
+async function checkGraph(
+  graph: ManagedGraph,
+  row: { branch: string; accepted_head: string; format: number; root_observation: Observation | null },
+  root: string,
+): Promise<Reason[]> {
+  const reasons: Reason[] = [];
+  const add = (code: string, message: string): Reason[] => {
+    reasons.push({ code, message });
+    return reasons;
+  };
+  if (row.root_observation !== null) {
+    const drift = observationDrift(row.root_observation, observe(root));
+    if (drift.length > 0) {
+      add(ORK_RECOVERY_REQUIRED, `the graph root is not the enrolled one (${drift.join('; ')}); re-enroll it in maintenance`);
+    }
+  }
+  try {
+    checkGitLinks(graph.repository, graph.worktree);
+  } catch (err) {
+    return add((err as OrkError).code ?? ORK_RECOVERY_REQUIRED, (err as Error).message);
+  }
+  const head = await git(graph, graph.repository, 'rev-parse', '--verify', '--quiet', `refs/heads/${row.branch}`);
+  if (head.code !== 0) return add(ORK_RECOVERY_REQUIRED, `the data branch ${row.branch} is missing`);
+  if (head.stdout.trim() !== row.accepted_head) {
+    add(
+      ORK_RECOVERY_REQUIRED,
+      `the data branch is at ${head.stdout.trim().slice(0, 12)}, not the accepted head ${row.accepted_head.slice(0, 12)}`,
+    );
+  }
+  let store: OrkStore;
+  try {
+    store = await graph.store();
+  } catch (err) {
+    return add((err as OrkError).code ?? ORK_RECOVERY_REQUIRED, `the graph store does not open: ${(err as Error).message}`);
+  }
+  if (store.format !== row.format) add(ORK_RECOVERY_REQUIRED, `the graph is format ${store.format}, enrolled as ${row.format}`);
+  const status = await git(graph, graph.worktree, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignored=matching');
+  if (status.code !== 0) add(ORK_RECOVERY_REQUIRED, `the worktree status could not be read: ${status.stderr.trim()}`);
+  else if (status.stdout !== '') {
+    add(ORK_RECOVERY_REQUIRED, `the worktree has uncommitted or unknown files, preserved for inspection`);
+  }
+  return reasons;
+}
+
+/**
+ * Ordinary start. Never initializes, migrates or adopts. Returns the
+ * diagnosis, and the running service when its metadata was admitted
+ * (`ready` or `needs-recovery`); otherwise everything it took is released
+ * and `service` is null.
+ */
+export async function startManagedState(
+  options: StartOptions,
+): Promise<{ diagnosis: Diagnosis; service: ManagedStateService | null }> {
+  const migrations = options.migrations ?? SERVICE_MIGRATIONS;
+  const diagnosis: Diagnosis = { state: 'maintenance', reasons: [], holders: null, graphs: {}, orphans: [], metadata: null };
+  const cleanup: Array<() => void | Promise<unknown>> = [];
+  const releaseAll = async (): Promise<void> => {
+    for (const step of cleanup.reverse()) await step();
+    cleanup.length = 0;
+  };
+  const stopWith = async (state: Diagnosis['state'], code: string, message: string, holders?: HolderScan) => {
+    diagnosis.state = state;
+    diagnosis.reasons.push({ code, message });
+    if (holders !== undefined) diagnosis.holders = holders;
+    await releaseAll();
+    return { diagnosis, service: null };
+  };
+
+  try {
+    checkLayout({ home: options.home, hostState: options.hostState });
+  } catch (err) {
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_MANAGED_ROOT, (err as Error).message);
+  }
+
+  let hostLock: PermanentLock;
+  try {
+    hostLock = acquirePermanentLock(join(options.hostState, HOST_LOCK), (p) =>
+      heldBy(p, ORK_HOST_STATE_HELD, `the host state ${options.hostState}`),
+    );
+  } catch (err) {
+    if (err instanceof OrkHeldError) return stopWith('held-by-survivors', err.code!, err.message, err.holders);
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_MANAGED_ROOT, (err as Error).message);
+  }
+  cleanup.push(() => hostLock.release());
+
+  let hostDir: Retained;
+  let enrollment: Enrollment | null;
+  try {
+    hostDir = retain(options.hostState, 'dir', 'the host state');
+    cleanup.push(() => hostDir.close());
+    enrollment = readEnrollment(hostDir);
+  } catch (err) {
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_NOT_INITIALIZED, (err as Error).message);
+  }
+  if (enrollment === null) {
+    return stopWith(
+      'maintenance',
+      ORK_NOT_INITIALIZED,
+      `no enrollment in ${options.hostState}: the service is not initialized, and ordinary start never initializes it`,
+    );
+  }
+  if (enrollment.home !== resolve(options.home) || enrollment.hostState !== resolve(options.hostState)) {
+    return stopWith(
+      'maintenance',
+      ORK_NOT_INITIALIZED,
+      `the enrollment describes home ${enrollment.home} and host state ${enrollment.hostState}, not these roots`,
+    );
+  }
+  const homeDrift = observationDrift(enrollment.homeObservation, observe(options.home));
+  if (homeDrift.length > 0) {
+    return stopWith(
+      'maintenance',
+      ORK_RECOVERY_REQUIRED,
+      `the service home is not the enrolled directory (${homeDrift.join('; ')}); a moved or replaced home is re-enrolled only in maintenance`,
+    );
+  }
+
+  let managed: ManagedService;
+  try {
+    managed = await openManagedService(options);
+  } catch (err) {
+    if (err instanceof OrkHeldError) return stopWith('held-by-survivors', err.code!, err.message, err.holders);
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_RECOVERY_REQUIRED, (err as Error).message);
+  }
+  let stopped: StopReport | null = null;
+  cleanup.push(async () => {
+    stopped ??= await managed.stop();
+  });
+
+  let homeDir: Retained;
+  let graphsDir: Retained;
+  let witnessDir: Retained;
+  try {
+    homeDir = retain(options.home, 'dir', 'the service home');
+    cleanup.push(() => homeDir.close());
+    checkPrivateDir(join(options.home, 'graphs'), 'the graphs root');
+    graphsDir = retain(join(options.home, 'graphs'), 'dir', 'the graphs root');
+    cleanup.push(() => graphsDir.close());
+    checkPrivateDir(join(options.hostState, WITNESS_DIR), 'the witness directory');
+    witnessDir = retain(join(options.hostState, WITNESS_DIR), 'dir', 'the witness directory');
+    cleanup.push(() => witnessDir.close());
+  } catch (err) {
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_MANAGED_ROOT, (err as Error).message);
+  }
+
+  const roots = [hostDir, homeDir, graphsDir, witnessDir];
+  const rootBoundary = (): void => {
+    for (const root of roots) root.verify();
+  };
+  const servicePath = join(options.home, SERVICE_DB);
+  const graphState = new Map<string, GraphDiagnosis>();
+  const admitted = new Map<string, ManagedGraph>();
+  let closedReason: string | null = null;
+  const closeAllAdmission = (reason: string): void => {
+    closedReason ??= reason;
+    for (const graph of admitted.values()) graph.closeAdmission(`service metadata is in maintenance: ${reason}`);
+  };
+
+  const enrolledDb = enrollment.databases[SERVICE_KIND];
+  const opened = ProtectedDatabase.open({
+    kind: SERVICE_KIND,
+    path: servicePath,
+    witnessDir,
+    migrations,
+    boundary: rootBoundary,
+    onClosed: closeAllAdmission,
+    faults: options.faults,
+  });
+  diagnosis.metadata = { witness: opened.verdict.witness, database: opened.verdict.database };
+  if (opened.database === null) {
+    diagnosis.reasons.push(...opened.verdict.reasons);
+    diagnosis.state = 'maintenance';
+    await releaseAll();
+    return { diagnosis, service: null };
+  }
+  const metadata = opened.database;
+  cleanup.push(() => metadata.close());
+  if (enrolledDb === undefined || enrolledDb.incarnation !== metadata.expected.incarnation) {
+    return stopWith(
+      'maintenance',
+      ORK_RECOVERY_REQUIRED,
+      'the service database incarnation is not the enrolled one; a replaced database is adopted only by verified restore',
+    );
+  }
+  const fileDrift = observationDrift(enrolledDb.observation, observe(servicePath));
+  if (fileDrift.length > 0) {
+    return stopWith(
+      'maintenance',
+      ORK_RECOVERY_REQUIRED,
+      `the service database file is not the enrolled file (${fileDrift.join('; ')}), although its state matches the witness; re-enroll it in maintenance`,
+    );
+  }
+  const serviceId = metadata.read(
+    (db) => db.query<{ service_id: string }, []>('select service_id from service_identity where singleton = 1').get()?.service_id,
+  );
+  if (serviceId !== enrollment.serviceId) {
+    return stopWith('maintenance', ORK_RECOVERY_REQUIRED, `the database's service ID is not the enrolled service ${enrollment.serviceId}`);
+  }
+
+  // Graphs: every enrolled graph is opened and checked; anything else under graphs/ is an orphan, left alone.
+  const rows = metadata.read(graphRows);
+  const enrolledIds = new Set(rows.map((r) => r.graph_id));
+  diagnosis.orphans = readdirSync(join(options.home, 'graphs')).filter((e) => !enrolledIds.has(e)).sort();
+  const graphBoundary = (graphId: string): (() => void) => {
+    const root = join(options.home, 'graphs', graphId);
+    const held = retain(root, 'dir', `graph ${graphId}'s root`);
+    cleanup.push(() => held.close());
+    return () => {
+      if (closedReason !== null) throw new OrkError(`service metadata is in maintenance: ${closedReason}`, ORK_RECOVERY_REQUIRED);
+      rootBoundary();
+      held.verify();
+    };
+  };
+  const openChecked = async (row: GraphRow): Promise<GraphDiagnosis> => {
+    const base = { generation: row.generation, acceptedHead: row.accepted_head };
+    const root = join(options.home, 'graphs', row.graph_id);
+    let graph: ManagedGraph;
+    try {
+      checkPrivateDir(root, `graph ${row.graph_id}'s root`);
+      graph = await managed.openGraph(row.graph_id, { boundary: graphBoundary(row.graph_id) });
+    } catch (err) {
+      if (err instanceof OrkHeldError) {
+        return { ...base, state: 'held-by-survivors', reasons: [{ code: err.code!, message: err.message }], holders: err.holders };
+      }
+      return {
+        ...base,
+        state: 'needs-recovery',
+        reasons: [{ code: (err as OrkError).code ?? ORK_RECOVERY_REQUIRED, message: (err as Error).message }],
+        holders: null,
+      };
+    }
+    let reasons: Reason[];
+    try {
+      reasons = await checkGraph(
+        graph,
+        { ...row, format: Number(row.format), root_observation: JSON.parse(row.root_observation) as Observation },
+        root,
+      );
+    } catch (err) {
+      reasons = [{ code: (err as OrkError).code ?? ORK_RECOVERY_REQUIRED, message: (err as Error).message }];
+    }
+    if (reasons.length > 0) {
+      graph.closeAdmission(`graph ${row.graph_id} needs recovery: ${reasons[0]!.message}`);
+      await graph.close();
+      return { ...base, state: 'needs-recovery', reasons, holders: null };
+    }
+    admitted.set(row.graph_id, graph);
+    return { ...base, state: 'ready', reasons: [], holders: null };
+  };
+  for (const row of rows) graphState.set(row.graph_id, await openChecked(row));
+
+  const overall = (): Diagnosis['state'] => {
+    if (closedReason !== null || !metadata.admission.open) return 'maintenance';
+    const states = [...graphState.values()].map((g) => g.state);
+    if (states.includes('held-by-survivors')) return 'held-by-survivors';
+    if (states.includes('needs-recovery')) return 'needs-recovery';
+    return 'ready';
+  };
+  const snapshot = (): Diagnosis => ({
+    ...diagnosis,
+    state: overall(),
+    reasons: closedReason !== null ? [{ code: ORK_RECOVERY_REQUIRED, message: closedReason }] : [...diagnosis.reasons],
+    graphs: Object.fromEntries([...graphState].map(([id, g]) => [id, { ...g }])),
+  });
+
+  const requireRow = (graphId: string): GraphRow => {
+    const row = metadata.read((db) => db.query<GraphRow, [string]>('select * from graph_enrollment where graph_id = ?').get(graphId));
+    if (row === null) throw new OrkError(`graph ${graphId} is not enrolled`, 'ORK_GRAPH_NOT_FOUND');
+    return row;
+  };
+
+  const service: ManagedStateService = {
+    serviceId,
+    home: options.home,
+    hostState: options.hostState,
+    metadata,
+    managed,
+    get state() {
+      return overall();
+    },
+    diagnosis: snapshot,
+    graph(graphId) {
+      if (closedReason !== null || !metadata.admission.open) {
+        throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
+      }
+      const graph = admitted.get(graphId);
+      const state = graphState.get(graphId);
+      if (graph === undefined || state?.state !== 'ready') {
+        throw new OrkError(
+          `graph ${graphId} is ${state?.state ?? 'not enrolled'}${state?.reasons[0] ? `: ${state.reasons[0].message}` : ''}`,
+          state === undefined ? 'ORK_GRAPH_NOT_FOUND' : ORK_RECOVERY_REQUIRED,
+        );
+      }
+      return graph;
+    },
+    generation(graphId) {
+      return requireRow(graphId).generation;
+    },
+    async enrollNewGraph() {
+      if (closedReason !== null || !metadata.admission.open) {
+        throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
+      }
+      const graphId = newUlid();
+      const root = join(options.home, 'graphs', graphId);
+      if (present(root)) throw new OrkError(`${root} already exists; never adopted`, ORK_MANAGED_ROOT);
+      mkdirSync(root, { mode: 0o700 });
+      graphsDir.sync();
+      const graph = await managed.openGraph(graphId, { create: true, boundary: graphBoundary(graphId) });
+      try {
+        const store = await graph.store({ create: true });
+        const head = await git(graph, graph.repository, 'rev-parse', '--verify', `refs/heads/${DATA_BRANCH}`);
+        if (head.code !== 0) throw new OrkError(`the new graph has no ${DATA_BRANCH} branch`, ORK_RECOVERY_REQUIRED);
+        const acceptedHead = head.stdout.trim();
+        const generation = random256();
+        metadata.transact((db) => {
+          db.query(
+            'insert into graph_enrollment (graph_id, store_id, format, branch, accepted_head, generation, root_observation, enrolled_at) values (?, ?, ?, ?, ?, ?, ?, ?)',
+          ).run(graphId, newStoreId(), store.format, DATA_BRANCH, acceptedHead, generation, canonicalJson(observe(root)), now());
+        });
+        admitted.set(graphId, graph);
+        graphState.set(graphId, { state: 'ready', reasons: [], holders: null, generation, acceptedHead });
+        return { graphId, generation, acceptedHead, store };
+      } catch (err) {
+        // The directory and whatever Git made stay, as an orphan for inspection.
+        await graph.close();
+        throw err;
+      }
+    },
+    recordAcceptedHead(graphId, from, to) {
+      metadata.transact((db) => {
+        const changed = db
+          .query('update graph_enrollment set accepted_head = ? where graph_id = ? and accepted_head = ?')
+          .run(to, graphId, from).changes;
+        if (changed !== 1) {
+          throw new OrkError(`graph ${graphId}'s accepted head is not ${from.slice(0, 12)}; nothing recorded`, 'ORK_OBJECT_CONFLICT');
+        }
+      });
+      const state = graphState.get(graphId);
+      if (state !== undefined) state.acceptedHead = to;
+    },
+    async reenrollGraph(graphId, how) {
+      const row = requireRow(graphId);
+      if (admitted.has(graphId)) throw new OrkError(`graph ${graphId} is admitted; only a graph out of admission is re-enrolled`, ORK_RECOVERY_REQUIRED);
+      const root = join(options.home, 'graphs', graphId);
+      checkPrivateDir(root, `graph ${graphId}'s root`);
+      const graph = await managed.openGraph(graphId, { boundary: graphBoundary(graphId) });
+      try {
+        const expectedHead = how.mode === 'validated' ? row.accepted_head : how.verifiedHead;
+        const reasons = await checkGraph(
+          graph,
+          { branch: row.branch, accepted_head: expectedHead, format: Number(row.format), root_observation: null },
+          root,
+        );
+        if (reasons.length > 0) {
+          throw new OrkError(
+            `graph ${graphId} does not carry the ${how.mode === 'validated' ? 'enrolled' : 'verified'} state: ${reasons.map((r) => r.message).join('; ')}`,
+            ORK_RECOVERY_REQUIRED,
+          );
+        }
+        const generation = how.mode === 'validated' ? row.generation : random256();
+        metadata.transact((db) => {
+          db.query(
+            'update graph_enrollment set store_id = ?, accepted_head = ?, generation = ?, root_observation = ? where graph_id = ?',
+          ).run(newStoreId(), expectedHead, generation, canonicalJson(observe(root)), graphId);
+          logMaintenance(db, `reenroll-graph:${how.mode}`, {
+            graphId,
+            previousHead: row.accepted_head,
+            acceptedHead: expectedHead,
+            freshGeneration: how.mode !== 'validated',
+          });
+        });
+        const state: GraphDiagnosis = { state: 'ready', reasons: [], holders: null, generation, acceptedHead: expectedHead };
+        admitted.set(graphId, graph);
+        graphState.set(graphId, state);
+        return { ...state };
+      } catch (err) {
+        await graph.close();
+        throw err;
+      }
+    },
+    async stop() {
+      closeAllAdmission('the service is stopping');
+      admitted.clear();
+      stopped = await managed.stop();
+      const report = stopped;
+      await releaseAll();
+      return report;
+    },
+  };
+  return { diagnosis: snapshot(), service };
+}
+
+// ── stopped-service maintenance ─────────────────────────────────────────
+
+export type MetadataClassification =
+  | 'consistent'
+  | 'witness-leads'
+  | 'mismatch'
+  | 'missing-database'
+  | 'missing-witness'
+  | 'schema-newer'
+  | 'schema-behind'
+  | 'foreign';
+
+export interface MaintenanceReport {
+  enrollment: Enrollment | null;
+  homeDrift: string[];
+  databaseFileDrift: string[];
+  classification: MetadataClassification;
+  witness: Witness | null;
+  database: DatabaseState | null;
+  /** What the classification permits: re-enrollment of a validated state, or only a verified restore. */
+  permits: 'reenroll' | 'verified-restore' | 'migrate-or-restore';
+}
+
+/** Open a database file read-write without creating it, for maintenance reads and repairs. */
+function openExisting(path: string): SqliteDatabase {
+  return new SqliteDatabase(path, { readwrite: true, create: false, safeIntegers: true, strict: true });
+}
+
+function classify(witness: Witness | null, state: DatabaseState | null): MetadataClassification {
+  if (state === null) return 'missing-database';
+  if (state.ledger.verdict === 'newer') return 'schema-newer';
+  if (state.ledger.verdict === 'foreign') return 'foreign';
+  if (witness === null) return 'missing-witness';
+  if (state.ledger.verdict === 'behind') return 'schema-behind';
+  if (sameState(witness, state)) return 'consistent';
+  if (
+    !witness.committed &&
+    witness.previous !== null &&
+    state.incarnation === witness.incarnation &&
+    state.sequence === witness.previous.sequence &&
+    state.digest === witness.previous.digest
+  ) {
+    return 'witness-leads';
+  }
+  return 'mismatch';
+}
+
+/**
+ * Inspect a stopped service: enrollment, observations, and how the service
+ * database stands against its witness. Takes both locks (refusing, with the
+ * holders named, if either is held) and changes nothing.
+ */
+export function inspectManagedState(layout: ManagedStateLayout): MaintenanceReport {
+  const owned = own(layout);
+  try {
+    return inspectOwned(layout, owned);
+  } finally {
+    owned.release();
+  }
+}
+
+function inspectOwned(layout: ManagedStateLayout, owned: Owned): MaintenanceReport {
+  const enrollment = readEnrollment(owned.hostDir);
+  const homeDrift = enrollment === null ? [] : observationDrift(enrollment.homeObservation, observe(layout.home));
+  const witness = owned.witnessDir === null ? null : readWitness(owned.witnessDir, SERVICE_KIND);
+  const path = join(layout.home, SERVICE_DB);
+  let database: DatabaseState | null = null;
+  let databaseFileDrift: string[] = [];
+  if (present(path)) {
+    const db = openExisting(path);
+    try {
+      database = readDatabaseState(db, SERVICE_KIND, layout.migrations ?? SERVICE_MIGRATIONS);
+    } catch {
+      database = null;
+    } finally {
+      db.close();
+    }
+    const enrolled = enrollment?.databases[SERVICE_KIND];
+    if (enrolled !== undefined) databaseFileDrift = observationDrift(enrolled.observation, observe(path));
+  }
+  let classification = classify(witness, database);
+  if (present(path) && database === null) classification = 'foreign';
+  const permits =
+    classification === 'consistent' || classification === 'witness-leads'
+      ? 'reenroll'
+      : classification === 'schema-behind'
+        ? 'migrate-or-restore'
+        : 'verified-restore';
+  return { enrollment, homeDrift, databaseFileDrift, classification, witness, database, permits };
+}
+
+/**
+ * Re-enroll a service whose metadata is in a state its witness vouches for:
+ * exactly the witness's current state (after a deliberate move, a replaced
+ * home inode, or a file observation that drifted), or exactly the state
+ * before the witness's last transaction while that witness is still
+ * unconfirmed (a crash or failed commit after the witness advanced — that
+ * transaction was never acknowledged). A confirmed witness one transaction
+ * ahead is an acknowledged transaction the database has lost: mismatch.
+ *
+ * The operator names the state they validated (`expect`, as inspection
+ * reported it); if the database is not in that state now, or the witness
+ * does not vouch for it, this refuses and only a verified restore remains.
+ * Then a maintenance transaction runs through the ordinary witness protocol,
+ * recording what was re-enrolled and advancing the sequence past every
+ * sequence the witness has named — never back to a found state — and the
+ * enrollment's observations are refreshed. Graph generations are unchanged:
+ * the validated state is the same authority.
+ */
+export function reenrollValidated(
+  layout: ManagedStateLayout,
+  expect: { incarnation: string; sequence: number; digest: string },
+): MaintenanceReport {
+  const owned = own(layout);
+  try {
+    const report = inspectOwned(layout, owned);
+    if (report.enrollment === null || owned.witnessDir === null || report.witness === null || report.database === null) {
+      throw new OrkError('there is no enrollment, witness and database to re-enroll; initialize or restore instead', ORK_RECOVERY_REQUIRED);
+    }
+    if (report.permits !== 'reenroll') {
+      throw new OrkError(
+        `the service database is ${report.classification}: its state is not one the witness vouches for, so it cannot be re-enrolled; a verified restore is required`,
+        ORK_RECOVERY_REQUIRED,
+      );
+    }
+    if (!sameState(report.database, expect)) {
+      throw new OrkError(
+        'the service database is not in the state named for re-enrollment; inspect again and validate what is actually there',
+        ORK_RECOVERY_REQUIRED,
+      );
+    }
+    const witness = report.witness;
+    const path = join(layout.home, SERVICE_DB);
+    const mainFile = retain(path, 'file', 'the service database');
+    const db = openExisting(path);
+    try {
+      db.run('pragma foreign_keys = on');
+      db.run('pragma synchronous = full');
+      db.run('begin immediate');
+      try {
+        const now = readDatabaseState(db, SERVICE_KIND, layout.migrations ?? SERVICE_MIGRATIONS);
+        if (!sameState(now, expect)) throw new OrkError('the service database changed during re-enrollment', ORK_RECOVERY_REQUIRED);
+        logMaintenance(db, `reenroll:${report.classification}`, {
+          witnessSequence: witness.sequence,
+          databaseSequence: now.sequence,
+          homeDrift: report.homeDrift,
+          databaseFileDrift: report.databaseFileDrift,
+        });
+        const sequence = Math.max(witness.sequence, now.sequence) + 1;
+        db.query('update ork_database set sequence = ? where singleton = 1').run(sequence);
+        const next: Witness = {
+          format: WITNESS_FORMAT,
+          kind: SERVICE_KIND,
+          incarnation: now.incarnation,
+          sequence,
+          digest: protectedStateDigest(db, SERVICE_KIND),
+          schema: now.schema,
+          previous: { sequence: witness.sequence, digest: witness.digest },
+          committed: false,
+        };
+        writeWitness(owned.witnessDir, next);
+        mainFile.verify();
+        db.run('commit');
+        writeWitness(owned.witnessDir, { ...next, committed: true });
+      } catch (err) {
+        if (db.inTransaction) db.run('rollback');
+        throw err;
+      }
+    } finally {
+      db.close();
+      mainFile.close();
+    }
+    writeEnrollment(owned.hostDir, {
+      ...report.enrollment,
+      homeObservation: observe(layout.home),
+      databases: {
+        ...report.enrollment.databases,
+        [SERVICE_KIND]: { file: SERVICE_DB, incarnation: report.database.incarnation, observation: observe(path) },
+      },
+    });
+    return inspectOwned(layout, owned);
+  } finally {
+    owned.release();
+  }
+}
+
+export interface RestoreReport extends MaintenanceReport {
+  /** Where the superseded database (and its -wal/-shm) was preserved, if there was one. */
+  superseded: string | null;
+}
+
+/**
+ * Replace the service database with a verified restore, in maintenance.
+ *
+ * `source` is a database file produced by the restore procedure; `expectDigest`
+ * is the logical-state digest the operator verified it against (for example a
+ * checkpoint manifest). The source's ledger must be complete and known, and
+ * its digest must equal `expectDigest`. The restored copy then receives a new
+ * database incarnation, fresh graph generations and new store IDs, and every
+ * migration's restore step runs — so no credential or grant restored with it
+ * remains usable, and every client must reauthenticate and refresh. The
+ * previous database is renamed aside, never deleted; the witness and
+ * enrollment name the new incarnation. Graph stores are verified and
+ * re-enrolled separately (`reenrollGraph`).
+ */
+export function restoreVerified(layout: ManagedStateLayout, input: { source: string; expectDigest: string }): RestoreReport {
+  const migrations = layout.migrations ?? SERVICE_MIGRATIONS;
+  const owned = own(layout);
+  try {
+    const before = inspectOwned(layout, owned);
+    if (before.enrollment === null) throw new OrkError('there is no enrollment to restore into; initialize instead', ORK_NOT_INITIALIZED);
+    const witnessPath = join(layout.hostState, WITNESS_DIR);
+    if (owned.witnessDir === null) {
+      mkdirSync(witnessPath, { mode: 0o700 });
+      owned.hostDir.sync();
+      owned.witnessDir = retain(witnessPath, 'dir', 'the witness directory');
+      const dir = owned.witnessDir;
+      const release = owned.release;
+      owned.release = () => {
+        dir.close();
+        release();
+      };
+    }
+    const witnessDir = owned.witnessDir;
+    const path = join(layout.home, SERVICE_DB);
+    const staged = join(layout.home, `${SERVICE_DB}.restore-${randomBytes(6).toString('hex')}`);
+    copyFileSync(input.source, staged, constants.COPYFILE_EXCL);
+    chmodSync(staged, 0o600);
+    const db = openExisting(staged);
+    let next: Witness;
+    try {
+      const mode = db.query<{ journal_mode: string }, []>('pragma journal_mode = wal').get();
+      if (mode?.journal_mode !== 'wal') throw new OrkError('the restored database cannot use WAL', ORK_RECOVERY_REQUIRED);
+      db.run('pragma foreign_keys = on');
+      db.run('pragma synchronous = full');
+      const found = readDatabaseState(db, SERVICE_KIND, migrations);
+      if (found.ledger.verdict !== 'current') {
+        throw new OrkError(`the restored database's schema is ${found.ledger.verdict}; restore requires this build's complete ledger`, ORK_RECOVERY_REQUIRED);
+      }
+      if (found.digest !== input.expectDigest) {
+        throw new OrkError('the restored database does not have the verified logical state; nothing was replaced', ORK_RECOVERY_REQUIRED);
+      }
+      const serviceId = db.query<{ service_id: string }, []>('select service_id from service_identity').get()?.service_id;
+      if (serviceId !== before.enrollment.serviceId) {
+        throw new OrkError(`the restored database belongs to service ${serviceId}, not ${before.enrollment.serviceId}`, ORK_RECOVERY_REQUIRED);
+      }
+      db.run('begin immediate');
+      try {
+        const incarnation = random256();
+        db.query('update ork_database set incarnation = ?, sequence = 1 where singleton = 1').run(incarnation);
+        for (const m of [PROTOCOL_MIGRATION, ...migrations]) m.onRestore?.(db);
+        logMaintenance(db, 'restore-verified', {
+          verifiedDigest: input.expectDigest,
+          previousIncarnation: found.incarnation,
+          superseded: before.database?.incarnation ?? null,
+        });
+        next = {
+          format: WITNESS_FORMAT,
+          kind: SERVICE_KIND,
+          incarnation,
+          sequence: 1,
+          digest: protectedStateDigest(db, SERVICE_KIND),
+          schema: found.schema,
+          previous: null,
+          // Committed in the staged file already; a new incarnation is never
+          // mistaken for a lead, so there is nothing to confirm later.
+          committed: true,
+        };
+        db.run('commit');
+      } catch (err) {
+        if (db.inTransaction) db.run('rollback');
+        throw err;
+      }
+      db.run('pragma wal_checkpoint(truncate)');
+    } finally {
+      db.close();
+    }
+    // Witness for the new incarnation first: a crash from here on leaves the
+    // old database (or none) against a witness that does not match it —
+    // maintenance, never adoption.
+    writeWitness(witnessDir, next);
+    let superseded: string | null = null;
+    if (present(path)) {
+      superseded = join(layout.home, `${SERVICE_DB}.superseded-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+      for (const suffix of ['-wal', '-shm', '']) {
+        if (present(`${path}${suffix}`)) renameSync(`${path}${suffix}`, `${superseded}${suffix}`);
+      }
+    }
+    for (const suffix of ['-wal', '-shm']) {
+      if (present(`${staged}${suffix}`)) renameSync(`${staged}${suffix}`, `${path}${suffix}`);
+    }
+    renameSync(staged, path);
+    owned.homeDir.sync();
+    writeEnrollment(owned.hostDir, {
+      ...before.enrollment,
+      homeObservation: observe(layout.home),
+      databases: {
+        ...before.enrollment.databases,
+        [SERVICE_KIND]: { file: SERVICE_DB, incarnation: next.incarnation, observation: observe(path) },
+      },
+    });
+    return { ...inspectOwned(layout, owned), superseded };
+  } finally {
+    owned.release();
+  }
+}
+
+/** The migration a database's ledger must carry, in order — exported for inspection tooling. */
+export const ledgerOf = (migrations: readonly Migration[] = SERVICE_MIGRATIONS): Array<{ name: string; checksum: string }> =>
+  [PROTOCOL_MIGRATION, ...migrations].map((m) => ({ name: m.name, checksum: migrationChecksum(m) }));

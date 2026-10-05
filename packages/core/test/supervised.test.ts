@@ -87,6 +87,44 @@ describe('the managed module has no way to run Git but the runner', () => {
   });
 });
 
+describe('managed state runs no Git of its own and repairs nothing by deletion', () => {
+  const files = readdirSync(join(SRC, 'managedState')).map((name) => ({
+    name,
+    code: readFileSync(join(SRC, 'managedState', name), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/.*$/gm, ''),
+  }));
+
+  it('starts no process: every Git child goes through the managed graph spawner', () => {
+    for (const { name, code } of files) {
+      expect(code, name).not.toMatch(/node:child_process|\bexecFile|Bun\.spawn|\bspawnGitDirectly\b|\bdirectGit\b/);
+      expect(code, name).not.toMatch(/(?<![.\w])(?:git|gitOk)\((?!graph)/);
+    }
+  });
+
+  it('imports no legacy checkout registry, incarnation handle or daemon module', () => {
+    for (const { name } of files) {
+      for (const specifier of runtimeImports(join(SRC, 'managedState', name))) {
+        expect(specifier, name).not.toMatch(/daemon|registry|identity|repo\//);
+      }
+    }
+  });
+
+  it('never unlocks, truncates or recursively removes, and unlinks only its own temporary files', () => {
+    for (const { name, code } of files) {
+      expect(code, name).not.toMatch(/LOCK_UN\b|O_TRUNC|\b(?:rmSync|rmdirSync|truncateSync|ftruncateSync)\(/);
+      const unlinks = code.match(/unlinkSync\(([^)]*)\)/g) ?? [];
+      for (const call of unlinks) expect(call, name).toMatch(/unlinkSync\((?:temp|`\$\{path\}\$\{suffix\}`)\)/);
+    }
+  });
+
+  it('changes no mode it finds: only the staged copy of a restore is chmodded', () => {
+    for (const { name, code } of files) {
+      for (const call of code.match(/chmodSync\(([^)]*)\)/g) ?? []) expect(call, name).toBe('chmodSync(staged, 0o600)');
+    }
+  });
+});
+
 describe('/proc parsing and holder naming, deterministically', () => {
   const stat = (pid: number, comm: string, state: string, ppid: number, ticks: number): string =>
     `${pid} (${comm}) ${state} ${ppid} ${Array.from({ length: 17 }, (_, i) => i + 5).join(' ')} ${ticks} 0 0\n`;
