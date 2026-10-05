@@ -103,6 +103,18 @@ export async function optInTestDeviceState(
 /** The save-queue key the restore's read is held under until it lands. */
 export const RESTORE_KEY = 'restore:device-state';
 
+/** What the mount-time restore answers. */
+export interface TestDeviceStateRestore {
+  /** Whether this launch opted in. False: the daemon adapter reads as before. */
+  optedIn: boolean;
+  /**
+   * Settles once a read has succeeded and the arrangement is applied — after
+   * the first attempt, or after whichever Retry worked. Until then the window
+   * opens no repository, so nothing can be shown or changed over defaults.
+   */
+  restored: Promise<void>;
+}
+
 /**
  * The window's mount-time restore under the test-only opt-in: switch the
  * store and read the arrangement straight from ClientPersistence, without
@@ -111,20 +123,26 @@ export const RESTORE_KEY = 'restore:device-state';
  * A read that fails is never answered with defaults. It is held in the save
  * queue under `RESTORE_KEY`, so the banner shows "arrangement not saved" with
  * the reason and its Retry runs the read again; until a read succeeds, the
- * window is not marked restored and the arrangement queues no write at all.
+ * window is not marked restored, the arrangement queues no write, and
+ * `restored` stays unsettled.
  *
  * `claim` answers whether this window may still apply a stored arrangement (it
  * is applied once per window) and takes that right if so — called only after
- * a successful read. Answers whether this launch opted in; false leaves the
- * daemon adapter to read the arrangement as before.
+ * a successful read.
  */
 export async function restoreFromTestDeviceState(
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
   repos: () => ReposState,
   claim: () => boolean,
   restore: (state: ApplicationState) => void,
-): Promise<boolean> {
-  if (!(await optInTestDeviceState(invoke, repos))) return false;
+): Promise<TestDeviceStateRestore> {
+  if (!(await optInTestDeviceState(invoke, repos))) {
+    return { optedIn: false, restored: Promise.resolve() };
+  }
+  let settle!: () => void;
+  const restored = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   const attempt = async (): Promise<void> => {
     let stored: ApplicationState;
     try {
@@ -137,8 +155,9 @@ export async function restoreFromTestDeviceState(
       );
     }
     if (claim()) restore(stored);
+    settle();
   };
   queueSave(RESTORE_KEY, null, attempt, IMMEDIATE);
   await flushSaves([RESTORE_KEY]);
-  return true;
+  return { optedIn: true, restored };
 }

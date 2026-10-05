@@ -9,6 +9,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -271,6 +272,42 @@ describe('ClientPersistence on disk', () => {
       expect(codeOf(() => store.patchState({ preferences: { panelWidth: 1 } }))).toBe(ORK_DEVICE_STATE_LOCKED);
     });
     expect(store.patchState({ preferences: { panelWidth: 2 } }).revision).toBe(2);
+  });
+});
+
+describe('short writes', () => {
+  it('finishes a document that the disk accepts a few bytes at a time', () => {
+    let calls = 0;
+    const store = openClientPersistence(root, {
+      faults: {
+        write: (fd, bytes, offset) => {
+          calls += 1;
+          return writeSync(fd, bytes, offset, Math.min(7, bytes.length - offset));
+        },
+      },
+    });
+    store.patchState({ open: [A, B], selected: B, preferences: { panelWidth: 480 } });
+    expect(calls).toBeGreaterThan(10);
+    expect(openClientPersistence(root).readState()).toMatchObject({
+      ok: true,
+      state: { open: [A, B], selected: B, preferences: { panelWidth: 480 } },
+    });
+  });
+
+  it('refuses a write that stops short, and publishes nothing', () => {
+    openClientPersistence(root).patchState({ open: [A], selected: A });
+    const before = text(join(root, 'state.json'));
+    const store = openClientPersistence(root, {
+      faults: {
+        // The first call takes a few bytes, and then the disk takes no more.
+        write: (fd, bytes, offset) => (offset === 0 ? writeSync(fd, bytes, 0, 5) : 0),
+      },
+    });
+    expect(codeOf(() => store.patchState({ preferences: { panelWidth: 999 } }))).toBe(
+      ORK_DEVICE_STATE_WRITE_FAILED,
+    );
+    expect(text(join(root, 'state.json'))).toBe(before);
+    expect(readdirSync(root).filter((name) => name.endsWith('.tmp'))).toEqual([]);
   });
 });
 

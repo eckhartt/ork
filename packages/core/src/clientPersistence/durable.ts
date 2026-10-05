@@ -93,6 +93,28 @@ function fsyncDir(dir: string): void {
 export interface DurableFaults {
   /** Called after the temp file is fsynced and before the rename. */
   beforeRename?: (path: string) => void;
+  /**
+   * Stands in for one `write(2)`: writes some prefix of `bytes` from
+   * `offset` and answers how many bytes it wrote, as `writeSync` does.
+   */
+  write?: (fd: number, bytes: Uint8Array, offset: number) => number;
+}
+
+/**
+ * Write every byte, or throw. `write(2)` may write less than it was given — a
+ * signal, a full disk, a network filesystem — and a short write followed by
+ * fsync and rename would publish a truncated document as if it were whole.
+ */
+function writeAll(fd: number, bytes: Uint8Array, faults: DurableFaults): void {
+  const write = faults.write ?? ((target, data, offset) => writeSync(target, data, offset));
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = write(fd, bytes, offset);
+    if (!Number.isInteger(written) || written <= 0) {
+      throw new Error(`the write stopped after ${offset} of ${bytes.length} bytes`);
+    }
+    offset += written;
+  }
 }
 
 /**
@@ -110,7 +132,7 @@ export function writePrivateDocument(path: string, text: string | Uint8Array, fa
   try {
     const fd = openSync(temp, 'wx', PRIVATE_FILE);
     try {
-      writeSync(fd, typeof text === 'string' ? Buffer.from(text, 'utf8') : text);
+      writeAll(fd, typeof text === 'string' ? Buffer.from(text, 'utf8') : text, faults);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

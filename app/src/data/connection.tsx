@@ -893,10 +893,12 @@ export function OrkProvider({ children }: { children: ReactNode }) {
    */
   const restoredRef = useRef(false);
   /**
-   * The test-only device-state restore, started at mount and settled before
-   * the first attach reopens anything: true where this launch opted in and
-   * the arrangement was read from ClientPersistence — with no daemon — and
-   * false where the daemon adapter, the production default, still reads it.
+   * The test-only device-state restore, started at mount: true once this
+   * launch opted in and the arrangement was read from ClientPersistence — with
+   * no daemon — and applied; false at once where the daemon adapter, the
+   * production default, still reads it. Unsettled while an opted-in read is
+   * failing, and attach waits on it before opening a session, so no repository
+   * opens and no canvas or preference control exists over unread state.
    */
   const deviceRestoreRef = useRef<Promise<boolean>>(Promise.resolve(false));
   /**
@@ -1304,25 +1306,13 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       restoredRef.current = true;
       return true;
     };
-    // A restore that lands on a later Retry arrives after attach has opened
-    // the list, so it opens what it added itself; the first one, at mount,
-    // has no session yet and leaves that to attach.
-    const restore = (stored: ApplicationState) => {
-      const before = new Set(reposRef.current.open.map((entry) => entry.key));
-      restoreArrangement(stored);
-      const session = sessionRef.current;
-      if (session === null) return;
-      for (const added of reposRef.current.open) {
-        if (!before.has(added.key)) void openOnService(added.key, added.path, session, true);
-      }
-    };
     deviceRestoreRef.current = restoreFromTestDeviceState(
       chassisInvoke,
       () => reposRef.current,
       claim,
-      restore,
-    );
-  }, [restoreArrangement, openOnService]);
+      restoreArrangement,
+    ).then((started) => started.restored.then(() => started.optedIn));
+  }, [restoreArrangement]);
 
   useEffect(() => {
     const handle = openConnection({
@@ -1338,6 +1328,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         attach: async () => {
           const endpoint = endpointRef.current;
           if (endpoint === null) return null;
+          // Under the test-only device-state opt-in, nothing is opened until the
+          // stored arrangement has been read and applied: a failing read keeps
+          // this window at its banner and Retry, never on defaults.
+          const deviceState = await deviceRestoreRef.current.catch(() => false);
           const opened = await rpcOver<SessionOpenResult>(endpoint, { op: 'session.open' });
           sessionRef.current = opened.session;
           setBuild({
@@ -1363,7 +1357,6 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // that failed stays on the banner with Retry and the window is not
           // marked restored, so nothing here reads it again or writes over it.
           // The repositories a successful restore put back are reopened below.
-          const deviceState = await deviceRestoreRef.current.catch(() => false);
           if (!deviceState) {
             if (!restoredRef.current) {
               restoredRef.current = true;

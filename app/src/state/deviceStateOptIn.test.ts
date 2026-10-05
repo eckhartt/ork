@@ -207,7 +207,8 @@ describe('the mount-time restore', () => {
       () => true,
       (state) => restored.push(state),
     );
-    expect(opted).toBe(true);
+    expect(opted.optedIn).toBe(true);
+    await opted.restored;
     expect(restored).toMatchObject([
       { open: [{ checkout: '/work/a' }], selected: { kind: 'registration', id: '/work/a' } },
     ]);
@@ -223,16 +224,20 @@ describe('the mount-time restore', () => {
       () => (claimed = true),
       (state) => restored.push(state),
     );
-    expect([opted, claimed, restored]).toEqual([false, false, []]);
+    expect([opted.optedIn, claimed, restored]).toEqual([false, false, []]);
     await readState();
     expect(daemonCalls).toEqual(['state.read']);
   });
 
   it('applies nothing when the window already restored', async () => {
     const restored: unknown[] = [];
-    expect(
-      await restoreFromTestDeviceState(chassis(ASSOCIATIONS), () => repos, () => false, (s) => restored.push(s)),
-    ).toBe(true);
+    const started = await restoreFromTestDeviceState(
+      chassis(ASSOCIATIONS),
+      () => repos,
+      () => false,
+      (s) => restored.push(s),
+    );
+    expect(started.optedIn).toBe(true);
     expect(restored).toEqual([]);
   });
 });
@@ -284,7 +289,14 @@ describe('a failed device-state read never becomes defaults written over stored 
       () => (claims += 1) === 1,
       (state) => restored.push(state),
     );
-    expect(opted).toBe(true);
+    expect(opted.optedIn).toBe(true);
+    // Unsettled while the read fails: attach waits on this before it opens a
+    // session, so no repository — and no canvas or preference control — can
+    // appear over unread state.
+    let settled = false;
+    void opted.restored.then(() => (settled = true));
+    await Promise.resolve();
+    expect(settled).toBe(false);
     // Not restored, not claimed — and visibly so, with the reason.
     expect([claims, restored, restoredState()]).toEqual([0, [], null]);
     expect(saveState().error).toMatch(/could not be read from this device.*injected/);
@@ -303,10 +315,14 @@ describe('a failed device-state read never becomes defaults written over stored 
     await retrySaves();
     expect(saveState().error).toMatch(/could not be read/);
     expect(disk).toEqual(STORED);
+    await Promise.resolve();
+    expect(settled).toBe(false);
 
     // The device answers: Retry reads, restores, and clears the banner.
     failReads = false;
     await retrySaves();
+    await opted.restored;
+    expect(settled).toBe(true);
     expect(claims).toBe(1);
     expect(restored).toMatchObject([
       {
@@ -386,6 +402,10 @@ describe('the connection wiring for the opt-in', () => {
     const attach = CONNECTION.indexOf('const deviceState = await deviceRestoreRef.current');
     expect(mount).toBeGreaterThan(0);
     expect(mount).toBeLessThan(attach);
+    // The wait comes before the session exists, so nothing opens over an
+    // arrangement that is still unread.
+    expect(attach).toBeLessThan(CONNECTION.indexOf("{ op: 'session.open' }"));
+    expect(CONNECTION).toContain('.then((started) => started.restored.then(() => started.optedIn));');
     expect(attach).toBeLessThan(CONNECTION.indexOf('const stored = await readState();'));
     // An opted-in window never falls back to attach's own read.
     expect(CONNECTION).toContain('if (!deviceState) {\n            if (!restoredRef.current) {');
