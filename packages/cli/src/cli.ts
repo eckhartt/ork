@@ -50,6 +50,7 @@ import {
   stopService,
 } from './service.js';
 import { backlinksOf, frontierOf } from './query.js';
+import { registerAdminCommands } from './admin.js';
 import {
   migrationPruneCommand,
   migrationRecoverCommand,
@@ -424,6 +425,8 @@ function writeMachine(
  * set that manifest identifies, and never on PATH — so the host that elects,
  * the daemon it launches and this CLI are one build by construction.
  */
+registerAdminCommands(program);
+
 const daemonCommand = program
   .command('daemon')
   .description('the shared ork service under this ork home');

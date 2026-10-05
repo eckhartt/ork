@@ -288,7 +288,7 @@ describe('a protected database and its witness', () => {
       expect(w.schema).toBe(FIXTURE.name);
       expect(independentState(options.path)).toEqual({ sequence: 1, incarnation: w.incarnation, digest: w.digest });
       const ledger = rows<{ name: string }>(options.path, 'select name from ork_migration_ledger order by position');
-      expect(ledger.map((r) => r.name)).toEqual(['0000-protected-database', '0001-service-identity', FIXTURE.name]);
+      expect(ledger.map((r) => r.name)).toEqual(['0000-protected-database', ...SERVICE_MIGRATIONS.map((m) => m.name), FIXTURE.name]);
       expect(lstatSync(options.path).mode & 0o777).toBe(0o600);
       expect(lstatSync(join(held.path, 'service.witness.json')).mode & 0o777).toBe(0o600);
     } finally {

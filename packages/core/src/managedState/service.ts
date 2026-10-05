@@ -156,6 +156,60 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    // Named keys, their principals, the minimal audit trail and the
+    // recovery-needed sequences audit advances (specification `01M44SZ5ZZ`
+    // §3 and §11). Only a SHA-256 of each high-entropy key is ever stored,
+    // and a revoked key's hash is cleared. A principal's label is the key's
+    // unique display name; rotation keeps the principal. At most one key per
+    // principal is unrevoked.
+    name: '0002-named-keys-audit',
+    sql: `
+      create table principal (
+        actor_id text primary key,
+        label text not null unique,
+        created_at text not null
+      ) strict;
+      create table credential (
+        credential_id text primary key,
+        actor_id text not null references principal (actor_id),
+        tier text not null check (tier in ('read', 'read-write')),
+        secret_hash text unique check (secret_hash is null or length(secret_hash) = 64),
+        issued_at text not null,
+        revoked_at text,
+        revoked_reason text,
+        replaces text unique references credential (credential_id),
+        check ((revoked_at is null) = (revoked_reason is null)),
+        check (revoked_at is not null or secret_hash is not null)
+      ) strict;
+      create unique index credential_one_unrevoked_per_actor on credential (actor_id) where revoked_at is null;
+      create table audit_event (
+        position integer primary key,
+        at text not null,
+        action text not null,
+        outcome text not null check (outcome in ('succeeded', 'refused')),
+        administrator text,
+        actor_id text,
+        credential_id text,
+        graph_id text,
+        error_code text,
+        detail text not null
+      ) strict;
+      create table recovery_sequence (
+        scope text primary key,
+        needed integer not null check (needed >= 0),
+        covered integer not null check (covered >= 0 and covered <= needed)
+      ) strict;
+      insert into recovery_sequence (scope, needed, covered) values ('service', 0, 0);
+    `,
+    // A restore brings back no usable key: every one is revoked and its hash
+    // cleared, so the administrator reissues access.
+    onRestore(db: Database): void {
+      db.query(
+        "update credential set revoked_at = coalesce(revoked_at, ?), revoked_reason = coalesce(revoked_reason, 'restore'), secret_hash = null",
+      ).run(now());
+    },
+  },
 ];
 
 const newStoreId = (): string => `store-${randomBytes(16).toString('hex')}`;

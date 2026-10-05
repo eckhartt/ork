@@ -824,3 +824,24 @@ export function parseGraphSummary(value: unknown): GraphSummary {
   }
   return summary;
 }
+
+/**
+ * The `listGraphs` result: every registered graph, available or not, in
+ * graph-ID order. An empty service answers `{ graphs: [] }`. Tolerant of
+ * unknown additive keys on the result (a newer v1 service); every summary is
+ * validated exactly.
+ */
+export interface GraphList {
+  graphs: GraphSummary[];
+}
+
+export function parseGraphList(value: unknown): GraphList {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !Array.isArray((value as GraphList).graphs)) {
+    throw new ContractError('a graph list is an object with a graphs array', 'ORK_VALIDATION', { field: 'graphs' });
+  }
+  const graphs = (value as GraphList).graphs.map(parseGraphSummary);
+  if (new Set(graphs.map((g) => g.graphId)).size !== graphs.length) {
+    throw new ContractError('a graph list names a graph twice', 'ORK_VALIDATION', { field: 'graphs' });
+  }
+  return { graphs };
+}
