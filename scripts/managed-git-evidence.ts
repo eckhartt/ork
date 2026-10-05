@@ -341,10 +341,10 @@ try {
     const before = readdirSync(join(objects, '17')).length;
     const created = await store.serverCreateNode(newUlid(), { type: 'doc', title: 'maintenance due' }, op());
     const after = existsSync(join(objects, '17')) ? readdirSync(join(objects, '17')).length : 0;
-    // Matched on the command with every `-c key=value` removed: the runners'
-    // own `-c maintenance.autoDetach=false` is not a maintenance process.
-    const maintenance = (list: Array<Record<string, unknown>>) =>
-      list.filter((p) => /\bmaintenance\b|\bgc\b|\brepack\b/.test(String(p.cmd).replace(/ -c [^ ]+/g, '')));
+    // A Git process still alive when the commit is answered — a detached
+    // maintenance or gc above all — is what an escape would look like. Runners
+    // (`ork-service-hos`) finishing their own exit are listed separately.
+    const gitProcesses = (list: Array<Record<string, unknown>>) => list.filter((p) => p.comm === 'git');
     const atAnswer = processesMentioning(graph.repository);
     await until(() => graph.live === 0);
     const settled = processesMentioning(graph.repository);
@@ -355,7 +355,7 @@ try {
       // Runners still finishing their own exit at the answer are listed; a
       // maintenance or gc process among them would be a detached escape.
       processesAtAnswer: atAnswer.map((p) => ({ pid: p.pid, comm: p.comm, cmd: String(p.cmd).replace(/ -c [^ ]+/g, '') })),
-      maintenanceProcessesAtAnswer: maintenance(atAnswer),
+      gitProcessesAtAnswer: gitProcesses(atAnswer),
       processesAfterRunnersSettled: settled,
       survivors: [...graph.survivors],
     };
