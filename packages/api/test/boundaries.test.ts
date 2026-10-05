@@ -33,7 +33,7 @@ const MCP_SDK_ENTRIES = [
 /** The pinned OAuth provider, reachable from the OAuth store and its storage adapter alone. */
 const OAUTH_PROVIDER_ENTRIES = ['better-auth', 'better-auth/api', '@better-auth/oauth-provider'];
 
-const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin'];
+const CORE_ENTRIES = ['@ork/core', '@ork/core/types', '@ork/core/remote', '@ork/core/managed-state', '@ork/core/service-admin', '@ork/core/history-import'];
 
 describe('the API server package', () => {
   const files = readdirSync(SRC).filter((f) => f.endsWith('.ts'));
@@ -70,6 +70,7 @@ describe('the API server package', () => {
         'github.ts',
         'graphService.ts',
         'health.ts',
+        'historyImport.ts',
         'http.ts',
         'index.ts',
         'journal.ts',

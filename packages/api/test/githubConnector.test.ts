@@ -44,6 +44,8 @@ const gh = {
   faultOnce: new Map<string, { at: number; seen: number; fault: Fault }>(),
   jwtIssuers: [] as string[],
   requests: [] as string[],
+  /** Each repository's branch refs, for matching-refs. */
+  refs: new Map<number, Array<{ ref: string; sha: string; type: string }>>(),
 };
 
 /** Every token issued so far expires now (answers 401); tokens minted afterwards are good. */
@@ -130,6 +132,12 @@ async function handle(req: Request): Promise<Response> {
   if (route === 'GET /installation/repositories') {
     return json(200, { total_count: installation.repos.length, repositories: slice(installation.repos).map((r) => repoJson(r)) });
   }
+  m = /^GET \/repositories\/(\d+)\/git\/matching-refs\/(.+)$/.exec(route);
+  if (m) {
+    if (!installation.repos.some((r) => r.id === Number(m![1]))) return json(404, { message: 'Not Found' });
+    const prefix = `refs/${decodeURIComponent(m[2]!)}`;
+    return json(200, (gh.refs.get(Number(m[1])) ?? []).filter((r) => r.ref.startsWith(prefix)).map((r) => ({ ref: r.ref, object: { sha: r.sha, type: r.type } })));
+  }
   m = /^GET \/repositories\/(\d+)$/.exec(route);
   if (m) {
     const repo = installation.repos.find((r) => r.id === Number(m![1]));
@@ -154,6 +162,12 @@ function seed(): void {
   gh.faultOnce.clear();
   gh.jwtIssuers.length = 0;
   gh.requests.length = 0;
+  gh.refs.clear();
+  gh.refs.set(5001, [
+    { ref: 'refs/heads/orchestrator', sha: 'a'.repeat(40), type: 'commit' },
+    { ref: 'refs/heads/orchestrator-old', sha: 'b'.repeat(40), type: 'commit' },
+    { ref: 'refs/heads/tagged', sha: 'c'.repeat(40), type: 'tag' },
+  ]);
   gh.installations.set(11, {
     permissions: { metadata: 'read', contents: 'write' },
     repos: [
@@ -273,6 +287,28 @@ describe('the GitHub App REST connector', () => {
     await c.check('5001', '11');
     gh.faults.set('GET /installation/repositories', { status: 401 });
     expect(await c.check('5001', '11')).toEqual({ kind: 'degraded', reason: 'token-unavailable' });
+  });
+
+  it('reads one live branch ref exactly, by stable repository ID, and calls nothing else evidence', async () => {
+    const c = connector();
+    expect(await c.graphRef('5001', '11', 'refs/heads/orchestrator')).toEqual({ kind: 'present', revision: 'a'.repeat(40) });
+    expect(gh.requests).toContain('GET /repositories/5001/git/matching-refs/heads/orchestrator');
+    // A prefix match is not the ref; an empty list is a decided absence.
+    expect(await c.graphRef('5001', '11', 'refs/heads/orch')).toEqual({ kind: 'absent' });
+    expect(await c.graphRef('5001', '11', 'refs/heads/none')).toEqual({ kind: 'absent' });
+    // Anything but a complete answer naming a commit is degraded, never absent.
+    expect(await c.graphRef('5001', '11', 'refs/heads/tagged')).toEqual({ kind: 'degraded', reason: 'indeterminate' });
+    expect(await c.graphRef('5002', '11', 'refs/heads/orchestrator')).toEqual({ kind: 'degraded', reason: 'indeterminate' });
+    gh.faults.set('GET /repositories/5001/git', { status: 503 });
+    expect(await c.graphRef('5001', '11', 'refs/heads/orchestrator')).toEqual({ kind: 'degraded', reason: 'provider-error' });
+    gh.faults.set('GET /repositories/5001/git', { status: 409, body: '{"message":"Git Repository is empty."}' });
+    expect(await c.graphRef('5001', '11', 'refs/heads/orchestrator')).toEqual({ kind: 'degraded', reason: 'indeterminate' });
+    gh.faults.set('GET /repositories/5001/git', 'bad-json');
+    expect(await c.graphRef('5001', '11', 'refs/heads/orchestrator')).toEqual({ kind: 'degraded', reason: 'indeterminate' });
+    expect(await c.graphRef('5001', '99', 'refs/heads/orchestrator')).toEqual({ kind: 'degraded', reason: 'token-unavailable' });
+    for (const ref of ['refs/tags/v1', 'orchestrator', 'refs/heads/../x', 'refs/heads/a b']) {
+      await expect(c.graphRef('5001', '11', ref), ref).rejects.toMatchObject({ code: 'ORK_VALIDATION' });
+    }
   });
 
   it('accepts only owner/name or a numeric repository ID as a selector', () => {

@@ -1,4 +1,4 @@
-import type { AccessEvidence, DegradedReason, GitHubConnector, GitHubRepository, RepositorySelector } from '../src/index.js';
+import type { AccessEvidence, DegradedReason, GitHubConnector, GitHubRepository, RefEvidence, RepositorySelector } from '../src/index.js';
 
 /**
  * A disposable GitHub: installations and the repositories each grants, held
@@ -27,7 +27,17 @@ export class FakeGitHub implements GitHubConnector {
   readonly installations = new Map<string, FakeInstallation>();
   /** When set, every call answers degraded with this reason. */
   degraded: DegradedReason | null = null;
-  readonly calls: Array<{ kind: 'resolve' | 'check'; arg: string }> = [];
+  readonly calls: Array<{ kind: 'resolve' | 'check' | 'graphRef'; arg: string }> = [];
+  /** Live branch refs per repository: a function reading a disposable bare repository, typically. Unset: graph-ref reads are degraded. */
+  readonly refs = new Map<string, (ref: string) => string | null>();
+  /** When set, graph-ref reads alone answer degraded with this reason. */
+  refsDegraded: DegradedReason | null = null;
+
+  /** Serve this repository's live branch refs from `read` (null: absent). */
+  serveRefs(repositoryId: string, read: (ref: string) => string | null): this {
+    this.refs.set(repositoryId, read);
+    return this;
+  }
 
   install(installationId: string, access: { metadata?: 'read' | 'none'; contents?: 'write' | 'read' | 'none' } = {}): this {
     this.installations.set(installationId, {
@@ -98,6 +108,17 @@ export class FakeGitHub implements GitHubConnector {
     if (this.degraded !== null) return { kind: 'degraded', reason: this.degraded };
     if ('repositoryId' in selector) return this.find((r) => r.repositoryId === selector.repositoryId);
     return this.find((r) => r.owner.toLowerCase() === selector.owner.toLowerCase() && r.name.toLowerCase() === selector.name.toLowerCase());
+  }
+
+  async graphRef(repositoryId: string, installationId: string, ref: string): Promise<RefEvidence> {
+    this.calls.push({ kind: 'graphRef', arg: `${repositoryId} ${ref}` });
+    if (this.degraded !== null) return { kind: 'degraded', reason: this.degraded };
+    if (this.refsDegraded !== null) return { kind: 'degraded', reason: this.refsDegraded };
+    const read = this.refs.get(repositoryId);
+    const evidence = this.find((r) => r.repositoryId === repositoryId, installationId);
+    if (read === undefined || evidence.kind !== 'granted' || evidence.grant.installationId !== installationId) return { kind: 'degraded', reason: 'indeterminate' };
+    const revision = read(ref);
+    return revision === null ? { kind: 'absent' } : { kind: 'present', revision };
   }
 
   async check(repositoryId: string, knownInstallationId?: string): Promise<AccessEvidence> {

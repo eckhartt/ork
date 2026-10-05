@@ -178,6 +178,97 @@ Not in this slice: recovery checkpoints and their status (`publicationStatus` is
   - a missing runner (`ORK_RUNNER_UNAVAILABLE`);
   - a runner that is not the artifact's own `host/ork-service-host` with its manifest hash (`ORK_ARTIFACT_MISMATCH`).
 
+## Initial history import (inactive staging)
+
+An existing local graph's complete history is copied into inactive server staging and verified there. Completing this activates nothing: the original local authority stays the graph's authority until a separately approved cutover fences it.
+
+**1. Capture, on the source machine** (`@ork/core/history-import`, `captureHistory`). The source must be stopped:
+
+- Capture takes the legacy repository lock and holds it throughout. A running writer, or a Git child one left behind, pauses it (`writer-active`).
+- A maintenance fence or an interrupted Git lock on the data branch also pauses it.
+- The data worktree must equal the committed head byte for byte. Any modified, unknown or ignored graph file pauses it (`dirty-graph`).
+- Dirty application source and GUI drafts never block capture; neither is inspected.
+
+**No Git process runs in the source repository.** Its configuration, includes, hooks, fsmonitor, `info/attributes`, filters, grafts and replace refs therefore never apply. Capture reads the source like this:
+
+- Refs, worktree files and locks are read as plain files.
+- Objects are read by Git in a private scratch repository, through `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+
+Capture compares the local data branch with the GitHub remote's tracking ref, as last fetched; capture never contacts GitHub. The local branch is the intended source. If GitHub has commits the local branch lacks, capture pauses (`remote-not-contained`).
+
+A tracking ref can be stale, so the server checks GitHub again. It reads the live GitHub graph refs through the connector, by stable repository ID (`graphRef`). Those refs are the captured branch's name on GitHub and the configured publication ref. It reads them twice:
+
+- before anything is reserved or staged (a resume checks before touching storage);
+- again just before verification is recorded.
+
+Each ref must be absent, or a commit of the captured data-branch history (`dataBranchCommits` in the manifest). Otherwise the import refuses:
+
+- A ref holding something else refuses `ORK_IMPORT_PAUSED` with reason `remote-not-contained`.
+- An unreadable ref refuses `ORK_UNAVAILABLE` with reason `remote-unverified`; it is never taken as absent.
+
+Staging and the source are kept. The remedy is to reconcile the commit into the local branch and capture again.
+
+The scratch repository also disables `core.commitGraph`, `core.multiPackIndex` and `pack.useBitmaps`, so the source's auxiliary indexes are never trusted.
+
+Only a format-3 graph is captured. Claims are kept as committed; the format-3 conversion, which clears claims, is never involved.
+
+The output is a capture directory with two files:
+
+- `history.bundle` holds exactly the graph-history refs: the data branch, plus `refs/ork/**` and `refs/ork-recovery/**` refs on its roots. It carries every reachable object, so no alternates file is needed.
+- `manifest.json` is canonical JSON. It records:
+  - the ref map, and the local versus GitHub relation;
+  - the commit and object inventory, as counts and digests, plus the sorted list of data-branch commit IDs;
+  - the format stamp and the head;
+  - each artifact's path, mode, blob, size and SHA-256;
+  - node IDs, parents, edges and claims (the token by hash only);
+  - artifact kinds: config, prompts, assets and layout;
+  - the loader problems observed at capture.
+
+**2. Stage and verify, on the server** (`GraphRegistry.importHistory`, owner-only).
+
+- `{ repository, capture }` reserves a `local-history` registration and an import ID, and binds the import ID to the manifest's digest. All of this happens in one protected transaction, together with the duplicate check.
+- Any already-registered repository refuses `ORK_DUPLICATE_REGISTRATION`, whatever its lifecycle or access state.
+
+Staging then runs these steps:
+
+1. The bundle is copied, owner-only, to `graphs/<graphId>/imports/<importId>.bundle` and kept there.
+2. Its objects come in through the graph's own supervised import capability (`ManagedGraph.importHistory`). This is a closed set of fixed invocations; the generic allowlist stays closed.
+3. Each captured ref is *created* under `refs/ork/import/<importId>/…` and is never moved.
+4. The data branch is created at the captured head.
+
+Then comes the **documented server-format conversion**: exactly one new commit on the captured head. Its parent is the captured head. It changes only `manifest.json`, from the format-3 stamp to `{"format":4,"requires":["server-authority"],"authority":{serviceId,graphId}}`, and carries the message `ork import: server-format conversion (format 3 -> 4)` with `Ork-Import` and `Ork-Imported-Head` trailers. That commit is the activation candidate.
+
+The candidate is enrolled as a format-4 store, and the registration stays `staging`.
+
+Verification compares everything with the manifest exactly:
+
+- `fsck --full`;
+- the ref map;
+- the commit and object digests;
+- every artifact;
+- node IDs, links and claims;
+- the core loader's problems, through a real server-authority store;
+- the candidate's shape.
+
+Any difference refuses `ORK_IMPORT_MISMATCH` with a reason slug. The registration becomes `needs-recovery` with that reason, and every file is kept.
+
+**Smoke test.** A disposable derivative is a separate, never-enrolled managed repository built from the same retained bundle. It is read and edited (a body edit and a create), then discarded. The candidate is then verified again and must be identical.
+
+Success sets the registration to `verified`. It stays inactive: it is not served, not published, and `activate` refuses it with `ORK_CAPABILITY_UNSUPPORTED`.
+
+**Resume.** An interrupted import keeps its reservation, its binding and everything on disk, and is resumed with `{ importId, capture }`:
+
+- With the same capture, every step revalidates what was left: the retained bundle hash, the existing import refs, and a documented conversion that was written but not committed. Staging then finishes.
+- A different capture (any other manifest digest) refuses `manifest-mismatch` and changes nothing.
+- A new-graph reservation never becomes an import. A verified, active or suspended registration does not resume. `reconnect` never touches storage.
+
+Not in this slice:
+
+- an administrator IPC command for `importHistory`;
+- live pilot capture;
+- activation or cutover of imported history: fencing the former writer, routing, a fresh generation, retiring the daemon;
+- transporting a capture from the laptop to the server.
+
 ## Paths must be canonical
 
 The service home and the protected host state are recorded at initialization as resolved absolute paths. Every later command must name them the same way:

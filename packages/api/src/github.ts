@@ -75,7 +75,25 @@ export interface GitHubConnector {
    * may move it to another). Never assumes the old installation survived.
    */
   check(repositoryId: string, knownInstallationId?: string): Promise<AccessEvidence>;
+  /**
+   * Read one branch ref of a stable repository live, as the provider has it
+   * now — the initial history import's check that GitHub holds nothing the
+   * captured history lacks (specification `01M44SZ5ZZ` §10). Only a
+   * successful, complete answer is evidence: `absent` or `present`; anything
+   * else is `degraded`, and an import refuses on it. A connector without
+   * this method cannot support a history import.
+   */
+  graphRef?(repositoryId: string, installationId: string, ref: string): Promise<RefEvidence>;
 }
+
+/** What the provider holds at one branch ref right now. */
+export type RefEvidence =
+  | { kind: 'absent' }
+  | { kind: 'present'; revision: string }
+  | { kind: 'degraded'; reason: DegradedReason };
+
+/** A branch ref a graph-ref read may name. */
+export const BRANCH_REF_RE = /^refs\/heads\/(?!.*(?:\.\.|\/\/|@\{|\.lock(?:\/|$)))[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}(?<![./])$/;
 
 export const REPOSITORY_ID_RE = /^[1-9][0-9]{0,19}$/;
 const OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -382,6 +400,37 @@ export class GitHubAppConnector implements GitHubConnector, PublicationCredentia
       name: evidence.repository.name,
       credential: { username: 'x-access-token', secret: token.token },
     };
+  }
+
+  /**
+   * `GET /repositories/{id}/git/matching-refs/{ref}` as the installation: by
+   * stable ID, so a rename cannot point it elsewhere. A complete 200 list
+   * decides — the exact ref present (a commit ID) or absent, never inferred
+   * from a prefix match. A 404, 409 (an empty repository), any other status,
+   * a malformed list or a non-commit target is degraded.
+   */
+  async graphRef(repositoryId: string, installationId: string, ref: string): Promise<RefEvidence> {
+    if (!REPOSITORY_ID_RE.test(repositoryId) || !REPOSITORY_ID_RE.test(installationId) || !BRANCH_REF_RE.test(ref)) {
+      throw new OrkError('a graph ref read names a repository ID, an installation ID and a refs/heads/ branch', 'ORK_VALIDATION');
+    }
+    try {
+      const path = `/repositories/${repositoryId}/git/matching-refs/${ref.slice('refs/'.length).split('/').map(encodeURIComponent).join('/')}`;
+      const answer = await this.asInstallation(installationId, path);
+      if (answer === null) return { kind: 'degraded', reason: 'token-unavailable' };
+      if (answer.fetched.status !== 200 || !Array.isArray(answer.fetched.body)) {
+        return { kind: 'degraded', reason: answer.fetched.status === 200 ? 'indeterminate' : classify(answer.fetched) };
+      }
+      const exact = (answer.fetched.body as Array<{ ref?: unknown; object?: { sha?: unknown; type?: unknown } }>).filter((r) => r?.ref === ref);
+      if (exact.length === 0) return { kind: 'absent' };
+      const sha = exact[0]!.object?.sha;
+      if (exact.length !== 1 || exact[0]!.object?.type !== 'commit' || typeof sha !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) {
+        return { kind: 'degraded', reason: 'indeterminate' };
+      }
+      return { kind: 'present', revision: sha };
+    } catch (err) {
+      if (err instanceof Degraded) return { kind: 'degraded', reason: err.reason };
+      throw err;
+    }
   }
 
   async resolve(selector: RepositorySelector): Promise<AccessEvidence> {

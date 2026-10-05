@@ -40,6 +40,7 @@ export * from './oauth.js';
 export * from './connector.js';
 export * from './github.js';
 export * from './registry.js';
+export * from './historyImport.js';
 export * from './journal.js';
 export * from './authority.js';
 export * from './graphService.js';
