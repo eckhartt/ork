@@ -475,7 +475,11 @@ export class GraphReads {
     const page = more ? commits.slice(0, limit) : commits;
     const next = offset + page.length;
     const result: Record<string, unknown> = nodeId === undefined ? { commits: page } : { nodeId, commits: page };
-    if (more && next <= MAX_OFFSET) {
+    if (more && next > MAX_OFFSET) {
+      // Never a last page that is not the last: past the deepest offset a cursor can carry, refuse outright.
+      throw new GraphRefusal('this history is deeper than a cursor can page', 'ORK_LIMIT', { limit: 'size', reason: 'history-depth', maxOffset: MAX_OFFSET });
+    }
+    if (more) {
       result.nextCursor = encodeCursor({ op: name, generation: scope.generation, revision, offset: next, ...(nodeId === undefined ? {} : { nodeId }) });
     }
     return { result, revision };
