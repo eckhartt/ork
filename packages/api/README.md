@@ -79,6 +79,20 @@ An existing local graph's complete history is copied into inactive server stagin
 
 Capture compares the local data branch with the GitHub remote's tracking ref, as last fetched; capture never contacts GitHub. The local branch is the intended source. If GitHub has commits the local branch lacks, capture pauses (`remote-not-contained`).
 
+A tracking ref can be stale, so the server checks GitHub again. It reads the live GitHub graph refs through the connector, by stable repository ID (`graphRef`). Those refs are the captured branch's name on GitHub and the configured publication ref. It reads them twice:
+
+- before anything is reserved or staged (a resume checks before touching storage);
+- again just before verification is recorded.
+
+Each ref must be absent, or a commit of the captured data-branch history (`dataBranchCommits` in the manifest). Otherwise the import refuses:
+
+- A ref holding something else refuses `ORK_IMPORT_PAUSED` with reason `remote-not-contained`.
+- An unreadable ref refuses `ORK_UNAVAILABLE` with reason `remote-unverified`; it is never taken as absent.
+
+Staging and the source are kept. The remedy is to reconcile the commit into the local branch and capture again.
+
+The scratch repository also disables `core.commitGraph`, `core.multiPackIndex` and `pack.useBitmaps`, so the source's auxiliary indexes are never trusted.
+
 Only a format-3 graph is captured. Claims are kept as committed; the format-3 conversion, which clears claims, is never involved.
 
 The output is a capture directory with two files:
@@ -86,7 +100,7 @@ The output is a capture directory with two files:
 - `history.bundle` holds exactly the graph-history refs: the data branch, plus `refs/ork/**` and `refs/ork-recovery/**` refs on its roots. It carries every reachable object, so no alternates file is needed.
 - `manifest.json` is canonical JSON. It records:
   - the ref map, and the local versus GitHub relation;
-  - the commit and object inventory, as counts and digests;
+  - the commit and object inventory, as counts and digests, plus the sorted list of data-branch commit IDs;
   - the format stamp and the head;
   - each artifact's path, mode, blob, size and SHA-256;
   - node IDs, parents, edges and claims (the token by hash only);

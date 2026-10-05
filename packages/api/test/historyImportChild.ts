@@ -9,6 +9,7 @@
  * before the kill, `ANSWER <json>` if the import answered, `REFUSED <code>`
  * if it was refused.
  */
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { ImportRequest, ManagedGraph } from '@ork/core/supervised';
 import type { EnrollImportedGraphOptions, ManagedStateService } from '@ork/core/managed-state';
@@ -31,6 +32,8 @@ export interface ImportChildConfig {
   git: string;
   identity: { name: string; email: string };
   capture: string;
+  /** The disposable bare "GitHub" whose refs the fake App serves live. */
+  github: string;
   point: ImportKillPoint;
   /** A new import of this repository, or a resume of this import ID. */
   repository?: string;
@@ -45,7 +48,16 @@ function at(point: ImportKillPoint): void {
   process.kill(process.pid, 'SIGKILL');
 }
 
-const github = new FakeGitHub().install('7001').grant('7001', { repositoryId: '1001', owner: 'acme', name: 'plans', private: true });
+const github = new FakeGitHub()
+  .install('7001')
+  .grant('7001', { repositoryId: '1001', owner: 'acme', name: 'plans', private: true })
+  .serveRefs('1001', (ref) => {
+    try {
+      return execFileSync(config.git, ['--git-dir', config.github, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
+    } catch {
+      return null;
+    }
+  });
 const { service, diagnosis } = await startApiService({
   home: config.home,
   hostState: config.hostState,

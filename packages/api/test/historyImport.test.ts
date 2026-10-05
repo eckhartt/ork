@@ -56,11 +56,24 @@ interface Case {
   manifest: HistoryManifest;
 }
 
-const github = (): FakeGitHub =>
-  new FakeGitHub()
+/** A branch ref of a disposable bare repository right now, or null. */
+export const liveRef = (bare: string) => (ref: string): string | null => {
+  try {
+    return execFileSync(GIT ?? 'git', ['--git-dir', bare, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+};
+
+/** A GitHub whose repository 1001 answers live refs from the case's local bare "GitHub". */
+const github = (bare?: string): FakeGitHub => {
+  const gh = new FakeGitHub()
     .install('7001')
     .grant('7001', { repositoryId: '1001', owner: 'acme', name: 'plans', private: true })
     .grant('7001', { repositoryId: '1002', owner: 'acme', name: 'tools', private: true });
+  if (bare !== undefined) gh.serveRefs('1001', liveRef(bare));
+  return gh;
+};
 
 async function prepare(): Promise<Case> {
   const base = join(box, `c${(n += 1)}`);
@@ -75,7 +88,7 @@ async function prepare(): Promise<Case> {
   return { base, roots, g, capture, manifest };
 }
 
-async function start(c: Case, gh = github()): Promise<ApiService> {
+async function start(c: Case, gh = github(c.g.github)): Promise<ApiService> {
   const { service, diagnosis } = await startApiService({ ...c.roots, runner: HOST!, git: GIT!, identity: IDENTITY, github: gh, reconcileIntervalMs: 0 });
   expect(service, JSON.stringify(diagnosis)).not.toBeNull();
   running.push(service!);
@@ -168,6 +181,7 @@ describe.skipIf(!READY)('inactive staging verifies the complete captured history
     const { graphId, importId } = report.registration;
     expect(report.registration).toMatchObject({ lifecycle: 'verified', importMode: 'local-history', storage: 'enrolled', activatedAt: null, accessState: 'connected' });
     expect(report.inactive.activated).toBe(false);
+    expect(report.github).toEqual([{ ref: 'refs/heads/orchestrator', state: 'contained', revision: c.g.pushedHead }]);
     const repo = repoOf(c, graphId);
 
     // History: captured head and every commit preserved, unrewritten; the candidate is one documented commit on top.
@@ -342,7 +356,7 @@ async function locksReleased(c: Case): Promise<void> {
 }
 
 function runChild(c: Case, point: ImportKillPoint, extra: Partial<ImportChildConfig>): Promise<string> {
-  const config: ImportChildConfig = { ...c.roots, runner: HOST!, git: GIT!, identity: IDENTITY, capture: c.capture, point, ...extra };
+  const config: ImportChildConfig = { ...c.roots, runner: HOST!, git: GIT!, identity: IDENTITY, capture: c.capture, github: c.g.github, point, ...extra };
   const file = join(c.base, `child-${point}.json`);
   writeFileSync(file, JSON.stringify(config));
   return new Promise((done) => {
@@ -413,4 +427,120 @@ describe.skipIf(!READY)('an interrupted copy keeps staging and resumes only afte
       resumed: { lifecycle: resumed.registration.lifecycle, candidate: resumed.verification.candidateHead, smoke: resumed.smoke.derivativeId },
     };
   }, 120_000);
+});
+
+/** Push one commit to the bare "GitHub" from another clone, without the source fetching it. */
+function pushElsewhere(c: Case, name: string): string {
+  const other = join(c.base, `elsewhere-${name}`);
+  git(c.base, 'clone', '-q', '--branch', 'orchestrator', c.g.github, other);
+  writeFileSync(join(other, 'prompts', `${name}.md`), 'pushed from another machine after the laptop last fetched\n');
+  git(other, 'add', '-A');
+  git(other, '-c', 'user.name=other', '-c', 'user.email=other@ork.invalid', 'commit', '-q', '-m', `remote-only ${name}`);
+  git(other, 'push', '-q', 'origin', 'orchestrator');
+  return git(other, 'rev-parse', 'HEAD');
+}
+
+/** Run Git in the hostile source with every program its configuration names neutralized (fixture reconciliation only). */
+const tame = (cwd: string, ...args: string[]): string =>
+  git(cwd, '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'filter.evil.clean=cat', '-c', 'filter.evil.smudge=cat',
+    '-c', 'user.name=fixture', '-c', 'user.email=fixture@ork.invalid', ...args);
+
+describe.skipIf(!READY)('GitHub is checked live at import, never as the source last fetched it', () => {
+  it('a stale tracking ref: GitHub moved after the last fetch, capture accepts, import refuses before reserving anything', async () => {
+    const c = await prepare();
+    const remote = pushElsewhere(c, 'stale');
+    // The source never fetched: capture sees only the stale tracking ref and records local-ahead.
+    const capture = join(c.base, 'capture-stale');
+    const { manifest } = await captureHistory({ source: c.g.source, git: GIT!, out: capture });
+    expect(manifest.github).toMatchObject({ head: c.g.pushedHead, relation: 'local-ahead' });
+    expect(manifest.history.dataBranchCommits).not.toContain(remote);
+    const refsBefore = refsOf(c.g.commonDir);
+    const service = await start(c);
+    const refused = await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture }));
+    expect(refused.code).toBe('ORK_IMPORT_PAUSED');
+    expect(refused.details).toMatchObject({ reason: 'remote-not-contained', ref: 'refs/heads/orchestrator', remote });
+    expect(service.registry.list()).toEqual([]);
+    expect(readdirSync(join(c.roots.home, 'graphs'))).toEqual([]);
+    expect(service.keys.audit().some((a: { action: string; outcome: string }) => a.action === 'graph.import-history' && a.outcome === 'refused')).toBe(true);
+    expectSourceUntouched(c, refsBefore);
+
+    // The remedy is ordinary: reconcile GitHub's commit into the local branch, capture again, import.
+    tame(c.g.source, 'fetch', '-q', 'origin');
+    tame(c.g.worktree, 'merge', '-q', '--no-edit', 'refs/remotes/origin/orchestrator');
+    const again = join(c.base, 'capture-reconciled');
+    const reconciled = await captureHistory({ source: c.g.source, git: GIT!, out: again });
+    expect(reconciled.manifest.history.dataBranchCommits).toContain(remote);
+    const report = await service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: again });
+    expect(report.registration.lifecycle).toBe('verified');
+    expect(report.github).toEqual([{ ref: 'refs/heads/orchestrator', state: 'contained', revision: remote }]);
+    for (const m of c.g.markers) expect(existsSync(m), m).toBe(false);
+    evidence('stale-tracking.json', { capturedTracking: manifest.github, liveRemote: remote, refused, afterReconcile: report.github });
+  });
+
+  it('GitHub moving during staging blocks verification, keeps staging, and the same capture resumes once GitHub is contained again', async () => {
+    const c = await prepare();
+    const real = liveRef(c.g.github);
+    let moved = false;
+    const gh = github().serveRefs('1001', (ref) => (moved ? 'e'.repeat(40) : real(ref)));
+    const service = await start(c, gh);
+    const smoke = service.managed.openDisposableGraph.bind(service.managed);
+    // GitHub moves after the pre-reservation check, while staging is underway.
+    service.managed.openDisposableGraph = async (id: string) => {
+      moved = true;
+      return smoke(id);
+    };
+    const refused = await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture }));
+    expect(refused.code).toBe('ORK_IMPORT_PAUSED');
+    expect(refused.details).toMatchObject({ reason: 'remote-not-contained', remote: 'e'.repeat(40) });
+    const [reg] = service.registry.list();
+    expect(reg).toMatchObject({ lifecycle: 'needs-recovery', lifecycleReason: 'verification: remote-not-contained', storage: 'enrolled', activatedAt: null });
+    const staged = stagedState(c, reg!.graphId);
+    expect(staged).toContain('refs/heads/orchestrator');
+
+    // Still moved: a resume refuses before touching storage, and staging is unchanged.
+    const blocked = await refusal(service.registry.importHistory(ADMIN, { importId: reg!.importId, capture: c.capture }));
+    expect(blocked.details).toMatchObject({ reason: 'remote-not-contained' });
+    expect(service.registry.get(reg!.graphId)!.lifecycleReason).toBe('remote-check: remote-not-contained');
+    expect(stagedState(c, reg!.graphId)).toBe(staged);
+
+    service.managed.openDisposableGraph = smoke;
+    moved = false;
+    const resumed = await service.registry.importHistory(ADMIN, { importId: reg!.importId, capture: c.capture });
+    expect(resumed.registration).toMatchObject({ graphId: reg!.graphId, lifecycle: 'verified' });
+    expect(stagedState(c, reg!.graphId)).toBe(staged);
+  });
+
+  it('an unreadable live ref refuses (never treated as absent); an absent one, and an absent publication ref, are recorded', async () => {
+    const c = await prepare();
+    const gh = github(c.g.github);
+    gh.refsDegraded = 'timeout';
+    const service = await start(c, gh);
+    const refused = await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture }));
+    expect(refused.code).toBe('ORK_UNAVAILABLE');
+    expect(refused.details).toMatchObject({ reason: 'remote-unverified', provider: 'timeout' });
+    expect(service.registry.list()).toEqual([]);
+
+    gh.refsDegraded = null;
+    const report = await service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, publicationRef: 'refs/heads/ork-graph' });
+    expect(report.github).toEqual([
+      { ref: 'refs/heads/orchestrator', state: 'contained', revision: c.g.pushedHead },
+      { ref: 'refs/heads/ork-graph', state: 'absent', revision: null },
+    ]);
+    // Refused attempt: one read. Successful import: both refs before reserving, both again before recording verified.
+    expect(gh.calls.filter((x) => x.kind === 'graphRef').map((x) => x.arg)).toEqual([
+      '1001 refs/heads/orchestrator',
+      '1001 refs/heads/orchestrator',
+      '1001 refs/heads/ork-graph',
+      '1001 refs/heads/orchestrator',
+      '1001 refs/heads/ork-graph',
+    ]);
+  });
+
+  it('a GitHub without the data branch at all is absent, and the import proceeds', async () => {
+    const c = await prepare();
+    const service = await start(c, github().serveRefs('1001', () => null));
+    const report = await service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture });
+    expect(report.github).toEqual([{ ref: 'refs/heads/orchestrator', state: 'absent', revision: null }]);
+    expect(report.registration.lifecycle).toBe('verified');
+  });
 });

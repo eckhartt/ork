@@ -303,7 +303,13 @@ export interface HistoryManifest {
   refs: RefRecord[];
   /** Refs never copied: source branches, tags, other remotes, unrelated history. Counted, not named. */
   excludedRefs: number;
-  history: HistoryInventory;
+  history: HistoryInventory & {
+    /**
+     * Every commit reachable from the data branch head, sorted: what a live
+     * GitHub head must be one of for the captured history to contain it.
+     */
+    dataBranchCommits: string[];
+  };
   content: ContentInventory;
   bundle: { file: string; sha256: string; size: number; heads: Record<string, string> };
   excluded: string[];
@@ -331,6 +337,7 @@ export function parseHistoryManifest(text: string): HistoryManifest {
     typeof value.source?.head === 'string' &&
     typeof value.bundle?.sha256 === 'string' &&
     Array.isArray(value.refs) &&
+    Array.isArray(value.history?.dataBranchCommits) &&
     Array.isArray(value.content?.artifacts) &&
     typeof value.history?.objectDigest === 'string';
   if (!ok) throw new ImportError('the capture manifest is not one this build wrote', ORK_IMPORT_MISMATCH, 'manifest-unreadable');
@@ -419,6 +426,13 @@ export interface CaptureResult {
 }
 
 const CAPTURE_IDENTITY = { name: 'ork-capture', email: 'capture@ork.invalid' };
+/**
+ * Beyond the managed enforced configuration: the source's object directory
+ * is read as an alternate, so its auxiliary indexes — commit-graph,
+ * multi-pack-index, bitmaps — are untrusted too. Git reads objects from
+ * their packs and loose files instead, and re-derives everything it needs.
+ */
+const SCRATCH_CONFIG = ['-c', 'core.commitGraph=false', '-c', 'core.multiPackIndex=false', '-c', 'pack.useBitmaps=false', '-c', 'fetch.writeCommitGraph=false'];
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** Graph-history refs other than the data branch: provenance refs ork itself writes. */
@@ -501,7 +515,7 @@ export async function captureHistory(options: CaptureOptions): Promise<CaptureRe
   /** One Git child in the scratch repository: enforced configuration, environment from nothing, source objects as an alternate. */
   const git = (args: string[], cwd = repo): Promise<string> =>
     new Promise((done, fail) => {
-      const child = spawn(options.git, [...enforcedConfig(CAPTURE_IDENTITY), ...args], {
+      const child = spawn(options.git, [...enforcedConfig(CAPTURE_IDENTITY), ...SCRATCH_CONFIG, ...args], {
         cwd,
         env: {
           ...managedEnv({ git: options.git, scratchHome, identity: CAPTURE_IDENTITY, objectFormat }),
@@ -669,6 +683,7 @@ export async function captureHistory(options: CaptureOptions): Promise<CaptureRe
       sizes: await git(['cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], check),
     });
 
+    const dataBranchCommits = (await git(['rev-list', head], check)).split('\n').filter(Boolean).sort();
     const bundleBytes = readFileSync(bundlePath);
     const bfd = openSync(bundlePath, 'r');
     fsyncSync(bfd);
@@ -692,7 +707,7 @@ export async function captureHistory(options: CaptureOptions): Promise<CaptureRe
         relation,
         localOnlyCommits: localOnly,
         remoteOnlyCommits: remoteOnly,
-        note: 'compared against the remote-tracking ref as last fetched; capture never contacts GitHub',
+        note: 'compared against the remote-tracking ref as last fetched; capture never contacts GitHub, and the server checks the live GitHub ref again at import',
       },
       intendedSource: {
         ref: dataRef,
@@ -706,7 +721,7 @@ export async function captureHistory(options: CaptureOptions): Promise<CaptureRe
       },
       refs,
       excludedRefs,
-      history,
+      history: { ...history, dataBranchCommits },
       content,
       bundle: { file: 'history.bundle', sha256: sha256(bundleBytes), size: bundleBytes.length, heads },
       excluded: [

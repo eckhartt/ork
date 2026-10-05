@@ -347,6 +347,10 @@ export async function verifyImport(
     if (err instanceof ImportError) throw err;
     throw mismatch('missing-objects', (err as Error).message);
   }
+  const dataBranch = [...(await commitSet(graph, [imported])).keys()].sort();
+  if (canonicalJson(dataBranch) !== canonicalJson(manifest.history.dataBranchCommits)) {
+    throw mismatch('history', 'the staged data branch history is not the captured commit set');
+  }
   for (const key of ['commits', 'commitDigest', 'objects', 'objectDigest'] as const) {
     if (history[key] !== manifest.history[key]) throw mismatch('history', `${key} is ${history[key]}, captured ${manifest.history[key]}`);
   }

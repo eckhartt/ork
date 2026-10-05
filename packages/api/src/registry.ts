@@ -5,7 +5,7 @@ import { SERVER_AUTHORITY_CAPABILITY, SERVER_MANIFEST_FORMAT } from '@ork/core';
 import { canonicalJson } from '@ork/core/remote';
 import { ORK_RECOVERY_REQUIRED, type ManagedStateService } from '@ork/core/managed-state';
 import { OrkError } from '@ork/core/types';
-import { ImportError, ORK_IMPORT_MISMATCH, readCapture } from '@ork/core/history-import';
+import { ImportError, ORK_IMPORT_MISMATCH, ORK_IMPORT_PAUSED, readCapture, type HistoryManifest } from '@ork/core/history-import';
 import { populateImport, smokeDerivative, verifyImport, type SmokeReport, type VerificationReport } from './historyImport.js';
 import { recordAudit, type AdministratorIdentity, type KeyStore, type KeyTier } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
@@ -14,6 +14,7 @@ import {
   parseRepositorySelector,
   type AccessEvidence,
   type GitHubConnector,
+  type RefEvidence,
   type RepositorySelector,
 } from './github.js';
 
@@ -132,8 +133,54 @@ export interface ReconcileOutcome {
   changed: string[];
 }
 
+/** One live GitHub ref as an import found it. */
+export interface LiveRefCheck {
+  ref: string;
+  state: 'absent' | 'contained';
+  revision: string | null;
+}
+
+/**
+ * The live GitHub graph refs an import must not leave behind: the captured
+ * data branch's name on GitHub, and the configured publication ref. Each must
+ * be absent, or a commit of the captured data-branch history. Read through
+ * the connector at the moment of the check, never from the source's
+ * last-fetched tracking ref. Throws a refusal; returns what it checked.
+ */
+async function checkLiveRemote(
+  connector: GitHubConnector,
+  target: { repositoryId: string; installationId: string; publicationRef: string | null },
+  manifest: HistoryManifest,
+): Promise<LiveRefCheck[]> {
+  if (connector.graphRef === undefined) {
+    throw new ImportError('this GitHub connector cannot read live graph refs, so a history import cannot prove GitHub holds nothing it would leave behind', 'ORK_CAPABILITY_UNSUPPORTED', 'remote-unverified');
+  }
+  const refs = [...new Set([`refs/heads/${manifest.source.branch}`, ...(target.publicationRef === null ? [] : [target.publicationRef])])].sort();
+  const contained = new Set(manifest.history.dataBranchCommits);
+  const out: LiveRefCheck[] = [];
+  for (const ref of refs) {
+    const found: RefEvidence = await connector.graphRef(target.repositoryId, target.installationId, ref);
+    if (found.kind === 'degraded') {
+      throw new ImportError(`GitHub's ${ref} could not be read live (${found.reason}); nothing proves the capture contains it — retry when the provider answers`, 'ORK_UNAVAILABLE', 'remote-unverified', { ref, provider: found.reason });
+    }
+    if (found.kind === 'absent') out.push({ ref, state: 'absent', revision: null });
+    else if (contained.has(found.revision)) out.push({ ref, state: 'contained', revision: found.revision });
+    else {
+      throw new ImportError(
+        `GitHub's ${ref} is at ${found.revision.slice(0, 12)}, which the captured history does not contain; reconcile it into the local data branch and capture again`,
+        ORK_IMPORT_PAUSED,
+        'remote-not-contained',
+        { ref, remote: found.revision },
+      );
+    }
+  }
+  return out;
+}
+
 /** What `importHistory` reports beside the registration. */
 export interface ImportReport extends RegistrationReport {
+  /** The live GitHub refs checked just before verification was recorded. */
+  github: LiveRefCheck[];
   manifestDigest: string;
   verification: VerificationReport;
   smoke: SmokeReport;
@@ -740,6 +787,19 @@ export class GraphRegistry {
       if (publicationRefArg !== null && !repository.private && input.publishPublic !== true) {
         throw new OrkError(`${repository.owner}/${repository.name} is public: graph publication to it requires explicit publishPublic`, 'ORK_VALIDATION');
       }
+      // GitHub now, not as the source last fetched it: before anything is reserved or staged.
+      const liveTarget = { repositoryId: repository.repositoryId, installationId: evidence.grant.installationId, publicationRef };
+      try {
+        await checkLiveRemote(connector, liveTarget, capture.manifest);
+      } catch (err) {
+        if (reserved !== null) this.importBlocked(reserved.graph_id, 'remote-check', err);
+        else this.recordRefusal(admin, 'graph.import-history', (err as OrkError).code ?? ORK_IMPORT_PAUSED, null);
+        throw new RegistryError((err as Error).message, (err as OrkError).code ?? ORK_IMPORT_PAUSED, {
+          ...(reserved === null ? {} : { graphId: reserved.graph_id, importId: reserved.import_id }),
+          reason: err instanceof ImportError ? err.reason : 'remote-unverified',
+          ...(err instanceof ImportError ? err.details : {}),
+        });
+      }
 
       let graphId: string;
       let importId: string;
@@ -846,6 +906,7 @@ export class GraphRegistry {
       const candidate = this.importRow(graphId)!.candidate_head!;
       let verification: VerificationReport;
       let smoke: SmokeReport;
+      let github: LiveRefCheck[];
       try {
         const graph = managed.graph(graphId);
         const authority = { serviceId: managed.serviceId, graphId };
@@ -853,12 +914,14 @@ export class GraphRegistry {
         smoke = await smokeDerivative(managed, join(managed.home, 'graphs', graphId), { importId, manifest: capture.manifest });
         verification = await verifyImport(graph, authority, { importId, manifest: capture.manifest, candidate });
         if (canonicalJson(first) !== canonicalJson(verification)) throw new ImportError('the candidate changed across the smoke test', ORK_IMPORT_MISMATCH, 'smoke-contamination');
+        // And GitHub again, at the last moment before verification is recorded.
+        github = await checkLiveRemote(connector, liveTarget, capture.manifest);
       } catch (err) {
         this.importBlocked(graphId, 'verification', err);
         throw new RegistryError(
           `graph ${graphId}'s staged import did not verify: ${(err as Error).message}; it stays inactive with every file kept`,
           err instanceof ImportError ? err.code! : ORK_RECOVERY_REQUIRED,
-          { graphId, importId, reason: err instanceof ImportError ? err.reason : 'interrupted' },
+          { graphId, importId, reason: err instanceof ImportError ? err.reason : 'interrupted', ...(err instanceof ImportError ? err.details : {}) },
         );
       }
       this.metadata.transact((db) => {
@@ -871,6 +934,7 @@ export class GraphRegistry {
           commits: verification.objects.commits,
           objects: verification.objects.objects,
           smokeDerivative: smoke.derivativeId,
+          github,
         });
         recordAudit(db, {
           action: 'graph.import-history',
@@ -885,6 +949,7 @@ export class GraphRegistry {
       return {
         ...this.report(row),
         manifestDigest: capture.digest,
+        github,
         verification,
         smoke,
         inactive: {

@@ -73,6 +73,8 @@ describe('capture of a stopped, committed source graph', () => {
     // History: every data-branch commit, nothing from the source code.
     const commits = Number(sh(g.source, 'rev-list', '--count', 'refs/heads/orchestrator'));
     expect(manifest.history.commits).toBe(commits);
+    expect(manifest.history.dataBranchCommits).toEqual(sh(g.source, 'rev-list', 'refs/heads/orchestrator').split('\n').sort());
+    expect(manifest.history.dataBranchCommits).toContain(g.pushedHead);
     expect(manifest.history.roots).toEqual([sh(g.source, 'rev-list', '--max-parents=0', 'refs/heads/orchestrator')]);
     const check = join(g.dir, 'check.git');
     sh(g.dir, 'init', '-q', '--bare', check);
