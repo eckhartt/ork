@@ -2,10 +2,11 @@ import { readGraphRef, type ApplicationState, type GraphRef } from '@ork/core/ty
 import type { ReposState } from '../repos/repos.js';
 import {
   deviceStateArrangement,
-  readState,
+  readStateStrict,
   setArrangementStore,
   type GraphAssociations,
 } from './arrangement.js';
+import { IMMEDIATE, flushSaves, queueSave } from './saves.js';
 import { nativeDeviceStateBridge, type DeviceStateInvoke } from './deviceBridge.js';
 
 /**
@@ -99,14 +100,23 @@ export async function optInTestDeviceState(
   return true;
 }
 
+/** The save-queue key the restore's read is held under until it lands. */
+export const RESTORE_KEY = 'restore:device-state';
+
 /**
  * The window's mount-time restore under the test-only opt-in: switch the
  * store and read the arrangement straight from ClientPersistence, without
  * waiting for — or needing — a daemon connection.
  *
- * `claim` answers whether this window may still read its stored arrangement
- * (it is read once per window) and takes that right if so. Answers whether
- * this launch opted in; false leaves the daemon adapter to read it as before.
+ * A read that fails is never answered with defaults. It is held in the save
+ * queue under `RESTORE_KEY`, so the banner shows "arrangement not saved" with
+ * the reason and its Retry runs the read again; until a read succeeds, the
+ * window is not marked restored and the arrangement queues no write at all.
+ *
+ * `claim` answers whether this window may still apply a stored arrangement (it
+ * is applied once per window) and takes that right if so — called only after
+ * a successful read. Answers whether this launch opted in; false leaves the
+ * daemon adapter to read the arrangement as before.
  */
 export async function restoreFromTestDeviceState(
   invoke: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
@@ -115,8 +125,20 @@ export async function restoreFromTestDeviceState(
   restore: (state: ApplicationState) => void,
 ): Promise<boolean> {
   if (!(await optInTestDeviceState(invoke, repos))) return false;
-  if (!claim()) return true;
-  const stored = await readState();
-  if (stored !== null) restore(stored);
+  const attempt = async (): Promise<void> => {
+    let stored: ApplicationState;
+    try {
+      stored = await readStateStrict();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `the stored arrangement could not be read from this device (${reason}); ` +
+          'nothing will be saved until it is',
+      );
+    }
+    if (claim()) restore(stored);
+  };
+  queueSave(RESTORE_KEY, null, attempt, IMMEDIATE);
+  await flushSaves([RESTORE_KEY]);
   return true;
 }

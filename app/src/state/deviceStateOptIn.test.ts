@@ -1,22 +1,37 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PREFERENCES,
+  SNAPSHOT_VERSION,
   applyDeviceStatePatch,
   emptyDeviceState,
+  emptyDeviceView,
   type DeviceState,
+  type TabSnapshot,
 } from '@ork/core/types';
 import type { OpenRepo, ReposState } from '../repos/repos.js';
 import {
+  deviceStateArrangement,
   readState,
+  readView,
   resetArrangement,
   restoredPreferences,
+  restoredState,
   saveOpenList,
   savePreferences,
+  savePresentation,
+  saveTabs,
   setArrangementTransport,
   type ArrangementRpc,
 } from './arrangement.js';
-import { optInTestDeviceState, readTestAssociations, restoreFromTestDeviceState } from './deviceStateOptIn.js';
-import { flushSaves, hasPending, resetSaves } from './saves.js';
+import { nativeDeviceStateBridge, type DeviceStateInvoke } from './deviceBridge.js';
+import {
+  RESTORE_KEY,
+  optInTestDeviceState,
+  readTestAssociations,
+  restoreFromTestDeviceState,
+  testAssociations,
+} from './deviceStateOptIn.js';
+import { flushSaves, hasPending, resetSaves, retrySaves, saveState } from './saves.js';
 
 /**
  * The test-only opt-in (`01M44WRCFC`): the daemon adapter stays unless the
@@ -39,6 +54,9 @@ const repo = (registration: string, path: string): OpenRepo => ({
 let repos: ReposState;
 let disk: DeviceState;
 let daemonCalls: string[];
+/** A bridge failure on every read, as an unreadable device would give. */
+let failReads: boolean;
+let viewWrites: number;
 
 const daemon: ArrangementRpc = (<T,>(_registration: string | null, op: string): Promise<T> => {
   daemonCalls.push(op);
@@ -62,7 +80,15 @@ function chassis(associations: unknown) {
     if (command === 'device_state_test_associations') return associations;
     if (command !== 'device_state') throw new Error(`unexpected ${command}`);
     const request = args!.request as { op: string; patch?: unknown };
+    if (failReads && request.op.startsWith('read')) {
+      throw { code: 'ORK_DEVICE_STATE_BRIDGE', message: 'injected: the bridge gave no answer' };
+    }
     if (request.op === 'readState') return structuredClone(disk);
+    if (request.op === 'readView') return { view: emptyDeviceView(), refusal: null };
+    if (request.op === 'writeView') {
+      viewWrites += 1;
+      return {};
+    }
     if (request.op === 'patchState') {
       const next = applyDeviceStatePatch(disk, request.patch as never);
       if (!next.ok) throw { code: next.code, message: next.reason };
@@ -80,6 +106,8 @@ beforeEach(() => {
   repos = { open: [repo('reg-a', '/work/a'), repo('reg-b', '/work/b')], selected: 'reg-b' };
   disk = emptyDeviceState();
   daemonCalls = [];
+  failReads = false;
+  viewWrites = 0;
   setArrangementTransport(daemon);
 });
 
@@ -112,6 +140,8 @@ describe('without an explicit opt-in', () => {
 describe('with explicit test associations', () => {
   it('round-trips open graphs, selection and preferences through the bridge, not the daemon', async () => {
     expect(await optInTestDeviceState(chassis(ASSOCIATIONS), () => repos)).toBe(true);
+    // Nothing is written to device state before it has been read.
+    await readState();
     saveOpenList(
       [
         { kind: 'registration', id: 'reg-a' },
@@ -150,6 +180,7 @@ describe('with explicit test associations', () => {
   it('refuses a checkout the tester did not associate, leaving the save pending', async () => {
     repos = { open: [...repos.open, repo('reg-c', '/work/c')], selected: 'reg-c' };
     await optInTestDeviceState(chassis(ASSOCIATIONS), () => repos);
+    await readState();
     saveOpenList([{ kind: 'registration', id: 'reg-c' }], { kind: 'registration', id: 'reg-c' });
     await flushSaves();
     expect(hasPending()).toBe(true);
@@ -195,11 +226,145 @@ describe('the mount-time restore', () => {
     expect(daemonCalls).toEqual(['state.read']);
   });
 
-  it('does not read twice when the window already restored', async () => {
+  it('applies nothing when the window already restored', async () => {
     const restored: unknown[] = [];
     expect(
       await restoreFromTestDeviceState(chassis(ASSOCIATIONS), () => repos, () => false, (s) => restored.push(s)),
     ).toBe(true);
     expect(restored).toEqual([]);
+  });
+});
+
+const STORED: DeviceState = {
+  ...emptyDeviceState(),
+  revision: 3,
+  open: [
+    { serviceId: 'svc-test', graphId: 'GA' },
+    { serviceId: 'svc-test', graphId: 'GB' },
+  ],
+  selected: { serviceId: 'svc-test', graphId: 'GB' },
+  preferences: { ...DEFAULT_PREFERENCES, panelWidth: 512 },
+};
+
+const tabs: TabSnapshot = {
+  v: SNAPSHOT_VERSION,
+  tabs: [
+    {
+      id: 't1',
+      focus: 'ROOT',
+      sel: null,
+      mode: null,
+      viewport: null,
+      filter: {
+        statuses: [],
+        types: [],
+        needsMe: false,
+        frontier: false,
+        touchedWithin: null,
+        text: '',
+        neighbourhood: null,
+      },
+    },
+  ],
+  activeId: 't1',
+  mru: [],
+};
+
+describe('a failed device-state read never becomes defaults written over stored state', () => {
+  it('surfaces the failure with Retry, writes nothing, and restores once a read succeeds', async () => {
+    disk = structuredClone(STORED);
+    failReads = true;
+    let claims = 0;
+    const restored: unknown[] = [];
+    const opted = await restoreFromTestDeviceState(
+      chassis(ASSOCIATIONS),
+      () => ({ open: [], selected: null }),
+      () => (claims += 1) === 1,
+      (state) => restored.push(state),
+    );
+    expect(opted).toBe(true);
+    // Not restored, not claimed — and visibly so, with the reason.
+    expect([claims, restored, restoredState()]).toEqual([0, [], null]);
+    expect(saveState().error).toMatch(/could not be read from this device.*injected/);
+    expect(hasPending([RESTORE_KEY])).toBe(true);
+
+    // The exact overwrite the Mac probe found: an empty list and a default
+    // preference from the unrestored window. Neither is even queued.
+    saveOpenList([], null);
+    savePreferences({ panelWidth: 300 }, false);
+    await flushSaves();
+    expect(hasPending()).toBe(true);
+    expect(hasPending(['open', 'preferences'])).toBe(false);
+    expect(disk).toEqual(STORED);
+
+    // Retry while still failing: still refused, still visible, still unwritten.
+    await retrySaves();
+    expect(saveState().error).toMatch(/could not be read/);
+    expect(disk).toEqual(STORED);
+
+    // The device answers: Retry reads, restores, and clears the banner.
+    failReads = false;
+    await retrySaves();
+    expect(claims).toBe(1);
+    expect(restored).toMatchObject([
+      {
+        open: [{ checkout: '/work/a' }, { checkout: '/work/b' }],
+        selected: { kind: 'registration', id: '/work/b' },
+        preferences: { panelWidth: 512 },
+      },
+    ]);
+    expect(saveState()).toEqual({ error: null, pending: 0 });
+
+    // Only now do writes go out, and they start from the restored state.
+    savePreferences({ railMode: 'collapsed' }, false);
+    await flushSaves();
+    expect(disk).toMatchObject({
+      revision: 4,
+      open: STORED.open,
+      selected: STORED.selected,
+      preferences: { panelWidth: 512, railMode: 'collapsed' },
+    });
+    expect(daemonCalls).toEqual([]);
+  });
+
+  it('refuses a repository whose view cannot be read, and queues none of its view writes', async () => {
+    await optInTestDeviceState(chassis(ASSOCIATIONS), () => repos);
+    failReads = true;
+    // Thrown, so the Open is refused with its reason and Retry instead of a
+    // canvas mounting over defaults.
+    await expect(readView('reg-a')).rejects.toMatchObject({ code: 'ORK_DEVICE_STATE_BRIDGE' });
+    saveTabs('reg-a', tabs);
+    savePresentation('reg-a', { viewMode: 'tree' });
+    await flushSaves();
+    expect([hasPending(), viewWrites]).toEqual([false, 0]);
+
+    failReads = false;
+    await readView('reg-a');
+    savePresentation('reg-a', { viewMode: 'tree' });
+    await flushSaves();
+    expect(viewWrites).toBe(1);
+  });
+
+  it('keeps the legacy daemon adapter’s view read tolerant, as before', async () => {
+    const failing: ArrangementRpc = (() => Promise.reject(new Error('down'))) as ArrangementRpc;
+    setArrangementTransport(failing);
+    expect(await readView('reg-a')).toBeNull();
+  });
+
+  it('refuses unread writes at the adapter too, as a backstop', async () => {
+    const store = deviceStateArrangement(
+      nativeDeviceStateBridge(chassis(ASSOCIATIONS) as DeviceStateInvoke),
+      testAssociations(readTestAssociations(ASSOCIATIONS)!, () => repos),
+    );
+    await expect(store.patchState({ selected: null })).rejects.toThrow(/has not been read/);
+    await expect(store.writeView('reg-a', { presentation: { viewMode: 'tree' } })).rejects.toThrow(
+      /has not been read/,
+    );
+    expect([disk.revision, viewWrites]).toEqual([0, 0]);
+    await store.readState();
+    await store.readView('reg-a');
+    await store.patchState({ selected: null });
+    await store.writeView('reg-a', { presentation: { viewMode: 'tree' } });
+    expect([disk.revision, viewWrites]).toEqual([1, 1]);
   });
 });

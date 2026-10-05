@@ -73,6 +73,13 @@ export interface ArrangementStore {
   patchState(patch: ApplicationStatePatch): Promise<unknown>;
   readView(registration: string): Promise<RepositoryView>;
   writeView(registration: string, patch: RepositoryViewPatch): Promise<unknown>;
+  /**
+   * Nothing may be written until the matching read has succeeded. True for
+   * device state: a write made over defaults the window holds because its read
+   * failed would replace stored state nobody has seen. The legacy daemon
+   * adapter leaves it unset and keeps its own behaviour.
+   */
+  readonly requiresRead?: boolean;
 }
 
 /** The legacy daemon's arrangement operations, as a store. */
@@ -133,9 +140,17 @@ export function deviceStateArrangement(
     return ref;
   };
   const viewRef = (registration: string): GraphRef => refFor({ kind: 'registration', id: registration });
+  // The backstop under the arrangement's own gate: a write reaches the bridge
+  // only after this adapter itself answered the matching read.
+  let stateRead = false;
+  const viewsRead = new Set<string>();
+  const unread = (what: string) =>
+    new Error(`${what} has not been read from this device yet, so nothing was saved`);
   return {
+    requiresRead: true,
     async readState() {
       const state = await bridge.readState();
+      stateRead = true;
       const open = state.open.map((ref) => graphs.resolve(ref));
       const selected =
         state.selected === null ? null : { kind: 'registration' as const, id: graphs.resolve(state.selected).id };
@@ -144,6 +159,7 @@ export function deviceStateArrangement(
       return { open, selected, preferences: state.preferences, globalSeedCompleted: false };
     },
     async patchState(patch) {
+      if (!stateRead) throw unread('the stored arrangement');
       const translated: DeviceStatePatch = {};
       if (patch.open !== undefined) translated.open = patch.open.map(refFor);
       if (patch.selected !== undefined) translated.selected = patch.selected === null ? null : refFor(patch.selected);
@@ -154,9 +170,11 @@ export function deviceStateArrangement(
     },
     async readView(registration) {
       const read = await bridge.readView(viewRef(registration));
+      viewsRead.add(registration);
       return { registration, tabs: read.view.tabs, presentation: read.view.presentation, refusal: read.refusal };
     },
     async writeView(registration, patch) {
+      if (!viewsRead.has(registration)) throw unread(`the stored view of ${registration}`);
       const checked = readDeviceViewPatch(patch);
       if (!checked.ok) throw new Error(`${checked.reason}, so nothing was saved`);
       return bridge.writeView(viewRef(registration), checked.patch);
@@ -165,6 +183,9 @@ export function deviceStateArrangement(
 }
 
 let store: ArrangementStore | null = null;
+/** Reads this store has answered, for a store that `requiresRead`. */
+let stateRead = false;
+const viewsRead = new Set<string>();
 
 /**
  * Point the arrangement at the live connection, or at nothing.
@@ -175,12 +196,31 @@ let store: ArrangementStore | null = null;
  * is unchanged.
  */
 export function setArrangementTransport(rpc: ArrangementRpc | null): void {
-  store = rpc === null ? null : daemonArrangement(rpc);
+  setArrangementStore(rpc === null ? null : daemonArrangement(rpc));
 }
 
 /** Point the arrangement at any store — the daemonless one included — or at nothing. */
 export function setArrangementStore(next: ArrangementStore | null): void {
   store = next;
+  stateRead = false;
+  viewsRead.clear();
+}
+
+/**
+ * Whether a write may be queued at all.
+ *
+ * For a store that `requiresRead`, nothing is queued until the matching read
+ * has succeeded: a payload made before then was made over defaults, and
+ * queueing it — even to be refused — would leave a stale write waiting to go
+ * out after the read lands. The legacy daemon store queues as it always has,
+ * including while its socket is down.
+ */
+function mayWriteState(): boolean {
+  return store?.requiresRead !== true || stateRead;
+}
+
+function mayWriteView(registration: string): boolean {
+  return store?.requiresRead !== true || viewsRead.has(registration);
 }
 
 function current(): ArrangementStore {
@@ -241,26 +281,44 @@ export function noteRestoredView(view: RepositoryView): void {
   views.set(view.registration, view);
 }
 
-/** Read one repository's view, and remember it. Awaited before a canvas mounts. */
+/**
+ * Read one repository's view, and remember it. Awaited before a canvas mounts.
+ *
+ * With the legacy store, a view that could not be read is not a repository
+ * that cannot be opened: the window shows one fresh tab and the defaults. With
+ * a store that `requiresRead` the failure is thrown instead, so the Open is
+ * refused with its reason and Retry rather than mounting a canvas over
+ * defaults whose writes would replace the unread view.
+ */
 export async function readView(registration: string): Promise<RepositoryView | null> {
+  const strict = store?.requiresRead === true;
   try {
     const view = await send((store) => store.readView(registration));
+    if (strict) viewsRead.add(registration);
     noteRestoredView(view);
     return view;
-  } catch {
-    // A view that could not be read is not a repository that cannot be opened.
-    // The window shows one fresh tab and the defaults, and the row is left
-    // exactly as it is — nothing here writes over what it could not read.
+  } catch (err) {
+    if (strict) throw err;
     return null;
   }
+}
+
+/**
+ * Read the application state and remember it, or throw why it could not be
+ * read. Writes to a store that `requiresRead` are allowed from here on.
+ */
+export async function readStateStrict(): Promise<ApplicationState> {
+  const strict = store?.requiresRead === true;
+  const state = await send((store) => store.readState());
+  if (strict) stateRead = true;
+  noteRestoredState(state);
+  return state;
 }
 
 /** Read the application state, and remember it. Awaited before the list restores. */
 export async function readState(): Promise<ApplicationState | null> {
   try {
-    const state = await send((store) => store.readState());
-    noteRestoredState(state);
-    return state;
+    return await readStateStrict();
   } catch {
     return null;
   }
@@ -293,6 +351,7 @@ export function repositoryKeys(registration: string): string[] {
  * both, and neither field is lost.
  */
 export function savePreferences(patch: PreferencePatch, continuous: boolean): void {
+  if (!mayWriteState()) return;
   const waiting = (pendingPayload(PREFERENCES) ?? {}) as PreferencePatch;
   const merged: PreferencePatch = { ...waiting, ...patch };
   // The cache follows the write. A hook remounted after a repository switch
@@ -318,6 +377,7 @@ export function savePreferences(patch: PreferencePatch, continuous: boolean): vo
  * that sent one without the other could be refused for saying something true.
  */
 export function saveOpenList(open: OpenEntry[], selected: OpenEntry | null): void {
+  if (!mayWriteState()) return;
   queueSave(
     OPEN_LIST,
     { open, selected },
@@ -328,6 +388,7 @@ export function saveOpenList(open: OpenEntry[], selected: OpenEntry | null): voi
 
 /** One repository's tabs. Debounced: a view snapshot is a continuous thing. */
 export function saveTabs(registration: string, snapshot: TabSnapshot): void {
+  if (!mayWriteView(registration)) return;
   queueSave(
     tabsKey(registration),
     snapshot,
@@ -342,6 +403,7 @@ export function savePresentation(
   patch: PresentationPatch,
   continuous = false,
 ): void {
+  if (!mayWriteView(registration)) return;
   const key = presentationKey(registration);
   const waiting = (pendingPayload(key) ?? {}) as PresentationPatch;
   const merged: PresentationPatch = { ...waiting, ...patch };
@@ -384,7 +446,7 @@ export async function flushArrangement(): Promise<boolean> {
 
 /** Forget the restored state and the transport. Tests only. */
 export function resetArrangement(): void {
-  store = null;
+  setArrangementStore(null);
   restored = null;
   views.clear();
 }

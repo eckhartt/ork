@@ -124,6 +124,8 @@ afterEach(() => {
 
 describe('the arrangement over device state', () => {
   it('round-trips open graphs, selection and preferences across a restart', async () => {
+    // Device state is read before anything is written to it.
+    await readState();
     saveOpenList(
       [
         { kind: 'registration', id: 'win-a' },
@@ -159,6 +161,8 @@ describe('the arrangement over device state', () => {
   });
 
   it('keeps each graph’s view under its own service/graph identity', async () => {
+    await readView('win-a');
+    await readView('win-a2');
     saveTabs('win-a', tabs('ta'));
     saveTabs('win-a2', tabs('tb'));
     savePresentation('win-a', { viewMode: 'tree' });
@@ -175,6 +179,7 @@ describe('the arrangement over device state', () => {
   });
 
   it('leaves a failed write pending, never saved', async () => {
+    await readState();
     failWrites = true;
     savePreferences({ panelWidth: 300 }, false);
     saveOpenList([{ kind: 'registration', id: 'win-a' }], { kind: 'registration', id: 'win-a' });
@@ -189,9 +194,26 @@ describe('the arrangement over device state', () => {
   });
 
   it('refuses to store a window key no graph is associated with', async () => {
+    await readState();
     saveOpenList([{ kind: 'registration', id: 'unknown' }], null);
     await flushSaves();
     expect(hasPending()).toBe(true);
     expect(disk.state.revision).toBe(0);
+  });
+});
+
+describe('writes before the read', () => {
+  it('are not queued at all, so none can go out after a later read', async () => {
+    disk.state = { ...emptyDeviceState(), revision: 2, open: [A], selected: A };
+    saveOpenList([], null);
+    savePreferences({ panelWidth: 1 }, false);
+    saveTabs('win-a', tabs('stale'));
+    await flushSaves();
+    expect(hasPending()).toBe(false);
+    await readState();
+    await readView('win-a');
+    await flushSaves();
+    expect(disk.state).toMatchObject({ revision: 2, open: [A], selected: A });
+    expect(disk.views.size).toBe(0);
   });
 });

@@ -1291,13 +1291,25 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       restoredRef.current = true;
       return true;
     };
+    // A restore that lands on a later Retry arrives after attach has opened
+    // the list, so it opens what it added itself; the first one, at mount,
+    // has no session yet and leaves that to attach.
+    const restore = (stored: ApplicationState) => {
+      const before = new Set(reposRef.current.open.map((entry) => entry.key));
+      restoreArrangement(stored);
+      const session = sessionRef.current;
+      if (session === null) return;
+      for (const entry of reposRef.current.open) {
+        if (!before.has(entry.key)) void openOnService(entry.key, entry.path, session, true);
+      }
+    };
     deviceRestoreRef.current = restoreFromTestDeviceState(
       chassisInvoke,
       () => reposRef.current,
       claim,
-      restoreArrangement,
+      restore,
     );
-  }, [restoreArrangement]);
+  }, [restoreArrangement, openOnService]);
 
   useEffect(() => {
     const handle = openConnection({
@@ -1333,10 +1345,13 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // list and tab snapshots, then load the selected graph" (decision
           // 7). First, and once per window: a reconnect reopens what this
           // window holds now, not what it started from.
-          // A test-only device-state restore already ran without the daemon;
-          // the repositories it put back are reopened below like any other.
-          await deviceRestoreRef.current.catch(() => false);
-          if (!restoredRef.current) {
+          // Under the test-only device-state opt-in the arrangement is read at
+          // mount, without the daemon, and only that read may restore it: one
+          // that failed stays on the banner with Retry and the window is not
+          // marked restored, so nothing here reads it again or writes over it.
+          // The repositories a successful restore put back are reopened below.
+          const deviceState = await deviceRestoreRef.current.catch(() => false);
+          if (!deviceState && !restoredRef.current) {
             restoredRef.current = true;
             const stored = await readState();
             if (stored !== null) restoreArrangement(stored);
