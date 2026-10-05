@@ -251,7 +251,7 @@ describe.skipIf(!READY)('reads answer one committed revision', () => {
     const f = await fixture();
     const caps = parseCapabilities(strict(await http(f.service, '/v1/capabilities', f.reader.token)).result);
     expect(caps).toMatchObject({ receipts: true, preconditions: ['body-v1'] });
-    expect(caps.operations).toEqual(['body', 'capabilities', 'create', 'listGraphs', 'operationStatus', 'resolve', 'setBody']);
+    expect(caps.operations).toEqual(['body', 'capabilities', 'create', 'listGraphs', 'operationStatus', 'resolve', 'setBody', 'sync']);
     expect(strict(await http(f.service, '/v1/graphs', f.reader.token)).result.graphs).toEqual([
       { graphId: f.graphId, displayName: 'acme/plans', availability: 'available' },
     ]);
@@ -601,15 +601,17 @@ describe.skipIf(!READY)('outcomes finalize atomically with their obligations', (
     expect(bad.receipt.state).toBe('rejected');
     check(head);
 
-    // Sync-shaped: a metadata-only outcome through the same lane and cutoff, never served publicly yet.
+    // Sync: a metadata-only outcome through the same lane and cutoff, served publicly (publication ticket `01M44WRHC2`).
     const principal = f.service.keys.authenticate(f.writer.token);
     const args = validateArgs('sync', { expectGeneration: f.generation, operationId: randomUUID() });
     const sync = await f.service.graphs.authority(f.graphId).write({ principal, operation: 'sync', args, digest: requestDigest(f.graphId, 'sync', args) });
     expect(sync.receipt).toMatchObject({ state: 'committed', changed: false, revision: head });
     check(head);
-    expect((await http(f.service, op(f, 'sync'), f.writer.token, { body: { expectGeneration: f.generation, operationId: randomUUID() } })).json.error.code).toBe(
-      'ORK_CAPABILITY_UNSUPPORTED',
-    );
+    const served = strict(await http(f.service, op(f, 'sync'), f.writer.token, { body: { expectGeneration: f.generation, operationId: randomUUID() } }));
+    expect(served.receipt).toMatchObject({ state: 'committed', changed: false, revision: head });
+    // This registration configures no publication ref: the obligation is durable, nothing is called published.
+    expect(served.result).toMatchObject({ acceptedRevision: head, scheduledTarget: head, publication: { state: 'not-configured', upToDate: false } });
+    check(head);
     expect([headOf(f), commitCount(f)]).toEqual([head, count]);
   });
 

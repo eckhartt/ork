@@ -15,13 +15,13 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 
 Core never imports this package, and clients never need it.
 
-What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. The same operations are MCP tools, served by the service only behind its OAuth connector (below). Streams and the remaining operations are later slices.
+What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; the `sync` catch-up request; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. The same operations are MCP tools, served by the service only behind its OAuth connector (below). Streams and the remaining operations are later slices.
 
 ## MCP
 
 `startMcpIngress` serves the same GraphService operations as MCP tools at `/mcp`, through `@modelcontextprotocol/sdk` pinned at exactly `1.32.1`. The SDK handles initialization, version negotiation, the protocol-version header, `tools/list`, `tools/call` and notifications. The adapter itself never parses MCP.
 
-- **Tools.** Each tool is an advertised operation that GraphService serves, named `ork_<snake_case>`: `ork_capabilities`, `ork_list_graphs`, `ork_operation_status`, `ork_resolve`, `ork_body`, `ork_create` and `ork_set_body`. Input schemas are RemoteContract's `mcpToolFields` rendered as closed JSON Schemas. `graphId` is a required argument for graph tools and for receipt lookup, and the adapter removes it before GraphService validates the request and computes its digest. As a result, an operation ID crosses between HTTP and MCP with the same digest. Every tool's output schema is the contract envelope. Any other tool name is a JSON-RPC `-32602` error, raised before anything is dispatched. There is no daemon RPC tool, administrator tool, file or URL tool, process tool or ATC tool.
+- **Tools.** Each tool is an advertised operation that GraphService serves, named `ork_<snake_case>`: `ork_capabilities`, `ork_list_graphs`, `ork_operation_status`, `ork_resolve`, `ork_body`, `ork_create`, `ork_set_body` and `ork_sync`. Input schemas are RemoteContract's `mcpToolFields` rendered as closed JSON Schemas. `graphId` is a required argument for graph tools and for receipt lookup, and the adapter removes it before GraphService validates the request and computes its digest. As a result, an operation ID crosses between HTTP and MCP with the same digest. Every tool's output schema is the contract envelope. Any other tool name is a JSON-RPC `-32602` error, raised before anything is dispatched. There is no daemon RPC tool, administrator tool, file or URL tool, process tool or ATC tool.
 - **Answers.** The adapter returns the strict contract envelope as `structuredContent` and as its JSON text. A service refusal is a tool error (`isError`) with the same code, message and details HTTP sends, because both adapters use `refusal.ts`. Authentication, Host/Origin, size and admission failures stay transport errors: an HTTP status with a JSON-RPC error body whose `data.code` is the service code, plus `WWW-Authenticate` on 401.
 - **Transport.** The transport is stateless and answers in JSON. Each request authenticates on its own and gets a fresh SDK server, and no `Mcp-Session-Id` is issued. `GET` and `DELETE` answer 405. A notification is accepted with 202 and never runs anything, even when it has the shape of a `tools/call`. The adapter refuses JSON-RPC batches before the SDK sees them.
 - **Principal.** A `PrincipalCarrier` authenticates each request, and the shared authorizer then confirms that principal against current credential state. Each call then checks the operation's tier and the graph's availability, and checks access again just before delivery, as HTTP does. `namedKeyCarrier` is for loopback and disposable use: it can never serve an external host. The service mounts MCP only through the OAuth connector, with the OAuth carrier.
@@ -109,6 +109,26 @@ Start reconciles before it admits anything (`recovery.ts`). It runs after owners
 - **All or nothing.** A reconciliation that fails records nothing; the next start tries again from the same evidence. If the metadata does not match its witness, start stops in maintenance and repairs no receipt. A leading unconfirmed witness is re-established by `reenrollValidated`. Anything else needs a verified restore.
 - **Restores.** After a restore, an unresolved operation from an older generation is never rejected, because the restored history cannot prove it did not commit later. It stays `unknown`. The new generation fences it, so it does not close the restored graph's writes. A receipt missing after a restore answers `ORK_OPERATION_NOT_FOUND`, which is not proof the operation never ran.
 - **Tombstones.** Journal rows are never deleted or rewritten. The same ID keeps answering its recorded outcome after any number of restarts.
+
+## Publication and `sync`
+
+Accepted graph history publishes automatically to the registration's configured graph ref (`publication.ts`). The server stays the authority; GitHub is a mirror.
+
+- **Durable targets.** Each commit's finalization, each marker-recovered commit and each `sync` set the graph's publication target in the same protected transaction as its receipt. The worker works until the verified published revision reaches the target. Start scans every target after reconciliation, so a lost wake, timer or crash leaves nothing undone.
+- **Cadence.** A new edit's push waits at most five seconds to coalesce with later edits. A failed attempt retries after 5 s, 10 s, 20 s, and so on up to 5 min; the retry time is durable. `sync` runs it at once.
+- **`sync`** is a read/write operation and takes only `revision`, which must be the accepted head or one of its ancestors. It commits its receipt, audit, target and recovery-needed sequence together, with `changed: false`. Its answer gives `acceptedRevision`, `scheduledTarget` and the publisher's current `publication` status. That status is never upload success, and `upToDate` is true only when the verified published revision is the accepted one.
+- **One attempt.** The attempt pins the target, then:
+  1. gets fresh App evidence and a short-lived connector credential;
+  2. runs `ls-remote` on the configured ref;
+  3. pushes `target:ref` only when the ref is absent or holds an ancestor of the target that this server already has;
+  4. inspects the ref again to verify it.
+
+  Only then does `publishedRevision` become the pinned target. Edits made meanwhile stay pending.
+- **Divergence pauses.** Any other remote head pauses that graph's publication, durably, with the remote head recorded: history the server lacks, a rewrite, or a race that leaves one of those. The service never fetches, pulls, rebases, adopts or forces. An administrator reconciles by hand and then calls `Publisher.resume`, which is audited. The next attempt inspects afresh.
+- **Availability.** A provider timeout, rate limit, outage or transport failure only degrades publication; graph reads and writes go on. A negative App answer, or an authentication failure at the remote, is handed to the registry's authoritative check. Only that check can suspend the graph. A suspended graph's publication stays blocked, with its obligation kept, until an explicit reconnect.
+- **Constrained Git.** Core's `ManagedGraph.publication` builds both invocations from trusted configuration: production `https` to one host, or `file` fixture remotes under one root. The configured ref and the stable repository's current name complete each invocation. No caller URL, remote, refspec, `+`, force, mirror or delete is possible. The credential reaches the child only through its environment, never its arguments or a URL. The generic managed allowlist still refuses every transport verb.
+
+Not in this slice: recovery checkpoints and their status (`publicationStatus` is not advertised); the production GitHub App credential adapter; an administrator IPC command for resume.
 
 ## Paths must be canonical
 

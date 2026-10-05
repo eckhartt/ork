@@ -137,6 +137,12 @@ export interface GraphAuthorityOptions {
   gate: AuthorizationGate;
   faults?: AuthorityFaults;
   queueLimit?: number;
+  /**
+   * Told after a finalization moved the graph's durable publication target:
+   * a commit (`commit`) or a `sync` catch-up request (`sync`). A wake only —
+   * the durable target is the publisher's source of truth.
+   */
+  onFinalized?: (graphId: string, how: 'commit' | 'sync') => void;
 }
 
 /** Map anything thrown to a contract code; codes outside the contract are unavailability. */
@@ -408,6 +414,7 @@ export class GraphAuthority {
       if (closed !== null) throw new GraphRefusal(`graph ${this.graphId} is not admitting writes: ${closed}`, this.closedCode());
       snapshot = this.current ?? (await this.load());
       this.check(prepared, row, snapshot);
+      if (prepared.operation === 'sync') await this.checkSyncRevision(prepared.args, snapshot);
     } catch (err) {
       return this.reject(row, err, snapshot?.revision ?? null);
     }
@@ -491,6 +498,7 @@ export class GraphAuthority {
         } catch (err) {
           return this.holdUnknown(row, `committed at ${outcome.revision} but not finalized (${(err as Error).message})`);
         }
+        this.notify('commit');
         try {
           await this.load();
         } catch (err) {
@@ -510,16 +518,48 @@ export class GraphAuthority {
   /**
    * A metadata-only outcome — the shape `sync` has: its receipt, audit,
    * publication target at the accepted revision and recovery-needed sequence
-   * in one transaction; no graph commit and no event.
+   * in one transaction; no graph commit and no event. Its result names the
+   * accepted revision and the target it scheduled — never a publication
+   * outcome, which the publisher reports separately.
    */
   private finishMetadataOnly(row: JournalRow, base: string): WriteAnswer {
-    const result = { revision: base };
+    const result = { acceptedRevision: base, scheduledTarget: base };
     try {
-      this.metadata.transact((db) => finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }));
+      this.metadata.transact((db) =>
+        finalizeCommitted(db, row, { changed: false, revision: base, affectedIds: [], result }, undefined, this.options.faults?.finalize),
+      );
     } catch (err) {
       return this.holdUnknown(row, `the metadata-only outcome was not made durable (${(err as Error).message})`);
     }
+    this.notify('sync');
     return { receipt: receiptOf(this.reread(row), false), result, generation: row.request_generation, revision: base };
+  }
+
+  /** Wake publication; a wake is an optimization and never fails a write. */
+  private notify(how: 'commit' | 'sync'): void {
+    try {
+      this.options.onFinalized?.(this.graphId, how);
+    } catch {
+      // The durable target stands; the publisher's scan finds it.
+    }
+  }
+
+  /**
+   * A requested `sync` revision must be this graph's accepted history: the
+   * accepted head or an ancestor of it. The target is always the accepted
+   * head, so an older request never moves it backwards.
+   */
+  private async checkSyncRevision(args: Record<string, unknown>, snapshot: CommittedSnapshot): Promise<void> {
+    const wanted = args.revision as string | undefined;
+    if (wanted === undefined || wanted === snapshot.revision) return;
+    const { seam, repository } = this.options.managed.graph(this.graphId);
+    // Present here, and nothing reachable from it is outside the accepted head.
+    const contained =
+      (await seam.gitOk(repository, 'cat-file', '-e', `${wanted}^{commit}`)) &&
+      (await seam.git(repository, 'rev-list', '-n1', `${snapshot.revision}..${wanted}`).catch(() => 'unknown')) === '';
+    if (!contained) {
+      throw new GraphRefusal('that revision is not in this graph\'s accepted history', 'ORK_NOT_FOUND', { field: 'revision' });
+    }
   }
 
   // ── receipts ──────────────────────────────────────────────────────────

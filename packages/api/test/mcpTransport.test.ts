@@ -368,7 +368,7 @@ describe.skipIf(!READY)('initialization, negotiation, tools/list, tools/call, no
     expect(client.getServerCapabilities()).toEqual({ tools: { listChanged: false } });
     const listed = await client.listTools();
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
-      ['ork_body', 'ork_capabilities', 'ork_create', 'ork_list_graphs', 'ork_operation_status', 'ork_resolve', 'ork_set_body'].sort(),
+      ['ork_body', 'ork_capabilities', 'ork_create', 'ork_list_graphs', 'ork_operation_status', 'ork_resolve', 'ork_set_body', 'ork_sync'].sort(),
     );
     // The client validates structuredContent against each tool's output schema itself.
     const caps = await client.callTool({ name: 'ork_capabilities', arguments: {} });
@@ -540,7 +540,7 @@ describe.skipIf(!READY)('tool schemas derive from RemoteContract; only enabled o
     const head = headOf(f);
     const journalled = journalCount(f);
     const names = [
-      'ork_set_title', 'ork_closeout', 'ork_claim', 'ork_sync', 'ork_snapshot', 'ork_read_asset', 'ork_write_layout',
+      'ork_set_title', 'ork_closeout', 'ork_claim', 'ork_snapshot', 'ork_read_asset', 'ork_write_layout',
       'ork_keys_issue', 'ork_register', 'ork_activate', 'ork_rpc', 'daemon.request', 'ork_exec', 'ork_pty', 'ork_atc_launch',
       'ork_read_file', 'ork_fetch_url', 'create', 'setBody', 'ORK_CREATE', '../ork_create', '',
     ];
@@ -646,6 +646,49 @@ describe.skipIf(!READY)('HTTP and MCP writers share one lane, one journal and on
     const [httpLost, mcpLost] = [comparable(losers[1]), comparable(losers[0])];
     expect(Object.keys(httpLost.error.details).sort()).toEqual(Object.keys(mcpLost.error.details).sort());
     expect([httpLost.error.code, httpLost.error.message, httpLost.receipt.state]).toEqual([mcpLost.error.code, mcpLost.error.message, mcpLost.receipt.state]);
+  });
+
+  it('sync is served on both transports alike: same tier, same refusals, same receipt and digest, no commit', async () => {
+    const f = await fixture();
+    await tool(f, 'ork_create', { graphId: f.graphId, ...createArgs(f) });
+    const head = headOf(f);
+    const count = commitCount(f);
+    const syncArgs = (extra: Record<string, unknown> = {}) => ({ expectGeneration: f.generation, operationId: randomUUID(), ...extra });
+
+    // The tool is a write: read-only keys are refused on both transports alike, before anything is reserved.
+    const listed = (await (await sdkClient(f)).listTools()).tools.find((t) => t.name === 'ork_sync')!;
+    expect(listed.annotations?.readOnlyHint).toBe(false);
+    const journalled = journalCount(f);
+    const readerHttp = (await viaHttp(f, 'sync', syncArgs(), f.reader.token)).env;
+    const readerMcp = (await tool(f, 'ork_sync', { graphId: f.graphId, ...syncArgs() }, f.reader.token)).env;
+    expect([readerHttp.error.code, readerHttp.receipt]).toEqual(['ORK_SCOPE_DENIED', undefined]);
+    expect(readerMcp).toEqual(readerHttp);
+    expect(journalCount(f)).toBe(journalled);
+
+    // Neither transport lets a caller name a remote, ref, branch or force.
+    for (const extra of [{ remote: 'file:///elsewhere' }, { ref: 'refs/heads/main' }, { branch: 'main' }, { force: true }]) {
+      const viaH = (await viaHttp(f, 'sync', syncArgs(extra))).env;
+      const viaM = (await tool(f, 'ork_sync', { graphId: f.graphId, ...syncArgs(extra) })).env;
+      expect(['ORK_BAD_REQUEST', 'ORK_VALIDATION']).toContain(viaH.error.code);
+      expect([viaM.error, viaH.receipt, viaM.receipt]).toEqual([viaH.error, undefined, undefined]);
+    }
+
+    // A writer's sync answers the same envelope either way: committed, unchanged, at the accepted head, obligations not upload.
+    const h = (await viaHttp(f, 'sync', syncArgs())).env;
+    const args = syncArgs({ revision: head });
+    const m = (await tool(f, 'ork_sync', { graphId: f.graphId, ...args })).env;
+    expect(m.receipt).toMatchObject({ state: 'committed', changed: false, revision: head, affectedIds: [] });
+    expect(m.result).toMatchObject({ acceptedRevision: head, scheduledTarget: head, publication: { state: 'not-configured', upToDate: false } });
+    expect(comparable(m)).toEqual(comparable(h));
+    expect(journal(f, args.operationId)!.request_digest).toBe(requestDigest(f.graphId, 'sync', args));
+
+    // One operation ID across transports: the HTTP retry returns the MCP receipt; a changed payload under it refuses on both.
+    expect((await viaHttp(f, 'sync', args)).env.receipt).toEqual(m.receipt);
+    const changedHttp = (await viaHttp(f, 'sync', { ...args, revision: undefined })).env;
+    const changedMcp = (await tool(f, 'ork_sync', { graphId: f.graphId, expectGeneration: args.expectGeneration, operationId: args.operationId })).env;
+    expect([changedHttp.error.code, changedMcp.error.code]).toEqual(['ORK_OPERATION_ID_REUSED', 'ORK_OPERATION_ID_REUSED']);
+    expect((await tool(f, 'ork_operation_status', { graphId: f.graphId, operationId: args.operationId }, f.reader.token)).env.result.receipt).toEqual(m.receipt);
+    expect([headOf(f), commitCount(f)]).toEqual([head, count]);
   });
 
   it('one operation ID crosses adapters: a retry on the other transport returns the outcome, never a second mutation', async () => {

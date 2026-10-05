@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { OPERATIONS } from '@ork/core/remote';
 
 /**
  * The API server package's boundaries, held by source (specification
@@ -75,6 +76,7 @@ describe('the API server package', () => {
         'oauth.ts',
         'peer.ts',
         'providerStore.ts',
+        'publication.ts',
         'recovery.ts',
         'refusal.ts',
         'registry.ts',
@@ -100,6 +102,16 @@ describe('the API server package', () => {
     }
     // The only store mutations in the package are the definite-outcome server methods.
     expect([...code(join(SRC, 'authority.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['load', 'serverCreateNode', 'serverSetBody']);
+  });
+
+  it('publishes only through the managed graph\'s own publication capability: no force, pull, rebase, fetch or caller remote', () => {
+    const source = code(join(SRC, 'publication.ts'));
+    expect(imports(join(SRC, 'publication.ts')).filter((s) => /supervised|child_process|daemon|protocol|node:fs/.test(s))).toEqual([]);
+    // The two publication invocations, built by core from the trusted target; nothing else reaches a remote.
+    expect([...source.matchAll(/\.publication\(\{ kind: '(\w+)'/g)].map((m) => m[1]).sort()).toEqual(['inspect', 'push']);
+    expect(source).not.toMatch(/--force|force:|mirror|--delete|\bpull\b|rebase|'fetch'|reset|checkout|update-ref|\+refs/);
+    // Sync takes no remote, ref or branch argument: the contract's whole argument set is the accepted revision.
+    expect(Object.keys(OPERATIONS.sync.args).sort()).toEqual(['expectGeneration', 'operationId', 'revision']);
   });
 
   it('starts no process anywhere in the package', () => {
