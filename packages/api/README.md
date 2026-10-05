@@ -14,7 +14,7 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 
 Core never imports this package, and clients never need it.
 
-What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. Streams, OAuth/MCP, the remaining operations and marker reconciliation at restart are later slices.
+What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; the `sync` catch-up request; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. Streams, OAuth/MCP, the remaining operations and marker reconciliation at restart are later slices.
 
 ## Graph edits and receipts
 
@@ -40,6 +40,26 @@ Start reconciles before it admits anything (`recovery.ts`). It runs after owners
 - **All or nothing.** A reconciliation that fails records nothing; the next start tries again from the same evidence. If the metadata does not match its witness, start stops in maintenance and repairs no receipt. A leading unconfirmed witness is re-established by `reenrollValidated`. Anything else needs a verified restore.
 - **Restores.** After a restore, an unresolved operation from an older generation is never rejected, because the restored history cannot prove it did not commit later. It stays `unknown`. The new generation fences it, so it does not close the restored graph's writes. A receipt missing after a restore answers `ORK_OPERATION_NOT_FOUND`, which is not proof the operation never ran.
 - **Tombstones.** Journal rows are never deleted or rewritten. The same ID keeps answering its recorded outcome after any number of restarts.
+
+## Publication and `sync`
+
+Accepted graph history publishes automatically to the registration's configured graph ref (`publication.ts`). The server stays the authority; GitHub is a mirror.
+
+- **Durable targets.** Each commit's finalization, each marker-recovered commit and each `sync` set the graph's publication target in the same protected transaction as its receipt. The worker works until the verified published revision reaches the target. Start scans every target after reconciliation, so a lost wake, timer or crash leaves nothing undone.
+- **Cadence.** A new edit's push waits at most five seconds to coalesce with later edits. A failed attempt retries after 5 s, 10 s, 20 s, and so on up to 5 min; the retry time is durable. `sync` runs it at once.
+- **`sync`** is a read/write operation and takes only `revision`, which must be the accepted head or one of its ancestors. It commits its receipt, audit, target and recovery-needed sequence together, with `changed: false`. Its answer gives `acceptedRevision`, `scheduledTarget` and the publisher's current `publication` status. That status is never upload success, and `upToDate` is true only when the verified published revision is the accepted one.
+- **One attempt.** The attempt pins the target, then:
+  1. gets fresh App evidence and a short-lived connector credential;
+  2. runs `ls-remote` on the configured ref;
+  3. pushes `target:ref` only when the ref is absent or holds an ancestor of the target that this server already has;
+  4. inspects the ref again to verify it.
+
+  Only then does `publishedRevision` become the pinned target. Edits made meanwhile stay pending.
+- **Divergence pauses.** Any other remote head pauses that graph's publication, durably, with the remote head recorded: history the server lacks, a rewrite, or a race that leaves one of those. The service never fetches, pulls, rebases, adopts or forces. An administrator reconciles by hand and then calls `Publisher.resume`, which is audited. The next attempt inspects afresh.
+- **Availability.** A provider timeout, rate limit, outage or transport failure only degrades publication; graph reads and writes go on. A negative App answer, or an authentication failure at the remote, is handed to the registry's authoritative check. Only that check can suspend the graph. A suspended graph's publication stays blocked, with its obligation kept, until an explicit reconnect.
+- **Constrained Git.** Core's `ManagedGraph.publication` builds both invocations from trusted configuration: production `https` to one host, or `file` fixture remotes under one root. The configured ref and the stable repository's current name complete each invocation. No caller URL, remote, refspec, `+`, force, mirror or delete is possible. The credential reaches the child only through its environment, never its arguments or a URL. The generic managed allowlist still refuses every transport verb.
+
+Not in this slice: recovery checkpoints and their status (`publicationStatus` is not advertised); the production GitHub App credential adapter; an administrator IPC command for resume.
 
 ## Paths must be canonical
 

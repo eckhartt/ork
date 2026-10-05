@@ -15,15 +15,19 @@ import type { Authorizer } from './access.js';
 import { GraphAuthority, GraphRefusal, nodeView, type AuthorityFaults, type WriteName } from './authority.js';
 import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
+import type { PublicationStatus } from './publication.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
  * shared by every adapter (specification `01M44SZ5ZZ` §1, §4).
  *
  * It serves exactly `SERVED_OPERATIONS`: the service reads, receipt lookup,
- * `resolve` and `body` from a graph's immutable committed snapshot, and the
- * two writes `create` and conditional `setBody` through that graph's
- * `GraphAuthority`. Every other catalogue operation answers
+ * `resolve` and `body` from a graph's immutable committed snapshot, the two
+ * writes `create` and conditional `setBody`, and the metadata-only `sync`
+ * catch-up request, through that graph's `GraphAuthority`. A `sync` answer
+ * carries the accepted revision and the target it scheduled from its
+ * receipt, and the publisher's current status beside them — publication is
+ * never implied by acceptance. Every other catalogue operation answers
  * `ORK_CAPABILITY_UNSUPPORTED` without dispatch. Arguments are validated
  * strictly by the shared RemoteContract before anything is reserved; a
  * missing generation, operation ID or body version refuses there, with no
@@ -43,9 +47,10 @@ export const SERVED_OPERATIONS = [
   'body',
   'create',
   'setBody',
+  'sync',
 ] as const satisfies readonly OperationName[];
 
-const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody']);
+const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync']);
 const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body']);
 
 /** A graph-scoped answer: the result and the committed revision it describes. */
@@ -62,6 +67,11 @@ export interface GraphServiceOptions {
   authorizer: Authorizer;
   gate: AuthorizationGate;
   faults?: AuthorityFaults;
+  /** Publication wakes and status. Absent: `sync` still records its durable obligation; status reports none. */
+  publication?: {
+    wake(graphId: string, how: 'commit' | 'sync'): void;
+    status(graphId: string): PublicationStatus;
+  };
 }
 
 /** `store.resolve`'s rule over a snapshot: exact ID, then unique ID prefix, then unique slug fragment. */
@@ -99,7 +109,12 @@ export class GraphService {
     let authority = this.authorities.get(graphId);
     if (authority === undefined) {
       if (this.closed) throw new OrkError('the service is stopping', 'ORK_UNAVAILABLE');
-      authority = new GraphAuthority({ graphId, ...this.options });
+      const publication = this.options.publication;
+      authority = new GraphAuthority({
+        graphId,
+        ...this.options,
+        ...(publication === undefined ? {} : { onFinalized: (id: string, how: 'commit' | 'sync') => publication.wake(id, how) }),
+      });
       this.authorities.set(graphId, authority);
     }
     return authority;
@@ -116,7 +131,8 @@ export class GraphService {
     if (SERVED_WRITES.has(name)) {
       const digest = requestDigest(graphId, name, input);
       const answer = await authority.write({ principal, operation: name as WriteName, args, digest });
-      return { result: answer.result, graphId, generation: answer.generation, revision: answer.revision, receipt: answer.receipt };
+      const result = name === 'sync' ? { ...answer.result, publication: this.publicationStatus(graphId) } : answer.result;
+      return { result, graphId, generation: answer.generation, revision: answer.revision, receipt: answer.receipt };
     }
     // Reads: one immutable snapshot, labelled with the generation and the revision it is.
     const snapshot = await authority.snapshot();
@@ -134,6 +150,15 @@ export class GraphService {
       result = { nodeId: node.fm.id, body: canonicalBody(node.body), bodyVersion: bodyVersion(node.body), versions: view.versions };
     }
     return { result, graphId, generation, revision: snapshot.revision };
+  }
+
+  /** The publisher's status now, or what is known without one: the obligation is durable, publication unknown. */
+  private publicationStatus(graphId: string): PublicationStatus | { state: 'unavailable' } {
+    try {
+      return this.options.publication?.status(graphId) ?? { state: 'unavailable' };
+    } catch {
+      return { state: 'unavailable' };
+    }
   }
 
   /** `operationStatus`: the receipt, to any currently authorized reader of the graph. Never a resubmission. */

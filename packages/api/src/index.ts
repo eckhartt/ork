@@ -34,4 +34,5 @@ export * from './registry.js';
 export * from './journal.js';
 export * from './authority.js';
 export * from './graphService.js';
+export * from './publication.js';
 export * from './service.js';

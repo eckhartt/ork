@@ -11,6 +11,7 @@ import { AuthorizationGate, type GateHooks } from './gate.js';
 import { GraphService, SERVED_OPERATIONS } from './graphService.js';
 import type { GitHubConnector } from './github.js';
 import { startHttpIngress, type HttpIngress, type HttpIngressOptions, type IngressLogRecord } from './http.js';
+import { Publisher, type PublicationClock, type PublicationConfig, type PublicationHooks, type PublicationLogRecord } from './publication.js';
 import { GraphRegistry } from './registry.js';
 import { reconcileOperations, type GraphRecovery, type RecoveryFaults } from './recovery.js';
 import type { PeerCredentials } from './peer.js';
@@ -29,6 +30,11 @@ import type { PeerCredentials } from './peer.js';
  * interrupted operation is resolved from its commit marker, proven
  * interrupted before commit, or held. If reconciliation itself leaves the
  * metadata out of admission, start stops there and returns the diagnosis.
+ *
+ * After everything is admitted, the publisher scans every durable
+ * publication target and resumes what is outstanding (`publication.ts`);
+ * graph finalizations wake it. Stop halts it first and lets a running
+ * attempt finish before the write lanes and ownership close.
  */
 
 export interface ApiServiceOptions extends StartOptions {
@@ -52,6 +58,12 @@ export interface ApiServiceOptions extends StartOptions {
   authorityFaults?: AuthorityFaults;
   /** Test control inside restart reconciliation. Production passes none. */
   recoveryFaults?: RecoveryFaults;
+  /**
+   * Graph publication: the administrator-configured transport and the
+   * connector's private credentials. Absent: nothing publishes, obligations
+   * are kept and status reports why.
+   */
+  publication?: PublicationConfig & { clock?: PublicationClock; hooks?: PublicationHooks; log?: (record: PublicationLogRecord) => void };
 }
 
 export interface ApiService {
@@ -62,6 +74,7 @@ export interface ApiService {
   readonly directory: RegisteredGraphDirectory;
   readonly registry: GraphRegistry;
   readonly graphs: GraphService;
+  readonly publisher: Publisher;
   readonly capabilities: Capabilities;
   readonly admin: AdminIpc;
   readonly http: HttpIngress;
@@ -74,8 +87,10 @@ export interface ApiService {
 
 /**
  * What this build serves, and nothing more: the service reads, receipt
- * lookup, `resolve`/`body` reads and the `create`/`setBody` writes, with
- * body-v1 preconditions and durable receipts.
+ * lookup, `resolve`/`body` reads, the `create`/`setBody` writes and the
+ * `sync` catch-up request, with body-v1 preconditions and durable receipts.
+ * The optional `publicationStatus` feature is not advertised: it promises
+ * recoverable-checkpoint status as well, which this build does not report.
  */
 export function serviceCapabilities(serviceId: string, limits?: { requestBytes?: number }): Capabilities {
   return buildCapabilities({
@@ -115,7 +130,16 @@ export async function startApiService(
     const directory = new RegisteredGraphDirectory(managed);
     const authorizer = new Authorizer(keys, directory, gate);
     const registry = new GraphRegistry({ managed, gate, keys, connector: options.github ?? null });
-    const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults });
+    const publication = options.publication;
+    const publisher = new Publisher({
+      managed,
+      config: publication === undefined ? null : { transport: publication.transport, credentials: publication.credentials },
+      confirmAccess: (graphId) => registry.reconcile(graphId),
+      clock: publication?.clock,
+      hooks: publication?.hooks,
+      log: publication?.log,
+    });
+    const graphs = new GraphService({ managed, authorizer, gate, faults: options.authorityFaults, publication: publisher });
     const capabilities = serviceCapabilities(managed.serviceId, { requestBytes: options.http?.limits?.requestBytes });
     admin = await startAdminIpc({
       socketPath: join(options.hostState, ADMIN_SOCKET_NAME),
@@ -160,6 +184,7 @@ export async function startApiService(
       directory,
       registry,
       graphs,
+      publisher,
       capabilities,
       admin: adminIpc,
       http: ingress,
@@ -170,6 +195,7 @@ export async function startApiService(
       stop() {
         stopping ??= (async () => {
           if (timer !== null) clearInterval(timer);
+          await publisher.stop();
           await reconciling;
           // Close write admission and let queued and committing work settle before anything else closes.
           await graphs.close();
@@ -180,6 +206,7 @@ export async function startApiService(
         return stopping;
       },
     };
+    publisher.start();
     return { diagnosis: managed.diagnosis(), service };
   } catch (err) {
     await http?.stop();
