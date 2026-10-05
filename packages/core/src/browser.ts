@@ -42,6 +42,7 @@ export * from './graph.js';
 export * from './snapshot.js';
 export * from './protocol.js';
 export * from './viewState.js';
+export * from './clientPersistence/deviceState.js';
 export * from './build.js';
 
 /**

@@ -16,6 +16,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod device_state;
 mod home;
 mod init;
 mod install;
@@ -749,6 +750,42 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tauri::async_runtime::spawn_blocking(work).await.ok()
 }
 
+/// One ClientPersistence request from the page: this device's open graphs,
+/// selection, preferences or a graph's view (`01M44WRCFC`).
+///
+/// Runs the CLI's `device-state bridge` on a blocking thread; no service is
+/// elected or contacted, so it answers with the daemon down. A rejection
+/// means nothing was confirmed saved, and the page keeps the save pending.
+#[tauri::command]
+async fn device_state(
+    app: AppHandle,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, device_state::BridgeError> {
+    let handle = app.clone();
+    let answered = blocking(move || run_device_state(&handle, &request)).await;
+    answered.unwrap_or_else(|| Err(device_state::unfinished()))
+}
+
+/// The body of the command, on a thread that may block on a child process.
+fn run_device_state(
+    app: &AppHandle,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, device_state::BridgeError> {
+    let bun = match bun_binary(app) {
+        Ok(bun) => bun,
+        Err(probed) => return Err(device_state::no_bun(no_bun_message(&probed))),
+    };
+    device_state::run(&bun, &cli_script(app), &child_path(), request)
+}
+
+/// **Test-only**: the device-state graph associations this chassis was
+/// launched with (`ORK_TEST_DEVICE_STATE_ASSOCIATIONS`), or none. Only these
+/// move the page's arrangement off the daemon adapter.
+#[tauri::command]
+fn device_state_test_associations() -> Option<serde_json::Value> {
+    device_state::test_associations(std::env::var(device_state::TEST_ASSOCIATIONS_ENV).ok())
+}
+
 // ── the repository this window shows ────────────────────────────────────
 
 #[tauri::command]
@@ -1452,6 +1489,8 @@ fn main() {
         .manage(Terminal::default())
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
+            device_state,
+            device_state_test_associations,
             drafts_flushed,
             init_repo,
             launch_target,

@@ -71,6 +71,7 @@ import {
   writeSkill,
   type SkillFiles,
 } from './skill.js';
+import { registerDeviceState } from './deviceState.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -1962,6 +1963,10 @@ migrate
       json: migrateFlags(opts).json,
     }),
   );
+
+// ── device state ──────────────────────────────────────────────────────
+
+registerDeviceState(program);
 
 // ── sessions ──────────────────────────────────────────────────────────
 
