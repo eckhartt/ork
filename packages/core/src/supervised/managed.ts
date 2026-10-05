@@ -449,6 +449,141 @@ function worktreeArgs(
   return refuse(`worktree ${sub ?? ''} in this form`);
 }
 
+// ── publication ─────────────────────────────────────────────────────────
+
+/**
+ * The administrator-configured publication transport (specification
+ * `01M44SZ5ZZ` §9, §11): production `https` to exactly one host, or
+ * disposable `file` fixture remotes under exactly one root. Trusted service
+ * configuration, never a graph operation's argument.
+ */
+export type PublicationTransport = { scheme: 'https'; host: string } | { scheme: 'file'; root: string };
+
+/** Where one graph publishes: the configured transport, the stable repository's current location, the configured graph ref. */
+export interface PublicationTarget {
+  transport: PublicationTransport;
+  /** `https`: `owner/name` as the provider currently names the stable repository. `file`: one directory name under the root. */
+  repository: string;
+  /** The configured graph publication ref, `refs/heads/…`. */
+  ref: string;
+}
+
+/** A short-lived connector credential. It reaches one child through its environment only — never its arguments or a URL. */
+export interface PublicationCredential {
+  username: string;
+  secret: string;
+}
+
+/** Inspect the configured remote ref, or fast-forward it to one pinned commit. */
+export type PublicationRequest =
+  | { kind: 'inspect'; target: PublicationTarget; credential?: PublicationCredential }
+  | { kind: 'push'; target: PublicationTarget; revision: string; credential?: PublicationCredential };
+
+/** A graph-storage branch ref: safe components, never a URL, path, refspec or wildcard. */
+const PUBLICATION_REF = /^refs\/heads\/(?!.*(?:\.\.|\/\/|@\{|\.lock(?:\/|$)))[A-Za-z0-9][A-Za-z0-9._\/-]{0,199}(?<![./])$/;
+/** A DNS host name: no user information, port, path or IP literal syntax. */
+const PUBLICATION_HOST = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const PUBLICATION_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const PUBLICATION_NAME = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
+/** A fixture root: absolute, plain characters only, so the `file://` URL needs no escaping. */
+const PUBLICATION_ROOT = /^(?:\/(?!\.{1,2}(?:\/|$))[A-Za-z0-9._-]+)+$/;
+const PUBLICATION_DIR = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const FULL_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const CREDENTIAL_USER = /^[A-Za-z0-9._-]{1,100}$/;
+const CREDENTIAL_SECRET = /^[\x21-\x7e]{1,4096}$/;
+
+/**
+ * The configuration a publication child adds after `enforcedConfig`. Only
+ * the configured scheme is allowed (`protocol.allow=never` stays the default
+ * for every other); no redirect can move it to another host; credentials in
+ * a URL are refused by Git itself; nothing follows tags or submodules.
+ */
+function publicationConfig(transport: PublicationTransport): string[] {
+  const pairs = [
+    `protocol.${transport.scheme}.allow=always`,
+    'http.followRedirects=false',
+    'http.sslVerify=true',
+    'http.lowSpeedLimit=1000',
+    'http.lowSpeedTime=60',
+    'transfer.credentialsInUrl=die',
+    'push.followTags=false',
+    'push.recurseSubmodules=no',
+    'push.gpgSign=false',
+    'push.negotiate=false',
+    'push.useForceIfIncludes=false',
+  ];
+  return pairs.flatMap((pair) => ['-c', pair]);
+}
+
+/**
+ * Check one publication request and return what its child runs with.
+ *
+ * This is the whole of publication's Git surface: `ls-remote --refs` of the
+ * configured ref, and a plain `push` of one full commit ID to that ref. The
+ * URL is built here from the validated trusted target — no caller URL, path
+ * or remote name; the refspec is built here too — never `+`, never a
+ * deletion, never a wildcard, `--force`, `--mirror`, `--all`, `--tags` or
+ * `--delete`. A push that is not a fast-forward is refused by Git, and stays
+ * refused. Throws `ORK_GIT_REFUSED`.
+ */
+export function publicationArgs(
+  request: PublicationRequest,
+  identity: ManagedGitIdentity,
+): { args: string[]; env: NodeJS.ProcessEnv; url: string } {
+  const refuse = (why: string): never => {
+    throw new OrkError(`managed git refused publication: ${why}`, ORK_GIT_REFUSED);
+  };
+  const { target } = request;
+  if (typeof target?.ref !== 'string' || !PUBLICATION_REF.test(target.ref)) refuse('the ref must be a configured refs/heads/ branch');
+  const transport = target.transport;
+  let url: string;
+  if (transport?.scheme === 'https') {
+    if (typeof transport.host !== 'string' || !PUBLICATION_HOST.test(transport.host)) refuse('the configured host is not a host name');
+    const [owner, name, ...more] = typeof target.repository === 'string' ? target.repository.split('/') : [];
+    if (more.length !== 0 || !PUBLICATION_OWNER.test(owner ?? '') || !PUBLICATION_NAME.test(name ?? '')) {
+      refuse('the repository must be owner/name');
+    }
+    url = `https://${transport.host}/${owner}/${name}.git`;
+  } else if (transport?.scheme === 'file') {
+    if (typeof transport.root !== 'string' || !PUBLICATION_ROOT.test(transport.root) || resolve(transport.root) !== transport.root) {
+      refuse('the configured fixture root is not a plain absolute path');
+    }
+    if (typeof target.repository !== 'string' || !PUBLICATION_DIR.test(target.repository)) refuse('the fixture repository must be one directory name');
+    const path = join(transport.root, target.repository);
+    try {
+      if (lstatSync(transport.root).isSymbolicLink() || lstatSync(path).isSymbolicLink() || !statSync(path).isDirectory()) {
+        refuse('the fixture repository is not a plain directory');
+      }
+    } catch (err) {
+      if (err instanceof OrkError) throw err;
+      refuse('the fixture repository does not exist');
+    }
+    url = `file://${path}`;
+  } else {
+    return refuse('the transport must be https or file');
+  }
+  const env: NodeJS.ProcessEnv = {};
+  if (request.credential !== undefined) {
+    const { username, secret } = request.credential;
+    if (!CREDENTIAL_USER.test(username ?? '') || !CREDENTIAL_SECRET.test(secret ?? '')) refuse('the credential is malformed');
+    if (transport.scheme === 'https') {
+      // Environment-supplied configuration, scoped to the one configured host: not on the command line, not in a URL.
+      env.GIT_CONFIG_COUNT = '1';
+      env.GIT_CONFIG_KEY_0 = `http.https://${transport.host}/.extraHeader`;
+      env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`${username}:${secret}`).toString('base64')}`;
+    }
+  }
+  const base = [...enforcedConfig(identity), ...publicationConfig(transport)];
+  if (request.kind === 'inspect') return { args: [...base, 'ls-remote', '--refs', url, target.ref], env, url };
+  if (request.kind !== 'push') return refuse('the request must be inspect or push');
+  if (typeof request.revision !== 'string' || !FULL_COMMIT.test(request.revision)) refuse('push names one full commit ID');
+  return {
+    args: [...base, 'push', '--porcelain', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', url, `${request.revision}:${target.ref}`],
+    env,
+    url,
+  };
+}
+
 /** Configuration keys a managed repository may carry: what `git init` writes, nothing else. */
 const LOCAL_CONFIG = new Set([
   'core.repositoryformatversion',
@@ -643,6 +778,12 @@ export interface ManagedGraph {
   store(options?: { create?: boolean; serverAuthority?: ServerAuthority }): Promise<OrkStore>;
   /** Explicit, supervised maintenance: `git maintenance run --task=gc --quiet`. */
   maintain(): Promise<GitResult>;
+  /**
+   * Publication's own supervised capability (`publicationArgs`): inspect the
+   * configured remote graph ref, or fast-forward it to one pinned commit.
+   * Never reachable through `spawn`.
+   */
+  publication(request: PublicationRequest): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
   /** Close this graph's admission with a reason; nothing further starts. */
@@ -861,7 +1002,7 @@ class ManagedGraphImpl implements ManagedGraph {
    * still be the inode this graph holds (a replaced or unlinked lock file
    * closes admission), then the allowlist, then the runner.
    */
-  private async run(cwd: string, argsFor: () => string[], internal = false): Promise<GitResult> {
+  private async run(cwd: string, argsFor: () => string[], internal = false, extraEnv?: NodeJS.ProcessEnv): Promise<GitResult> {
     const admission = this.admission;
     if (!admission.open) {
       throw new OrkError(`graph ${this.graphId}: admission is closed: ${admission.reason}`, ORK_ADMISSION_CLOSED);
@@ -887,7 +1028,7 @@ class ManagedGraphImpl implements ManagedGraph {
       throw new OrkError(`managed git refused cwd ${cwd}`, ORK_GIT_REFUSED);
     }
     const args = argsFor();
-    return this.input.runner.spawn({ cwd, args, env: this.input.env(this.format) });
+    return this.input.runner.spawn({ cwd, args, env: { ...this.input.env(this.format), ...extraEnv } });
   }
 
   /** The local-configuration recheck described at the top of this module. */
@@ -961,6 +1102,11 @@ class ManagedGraphImpl implements ManagedGraph {
 
   async maintain(): Promise<GitResult> {
     return this.internal(this.worktree, ['maintenance', 'run', '--task=gc', '--quiet']);
+  }
+
+  async publication(request: PublicationRequest): Promise<GitResult> {
+    const invocation = publicationArgs(request, this.input.identity);
+    return this.run(this.repository, () => invocation.args, true, invocation.env);
   }
 
   holders(): HolderScan {
