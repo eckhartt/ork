@@ -1,5 +1,6 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
 import { isUlid } from '../ids.js';
 import { OrkStore } from '../store.js';
@@ -45,8 +46,20 @@ import { supervisedRunner, type SupervisedRunner, type Supervision, type Survivo
  * repository incarnation handles, no daemon dispatcher, and no claim about
  * physical continuity after descriptors close (§9; ext4 identity is
  * separately owned). Protected-root enrollment, witness files and SQLite
- * belong to the managed-state work; this module's root checks are only the
- * minimum it needs to refuse an obviously foreign directory.
+ * belong to `managedState/`, which passes its held-root checks in as each
+ * graph's `boundary`; this module's own root checks are only the minimum it
+ * needs to refuse an obviously foreign directory.
+ *
+ * **Local-configuration recheck.** Configuration is validated in full when a
+ * graph opens. After that, every invocation — at the admission boundary,
+ * before the runner starts anything — re-reads the repository's `config`
+ * file and compares its SHA-256 with the validated one, re-checks that none
+ * of the files the service never writes has appeared, and re-checks the Git
+ * link state (`checkGitLinks`). Any difference is reported as tampering:
+ * the graph's admission closes (`ORK_GIT_CONFIG`) and stays closed until the
+ * graph is reopened and validated again. The enforced arguments and
+ * environment still neutralize what a change could do in the window between
+ * a check and Git reading the file; the recheck is what *reports* it.
  */
 
 /** The oldest Git the managed service runs (§9: the orphan-worktree path, and `GIT_ATTR_SOURCE`). */
@@ -477,6 +490,52 @@ export function checkLocalConfig(listing: string, commonDir: string): 'sha1' | '
   return format;
 }
 
+/** Files whose presence the service never causes, in a repository's common directory. */
+const FOREIGN_FILES = ['info/attributes', 'objects/info/alternates', 'info/grafts', 'config.worktree', 'commondir', 'modules'];
+
+/**
+ * Refuse unexpected Git link state: the repository's `.git` must be a real
+ * directory, not a gitfile or symlink, with no `commondir` of its own; its
+ * only linked worktree, when there is one, must be the data worktree, linked
+ * both ways exactly as `git worktree add` writes it (`gitdir` and `commondir`
+ * in the administrative directory, a `gitdir:` file in the worktree).
+ * Anything else — a second worktree, a worktree whose `.git` points
+ * elsewhere, a gitfile redirecting the repository — could make a managed
+ * invocation read or write a directory the service does not own.
+ */
+export function checkGitLinks(repository: string, worktree: string): void {
+  const fail = (why: string): never => {
+    throw new OrkError(`the managed repository ${repository} has unexpected Git link state: ${why}`, ORK_GIT_CONFIG);
+  };
+  const git = join(repository, '.git');
+  const kind = (path: string): 'dir' | 'file' | 'other' | null => {
+    try {
+      const stats = lstatSync(path);
+      return stats.isDirectory() ? 'dir' : stats.isFile() ? 'file' : 'other';
+    } catch {
+      return null;
+    }
+  };
+  if (kind(git) !== 'dir') fail(`${git} is not a directory`);
+  for (const file of FOREIGN_FILES) if (kind(join(git, file)) !== null) fail(`${join(git, file)} exists`);
+  const name = basename(worktree);
+  const admin = join(git, 'worktrees');
+  const entries = kind(admin) === null ? [] : kind(admin) === 'dir' ? readdirSync(admin) : fail(`${admin} is not a directory`);
+  const linked = kind(worktree) !== null;
+  if (entries.length > 1 || (entries.length === 1 && entries[0] !== name)) {
+    fail(`linked worktrees ${entries.join(', ')} — only ${name} is the service's`);
+  }
+  if (entries.length === 0 && !linked) return;
+  if (entries.length === 0) return fail(`${worktree} exists with no administrative entry`);
+  if (!linked) return fail(`${join(admin, name)} names a worktree that is not there`);
+  const read = (path: string): string => (kind(path) === 'file' ? readFileSync(path, 'utf8') : fail(`${path} is not a regular file`));
+  if (read(join(admin, name, 'gitdir')) !== `${join(worktree, '.git')}\n`) fail(`${join(admin, name, 'gitdir')} points elsewhere`);
+  if (read(join(admin, name, 'commondir')) !== '../..\n') fail(`${join(admin, name, 'commondir')} points elsewhere`);
+  if (kind(join(worktree, '.git')) !== 'file' || read(join(worktree, '.git')) !== `gitdir: ${join(admin, name)}\n`) {
+    fail(`${join(worktree, '.git')} does not link back to ${join(admin, name)}`);
+  }
+}
+
 /** `git version 2.42.0` → whether it meets the managed minimum. */
 export function supportedGitVersion(text: string): boolean {
   const version = /^git version (\d+)\.(\d+)/.exec(text.trim());
@@ -549,8 +608,12 @@ export interface ManagedService {
   readonly admission: Admission;
   /** Git's `--version` line, as the runner reported it at open. */
   readonly gitVersion: string;
-  /** Open a graph's managed repository under its permanent lock. */
-  openGraph(graphId: string, options?: { create?: boolean }): Promise<ManagedGraph>;
+  /**
+   * Open a graph's managed repository under its permanent lock. `boundary`
+   * runs before every Git invocation the graph admits (the caller's held-root
+   * checks); throwing closes the graph's admission.
+   */
+  openGraph(graphId: string, options?: { create?: boolean; boundary?: () => void }): Promise<ManagedGraph>;
   /** Other processes holding the home lock right now. */
   holders(): HolderScan;
   /** Close admission, drain every graph and runner, then close the home lock. */
@@ -577,6 +640,8 @@ export interface ManagedGraph {
   maintain(): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
+  /** Close this graph's admission with a reason; nothing further starts. */
+  closeAdmission(reason: string): void;
   /** Close admission, wait for every runner and descendant, report, release the lock. */
   close(): Promise<DrainReport>;
 }
@@ -695,6 +760,7 @@ export async function openManagedService(options: ManagedServiceOptions): Promis
           identity: options.identity,
           template,
           serviceAdmission: admission,
+          boundary: openOptions.boundary,
           onClosed: () => graphs.delete(graphId),
         });
         await graph.prepare(openOptions.create === true);
@@ -737,6 +803,8 @@ class ManagedGraphImpl implements ManagedGraph {
   private format: 'sha1' | 'sha256' = 'sha1';
   private readonly scope: InvocationScope;
   private closing: Promise<DrainReport> | null = null;
+  /** The validated `config` file's SHA-256, once `prepare` has validated it. */
+  private configDigest: string | null = null;
 
   constructor(
     private readonly input: {
@@ -748,6 +816,7 @@ class ManagedGraphImpl implements ManagedGraph {
       identity: ManagedGitIdentity;
       template: string;
       serviceAdmission: Admission;
+      boundary?: () => void;
       onClosed: () => void;
     },
   ) {
@@ -802,11 +871,37 @@ class ManagedGraphImpl implements ManagedGraph {
       this.closeAdmission(`the lock file ${this.lockPath} no longer names the lock this graph holds`);
       throw new OrkError(`graph ${this.graphId}: ${this.own.reason}`, ORK_ADMISSION_CLOSED);
     }
+    try {
+      this.input.boundary?.();
+    } catch (err) {
+      this.closeAdmission((err as Error).message);
+      throw new OrkError(`graph ${this.graphId}: ${this.own.reason}`, ORK_ADMISSION_CLOSED);
+    }
+    this.recheckLocal();
     if (!internal && !this.scope.cwds.includes(resolve(cwd))) {
       throw new OrkError(`managed git refused cwd ${cwd}`, ORK_GIT_REFUSED);
     }
     const args = argsFor();
     return this.input.runner.spawn({ cwd, args, env: this.input.env(this.format) });
+  }
+
+  /** The local-configuration recheck described at the top of this module. */
+  private recheckLocal(): void {
+    if (this.configDigest === null) return;
+    let problem: string | null = null;
+    try {
+      if (this.currentConfigDigest() !== this.configDigest) {
+        problem = 'its configuration changed after it was validated';
+      } else {
+        checkGitLinks(this.repository, this.worktree);
+      }
+    } catch (err) {
+      problem = (err as Error).message;
+    }
+    if (problem !== null) {
+      this.closeAdmission(`tampering detected in graph ${this.graphId}'s managed repository: ${problem}`);
+      throw new OrkError(this.own.reason!, ORK_GIT_CONFIG);
+    }
   }
 
   /** An internal invocation: same runner, environment and configuration; not reachable by `spawn`. */
@@ -839,6 +934,15 @@ class ManagedGraphImpl implements ManagedGraph {
       throw new OrkError(`could not read the managed repository's configuration: ${listing.stderr.trim()}`, ORK_GIT_CONFIG);
     }
     this.format = checkLocalConfig(listing.stdout, join(this.repository, '.git'));
+    checkGitLinks(this.repository, this.worktree);
+    this.configDigest = this.currentConfigDigest();
+  }
+
+  /** The `config` file's SHA-256, or `absent` — a file appearing later is a change like any other. */
+  private currentConfigDigest(): string {
+    const path = join(this.repository, '.git', 'config');
+    if (!existsSync(path)) return 'absent';
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
   }
 
   async store(options: { create?: boolean } = {}): Promise<OrkStore> {
