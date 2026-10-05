@@ -9,12 +9,23 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 | Request-time authorization and discovery (`access.ts`) | `@ork/core/service-admin`: the administrator socket protocol and the client the `ork` CLI uses |
 | Kernel peer check (`peer.ts`) and the private administrator socket (`adminIpc.ts`) | |
 | GraphService dispatch (`graphService.ts`), the per-graph GraphAuthority lane (`authority.ts`) and the operation journal (`journal.ts`) | |
-| HTTP ingress (`http.ts`) and service composition (`service.ts`) | |
+| HTTP ingress (`http.ts`), the shared refusal mapping (`refusal.ts`) and service composition (`service.ts`) | |
+| MCP adapter over the pinned SDK's streamable-HTTP transport (`mcp.ts`) | |
 | Stopped-service maintenance CLI (`main.ts`, `ork-api`) | |
 
 Core never imports this package, and clients never need it.
 
-What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. Streams, OAuth/MCP, the remaining operations and marker reconciliation at restart are later slices.
+What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `resolve` and `body`; the writes `create` and conditional `setBody`; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. Every other catalogue graph operation answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. The same operations are MCP tools through `startMcpIngress`, which the service does not start yet. Streams, OAuth and the hosted connector, and the remaining operations are later slices.
+
+## MCP
+
+`startMcpIngress` serves the same GraphService operations as MCP tools at `/mcp`, through `@modelcontextprotocol/sdk` pinned at exactly `1.32.1`. The SDK handles initialization, version negotiation, the protocol-version header, `tools/list`, `tools/call` and notifications. The adapter itself never parses MCP.
+
+- **Tools.** Each tool is an advertised operation that GraphService serves, named `ork_<snake_case>`: `ork_capabilities`, `ork_list_graphs`, `ork_operation_status`, `ork_resolve`, `ork_body`, `ork_create` and `ork_set_body`. Input schemas are RemoteContract's `mcpToolFields` rendered as closed JSON Schemas. `graphId` is a required argument for graph tools and for receipt lookup, and the adapter removes it before GraphService validates the request and computes its digest. As a result, an operation ID crosses between HTTP and MCP with the same digest. Every tool's output schema is the contract envelope. Any other tool name is a JSON-RPC `-32602` error, raised before anything is dispatched. There is no daemon RPC tool, administrator tool, file or URL tool, process tool or ATC tool.
+- **Answers.** The adapter returns the strict contract envelope as `structuredContent` and as its JSON text. A service refusal is a tool error (`isError`) with the same code, message and details HTTP sends, because both adapters use `refusal.ts`. Authentication, Host/Origin, size and admission failures stay transport errors: an HTTP status with a JSON-RPC error body whose `data.code` is the service code, plus `WWW-Authenticate` on 401.
+- **Transport.** The transport is stateless and answers in JSON. Each request authenticates on its own and gets a fresh SDK server, and no `Mcp-Session-Id` is issued. `GET` and `DELETE` answer 405. A notification is accepted with 202 and never runs anything, even when it has the shape of a `tools/call`. The adapter refuses JSON-RPC batches before the SDK sees them.
+- **Principal.** A `PrincipalCarrier` authenticates each request, and the shared authorizer then confirms that principal against current credential state. Each call then checks the operation's tier and the graph's availability, and checks access again just before delivery, as HTTP does. `namedKeyCarrier` is for loopback and disposable use. It cannot back a hosted connector, so naming an external host refuses to start until an OAuth carrier exists.
+- **Logs.** One record is written per request: route template, a fixed JSON-RPC method label, the tool name only when it is a listed tool, the service code, the credential ID and the duration. Records never contain a body, argument, header, token or SDK error text.
 
 ## Graph edits and receipts
 

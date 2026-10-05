@@ -6,7 +6,9 @@
  * So far: named keys and their audit over the protected service metadata,
  * the private administrator interface with its kernel-checked peer identity,
  * the final authorization gate, request-time authorization and discovery,
- * the HTTP ingress for capabilities and graph discovery, the stopped-service
+ * the HTTP ingress for capabilities and graph discovery, the MCP adapter over
+ * the pinned SDK's streamable-HTTP transport (not yet started by the service:
+ * hosted MCP waits for OAuth), the stopped-service
  * maintenance commands (`ork-api`), and GitHub repository registration — the
  * GitHub App connector and the registry's stable-identity lifecycle with
  * durable suspension and explicit reconnect.
@@ -29,6 +31,8 @@ export * from './access.js';
 export * from './peer.js';
 export * from './adminIpc.js';
 export * from './http.js';
+export * from './refusal.js';
+export * from './mcp.js';
 export * from './github.js';
 export * from './registry.js';
 export * from './journal.js';

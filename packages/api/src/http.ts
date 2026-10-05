@@ -4,13 +4,10 @@ import {
   GRAPHS_ROUTE,
   GRAPH_ID_RE,
   OPERATIONS,
-  failureEnvelope,
   httpStatusOf,
-  isErrorCode,
   isOperationName,
   successEnvelope,
   type Capabilities,
-  type ErrorCode,
   type OperationName,
   type OperationSpec,
   type Receipt,
@@ -18,9 +15,9 @@ import {
 } from '@ork/core/remote';
 import { OrkError } from '@ork/core/types';
 import type { Authorizer, GraphDirectory } from './access.js';
-import { GraphRefusal } from './authority.js';
 import type { AccessNeed, Principal } from './credentials.js';
 import type { GraphService } from './graphService.js';
+import { Refusal, asRefusal, refusalEnvelope } from './refusal.js';
 
 /**
  * HTTP ingress for the v1 contract (specification `01M44SZ5ZZ` §4):
@@ -119,73 +116,7 @@ export interface HttpIngress {
   stop(): Promise<void>;
 }
 
-const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
-
-/** Thrown inside the handler; carries a safe reason, never a caller's text. */
-class Refusal extends Error {
-  constructor(
-    readonly code: ErrorCode,
-    readonly reason: string,
-    readonly limit: 'size' | 'admission' = 'size',
-    /** Contract-safe details: a field and reason, a body conflict's current text for an authorized caller. */
-    readonly details?: Record<string, unknown>,
-    /** A graph operation's envelope fields and receipt, when it has them. */
-    readonly graph?: { graphId: string; generation?: string; revision?: string; receipt?: Receipt },
-  ) {
-    super(reason);
-  }
-}
-
-const SAFE_MESSAGE: Partial<Record<ErrorCode, string>> = {
-  ORK_UNAUTHENTICATED: 'authentication is required',
-  ORK_SCOPE_DENIED: 'this request is not permitted',
-  ORK_NOT_FOUND: 'there is no such route',
-  ORK_GRAPH_NOT_FOUND: 'there is no such graph',
-  ORK_GRAPH_SUSPENDED: 'the graph is suspended',
-  ORK_UNAVAILABLE: 'the service or graph is unavailable',
-  ORK_RECOVERY_REQUIRED: 'the service is in maintenance',
-  ORK_CAPABILITY_UNSUPPORTED: 'this service does not serve that operation',
-  ORK_BAD_REQUEST: 'the request is malformed',
-  ORK_VALIDATION: 'the request is invalid',
-  ORK_PRECONDITION_REQUIRED: 'the request must name its preconditions',
-  ORK_STALE_GENERATION: 'the authority generation has moved; refresh',
-  ORK_BODY_CONFLICT: 'the body has changed since it was read; nothing was written',
-  ORK_OBJECT_CONFLICT: 'the object has changed or is in use; nothing was written',
-  ORK_OPERATION_ID_REUSED: 'that operation ID names a different operation',
-  ORK_OPERATION_NOT_FOUND: 'no such operation is recorded for this graph',
-  ORK_FROZEN: 'the node does not accept that edit',
-  ORK_AMBIGUOUS: 'the ref matches more than one node',
-  ORK_CYCLE: 'the edit would form a cycle',
-};
-
-/** Map anything thrown to a refusal with a safe reason; unknown failures are unavailability. */
-function asRefusal(err: unknown, graphId?: string): Refusal {
-  if (err instanceof Refusal) return err;
-  if (err instanceof GraphRefusal) {
-    const code = isErrorCode(err.code) ? err.code : 'ORK_UNAVAILABLE';
-    const limit = code === 'ORK_LIMIT' && err.details?.limit === 'admission' ? 'admission' : 'size';
-    const { limit: _limit, ...details } = err.details ?? {};
-    const graph =
-      graphId === undefined
-        ? undefined
-        : {
-            graphId,
-            ...(err.receipt === undefined ? {} : { receipt: err.receipt }),
-            ...(err.at === undefined ? {} : { generation: err.at.generation, ...(err.at.revision === undefined ? {} : { revision: err.at.revision }) }),
-          };
-    return new Refusal(code, code.toLowerCase(), limit, Object.keys(details).length > 0 ? details : undefined, graph);
-  }
-  if (err instanceof OrkError && isErrorCode(err.code)) {
-    // A contract refusal names the field and why; nothing else from a caller is echoed.
-    const contract = (err as { details?: Record<string, unknown> }).details;
-    const details =
-      contract === undefined
-        ? undefined
-        : Object.fromEntries(Object.entries(contract).filter(([k, v]) => (k === 'field' || k === 'reason') && typeof v === 'string'));
-    return new Refusal(err.code, err.code.toLowerCase(), 'size', details !== undefined && Object.keys(details).length > 0 ? details : undefined);
-  }
-  return new Refusal('ORK_UNAVAILABLE', 'internal');
-}
+export const LOOPBACK: ReadonlySet<string> = new Set(['127.0.0.1', '::1', 'localhost']);
 
 const routeOf = (graph: boolean, kind: 'operation' | 'receipt'): string =>
   graph ? `${GRAPHS_ROUTE}/{graphId}/operations/{${kind === 'operation' ? 'operation' : 'operationId'}}` : 'unmatched';
@@ -207,7 +138,7 @@ interface Routed {
 }
 
 /** Read a request body up to `limit` bytes; one byte more is a refusal, and the rest is never read. */
-async function boundedBody(req: Request, limit: number): Promise<string> {
+export async function boundedBody(req: Request, limit: number): Promise<string> {
   if (req.body === null) return '';
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -260,17 +191,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
 
   const refuse = (refusal: Refusal): Response => {
     const status = httpStatusOf(refusal.code, refusal.limit);
-    const message =
-      refusal.code === 'ORK_LIMIT'
-        ? refusal.limit === 'admission'
-          ? 'too many requests in flight'
-          : 'the request is too large'
-        : (SAFE_MESSAGE[refusal.code] ?? 'the request was refused');
-    const body = failureEnvelope({
-      serviceId,
-      ...(refusal.graph ?? {}),
-      error: { code: refusal.code, message, details: { reason: refusal.reason, ...refusal.details } },
-    });
+    const body = refusalEnvelope(serviceId, refusal);
     return json(status, body, refusal.code === 'ORK_UNAUTHENTICATED' ? { 'www-authenticate': 'Bearer realm="ork"' } : {});
   };
 
