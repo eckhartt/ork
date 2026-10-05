@@ -32,6 +32,9 @@ pub const ORK_DEVICE_STATE_BRIDGE: &str = "ORK_DEVICE_STATE_BRIDGE";
 const ORK_BAD_REQUEST: &str = "ORK_BAD_REQUEST";
 const ORK_NO_BUN: &str = "ORK_NO_BUN";
 
+const UNCONFIRMED: &str =
+    "the device-state bridge gave no readable answer; nothing is confirmed saved";
+
 /// What the page receives as the rejection: the store's own code where it
 /// answered, or the bridge's.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -41,7 +44,23 @@ pub struct BridgeError {
 }
 
 fn error(code: &str, message: impl Into<String>) -> BridgeError {
-    BridgeError { code: code.into(), message: message.into() }
+    BridgeError {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// No Bun to run the bridge on, in the chassis's own words.
+pub fn no_bun(message: String) -> BridgeError {
+    error(ORK_NO_BUN, message)
+}
+
+/// The blocking thread itself never finished: nothing is confirmed saved.
+pub fn unfinished() -> BridgeError {
+    error(
+        ORK_DEVICE_STATE_BRIDGE,
+        "the bridge thread did not finish; nothing is confirmed saved",
+    )
 }
 
 /// The request as the line written to the child, or why it is not one.
@@ -54,9 +73,11 @@ pub fn request_line(request: &Value) -> Result<String, BridgeError> {
         .ok_or_else(|| error(ORK_BAD_REQUEST, "a device-state request is not an object"))?;
     let op = object.get("op").and_then(Value::as_str).unwrap_or("");
     if !DEVICE_STATE_OPS.contains(&op) {
-        return Err(error(ORK_BAD_REQUEST, format!("'{op}' is not a device-state bridge operation")));
+        let message = format!("'{op}' is not a device-state bridge operation");
+        return Err(error(ORK_BAD_REQUEST, message));
     }
-    let mut line = serde_json::to_string(request).map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
+    let mut line = serde_json::to_string(request)
+        .map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
     line.push('\n');
     Ok(line)
 }
@@ -64,21 +85,23 @@ pub fn request_line(request: &Value) -> Result<String, BridgeError> {
 /// The child's answer: its result, its refusal, or — for anything else — a
 /// bridge failure that says nothing was confirmed.
 pub fn parse_answer(stdout: &str) -> Result<Value, BridgeError> {
-    let line = stdout.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
-    let unreadable = || {
-        error(
-            ORK_DEVICE_STATE_BRIDGE,
-            "the device-state bridge gave no readable answer, so nothing is confirmed saved",
-        )
-    };
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let unreadable = || error(ORK_DEVICE_STATE_BRIDGE, UNCONFIRMED);
     let answer: Value = serde_json::from_str(line).map_err(|_| unreadable())?;
     match answer.get("ok").and_then(Value::as_bool) {
         Some(true) => answer.get("result").cloned().ok_or_else(unreadable),
         Some(false) => {
             let failure = answer.get("error").ok_or_else(unreadable)?;
-            let code = failure.get("code").and_then(Value::as_str).ok_or_else(unreadable)?;
-            let message = failure.get("message").and_then(Value::as_str).unwrap_or("");
-            Err(error(code, message))
+            let code = failure
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or_else(unreadable)?;
+            let message = failure.get("message").and_then(Value::as_str);
+            Err(error(code, message.unwrap_or("")))
         }
         None => Err(unreadable()),
     }
@@ -107,11 +130,14 @@ pub fn run_with_deadline(
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(error(ORK_NO_BUN, format!("could not run {}: {err}", bun.display())))
-        }
         Err(err) => {
-            return Err(error(ORK_DEVICE_STATE_BRIDGE, format!("could not run {}: {err}", bun.display())))
+            let code = if err.kind() == std::io::ErrorKind::NotFound {
+                ORK_NO_BUN
+            } else {
+                ORK_DEVICE_STATE_BRIDGE
+            };
+            let message = format!("could not run {}: {err}", bun.display());
+            return Err(error(code, message));
         }
     };
     // Read both pipes on their own threads: an answer larger than a pipe
@@ -140,13 +166,9 @@ pub fn run_with_deadline(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(error(
-                    ORK_DEVICE_STATE_BRIDGE,
-                    format!(
-                        "the device-state bridge did not answer within {} s; whether it saved is unknown",
-                        deadline.as_secs()
-                    ),
-                ));
+                let waited = deadline.as_secs();
+                let message = format!("no answer within {waited} s; whether it saved is unknown");
+                return Err(error(ORK_DEVICE_STATE_BRIDGE, message));
             }
             Err(err) => return Err(error(ORK_DEVICE_STATE_BRIDGE, err.to_string())),
         }
@@ -185,22 +207,35 @@ mod tests {
 
     #[test]
     fn only_the_four_operations_become_a_request() {
-        assert!(request_line(&json!({ "op": "readState" })).unwrap().ends_with('\n'));
-        for bad in [json!({ "op": "exec" }), json!({}), json!("readState"), json!({ "op": 3 })] {
+        let line = request_line(&json!({ "op": "readState" })).unwrap();
+        assert!(line.ends_with('\n'));
+        for bad in [
+            json!({ "op": "exec" }),
+            json!({}),
+            json!("readState"),
+            json!({ "op": 3 }),
+        ] {
             assert_eq!(request_line(&bad).unwrap_err().code, ORK_BAD_REQUEST);
         }
     }
 
     #[test]
     fn an_answer_is_a_result_a_refusal_or_unconfirmed() {
-        assert_eq!(parse_answer("{\"ok\":true,\"result\":{\"revision\":2}}\n").unwrap(), json!({ "revision": 2 }));
-        let refused = parse_answer(
-            "noise\n{\"ok\":false,\"error\":{\"code\":\"ORK_DEVICE_STATE_WRITE_FAILED\",\"message\":\"nothing was saved\"}}\n",
-        )
-        .unwrap_err();
-        assert_eq!(refused.code, "ORK_DEVICE_STATE_WRITE_FAILED");
-        for bad in ["", "not json", "{\"ok\":true}", "{\"result\":1}", "{\"ok\":false,\"error\":{}}"] {
-            assert_eq!(parse_answer(bad).unwrap_err().code, ORK_DEVICE_STATE_BRIDGE, "{bad}");
+        let accepted = json!({ "ok": true, "result": { "revision": 2 } });
+        let result = parse_answer(&format!("{accepted}\n")).unwrap();
+        assert_eq!(result, json!({ "revision": 2 }));
+        let failure = json!({ "ok": false, "error": { "code": "ORK_REFUSED", "message": "no" } });
+        let refused = parse_answer(&format!("noise\n{failure}\n")).unwrap_err();
+        assert_eq!(refused.code, "ORK_REFUSED");
+        for bad in [
+            "",
+            "not json",
+            "{\"ok\":true}",
+            "{\"result\":1}",
+            "{\"ok\":false,\"error\":{}}",
+        ] {
+            let code = parse_answer(bad).unwrap_err().code;
+            assert_eq!(code, ORK_DEVICE_STATE_BRIDGE, "{bad}");
         }
     }
 
@@ -209,21 +244,16 @@ mod tests {
         assert_eq!(test_associations(None), None);
         assert_eq!(test_associations(Some("  ".into())), None);
         assert_eq!(test_associations(Some("{not json".into())), None);
-        assert_eq!(
-            test_associations(Some("{\"graphs\":[]}".into())),
-            Some(json!({ "graphs": [] }))
-        );
+        let empty = test_associations(Some("{\"graphs\":[]}".into()));
+        assert_eq!(empty, Some(json!({ "graphs": [] })));
     }
 
     #[test]
     fn a_missing_bun_is_named() {
-        let failed = run(
-            Path::new("/nonexistent/bun"),
-            Path::new("/nonexistent/ork.mjs"),
-            "/usr/bin",
-            &json!({ "op": "readState" }),
-        )
-        .unwrap_err();
+        let bun = Path::new("/nonexistent/bun");
+        let cli = Path::new("/nonexistent/ork.mjs");
+        let request = json!({ "op": "readState" });
+        let failed = run(bun, cli, "/usr/bin", &request).unwrap_err();
         assert_eq!(failed.code, ORK_NO_BUN);
     }
 
@@ -233,42 +263,47 @@ mod tests {
     /// disposable home; skipped otherwise.
     #[test]
     fn a_patch_survives_into_a_new_process() {
-        let (Ok(bun), Ok(cli), Ok(home)) =
-            (std::env::var("ORK_TEST_BUN"), std::env::var("ORK_TEST_CLI_JS"), std::env::var("ORK_HOME"))
-        else {
-            eprintln!("skipped: ORK_TEST_BUN, ORK_TEST_CLI_JS and a disposable ORK_HOME are not all set");
+        let bun = std::env::var("ORK_TEST_BUN");
+        let cli = std::env::var("ORK_TEST_CLI_JS");
+        let home = std::env::var("ORK_HOME");
+        let (Ok(bun), Ok(cli), Ok(home)) = (bun, cli, home) else {
+            eprintln!("skipped: needs ORK_TEST_BUN, ORK_TEST_CLI_JS, ORK_HOME");
             return;
         };
-        assert!(home.contains("ork-device-bridge-test"), "refusing a home that is not disposable: {home}");
+        assert!(
+            home.contains("ork-device-bridge-test"),
+            "refusing a home that is not disposable: {home}"
+        );
         let path = std::env::var("PATH").unwrap_or_default();
         let (bun, cli) = (Path::new(&bun), Path::new(&cli));
         let a = json!({ "serviceId": "svc-1", "graphId": "G1" });
         let b = json!({ "serviceId": "svc-1", "graphId": "G2" });
 
-        let saved = run(
-            bun,
-            cli,
-            &path,
-            &json!({ "op": "patchState", "patch": { "open": [a, b], "selected": b, "preferences": { "panelWidth": 512 } } }),
-        )
-        .unwrap();
+        let prefs = json!({ "panelWidth": 512 });
+        let patch = json!({ "open": [a, b], "selected": b, "preferences": prefs });
+        let request = json!({ "op": "patchState", "patch": patch });
+        let saved = run(bun, cli, &path, &request).unwrap();
         assert_eq!(saved["revision"], json!(1));
 
-        let state = run(bun, cli, &path, &json!({ "op": "readState" })).unwrap();
+        let request = json!({ "op": "readState" });
+        let state = run(bun, cli, &path, &request).unwrap();
         assert_eq!(state["open"], json!([a, b]));
         assert_eq!(state["selected"], b);
         assert_eq!(state["preferences"]["panelWidth"], json!(512));
 
-        let refused =
-            run(bun, cli, &path, &json!({ "op": "patchState", "patch": { "open": [a] } })).unwrap_err();
+        let request = json!({ "op": "patchState", "patch": { "open": [a] } });
+        let refused = run(bun, cli, &path, &request).unwrap_err();
         assert_eq!(refused.code, "ORK_DEVICE_STATE_BAD_PATCH");
 
-        run(bun, cli, &path, &json!({ "op": "writeView", "ref": a, "patch": { "presentation": { "viewMode": "tree" } } }))
-            .unwrap();
-        let view = run(bun, cli, &path, &json!({ "op": "readView", "ref": a })).unwrap();
+        let tree = json!({ "presentation": { "viewMode": "tree" } });
+        let request = json!({ "op": "writeView", "ref": a, "patch": tree });
+        run(bun, cli, &path, &request).unwrap();
+        let request = json!({ "op": "readView", "ref": a });
+        let view = run(bun, cli, &path, &request).unwrap();
         assert_eq!(view["view"]["presentation"]["viewMode"], json!("tree"));
-        let other = run(bun, cli, &path, &json!({ "op": "readView", "ref": { "serviceId": "svc-2", "graphId": "G1" } }))
-            .unwrap();
+        let elsewhere = json!({ "serviceId": "svc-2", "graphId": "G1" });
+        let request = json!({ "op": "readView", "ref": elsewhere });
+        let other = run(bun, cli, &path, &request).unwrap();
         assert_eq!(other["view"]["presentation"]["viewMode"], json!("nested"));
     }
 }

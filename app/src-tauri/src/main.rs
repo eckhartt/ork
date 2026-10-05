@@ -762,20 +762,20 @@ async fn device_state(
     request: serde_json::Value,
 ) -> Result<serde_json::Value, device_state::BridgeError> {
     let handle = app.clone();
-    blocking(move || {
-        let bun = bun_binary(&handle).map_err(|probed| device_state::BridgeError {
-            code: ORK_NO_BUN.into(),
-            message: no_bun_message(&probed),
-        })?;
-        device_state::run(&bun, &cli_script(&handle), &child_path(), &request)
-    })
-    .await
-    .unwrap_or_else(|| {
-        Err(device_state::BridgeError {
-            code: device_state::ORK_DEVICE_STATE_BRIDGE.into(),
-            message: "the device-state bridge thread did not finish, so nothing is confirmed saved".into(),
-        })
-    })
+    let answered = blocking(move || run_device_state(&handle, &request)).await;
+    answered.unwrap_or_else(|| Err(device_state::unfinished()))
+}
+
+/// The body of the command, on a thread that may block on a child process.
+fn run_device_state(
+    app: &AppHandle,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, device_state::BridgeError> {
+    let bun = match bun_binary(app) {
+        Ok(bun) => bun,
+        Err(probed) => return Err(device_state::no_bun(no_bun_message(&probed))),
+    };
+    device_state::run(&bun, &cli_script(app), &child_path(), request)
 }
 
 /// **Test-only**: the device-state graph associations this chassis was
