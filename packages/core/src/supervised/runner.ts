@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import {
   HOME_LOCK_FLAG,
   HOME_LOCK_SLOT,
@@ -267,7 +267,7 @@ const SURVIVOR_RE = /^survivor pid=(\d+) ppid=(\d+) identity=(\S+) comm=(.*)$/;
 function runOne(
   supervision: Supervision,
   repoLockFd: number | null,
-  { cwd, args, env }: GitInvocation,
+  { cwd, args, env, signal }: GitInvocation,
   report: {
     survivorLine: (line: string) => void;
     survivor: (record: SurvivorRecord) => void;
@@ -325,6 +325,32 @@ function runOne(
     /** The host was killed while something below it still held its pipes. */
     let outlived: NodeJS.Signals | null = null;
 
+    // Cancellation: ask Git to stop, never the runner. Git runs in the
+    // runner's own process group, and the runner ignores SIGTERM once it has
+    // taken that group — so SIGTERM to the group ends Git (and anything Git
+    // started there) while the runner stays to report, reap and hold the
+    // locks until the last of them exits. It is sent only once the kernel
+    // shows the runner ignoring it (before then the group may not exist, or
+    // the runner would die of it, which reads as runner loss), and again on
+    // an interval until the runner's lifetime ends, because Git may not yet
+    // have been started when the first one went. Linux only; elsewhere the
+    // child simply runs to its end.
+    let cancelling: NodeJS.Timeout | null = null;
+    const cancel = (): void => {
+      if (over || cancelling !== null) return;
+      const tryNow = (): void => {
+        if (over || exit !== null || child.pid === undefined) return;
+        if (!runnerIgnoresTerm(child.pid)) return;
+        try {
+          process.kill(-child.pid, 'SIGTERM');
+        } catch {
+          // The group is gone: nothing below the runner is left to stop.
+        }
+      };
+      tryNow();
+      cancelling = setInterval(tryNow, CANCEL_INTERVAL_MS);
+    };
+
     /** Answer Git's result, if the channel and both boundaries have arrived. */
     const answerAtGitExit = (): void => {
       if (answered || gitExit === null) return;
@@ -375,6 +401,8 @@ function runOne(
       if (over) return;
       over = true;
       if (grace !== null) clearTimeout(grace);
+      if (cancelling !== null) clearInterval(cancelling);
+      signal?.removeEventListener('abort', cancel);
       scanSurvivorLines(true);
       if (outlived !== null) {
         // The host reports its survivors on the way out, and a host that was
@@ -488,14 +516,43 @@ function runOne(
       exit = { code: RUN_GIT_UNAVAILABLE, signal: null };
       finish();
     });
-    child.on('exit', (code, signal) => {
-      exit = { code, signal };
-      if (signal !== null && !over) supervision.onRunnerKilled?.(signal);
+    child.on('exit', (code, killedBy) => {
+      exit = { code, signal: killedBy };
+      if (killedBy !== null && !over) supervision.onRunnerKilled?.(killedBy);
       settleIfDone();
     });
+
+    if (signal !== undefined) {
+      if (signal.aborted) cancel();
+      else signal.addEventListener('abort', cancel, { once: true });
+    }
   });
 
   return { result, lifetime };
+}
+
+/** How often a cancelled child's process group is asked again to stop. */
+const CANCEL_INTERVAL_MS = 100;
+
+/**
+ * Whether `pid` is still this process's own child runner and ignores SIGTERM
+ * — the point after which it has its own process group and a SIGTERM to that
+ * group reaches only Git and what Git started. Read from `/proc`: the parent
+ * check means a PID reused by anything else is never signalled (a child that
+ * exited stays a zombie, unreusable, until this process reaps it).
+ */
+function runnerIgnoresTerm(pid: number): boolean {
+  let status: string;
+  try {
+    status = readFileSync(`/proc/${pid}/status`, 'utf8');
+  } catch {
+    return false;
+  }
+  const ppid = /^PPid:\s+(\d+)$/m.exec(status)?.[1];
+  const ignored = /^SigIgn:\s+([0-9a-f]+)$/m.exec(status)?.[1];
+  if (ppid === undefined || Number(ppid) !== process.pid || ignored === undefined) return false;
+  // Signal N is bit N-1; SIGTERM is 15.
+  return (BigInt(`0x${ignored}`) & (1n << 14n)) !== 0n;
 }
 
 /**

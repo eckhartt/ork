@@ -31,6 +31,13 @@ export interface GitInvocation {
   args: readonly string[];
   /** The environment the child must run with. Already scrubbed of hook vars. */
   env: NodeJS.ProcessEnv;
+  /**
+   * Cancellation, honoured only by the supervised runner on Linux
+   * (`supervised/runner.ts`): once aborted, Git is asked to stop with
+   * SIGTERM while the runner keeps supervising it and its descendants. Every
+   * other spawner ignores it.
+   */
+  signal?: AbortSignal;
 }
 
 /** What a spawner has to answer with. `code` is null for a signal death. */

@@ -781,9 +781,11 @@ export interface ManagedGraph {
   /**
    * Publication's own supervised capability (`publicationArgs`): inspect the
    * configured remote graph ref, or fast-forward it to one pinned commit.
-   * Never reachable through `spawn`.
+   * Never reachable through `spawn`. An aborted `signal` stops the child
+   * (SIGTERM to Git under the still-supervising runner; Linux) — the
+   * publisher's whole-attempt deadline and its stop.
    */
-  publication(request: PublicationRequest): Promise<GitResult>;
+  publication(request: PublicationRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
   /** Close this graph's admission with a reason; nothing further starts. */
@@ -1002,7 +1004,7 @@ class ManagedGraphImpl implements ManagedGraph {
    * still be the inode this graph holds (a replaced or unlinked lock file
    * closes admission), then the allowlist, then the runner.
    */
-  private async run(cwd: string, argsFor: () => string[], internal = false, extraEnv?: NodeJS.ProcessEnv): Promise<GitResult> {
+  private async run(cwd: string, argsFor: () => string[], internal = false, extraEnv?: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<GitResult> {
     const admission = this.admission;
     if (!admission.open) {
       throw new OrkError(`graph ${this.graphId}: admission is closed: ${admission.reason}`, ORK_ADMISSION_CLOSED);
@@ -1028,7 +1030,7 @@ class ManagedGraphImpl implements ManagedGraph {
       throw new OrkError(`managed git refused cwd ${cwd}`, ORK_GIT_REFUSED);
     }
     const args = argsFor();
-    return this.input.runner.spawn({ cwd, args, env: { ...this.input.env(this.format), ...extraEnv } });
+    return this.input.runner.spawn({ cwd, args, env: { ...this.input.env(this.format), ...extraEnv }, ...(signal === undefined ? {} : { signal }) });
   }
 
   /** The local-configuration recheck described at the top of this module. */
@@ -1104,9 +1106,9 @@ class ManagedGraphImpl implements ManagedGraph {
     return this.internal(this.worktree, ['maintenance', 'run', '--task=gc', '--quiet']);
   }
 
-  async publication(request: PublicationRequest): Promise<GitResult> {
+  async publication(request: PublicationRequest, options: { signal?: AbortSignal } = {}): Promise<GitResult> {
     const invocation = publicationArgs(request, this.input.identity);
-    return this.run(this.repository, () => invocation.args, true, invocation.env);
+    return this.run(this.repository, () => invocation.args, true, invocation.env, options.signal);
   }
 
   holders(): HolderScan {
