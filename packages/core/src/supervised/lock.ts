@@ -217,9 +217,10 @@ export function heldInThisProcess(path: string): string | null {
  * truncated), never unlinked and never written; its inode is the lock's
  * identity. The lock is `flock(LOCK_EX|LOCK_NB)` on a fresh open file
  * description: nonblocking, because a held lock is a refusal and never a
- * wait — no timeout ever turns into a takeover. A symlink, or anything that
- * is not a regular file this user owns, refuses: a lock file someone else can
- * swap is a lock two owners can both win.
+ * wait — no timeout ever turns into a takeover. A symlink, anything that is
+ * not a regular file this user owns, or one wider than owner-only refuses,
+ * and is left exactly as found: a lock file someone else can swap is a lock
+ * two owners can both win.
  */
 export function acquirePermanentLock(
   path: string,
@@ -233,6 +234,15 @@ export function acquirePermanentLock(
     if (!stats.isFile() || (typeof process.getuid === 'function' && stats.uid !== BigInt(process.getuid()))) {
       throw new OrkError(
         `${path} is not a regular lock file owned by this user — refusing to treat it as a lock`,
+        'ORK_LOCK_FILE',
+      );
+    }
+    // Owner-only, as created. A lock file found wider than that was not made
+    // by this code; it is refused as found — never chmodded, never replaced.
+    if ((Number(stats.mode) & 0o077) !== 0) {
+      throw new OrkError(
+        `${path} has mode ${(Number(stats.mode) & 0o777).toString(8)}, not owner-only — refusing it ` +
+          'as a lock and leaving it as found',
         'ORK_LOCK_FILE',
       );
     }

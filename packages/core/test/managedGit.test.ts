@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -20,7 +20,9 @@ import {
   ORK_REPO_HELD,
   ORK_RUNNER_UNAVAILABLE,
   ORK_SERVICE_HELD,
+  NO_PROGRAM,
   OrkHeldError,
+  enforcedConfig,
   acquirePermanentLock,
   constrainArgs,
   lockHeld,
@@ -233,6 +235,7 @@ describe('the managed invocation allowlist', () => {
       ['log', '--format=%aI', '--name-only', '--no-renames'],
       ['log', '-n', '20', '--format=%H %aI %s'],
       ['log', '--format=%h %ad %s', '--date=short', '--', 'nodes/01ABC-x.md'],
+      ['log', '-1', '--format=%an <%ae> %cn <%ce> 100%%'],
       ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '--no-verify', '--cleanup=verbatim', '-m', 'node: create x', '-m', 'Ork-Operation: 1'],
       ['config', 'user.email'],
       ['--version'],
@@ -241,6 +244,9 @@ describe('the managed invocation allowlist', () => {
       const out = allow(shape);
       expect(out.slice(0, 2), JSON.stringify(shape)).toEqual(['-c', 'core.hooksPath=/dev/null']);
       expect(out).toContain('protocol.allow=never');
+      for (const key of ['gpg.program', 'gpg.ssh.program', 'gpg.x509.program']) {
+        expect(out).toContain(`${key}=${NO_PROGRAM}`);
+      }
       expect(out).toContain(`user.email=${IDENTITY.email}`);
     }
     expect(allow(['worktree', 'prune'], repo)).toContain('prune');
@@ -269,6 +275,16 @@ describe('the managed invocation allowlist', () => {
       [['-c', 'include.path=/tmp/x', 'status']],
       [['log', '--output=/tmp/x']],
       [['log', '--format=%H', '--', '/etc/passwd']],
+      // The signature placeholders run a verification program on signed history.
+      [['log', '-1', '--format=%G?']],
+      [['log', '-1', '--format=%GS %GK']],
+      [['log', '-1', '--format=%H %GG']],
+      [['log', '-1', '--format=%GF%GP%GT']],
+      [['log', '-1', '--format=%(describe)']],
+      [['log', '-1', '--format=%N']],
+      [['log', '-1', '--format=%C(red)%H']],
+      [['log', '-1', '--format=%']],
+      [['log', '-1', '--show-signature']],
       [['log', '--', '../../outside']],
       [['log', '--', ':(top)nodes']],
       [['add', '/etc/passwd']],
@@ -306,7 +322,7 @@ describe('the managed invocation allowlist', () => {
         [
           'GIT_ATTR_NOSYSTEM', 'GIT_ATTR_SOURCE', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_NAME', 'GIT_COMMITTER_EMAIL',
           'GIT_COMMITTER_NAME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_SYSTEM', 'GIT_EDITOR',
-          'GIT_NO_REPLACE_OBJECTS', 'GIT_OPTIONAL_LOCKS', 'GIT_PAGER', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG',
+          'GIT_NO_REPLACE_OBJECTS', 'GIT_OPTIONAL_LOCKS', 'GIT_PAGER', 'GIT_TERMINAL_PROMPT', 'GNUPGHOME', 'HOME', 'LANG',
           'LC_ALL', 'PAGER', 'PATH', 'TZ', 'XDG_CONFIG_HOME',
         ].sort(),
       );
@@ -358,6 +374,26 @@ describe.skipIf(!LINUX)('permanent locks have open-file-description semantics on
     } finally {
       lock.release();
     }
+  });
+
+  it('refuses a pre-existing lock file wider than owner-only, and leaves it as found', async () => {
+    const home = await makeHome('wide-lock');
+    const lock = join(home, 'service.lock');
+    writeFileSync(lock, '');
+    await chmod(lock, 0o644);
+    const before = fileId(lock);
+    const { git } = await fakeGit('wide-lock');
+    if (HOST !== null) {
+      const err = await expectRefused(openService(home, git), 'ORK_LOCK_FILE');
+      expect(err.message).toContain('644');
+    }
+    expect(() => acquirePermanentLock(lock, () => new OrkError('held', 'HELD'))).toThrow(
+      expect.objectContaining({ code: 'ORK_LOCK_FILE' }),
+    );
+    // Not chmodded, not replaced, not locked.
+    expect(statSync(lock).mode & 0o777).toBe(0o644);
+    expect(fileId(lock)).toBe(before);
+    expect(lockHeld(lock)).toBe(false);
   });
 
   it('refuses a lock path that is a symlink', async () => {
@@ -815,6 +851,98 @@ describe.skipIf(!LINUX || HOST === null || MODERN_GIT === null)('a disposable ma
         else process.env[key] = saved[key];
       }
       await service.stop();
+    }
+  }, 60_000);
+
+  it('signed history runs no signing program, leaves the scratch HOME empty, and restarts', async () => {
+    const home = await makeHome('signed');
+    const planted = join(box, `planted-${(n += 1)}`);
+    await mkdir(planted, { recursive: true });
+    const ran = join(planted, 'ran');
+    for (const name of ['gpg', 'gpg2', 'gpgsm', 'ssh-keygen']) {
+      await writeFile(join(planted, name), `#!/bin/sh\necho ${name} >> '${ran}'\nexit 1\n`, { mode: 0o755 });
+    }
+    const graphId = newUlid();
+    let service = await openService(home, MODERN_GIT!);
+    try {
+      const graph = await service.openGraph(graphId, { create: true });
+      const store = await graph.store({ create: true });
+      committed(await store.serverCreateNode(newUlid(), { type: 'doc', title: 'before signing' }, op()));
+      // A commit carrying a signature header becomes the branch head, the way
+      // imported or legacy history would bring one. Written with the direct
+      // Git as a fixture: the object is made by hand, nothing is signed.
+      const fixture = (...args: string[]) =>
+        spawnGitDirectly({
+          cwd: graph.worktree,
+          args,
+          env: { PATH: `${dirname(MODERN_GIT!)}:/usr/bin:/bin`, HOME: planted, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+        });
+      const head = (await fixture('rev-parse', 'HEAD')).stdout.trim();
+      const tree = (await fixture('rev-parse', 'HEAD^{tree}')).stdout.trim();
+      const signature = ['-----BEGIN PGP SIGNATURE-----', '', 'iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmcAAAAACgkQAAAAAAAA', '=AAAA', '-----END PGP SIGNATURE-----'];
+      const object = [
+        `tree ${tree}`,
+        `parent ${head}`,
+        'author Imported <i@example.invalid> 1700000000 +0000',
+        'committer Imported <i@example.invalid> 1700000000 +0000',
+        `gpgsig ${signature[0]}`,
+        ...signature.slice(1).map((line) => ` ${line}`),
+        '',
+        'imported: signed commit',
+        '',
+      ].join('\n');
+      const objectFile = join(planted, 'commit');
+      await writeFile(objectFile, object);
+      const signed = (await fixture('hash-object', '-t', 'commit', '-w', objectFile)).stdout.trim();
+      expect((await fixture('update-ref', 'refs/heads/orchestrator', signed, head)).code).toBe(0);
+      expect((await fixture('cat-file', '-p', signed)).stdout).toContain('gpgsig ');
+
+      // A planted gpg/ssh-keygen/gpgsm first on the service's PATH: if
+      // anything managed reaches for a verifier, it is these.
+      const saved = process.env.PATH;
+      process.env.PATH = `${planted}:${saved}`;
+      try {
+        // The signature placeholders are refused outright…
+        for (const format of ['--format=%G?', '--format=%GS %GK', '--format=%GG']) {
+          await expectRefused(graph.spawn({ cwd: graph.worktree, args: ['log', '-1', format], env: {} }), ORK_GIT_REFUSED);
+        }
+        // …and every ordinary read and write over signed history works.
+        await store.load(true);
+        expect(await store.activityLog(20)).toEqual(expect.arrayContaining([expect.objectContaining({ hash: signed })]));
+        expect((await store.readOperationMarker(signed)).marker).toBeNull();
+        committed(await store.serverCreateNode(newUlid(), { type: 'doc', title: 'after signing' }, op()));
+      } finally {
+        process.env.PATH = saved;
+      }
+      // And were a verifier reached anyway, the pinned program is one that
+      // cannot run: the enforced configuration with the managed environment,
+      // planted gpg first on PATH, %G? on the signed commit — nothing runs.
+      const pinned = await spawnGitDirectly({
+        cwd: graph.worktree,
+        args: [...enforcedConfig(IDENTITY), 'log', '-1', '--format=%G?', signed],
+        env: managedEnv({ git: MODERN_GIT!, scratchHome: join(home, 'git-env', 'home'), identity: IDENTITY, objectFormat: 'sha1' }),
+      });
+      expect(pinned.stdout.trim()).not.toBe('G');
+      expect(existsSync(ran), 'a signing program ran').toBe(false);
+      // The control: the same Git and repository without the pin runs it.
+      const control = await spawnGitDirectly({
+        cwd: graph.worktree,
+        args: ['-c', `gpg.program=${join(planted, 'gpg')}`, 'log', '-1', '--format=%G?', signed],
+        env: { PATH: `${dirname(MODERN_GIT!)}:/usr/bin:/bin`, HOME: planted, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+      });
+      expect(control.code).toBe(0);
+      expect(readFileSync(ran, 'utf8')).toContain('gpg');
+      rmSync(ran);
+
+      expect(readdirSync(join(home, 'git-env', 'home'))).toEqual([]);
+      await graph.close();
+      await service.stop();
+      // Restart: the scratch HOME is still empty, so the service reopens.
+      service = await openService(home, MODERN_GIT!);
+      await (await service.openGraph(graphId)).close();
+      expect(existsSync(ran)).toBe(false);
+    } finally {
+      await service.stop().catch(() => {});
     }
   }, 60_000);
 

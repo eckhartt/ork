@@ -375,6 +375,85 @@ try {
     await until(() => processesMentioning(control).length === 0, 20_000);
     report.E_autoMaintenance = { managed, directDefaultControl: { gitProcessesLeftAfterCommitReturned: detached } };
   }
+
+  // ── F. signed history: no signing program runs; the service restarts ──
+  {
+    const home = newHome('F-signed');
+    const graphId = newUlid();
+    let service = await open(home);
+    const graph = await service.openGraph(graphId, { create: true });
+    const store = await graph.store({ create: true });
+    await store.serverCreateNode(newUlid(), { type: 'doc', title: 'before signing' }, op());
+    const fixtureEnv = { PATH: `${dirname(GIT)}:/usr/bin:/bin`, HOME: box, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+    const fixture = (...args: string[]) => execFileSync(GIT, args, { cwd: graph.worktree, env: fixtureEnv, encoding: 'utf8' }).trim();
+    const head = fixture('rev-parse', 'HEAD');
+    const object = [
+      `tree ${fixture('rev-parse', 'HEAD^{tree}')}`,
+      `parent ${head}`,
+      'author Imported <i@example.invalid> 1700000000 +0000',
+      'committer Imported <i@example.invalid> 1700000000 +0000',
+      'gpgsig -----BEGIN PGP SIGNATURE-----',
+      ' ',
+      ' iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmcAAAAACgkQAAAAAAAA',
+      ' =AAAA',
+      ' -----END PGP SIGNATURE-----',
+      '',
+      'imported: signed commit',
+      '',
+    ].join('\n');
+    writeFileSync(join(box, 'F-commit'), object);
+    const signed = fixture('hash-object', '-t', 'commit', '-w', join(box, 'F-commit'));
+    fixture('update-ref', 'refs/heads/orchestrator', signed, head);
+    const marker = `F-SIGNED-PHASE-${randomUUID()}`;
+    // A marker exec so the strace can be cut to this scenario's managed phase.
+    spawnSync('/bin/true', [marker]);
+    const refusals: Array<Record<string, unknown>> = [];
+    for (const format of ['--format=%G?', '--format=%GS %GK']) {
+      try {
+        await graph.spawn({ cwd: graph.worktree, args: ['log', '-1', format], env: {} });
+        refusals.push({ format, refused: false });
+      } catch (err) {
+        refusals.push({ format, refused: true, code: (err as { code?: string }).code });
+      }
+    }
+    await store.load(true);
+    const activity = await store.activityLog(20);
+    const after = await store.serverCreateNode(newUlid(), { type: 'doc', title: 'after signing' }, op());
+    const scratchHome = readdirSync(join(home, 'git-env', 'home'));
+    await graph.close();
+    await service.stop();
+    spawnSync('/bin/true', [`${marker}-END`]);
+    let restarted: Record<string, unknown>;
+    try {
+      service = await open(home);
+      await (await service.openGraph(graphId)).close();
+      await service.stop();
+      restarted = { reopened: true };
+    } catch (err) {
+      restarted = { reopened: false, code: (err as { code?: string }).code, message: (err as Error).message };
+    }
+    report.F_signedHistory = {
+      signedCommit: signed,
+      signedHeader: fixture('cat-file', '-p', signed).includes('gpgsig '),
+      phaseMarker: marker,
+      refusals,
+      activityIncludesSigned: activity.some((c) => c.hash === signed),
+      writeAfterSigned: after.outcome,
+      scratchHomeAfterReads: scratchHome,
+      restarted,
+    };
+  }
+
+  // ── G. a pre-existing lock file wider than owner-only ──────────────────
+  {
+    const home = newHome('G-lock-mode');
+    const lock = join(home, 'service.lock');
+    writeFileSync(lock, '');
+    execFileSync('chmod', ['644', lock]);
+    const before = lockFile(lock);
+    const refused = await refusal(home, GIT);
+    report.G_lockMode = { before, refused, after: lockFile(lock) };
+  }
 } finally {
   for (const pid of started) {
     try {

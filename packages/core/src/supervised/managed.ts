@@ -125,6 +125,9 @@ const EMPTY_TREE = {
   sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
 } as const;
 
+/** A signing/verification program path that names nothing: running it fails, closed. */
+export const NO_PROGRAM = '/nonexistent/ork-managed-git-runs-no-signing-program';
+
 /**
  * Configuration every managed Git child runs with, after anything else on its
  * command line (the last `-c` wins). Each line closes one way a Git child
@@ -143,6 +146,13 @@ export function enforcedConfig(identity: ManagedGitIdentity): string[] {
     'commit.gpgSign=false', // no signing command
     'tag.gpgSign=false',
     'log.showSignature=false', // no verification command
+    // And should anything still ask for a signature or its verification, the
+    // program it would run is one that cannot exist: Git's start of it fails,
+    // and nothing executes (`/nonexistent` is never created by the service).
+    `gpg.program=${NO_PROGRAM}`,
+    `gpg.ssh.program=${NO_PROGRAM}`,
+    `gpg.x509.program=${NO_PROGRAM}`,
+    'gpg.ssh.allowedSignersFile=/dev/null',
     'core.autocrlf=false', // bytes in are bytes committed
     'core.safecrlf=false',
     'core.useReplaceRefs=false', // no replace-object indirection
@@ -188,6 +198,8 @@ export function managedEnv(input: {
     GIT_PAGER: 'cat',
     PAGER: 'cat',
     GIT_EDITOR: 'false',
+    // No keyring directory under the scratch HOME, whatever might ask for one.
+    GNUPGHOME: NO_PROGRAM,
     GIT_AUTHOR_NAME: input.identity.name,
     GIT_AUTHOR_EMAIL: input.identity.email,
     GIT_COMMITTER_NAME: input.identity.name,
@@ -293,8 +305,33 @@ const VERBS: Record<string, VerbRule> = {
   config: { flags: {}, positional: 'user.email', pathspecs: false },
 };
 
-/** `--format=` is the one option family with a free value; it reads, never runs. */
-const FORMAT = /^--format=[^\0\n]{0,200}$/;
+/** `--format=` is the one option family with a free value. Its placeholders are checked by `formatOk`. */
+const FORMAT = /^--format=([^\0\n]{0,200})$/;
+
+/**
+ * The `log` placeholders a managed caller may use: commit identity, parents,
+ * author/committer names, emails and dates, subject and body, newline and a
+ * literal `%`. Each reads the commit object and nothing else.
+ *
+ * Everything else refuses — above all the signature family (`%G?`, `%GS`,
+ * `%GK`, `%GG`, `%GF`, `%GP`, `%GT`), which makes Git run a verification
+ * program (gpg, ssh-keygen, gpgsm) on any signed commit in the history, and
+ * which would let imported history start a program and write into the
+ * service's scratch HOME. Also refused: `%(…)` atoms, colours, padding and
+ * notes, none of which a store needs.
+ */
+const FORMAT_PLACEHOLDER = /%(?:%|n|H|h|T|t|P|p|s|b|B|a[nNeEdDrtiIsh]|c[nNeEdDrtiIsh])/y;
+
+function formatOk(format: string): boolean {
+  for (let i = 0; i < format.length; i += 1) {
+    if (format[i] !== '%') continue;
+    FORMAT_PLACEHOLDER.lastIndex = i;
+    const match = FORMAT_PLACEHOLDER.exec(format);
+    if (match === null) return false;
+    i += match[0].length - 1;
+  }
+  return true;
+}
 
 /** The `-c` pairs a store may put in front of a verb; all are superseded by `enforcedConfig`. */
 const CALLER_CONFIG = /^(?:core\.hooksPath=\/dev\/null|commit\.gpgSign=false|user\.name=[^\0\n]{0,200}|user\.email=[^\0\n]{0,200})$/;
@@ -351,7 +388,9 @@ export function constrainArgs(
       j += 1;
       continue;
     }
-    if (verb === 'log' && FORMAT.test(arg)) {
+    if (verb === 'log' && arg.startsWith('--format=')) {
+      const format = FORMAT.exec(arg);
+      if (format === null || !formatOk(format[1]!)) refuse(`log format ${JSON.stringify(arg)}`);
       out.push(arg);
       continue;
     }
