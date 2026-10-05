@@ -22,6 +22,7 @@ import {
 import { initializeManagedService } from '@ork/core/managed-state';
 import {
   ABSENT,
+  ASSET_ID_RE,
   HISTORY_PAGE_DEFAULT,
   artifactVersion,
   backlinksOf,
@@ -30,6 +31,7 @@ import {
   exportResult,
   frontierOf,
   frontierResult,
+  mcpToolFields,
   normalizeSearchQuery,
   parseCapabilities,
   parseEnvelope,
@@ -42,6 +44,7 @@ import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/se
 import {
   ENVELOPE_SCHEMA,
   namedKeyCarrier,
+  objectSchemaOf,
   startApiService,
   startMcpIngress,
   type AdministratorIdentity,
@@ -402,6 +405,24 @@ describe.skipIf(!READY)('an empty graph is readable, and its generation lets the
 });
 
 describe.skipIf(!READY)('the read catalogue answers from one committed revision, as the local adapter does', () => {
+  it('MCP tool input schemas are the updated contract: frontier takes blocked, asset IDs take the dotted grammar', async () => {
+    const f = await fixture();
+    const res = await fetch(f.mcp.url, {
+      method: 'POST',
+      headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'mcp-protocol-version': LATEST_PROTOCOL_VERSION, authorization: `Bearer ${f.reader.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: (rpcId += 1), method: 'tools/list', params: {} }),
+    });
+    const tools: Array<{ name: string; inputSchema: any }> = JSON.parse(await res.text()).result.tools;
+    const schemaOf = (name: string) => tools.find((t) => t.name === name)!.inputSchema;
+    expect(schemaOf('ork_frontier')).toEqual(objectSchemaOf(mcpToolFields('frontier')));
+    expect(schemaOf('ork_frontier').properties.blocked).toMatchObject({ type: 'boolean' });
+    expect(schemaOf('ork_read_asset')).toEqual(objectSchemaOf(mcpToolFields('readAsset')));
+    expect(schemaOf('ork_read_asset').properties.assetId.pattern).toBe(ASSET_ID_RE.source);
+    const validate = new AjvJsonSchemaValidator().getValidator(schemaOf('ork_read_asset'));
+    expect(validate({ graphId: f.graphId, assetId: 'logo.png' }).valid).toBe(true);
+    for (const assetId of ['.', '..', '.gitkeep', 'a/b', '../x']) expect(validate({ graphId: f.graphId, assetId }).valid, assetId).toBe(false);
+  });
+
   it('capabilities advertise the served catalogue and history cursors; list and context are held, not served', async () => {
     const f = await fixture();
     const caps = await fetch(`${f.service.http.url}/v1/capabilities`, { headers: { authorization: `Bearer ${f.reader.token}` } });
@@ -447,9 +468,9 @@ describe.skipIf(!READY)('the read catalogue answers from one committed revision,
     expect(info.result.artifacts).toEqual({
       prompts: expect.arrayContaining([{ name: 'custom.md' }, { name: 'close.md' }]),
       layouts: [{ canvasId: 'bad' }, { canvasId: 'main' }],
-      assets: [{ assetId: 'logo' }],
-      // assets/link (a symlink), assets/logo.png and assets/sub/deep: present, counted, not nameable.
-      unaddressable: 3,
+      assets: [{ assetId: 'logo' }, { assetId: 'logo.png' }],
+      // assets/link (a symlink) and assets/sub/deep: present, counted, not nameable.
+      unaddressable: 2,
     });
 
     // search: no hidden-type gate, its own archived axis.
@@ -470,6 +491,16 @@ describe.skipIf(!READY)('the read catalogue answers from one committed revision,
       expect(remote.result).toEqual(json(frontierResult(root, 'frontier', entries)));
     }
     expect(ok(await both(f, f.graphId, 'frontier', { rootRef: f.ids.group })).result.nodes.map((n: any) => n.id)).toEqual([f.ids.takeable]);
+    // --blocked: the same evaluator's complement, as `ork frontier --blocked --json` prints it.
+    for (const [input, root] of [[{ rootRef: f.ids.group, blocked: true }, f.ids.group], [{ blocked: true, recursive: true }, null]] as const) {
+      const remote = ok(await both(f, f.graphId, 'frontier', input));
+      const entries = frontierOf(localSnapshot, root, config, { tree: (input as any).recursive === true, blocked: true });
+      expect(remote.result).toEqual(json(frontierResult(root, 'blocked', entries)));
+    }
+    expect(ok(await both(f, f.graphId, 'frontier', { rootRef: f.ids.group, blocked: true })).result).toMatchObject({
+      mode: 'blocked',
+      nodes: [expect.objectContaining({ id: f.ids.blocked, blockers: [f.ids.blocker] })],
+    });
 
     // backlinks: every incoming edge, archived and hidden sources included.
     const links = ok(await both(f, f.graphId, 'backlinks', { nodeId: f.ids.takeable }));
@@ -623,7 +654,12 @@ describe.skipIf(!READY)('artifacts are committed blobs, named only through the i
     expect(asset.result).toMatchObject({ assetId: 'logo', bytes: LOGO.length, encoding: 'base64' });
     expect(Buffer.from(asset.result.content, 'base64').equals(LOGO)).toBe(true);
     expect(asset.result.version).toBe(artifactVersion(present(asset.result.content)));
+    // A dotted committed file name is an asset ID.
+    const dotted = ok(await both(f, f.graphId, 'readAsset', { assetId: 'logo.png' }));
+    expect(Buffer.from(dotted.result.content, 'base64').toString()).toBe('png-ish');
     // A symlink in the tree is not a regular blob: never followed, never served.
+    // Nested and placeholder files are outside the inventory, so no lookup reaches them.
+    refused((await viaHttp(f, f.graphId, 'readAsset', { assetId: 'deep' })).env, 'ORK_NOT_FOUND');
     refused((await viaHttp(f, f.graphId, 'readAsset', { assetId: 'link' })).env, 'ORK_NOT_FOUND');
     refused((await viaHttp(f, f.graphId, 'readAsset', { assetId: 'missing' })).env, 'ORK_NOT_FOUND');
   });
@@ -637,7 +673,12 @@ describe.skipIf(!READY)('artifacts are committed blobs, named only through the i
       ['readPrompt', { name: '/etc/passwd' }],
       ['readLayout', { canvasId: '../nodes/x' }],
       ['readLayout', { canvasId: '.hidden' }],
-      ['readAsset', { assetId: 'logo.png' }],
+      ['readAsset', { assetId: '.' }],
+      ['readAsset', { assetId: '..' }],
+      ['readAsset', { assetId: '.gitkeep' }],
+      ['readAsset', { assetId: '..%2fmanifest.json' }],
+      ['readAsset', { assetId: 'sub\\deep' }],
+      ['frontier', { blocked: 'yes' }],
       ['readAsset', { assetId: '../manifest.json' }],
       ['readAsset', { assetId: 'https://example.invalid/x' }],
       ['readAsset', { assetId: '/etc/passwd' }],

@@ -198,6 +198,15 @@ function decodeCursor(text: string, op: HistoryCursor['op'], generation: string,
 interface Derived {
   graphSnapshot?: Promise<GraphSnapshot>;
   tree?: Promise<Map<string, TreeBlob>>;
+  inventory?: Promise<Inventory>;
+}
+
+/** A revision's nameable artifacts: each read's name to the committed path it names. */
+interface Inventory {
+  prompts: Map<string, string>;
+  layouts: Map<string, string>;
+  assets: Map<string, string>;
+  unaddressable: number;
 }
 
 export class GraphReads {
@@ -228,8 +237,10 @@ export class GraphReads {
       }
       case 'frontier': {
         const rootId = args.rootRef === undefined ? null : resolveRef(snapshot, args.rootRef as string);
-        const entries = frontierOf(await this.graphSnapshot(scope), rootId, configOf(scope), { tree: args.recursive === true });
-        return at(frontierResult(rootId, 'frontier', entries));
+        // `blocked` is `ork frontier --blocked`: the same evaluator's complement, nothing new.
+        const blocked = args.blocked === true;
+        const entries = frontierOf(await this.graphSnapshot(scope), rootId, configOf(scope), { tree: args.recursive === true, blocked });
+        return at(frontierResult(rootId, blocked ? 'blocked' : 'frontier', entries));
       }
       case 'backlinks': {
         const nodeId = args.nodeId as string;
@@ -310,36 +321,53 @@ export class GraphReads {
   // ── info ──────────────────────────────────────────────────────────────
 
   /**
-   * Configuration, its version, and the graph-relative artifact descriptors
-   * of this revision: every prompt, layout and asset a read can name. A file
-   * under those directories whose name is outside its read's grammar cannot
-   * be named by any read; it is counted, never silently dropped.
+   * The revision's artifact inventory: every prompt, layout and asset a read
+   * can name, by the committed path it names. A file under those directories
+   * whose name is outside its read's grammar, or that is not a regular file
+   * (a symlink, a submodule), cannot be named by any read; it is counted,
+   * never silently dropped. Every artifact read looks its name up here and
+   * nowhere else.
    */
+  private inventory(scope: ReadScope): Promise<Inventory> {
+    const derived = this.memo(scope.snapshot);
+    derived.inventory ??= this.treeAt(scope, scope.snapshot.revision).then((tree) => {
+      const inventory: Inventory = { prompts: new Map(), layouts: new Map(), assets: new Map(), unaddressable: 0 };
+      for (const [path, blob] of [...tree].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+        const slash = path.indexOf('/');
+        if (slash === -1) continue;
+        const dir = path.slice(0, slash);
+        const name = path.slice(slash + 1);
+        if (dir !== 'prompts' && dir !== 'layout' && dir !== 'assets') continue;
+        if (name === PLACEHOLDER) continue;
+        const regular = REGULAR.has(blob.mode) && !name.includes('/');
+        if (dir === 'prompts' && regular && PROMPT_NAME_RE.test(name)) inventory.prompts.set(name, path);
+        else if (dir === 'layout' && regular && name.endsWith('.json') && CANVAS_ID_RE.test(name.slice(0, -5))) {
+          inventory.layouts.set(name.slice(0, -5), path);
+        } else if (dir === 'assets' && regular && ASSET_ID_RE.test(name)) inventory.assets.set(name, path);
+        else inventory.unaddressable += 1;
+      }
+      return inventory;
+    });
+    const pending = derived.inventory;
+    pending.catch(() => {
+      if (derived.inventory === pending) derived.inventory = undefined;
+    });
+    return pending;
+  }
+
+  /** Configuration, its version, and the graph-relative artifact descriptors of this revision. */
   private async info(scope: ReadScope): Promise<Record<string, unknown>> {
     const config = configOf(scope);
-    const tree = await this.treeAt(scope, scope.snapshot.revision);
-    const prompts: Array<{ name: string }> = [];
-    const layouts: Array<{ canvasId: string }> = [];
-    const assets: Array<{ assetId: string }> = [];
-    let unaddressable = 0;
-    for (const [path, blob] of [...tree].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      const slash = path.indexOf('/');
-      if (slash === -1) continue;
-      const dir = path.slice(0, slash);
-      const name = path.slice(slash + 1);
-      if (dir !== 'prompts' && dir !== 'layout' && dir !== 'assets') continue;
-      if (name === PLACEHOLDER) continue;
-      const regular = REGULAR.has(blob.mode) && !name.includes('/');
-      if (dir === 'prompts' && regular && PROMPT_NAME_RE.test(name)) prompts.push({ name });
-      else if (dir === 'layout' && regular && name.endsWith('.json') && CANVAS_ID_RE.test(name.slice(0, -5))) {
-        layouts.push({ canvasId: name.slice(0, -5) });
-      } else if (dir === 'assets' && regular && ASSET_ID_RE.test(name)) assets.push({ assetId: name });
-      else unaddressable += 1;
-    }
+    const inventory = await this.inventory(scope);
     return {
       config,
       configVersion: artifactVersion(present(config)),
-      artifacts: { prompts, layouts, assets, unaddressable },
+      artifacts: {
+        prompts: [...inventory.prompts.keys()].map((name) => ({ name })),
+        layouts: [...inventory.layouts.keys()].map((canvasId) => ({ canvasId })),
+        assets: [...inventory.assets.keys()].map((assetId) => ({ assetId })),
+        unaddressable: inventory.unaddressable,
+      },
     };
   }
 
@@ -349,8 +377,8 @@ export class GraphReads {
    * The committed bytes of `path` at the snapshot's revision, or null when the
    * revision has no regular file there.
    *
-   * Read from the graph's worktree — never a caller's path: `path` is built
-   * here from a grammar-checked name — without following a symlink, bounded
+   * Read from the graph's worktree — never a caller's path: `path` comes from
+   * the revision's own inventory — without following a symlink, bounded
    * by `artifactBytes`, and accepted only if its blob ID is the one the
    * revision's tree names. The supervised seam returns Git's output as text,
    * so a binary blob cannot come back through it intact; the blob ID is what
@@ -395,7 +423,8 @@ export class GraphReads {
   /** `readPrompt`: the committed text exactly, and its version. A missing prompt is not found, as `ork prompt` reports it. */
   private async readPrompt(name: string, scope: ReadScope): Promise<Record<string, unknown>> {
     if (!PROMPT_NAME_RE.test(name)) throw new GraphRefusal(`bad prompt name '${name}'`, 'ORK_VALIDATION', { field: 'name' });
-    const bytes = await this.committedBytes(scope, `prompts/${name}`);
+    const path = (await this.inventory(scope)).prompts.get(name);
+    const bytes = path === undefined ? null : await this.committedBytes(scope, path);
     if (bytes === null) throw new GraphRefusal(`no prompt template '${name}'`, 'ORK_NOT_FOUND');
     const body = bytes.toString('utf8');
     return { name, body, version: artifactVersion(present(body)) };
@@ -409,7 +438,8 @@ export class GraphReads {
    */
   private async readLayout(canvasId: string, scope: ReadScope): Promise<Record<string, unknown>> {
     if (!CANVAS_ID_RE.test(canvasId)) throw new GraphRefusal(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION', { field: 'canvasId' });
-    const bytes = await this.committedBytes(scope, `layout/${canvasId}.json`);
+    const path = (await this.inventory(scope)).layouts.get(canvasId);
+    const bytes = path === undefined ? null : await this.committedBytes(scope, path);
     if (bytes === null) return { canvasId, layout: null, version: artifactVersion(ABSENT) };
     let layout: unknown;
     try {
@@ -423,7 +453,8 @@ export class GraphReads {
   /** `readAsset`: one indexed asset's committed bytes, base64, with their size and version. */
   private async readAsset(assetId: string, scope: ReadScope): Promise<Record<string, unknown>> {
     if (!ASSET_ID_RE.test(assetId)) throw new GraphRefusal('bad asset ID', 'ORK_VALIDATION', { field: 'assetId' });
-    const bytes = await this.committedBytes(scope, `assets/${assetId}`);
+    const path = (await this.inventory(scope)).assets.get(assetId);
+    const bytes = path === undefined ? null : await this.committedBytes(scope, path);
     if (bytes === null) throw new GraphRefusal(`no asset '${assetId}'`, 'ORK_NOT_FOUND');
     const content = bytes.toString('base64');
     return { assetId, bytes: bytes.length, encoding: 'base64', content, version: artifactVersion(present(content)) };

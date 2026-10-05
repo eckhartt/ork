@@ -320,6 +320,7 @@ describe('query input fixtures — defaults and invalid combinations', () => {
     ['context', { nodeId: A, types: ['feature'] }, 'ORK_VALIDATION', 'types'],
     ['frontier', { archived: 'only' }, 'ORK_VALIDATION', 'archived'],
     ['frontier', { claimed: 'claimed' }, 'ORK_VALIDATION', 'claimed'],
+    ['frontier', { blocked: 'yes' }, 'ORK_VALIDATION', 'blocked'],
     ['snapshot', { types: ['feature'] }, 'ORK_VALIDATION', 'types'],
     ['export', { archived: 'include' }, 'ORK_VALIDATION', 'archived'],
     ['export', { hiddenTypes: 'include' }, 'ORK_VALIDATION', 'hiddenTypes'],

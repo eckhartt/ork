@@ -447,10 +447,20 @@ describe('the operation catalogue', () => {
     for (const name of ['../config.yml', 'a/b.md', '..', 'https://x', '']) {
       expect(refusal(() => validateArgs('readPrompt', { name })).code, name).toBe('ORK_VALIDATION');
     }
-    for (const assetId of ['../x', 'a/b', 'a.b', 'https://x', '/etc/passwd']) {
+    // Dotted file names are asset IDs (coordinator ruling for graph reads); traversal, hidden names and separators are not.
+    for (const assetId of ['../x', 'a/b', '.', '..', '.hidden', 'a\\b', 'a:b', 'a%2fb', 'a b', 'https://x', '/etc/passwd', 'x'.repeat(129)]) {
       expect(refusal(() => validateArgs('readAsset', { assetId })).code, assetId).toBe('ORK_VALIDATION');
     }
+    for (const assetId of ['a.b', 'logo.png', 'archive.tar.gz', 'a..b', 'x'.repeat(128)]) {
+      expect(validateArgs('readAsset', { assetId }).assetId, assetId).toBe(assetId);
+    }
     expect(refusal(() => validateArgs('readLayout', { canvasId: '../x' })).code).toBe('ORK_VALIDATION');
+  });
+
+  it('frontier takes the CLI\'s blocked flag, default false, and nothing else new', () => {
+    expect(validateArgs('frontier', {})).toMatchObject({ recursive: false, blocked: false });
+    expect(validateArgs('frontier', { rootRef: 'map', blocked: true })).toMatchObject({ rootRef: 'map', blocked: true });
+    expect(refusal(() => validateArgs('list', { blocked: true })).code).toBe('ORK_VALIDATION');
   });
 
   it('history pages default to 50 and stop at 500', () => {
@@ -463,8 +473,10 @@ describe('the operation catalogue', () => {
 
   it('query operations accept exactly their published subsets', () => {
     for (const [operation, fields] of Object.entries(QUERY_FIELDS_BY_OPERATION)) {
+      // Beside the shared query fields, an operation's own arguments: a node ID, and frontier's
+      // `blocked` mode (`ork frontier --blocked`), which selects the evaluator's complement rather than filtering.
       const own = Object.keys(OPERATIONS[operation as OperationName].args).filter(
-        (key) => key !== 'expectGeneration' && key !== 'nodeId',
+        (key) => key !== 'expectGeneration' && key !== 'nodeId' && !(operation === 'frontier' && key === 'blocked'),
       );
       expect(own.sort(), operation).toEqual([...fields].sort());
     }

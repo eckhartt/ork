@@ -50,8 +50,13 @@ export const SERVICE_ID_RE = OPERATION_ID_RE;
 export const CANVAS_ID_RE = /^[0-9A-Za-z][0-9A-Za-z._-]*$/;
 /** Prompt names: the grammar `OrkStore.readPrompt` accepts, minus any `..`. */
 export const PROMPT_NAME_RE = /^(?!.*\.\.)[0-9A-Za-z._-]+$/;
-/** Graph asset IDs index an artifact inventory; never a path or URL. */
-export const ASSET_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/**
+ * Graph asset IDs index an artifact inventory: the committed file's own name
+ * under `assets/`, never a path or URL. Dots are allowed (`logo.png`), a
+ * leading dot is not — so `.`, `..` and hidden files never name an asset —
+ * and no separator, colon, percent or whitespace can appear.
+ */
+export const ASSET_ID_RE = /^(?!\.)[A-Za-z0-9._-]{1,128}$/;
 /** Claim tokens: 256 random bits, lowercase hex. */
 export const CLAIM_TOKEN_RE = /^[0-9a-f]{64}$/;
 /** A revision-bound history cursor: opaque and printable. */
@@ -188,7 +193,16 @@ export const OPERATIONS = {
   list: read(queryFieldsFor('list'), 'The ls walk: visibility gates, root anchoring, hidden count.', {
     query: true,
   }),
-  frontier: read(queryFieldsFor('frontier'), 'Takeable nodes under a root by core rules.', { query: true }),
+  frontier: read(
+    {
+      ...queryFieldsFor('frontier'),
+      blocked: f({ kind: 'boolean' }, "The complement, as `ork frontier --blocked`: open nodes that are blocked, and by what.", {
+        default: false,
+      }),
+    },
+    'Takeable nodes under a root by core rules.',
+    { query: true },
+  ),
   context: read({ nodeId: req(nodeId, 'The node.') }, 'Core context derivation for one node.', {
     query: true,
   }),
