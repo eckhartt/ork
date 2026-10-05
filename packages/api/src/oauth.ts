@@ -79,6 +79,8 @@ export const APPROVAL_TTL_MS = 10 * 60 * 1000;
 export const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** Wrong approval codes a pending request tolerates before it is cancelled. */
 export const APPROVAL_ATTEMPTS = 5;
+/** Live pending requests held at once; more refuse until some expire or finish (no unbounded memory from unauthenticated requests). */
+export const MAX_PENDING = 32;
 
 const ACCESS_RE = /^orkat1\.([0-7][0-9A-HJKMNP-TV-Z]{25})\.([A-Za-z0-9_-]{43})$/;
 const REFRESH_RE = /^orkrt1\.([0-7][0-9A-HJKMNP-TV-Z]{25})\.([A-Za-z0-9_-]{43})$/;
@@ -713,6 +715,7 @@ export class OAuthStore {
     const scopes = parseScopes(params.get('scope'));
     if (scopes === null) return back('invalid_scope', 'request ork:read, optionally with ork:write');
     if (state !== null && state.length > 1024) return back('invalid_request', 'state is too long');
+    if (this.pending.size >= MAX_PENDING) return back('temporarily_unavailable', 'too many authorization requests are pending');
     const now = this.now();
     const p: PendingRequest = {
       requestId: `req-${randomBytes(8).toString('hex')}`,

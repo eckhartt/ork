@@ -20,6 +20,7 @@ import {
   ACCESS_TOKEN_TTL_MS,
   CODE_TTL_MS,
   GateControl,
+  MAX_PENDING,
   MCP_PATH,
   REFRESH_TOKEN_TTL_MS,
   namedKeyCarrier,
@@ -413,6 +414,12 @@ describe.skipIf(!READY)('manual clients, exact redirects, S256 PKCE and resource
     const repeated = await send(`${authorizeUrl(f, defaults(f, challenge))}&scope=ork:read`);
     expect(repeated.status).toBe(400);
     expect((await f.admin('oauth.pending')).pending).toEqual([]);
+    // Unauthenticated requests cannot hold unbounded state: at the cap, more are turned away until some expire.
+    for (let i = 0; i < MAX_PENDING; i += 1) expect((await send(authorizeUrl(f, defaults(f, challenge)))).status).toBe(200);
+    const full = await send(authorizeUrl(f, defaults(f, challenge)));
+    expect([full.status, new URL(full.headers.get('location')!).searchParams.get('error')]).toEqual([303, 'temporarily_unavailable']);
+    f.clock.t += 10 * 60 * 1000;
+    expect((await send(authorizeUrl(f, defaults(f, challenge)))).status).toBe(200);
   });
 });
 
