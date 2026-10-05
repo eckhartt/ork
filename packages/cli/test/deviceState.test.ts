@@ -150,4 +150,29 @@ describe('ork device-state, with no daemon', () => {
       preferences: { terminalWidth: 700, panelWidth: 350, activityOpen: true, terminalShell: 'tmux' },
     });
   }, 30_000);
+
+  it('answers the chassis bridge one JSON line per request, allowlisted', async () => {
+    const line = async (request: unknown) => {
+      const run = await ork(['device-state', 'bridge'], JSON.stringify(request));
+      return { code: run.code, answer: JSON.parse(run.stdout.trim().split('\n').pop()!) };
+    };
+    expect(await line({ op: 'patchState', patch: { open: [A], selected: A } })).toMatchObject({
+      code: 0,
+      answer: { ok: true, result: { revision: 1, selected: A } },
+    });
+    expect(await line({ op: 'readState' })).toMatchObject({ code: 0, answer: { ok: true, result: { open: [A] } } });
+    expect(await line({ op: 'writeView', ref: A, patch: { presentation: { showArchived: true } } })).toMatchObject({
+      code: 0,
+      answer: { ok: true, result: { revision: 1 } },
+    });
+    expect(await line({ op: 'readView', ref: A })).toMatchObject({
+      answer: { ok: true, result: { view: { presentation: { showArchived: true } }, refusal: null } },
+    });
+    for (const bad of [{ op: 'exec', cmd: 'rm' }, { op: 'readState', home: '/elsewhere' }, { op: 'readView' }]) {
+      const refused = await line(bad);
+      expect(refused.code).toBe(1);
+      expect(refused.answer.ok).toBe(false);
+    }
+    expect(readdirSync(home)).toEqual(['device']);
+  }, 30_000);
 });

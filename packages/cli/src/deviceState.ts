@@ -5,6 +5,7 @@ import {
   type DeviceState,
   type GraphRef,
 } from '@ork/core/client-persistence';
+import { DEVICE_BRIDGE_OPS, answerBridgeRequest } from './deviceBridge.js';
 import { orkHome } from './home.js';
 import { fail, printJson } from './ui.js';
 
@@ -116,5 +117,16 @@ export function registerDeviceState(program: Command): void {
       }
       if (json) printJson({ restored: true, state });
       else process.stdout.write(`restored the previous state document (revision ${state.revision})\n`);
+    });
+
+  device
+    .command('bridge')
+    .description(
+      `answer one native-bridge request from stdin as one JSON line (ops: ${DEVICE_BRIDGE_OPS.join(', ')})`,
+    )
+    .action(async () => {
+      const answer = answerBridgeRequest(store(), await readStdin());
+      process.stdout.write(`${JSON.stringify(answer)}\n`);
+      if (!answer.ok) process.exitCode = 1;
     });
 }
