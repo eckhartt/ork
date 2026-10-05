@@ -1,8 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, copyFileSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { canonicalJson } from '../remote/canonical.js';
 import { DATA_BRANCH, OrkStore } from '../store.js';
 import type { GitResult } from '../git.js';
@@ -23,6 +23,7 @@ import {
 import { describeHolders, scanHolders, type HolderScan } from '../supervised/procfs.js';
 import {
   checkPrivateDir,
+  checkPrivateFile,
   DurableWriteError,
   observationDrift,
   observe,
@@ -1259,6 +1260,17 @@ export function restoreVerified(layout: ManagedStateLayout, input: { source: str
   }
 }
 
+/** Read a private file's bytes without following a symlink. */
+function readPrivateBytes(path: string): Buffer {
+  checkPrivateFile(path, 'the backup');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export interface MigrationReport extends MaintenanceReport {
   /** The migrations applied, in ledger order. */
   applied: string[];
@@ -1289,7 +1301,8 @@ export type MigrationFaults = TransactionFaults & { afterBackup?: () => void };
  *   earlier migration attempt that died between its witness and its commit);
  * - the operator named that state (`expect`, as inspection reported it).
  *
- * Then, in order: a consistent backup (`VACUUM INTO`, owner-only, fsynced)
+ * Then, in order: a consistent backup (one serialized read snapshot written
+ * to an exclusively created owner-only file, fsynced and read back)
  * whose logical state is verified equal to the named state; one SQLite
  * transaction applying every missing migration with its ledger rows and a
  * maintenance record, under the ordinary witness protocol — witness first,
@@ -1305,7 +1318,13 @@ export type MigrationFaults = TransactionFaults & { afterBackup?: () => void };
  */
 export function migrateInMaintenance(
   layout: ManagedStateLayout & { faults?: MigrationFaults },
-  input: { expect: { incarnation: string; sequence: number; digest: string }; backupDir?: string },
+  input: {
+    expect: { incarnation: string; sequence: number; digest: string };
+    /** A private directory for a timestamped backup; default the service home. */
+    backupDir?: string;
+    /** Or the backup's exact path, in a private directory. It must not exist. */
+    backupFile?: string;
+  },
 ): MigrationReport {
   const migrations = layout.migrations ?? SERVICE_MIGRATIONS;
   const faults = layout.faults ?? {};
@@ -1351,37 +1370,68 @@ export function migrateInMaintenance(
     const path = join(layout.home, SERVICE_DB);
 
     // The consistent backup, verified before anything changes.
-    const backupDir = resolve(input.backupDir ?? layout.home);
-    checkPrivateDir(backupDir, 'the backup directory');
-    const backupPath = join(
-      backupDir,
-      `${SERVICE_DB}.backup-${database.schema}-seq${database.sequence}-${new Date().toISOString().replace(/[:.]/g, '-')}`,
-    );
-    // Created empty, exclusively and owner-only first: VACUUM INTO fills an
-    // empty file in place, so the backup is never readable by anyone else and
-    // never overwrites anything.
-    try {
-      closeSync(openSync(backupPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
-    } catch (err) {
-      return refuse(`the backup ${backupPath} could not be created; a backup is never overwritten: ${(err as Error).message}`);
+    if (input.backupDir !== undefined && input.backupFile !== undefined) {
+      return refuse('name a backup directory or a backup file, not both');
     }
+    const backupDir = input.backupFile !== undefined ? dirname(resolve(input.backupFile)) : resolve(input.backupDir ?? layout.home);
+    checkPrivateDir(backupDir, 'the backup directory');
+    const backupPath =
+      input.backupFile !== undefined
+        ? resolve(input.backupFile)
+        : join(backupDir, `${SERVICE_DB}.backup-${database.schema}-seq${database.sequence}-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+    // The image: one read snapshot of the database, WAL included, through
+    // SQLite's own serializer — portable across SQLite versions, unlike
+    // `VACUUM INTO`, whose treatment of an existing output file differs. The
+    // snapshot is checked to be the named state before a byte is written.
     const source = new SqliteDatabase(path, { readonly: true, safeIntegers: true, strict: true });
+    let image: Buffer;
     try {
-      source.query('vacuum into ?').run(backupPath);
+      source.run('begin');
+      try {
+        const snapshot = readDatabaseState(source, SERVICE_KIND, migrations);
+        if (!sameState(snapshot, database) || snapshot.schema !== database.schema) {
+          return refuse('the service database changed while it was being backed up; nothing was written');
+        }
+        image = Buffer.from(source.serialize());
+      } finally {
+        source.run('rollback');
+      }
     } finally {
       source.close();
     }
-    const fd = openSync(backupPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // A standalone rollback-journal file (header bytes 18–19, the file
+    // format versions): opening the backup never needs a -wal or -shm
+    // beside it. The logical state is unchanged.
+    if (image.length < 100 || (image[18] !== 1 && image[18] !== 2) || (image[19] !== 1 && image[19] !== 2)) {
+      return refuse('the service database image is not one SQLite wrote; nothing was written');
+    }
+    image[18] = 1;
+    image[19] = 1;
+    // Created exclusively and owner-only: never an existing file, never a
+    // symlink, never readable by anyone else at any moment.
+    let out: number;
     try {
-      fsyncSync(fd);
+      out = openSync(backupPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    } catch (err) {
+      return refuse(`the backup ${backupPath} could not be created; a backup is never overwritten: ${(err as Error).message}`);
+    }
+    try {
+      let written = 0;
+      while (written < image.length) written += writeSync(out, image, written, image.length - written);
+      fsyncSync(out);
+    } catch (err) {
+      return refuse(`the backup ${backupPath} could not be written durably and is incomplete; nothing was migrated: ${(err as Error).message}`);
     } finally {
-      closeSync(fd);
+      closeSync(out);
     }
     const held = retain(backupDir, 'dir', 'the backup directory');
     try {
       held.sync();
     } finally {
       held.close();
+    }
+    if (!readPrivateBytes(backupPath).equals(image)) {
+      return refuse(`the backup ${backupPath} does not read back as written; nothing was migrated`);
     }
     const copy = new SqliteDatabase(backupPath, { readonly: true, safeIntegers: true, strict: true });
     let copied: DatabaseState;

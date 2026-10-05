@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { spawn } from 'node:child_process';
-import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,8 @@ import { serviceHostPath } from '../src/host.js';
 import {
   ORK_RECOVERY_REQUIRED,
   ORK_WITNESS_WRITE,
+  ProtectedDatabase,
+  retain,
   SERVICE_MIGRATIONS,
   WITNESS_DIR,
   initializeManagedService,
@@ -202,6 +204,73 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     expect(() =>
       migrateInMaintenance(newer, { expect: { incarnation: n2.database!.incarnation, sequence: n2.database!.sequence, digest: n2.database!.digest } }),
     ).toThrow(/never downgrades/);
+  });
+
+  it('refuses an existing file, empty file or symlink at the backup path before any change', () => {
+    const roots = makeRoots();
+    initializeManagedService({ ...roots, migrations: OLDER });
+    const { expect: state } = inspected(roots);
+    const witness = witnessOf(roots);
+    const dir = join(roots.home, '..', 'backups');
+    mkdirSync(dir, { mode: 0o700 });
+    const existing = join(dir, 'existing.db');
+    writeFileSync(existing, 'keep me', { mode: 0o600 });
+    const empty = join(dir, 'empty.db');
+    writeFileSync(empty, '', { mode: 0o600 });
+    const target = join(dir, 'target');
+    writeFileSync(target, 'target', { mode: 0o600 });
+    const link = join(dir, 'link.db');
+    symlinkSync(target, link);
+    for (const backupFile of [existing, empty, link]) {
+      expect(() => migrateInMaintenance(roots, { expect: state, backupFile }), backupFile).toThrow(/never overwritten/);
+    }
+    expect(readFileSync(existing, 'utf8')).toBe('keep me');
+    expect(readFileSync(empty, 'utf8')).toBe('');
+    expect(readFileSync(target, 'utf8')).toBe('target');
+    expect(inspected(roots).expect).toEqual(state);
+    expect(witnessOf(roots)).toEqual(witness);
+    // The same path, once free, is used exactly as named.
+    const fresh = join(dir, 'fresh.db');
+    expect(migrateInMaintenance(roots, { expect: state, backupFile: fresh }).backup.path).toBe(fresh);
+  });
+
+  it('the backup is owner-only under a permissive umask and holds state still in the WAL', async () => {
+    const roots = makeRoots();
+    initializeManagedService({ ...roots, migrations: OLDER });
+    // One acknowledged transaction left in the WAL: a reader stays open so no checkpoint empties it.
+    const witnessDir = retain(join(roots.hostState, WITNESS_DIR), 'dir', 'witness');
+    const opened = ProtectedDatabase.open({ kind: 'service', path: dbPath(roots), witnessDir, migrations: OLDER });
+    opened.database!.db.run('pragma wal_autocheckpoint = 0');
+    const reader = new Database(dbPath(roots), { readonly: true });
+    reader.query('select 1').get();
+    opened.database!.transact((db) => {
+      db.run("insert into maintenance_log (at, actor, action, detail) values ('t', 'fixture', 'in-wal', '{}')");
+    });
+    opened.database!.close();
+    witnessDir.close();
+    expect(statSync(`${dbPath(roots)}-wal`).size).toBeGreaterThan(0);
+    const { expect: state } = inspected(roots);
+    const backupFile = join(roots.home, 'umask.backup');
+    const script = `
+      import { migrateInMaintenance, SERVICE_MIGRATIONS } from ${JSON.stringify(MANAGED_STATE)};
+      process.umask(0);
+      const r = migrateInMaintenance({ ...${JSON.stringify(roots)}, migrations: SERVICE_MIGRATIONS }, { expect: ${JSON.stringify(state)}, backupFile: ${JSON.stringify(backupFile)} });
+      process.stdout.write(JSON.stringify(r.backup));
+    `;
+    const out = await new Promise<string>((done) => {
+      const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let text = '';
+      child.stdout.on('data', (c) => (text += c));
+      child.on('close', () => done(text));
+    });
+    reader.close();
+    expect(JSON.parse(out)).toMatchObject({ path: backupFile, ...state });
+    expect(lstatSync(backupFile).mode & 0o777).toBe(0o600);
+    const backup = new Database(backupFile, { readonly: true, safeIntegers: true, strict: true });
+    expect(backup.query("select action from maintenance_log where action = 'in-wal'").all()).toHaveLength(1);
+    expect(protectedStateDigest(backup, 'service')).toBe(state.digest);
+    expect(backup.query<{ journal_mode: string }, []>('pragma journal_mode').get()!.journal_mode).toBe('delete');
+    backup.close();
   });
 
   it('a database behind an acknowledged witness transaction is a restore, never a migration', async () => {

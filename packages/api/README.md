@@ -41,14 +41,15 @@ Ordinary start never migrates. A home whose metadata ledger is behind this build
 ```sh
 ork-api maintenance inspect --home <home> --host-state <host-state> --json
 ork-api maintenance migrate --home <home> --host-state <host-state> \
-  --expect-incarnation <i> --expect-sequence <n> --expect-digest <d> [--backup-dir <private dir>]
+  --expect-incarnation <i> --expect-sequence <n> --expect-digest <d> \
+  [--backup-dir <private dir> | --backup-file <new path in a private dir>]
 ```
 
 `migrate` does the following:
 
 1. Takes both ownership locks.
 2. Refuses unless the witness vouches for the inspected state, and that state is exactly what you named.
-3. Writes a consistent backup with `VACUUM INTO`: owner-only, fsynced, and verified to hold the named state.
+3. Writes a consistent backup. It is one read snapshot through SQLite's serializer, with WAL content included, written as a standalone file. The file is created exclusively and owner-only (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600), so it never depends on the umask, never needs a chmod and never overwrites anything. It is fsynced with its directory, then read back and verified to hold the named state. An existing file or symlink at the backup path refuses before any change.
 4. Applies the missing migrations in one witness-protected transaction.
 
 The database incarnation, graph generations and credentials are preserved.

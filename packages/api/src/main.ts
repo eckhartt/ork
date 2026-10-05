@@ -64,6 +64,7 @@ maintenance
   .requiredOption('--expect-sequence <n>', 'the database sequence inspection reported')
   .requiredOption('--expect-digest <hex>', 'the database digest inspection reported')
   .option('--backup-dir <dir>', 'a private directory for the consistent backup (default: the service home)')
+  .option('--backup-file <path>', 'or the backup\'s exact path in a private directory; it must not exist')
   .option('--json', 'machine-readable output')
   .action(
     (opts: {
@@ -73,6 +74,7 @@ maintenance
       expectSequence: string;
       expectDigest: string;
       backupDir?: string;
+      backupFile?: string;
       json?: boolean;
     }) => {
       try {
@@ -82,6 +84,7 @@ maintenance
           {
             expect: { incarnation: opts.expectIncarnation, sequence: Number(opts.expectSequence), digest: opts.expectDigest },
             ...(opts.backupDir === undefined ? {} : { backupDir: opts.backupDir }),
+            ...(opts.backupFile === undefined ? {} : { backupFile: opts.backupFile }),
           },
         );
         out(report, !!opts.json, () => `applied: ${report.applied.join(', ')}\nbackup: ${report.backup.path}\n${summary(report)}`);
