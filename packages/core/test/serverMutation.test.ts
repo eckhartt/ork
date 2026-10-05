@@ -212,6 +212,26 @@ describe('create with a reserved node ID', () => {
     expect(await porcelain()).toBe('');
   });
 
+  it('refuses a reservation that an unreadable hand-named file declares', async () => {
+    const reserved = newUlid();
+    const handNamed = join(store.dataDir, 'nodes', 'zz-handwritten.md');
+    const content = `---\nid: ${reserved}\ntype: not-a-type\ntitle: hand written\nstatus: todo\n---\n\nbody\n`;
+    await writeFile(handNamed, content);
+    await data('add', '-A');
+    await data('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'hand-written node');
+    await store.invalidate();
+    const graph = await store.load(true);
+    expect(graph.has(reserved)).toBe(false);
+    expect(graph.problems.map((p) => p.file)).toContain('nodes/zz-handwritten.md');
+    const before = await head();
+
+    const error = refused(await store.serverCreateNode(reserved, { type: 'feature', title: 'x' }, identity()));
+    expect(error.code).toBe('ORK_OBJECT_CONFLICT');
+    expect(await head()).toBe(before);
+    expect(await nodeFilesFor(reserved)).toEqual([]);
+    expect(await readFile(handNamed, 'utf8')).toBe(content);
+  });
+
   it('gives a reservation to exactly one of two concurrent creates', async () => {
     const reserved = newUlid();
     const outcomes = await Promise.all([
@@ -417,6 +437,61 @@ describe('unknown dirt', () => {
     });
   });
 
+  describe('ignored files, which the loader reads but plain status does not show', () => {
+    /** A valid node written into nodes/ under a name some ignore rule matches. */
+    async function ghost(): Promise<{ id: string; path: string; content: string }> {
+      const id = newUlid();
+      const path = join(store.dataDir, 'nodes', `${id}-ghost.md`);
+      const content = `---\nid: ${id}\ntype: feature\ntitle: ghost\nstatus: todo\n---\n\nnot on the branch\n`;
+      await writeFile(path, content);
+      return { id, path, content };
+    }
+
+    async function refusesGhostReferences(): Promise<void> {
+      const { id, path, content } = await ghost();
+      await store.invalidate();
+      // The premise: plain status is clean, yet the loader sees the ghost.
+      expect(await porcelain()).toBe('');
+      expect((await store.load(true)).has(id)).toBe(true);
+      const before = await head();
+
+      const parent = await store.serverCreateNode(newUlid(), { type: 'feature', title: 'child', parent: id }, identity());
+      const edge = await store.serverCreateNode(
+        newUlid(),
+        { type: 'feature', title: 'blocked', edges: [{ type: 'blocks', to: id }] },
+        identity(),
+      );
+      for (const outcome of [parent, edge]) {
+        const error = refused(outcome);
+        expect(error.code).toBe('ORK_RECOVERY_REQUIRED');
+        expect(error.message).toContain(`nodes/${id}-ghost.md`);
+      }
+      expect(await head()).toBe(before);
+      expect(await readFile(path, 'utf8')).toBe(content);
+    }
+
+    it('refuses one matched by the shared info/exclude', async () => {
+      const exclude = join(await git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'), 'info', 'exclude');
+      await writeFile(exclude, `${await readFile(exclude, 'utf8').catch(() => '')}\nnodes/*-ghost.md\n`);
+      await refusesGhostReferences();
+    });
+
+    it('refuses one matched by a committed data-branch .gitignore', async () => {
+      await writeFile(join(store.dataDir, '.gitignore'), 'nodes/*-ghost.md\n');
+      await data('add', '.gitignore');
+      await data('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'ignore ghosts');
+      await refusesGhostReferences();
+    });
+
+    it('refuses one matched by core.excludesFile', async () => {
+      const excludes = join(repo, '..', `${repo.split('/').pop()}-excludes`);
+      scratch.push(excludes);
+      await writeFile(excludes, 'nodes/*-ghost.md\n');
+      await git(repo, 'config', 'core.excludesFile', excludes);
+      await refusesGhostReferences();
+    });
+  });
+
   it('never commits dirt that appears after the check — the index must hold only its own file', async () => {
     const before = await head();
     const reserved = newUlid();
@@ -526,6 +601,30 @@ describe('failures before and after the actual commit', () => {
     expect(refused(await store.serverCreateNode(reserved, { type: 'feature', title: 'x' }, identity())).code).toBe(
       'ORK_OBJECT_CONFLICT',
     );
+  });
+
+  it('a commit carrying this marker but other content is uncertain, not reported as the planned result', async () => {
+    const node = await store.createNode({ type: 'doc', title: 'notes', body: 'first' });
+    const before = await head();
+    const path = join(store.dataDir, node.file);
+    // A writer rewrites the file between the store's write and its staging.
+    intercept = (inv) => {
+      if (inv.args[0] !== 'add') return null;
+      return readFile(path, 'utf8')
+        .then((planned) => writeFile(path, planned.replace('planned second', 'FOREIGN TEXT')))
+        .then(() => spawnGitDirectly(inv));
+    };
+
+    const outcome = await store.serverSetBody(node.fm.id, 'planned second', bodyVersion('first'), identity());
+    expect(outcome.outcome).toBe('uncertain');
+    intercept = null;
+    // Nothing undone: the commit is there, with the foreign bytes and the marker.
+    const now = await commitAt('HEAD');
+    expect(now.parents).toEqual([before]);
+    expect(parseOperationMarker(now.message)?.affectedIds).toEqual([node.fm.id]);
+    expect(await data('show', `HEAD:${node.file}`)).toContain('FOREIGN TEXT');
+    expect((outcome as { observedRevision: string }).observedRevision).toBe(now.sha);
+    expect(await porcelain()).toBe('');
   });
 
   it('a head that moved without this operation’s marker is uncertain, not adopted', async () => {

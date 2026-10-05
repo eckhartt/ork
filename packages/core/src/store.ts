@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 import {
   ACTIVITY_FORMAT,
@@ -255,6 +255,12 @@ interface ServerPlan<T> {
 /** A server-path refusal that names a state the store will not touch. */
 function recoveryRequired(message: string): OrkError {
   return new OrkError(message, 'ORK_RECOVERY_REQUIRED');
+}
+
+/** The object ID Git gives these bytes as a blob, in the repository's hash. */
+function gitBlobId(content: string, algorithm: 'sha1' | 'sha256'): string {
+  const bytes = Buffer.from(content, 'utf8');
+  return createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
 }
 
 /** The marker read back is the marker that was written, field for field. */
@@ -1426,6 +1432,15 @@ export class OrkStore {
   //     every file left exactly where it was.
   //
   // The local methods above keep their own contract, unchanged.
+  //
+  // Two obligations stay with the caller, deliberately outside this seam:
+  //
+  //   - An `uncertain` outcome does not latch the store. The authority that
+  //     owns the graph must close its write admission until the operation is
+  //     reconciled (spec §6); this seam would happily run the next write.
+  //   - The queue serializes writers inside one OrkStore. Exclusion between
+  //     stores or processes on one data worktree is the managed-store lock
+  //     (spec §9, ticket managed-git), not something this seam provides.
 
   /**
    * Create a node under an ID the caller reserved beforehand.
@@ -1679,6 +1694,19 @@ export class OrkStore {
       ) {
         return uncertain(`the branch moved to ${observed}, which is not this operation's commit`);
       }
+      // The commit is this operation's; its content must be too. A writer
+      // that rewrote the file between the write and the staging would
+      // otherwise have its bytes committed under this marker, and the result
+      // reported here would describe text that is not on the branch.
+      let blob: string;
+      try {
+        blob = await this.seam.git(this.dataDir, 'rev-parse', '--verify', `${observed}:${planned.file}`);
+      } catch {
+        return uncertain(`the content committed at ${observed} could not be read back`);
+      }
+      if (blob !== gitBlobId(planned.content, observed.length === 64 ? 'sha256' : 'sha1')) {
+        return uncertain(`the commit at ${observed} holds content other than this operation planned`);
+      }
 
       // Committed. From here nothing may undo it: a failure is a warning.
       const warnings: string[] = [];
@@ -1734,12 +1762,23 @@ export class OrkStore {
 
   /**
    * Refuse a reserved ID the branch already holds in any form — a loaded
-   * node, a node file by name, or a file the loader could not read.
+   * node, a node file by name, or a file the loader could not read that so
+   * much as mentions it. An unreadable file has no trustworthy identity, so
+   * one naming the ID anywhere (a hand-named file declaring it, say) makes
+   * the reservation ambiguous, and an ambiguous reservation is refused.
    */
   private async refuseUsedReservation(graph: Graph, id: string): Promise<void> {
     const entries = await readdir(join(this.dataDir, 'nodes')).catch(() => [] as string[]);
     const named = entries.some((entry) => entry === `${id}.md` || entry.startsWith(`${id}-`));
-    const problem = graph.problems.some((p) => p.file.includes(id));
+    let problem = false;
+    for (const { file } of graph.problems) {
+      if (file.includes(id)) problem = true;
+      else {
+        const raw = await readFile(join(this.dataDir, file), 'utf8').catch(() => '');
+        if (raw.includes(id)) problem = true;
+      }
+      if (problem) break;
+    }
     if (graph.has(id) || named || problem) {
       throw new OrkError(`reserved node ID ${id} is already in use — nothing was written`, 'ORK_OBJECT_CONFLICT');
     }
@@ -1747,10 +1786,16 @@ export class OrkStore {
 
   /**
    * The managed-store rule: a server mutation starts from a tree that holds
-   * exactly the branch head, or it does not start. Untracked files, edits,
-   * staged entries, hidden index flags, an operation in progress or a
-   * detached worktree are all somebody else's state — refused and preserved
-   * for an operator, never swept into this operation's commit.
+   * exactly the branch head, or it does not start. Untracked files, ignored
+   * files, edits, staged entries, hidden index flags, an operation in
+   * progress or a detached worktree are all somebody else's state — refused
+   * and preserved for an operator, never swept into this operation's commit.
+   *
+   * Ignored files count: the loader reads `nodes/*.md` from disk whatever Git
+   * thinks of them, so an ignored node file would take part in validation —
+   * a parent or edge target the branch does not hold — while never showing
+   * as dirt. Every ignore source applies (`info/exclude`, a data-branch
+   * `.gitignore`, `core.excludesFile`), and so does every path.
    */
   private async refuseUnknownDirt(): Promise<void> {
     const symbolic = await this.seam.git(this.dataDir, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
@@ -1760,7 +1805,14 @@ export class OrkStore {
       );
     }
     const dirty = (
-      await this.seam.git(this.dataDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all')
+      await this.seam.git(
+        this.dataDir,
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=all',
+        '--ignored=matching',
+      )
     )
       .split('\0')
       .filter((entry) => /^[ -~]{2} /.test(entry))
