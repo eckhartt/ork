@@ -21,6 +21,7 @@ export * from './git.js';
 export * from './queue.js';
 export * from './operationMarker.js';
 export * from './store.js';
+export * from './structural.js';
 export * from './migrate.js';
 export * from './format.js';
 export * from './fence.js';

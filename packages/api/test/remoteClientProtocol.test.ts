@@ -185,9 +185,10 @@ describe('RemoteClient over the real HTTP ingress', () => {
   });
 
   it('refuses an operation the real capabilities do not advertise without sending it', async () => {
-    const err = await refusal(client(rw).write(GRAPH, 'setTitle', { operationId: op(), expectGeneration: GEN, nodeId: NODE, title: 'x', expectVersion: 'object-v1:' + '0'.repeat(64) }));
+    const err = await refusal(client(rw).write(GRAPH, 'writeLayout', { operationId: op(), expectGeneration: GEN, canvasId: 'main', layout: {}, expectVersion: 'object-v1:' + '0'.repeat(64) }));
     expect([err.code, err.outcome]).toEqual(['ORK_CAPABILITY_UNSUPPORTED', 'refused']);
-    expect(err.details).toMatchObject({ missing: { operations: ['setTitle'], preconditions: ['object-v1'] } });
+    expect(err.details).toMatchObject({ missing: { operations: ['writeLayout'] } });
+    expect((err.details as { missing: Record<string, unknown> }).missing).toEqual({ operations: ['writeLayout'] });
   });
 
   it('a wrong key is the service’s own 401, refused on a read', async () => {

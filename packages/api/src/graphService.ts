@@ -17,6 +17,7 @@ import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { PublicationStatus } from './publication.js';
 import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
+import { STRUCTURAL_WRITES } from './structural.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
@@ -26,9 +27,12 @@ import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
  * the graph read catalogue from a graph's immutable committed snapshot —
  * `info`, `snapshot`, `resolve`, `body`, `search`, `frontier`, `backlinks`,
  * `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and
- * `readAsset` (`reads.ts`) — the two writes `create` and conditional
- * `setBody`, and the metadata-only `sync` catch-up request, through that
- * graph's `GraphAuthority`. `list` and `context` are held: `list` until its
+ * `readAsset` (`reads.ts`) — the writes `create` and conditional
+ * `setBody`, the structural edits (`setTitle`, `setStatus`, `setParent`,
+ * `retype`, `addEdge`, `removeEdge`, `setBindings`, `setMeta`, `archive`,
+ * `restore`; `structural.ts`) each compared against the object-v1 version of
+ * exactly what it replaces, and the metadata-only `sync` catch-up request,
+ * through that graph's `GraphAuthority`. `list` and `context` are held: `list` until its
  * named-root hidden-count semantics are ruled, `context` until it is defined
  * (ticket `01M44WR3DT`); neither is advertised or dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
@@ -65,9 +69,19 @@ export const SERVED_OPERATIONS = [
   'create',
   'setBody',
   'sync',
+  'setTitle',
+  'setStatus',
+  'setParent',
+  'retype',
+  'addEdge',
+  'removeEdge',
+  'setBindings',
+  'setMeta',
+  'archive',
+  'restore',
 ] as const satisfies readonly OperationName[];
 
-const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync']);
+const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...STRUCTURAL_WRITES]);
 const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'info',
   'snapshot',

@@ -84,6 +84,7 @@ describe('the API server package', () => {
         'registry.ts',
         'serve.ts',
         'service.ts',
+        'structural.ts',
       ].sort(),
     );
     const core = resolve(SRC, '../../core/src');
@@ -98,13 +99,13 @@ describe('the API server package', () => {
 
   it('mutates a graph only through the store\'s server seam: no legacy mutator, sync, daemon dispatcher or execution module', () => {
     const LEGACY = /\.(createNode|setBody|setTitle|setStatus|setParent|retype|addEdge|removeEdge|setBindings|setMeta|acquireClaim|releaseClaim|forceReleaseClaim|archive|restore|writeLayout|addTypes|adoptSeedTypes|sync|closeSession|writeAndCommit)\(/;
-    for (const file of ['authority.ts', 'graphService.ts', 'journal.ts', 'http.ts']) {
+    for (const file of ['authority.ts', 'graphService.ts', 'journal.ts', 'http.ts', 'structural.ts']) {
       const source = code(join(SRC, file));
       expect(source, file).not.toMatch(LEGACY);
       expect(imports(join(SRC, file)).filter((s) => /daemon|protocol|pty|atc|supervised|child_process/.test(s)), file).toEqual([]);
     }
     // The only store mutations in the package are the definite-outcome server methods.
-    expect([...code(join(SRC, 'authority.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['load', 'serverCreateNode', 'serverSetBody']);
+    expect([...code(join(SRC, 'authority.ts')).matchAll(/store\.(\w+)\(/g)].map((m) => m[1]).sort()).toEqual(['load', 'serverCreateNode', 'serverEditNode', 'serverSetBody']);
   });
 
   it('publishes only through the managed graph\'s own publication capability: no force, pull, rebase, fetch or caller remote', () => {
