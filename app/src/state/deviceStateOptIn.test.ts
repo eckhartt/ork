@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PREFERENCES,
@@ -366,5 +368,35 @@ describe('a failed device-state read never becomes defaults written over stored 
     await store.patchState({ selected: null });
     await store.writeView('reg-a', { presentation: { viewMode: 'tree' } });
     expect([disk.revision, viewWrites]).toEqual([1, 1]);
+  });
+});
+
+/**
+ * The connection's half, pinned in its source the way `repos/restore.test.ts`
+ * pins the restore order: the provider is not rendered in this suite.
+ */
+describe('the connection wiring for the opt-in', () => {
+  const CONNECTION = readFileSync(
+    fileURLToPath(new URL('../data/connection.tsx', import.meta.url)),
+    'utf8',
+  );
+
+  it('restores at mount, before attach could read or reopen anything', () => {
+    const mount = CONNECTION.indexOf('deviceRestoreRef.current = restoreFromTestDeviceState(');
+    const attach = CONNECTION.indexOf('const deviceState = await deviceRestoreRef.current');
+    expect(mount).toBeGreaterThan(0);
+    expect(mount).toBeLessThan(attach);
+    expect(attach).toBeLessThan(CONNECTION.indexOf('const stored = await readState();'));
+    // An opted-in window never falls back to attach's own read.
+    expect(CONNECTION).toContain('if (!deviceState) {\n            if (!restoredRef.current) {');
+  });
+
+  it('gives back the handle of an Open whose view could not be read', () => {
+    const read = CONNECTION.indexOf('await readView(registration);');
+    const release = CONNECTION.indexOf("op: 'repo.close', args: [repository.handle], session");
+    expect(read).toBeGreaterThan(0);
+    expect(release).toBeGreaterThan(read);
+    expect(release).toBeLessThan(CONNECTION.indexOf('resolveRepo(state, key, {'));
+    expect(CONNECTION).toContain('handlesRef.current.delete(registration);\n          }');
   });
 });

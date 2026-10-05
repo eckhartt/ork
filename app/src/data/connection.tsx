@@ -1003,7 +1003,20 @@ export function OrkProvider({ children }: { children: ReactNode }) {
         // the reader's own arrangement rather than a default they are about to
         // have replaced. A canvas cannot mount until the entry resolves, and
         // the entry does not resolve until this returns.
-        await readView(registration);
+        try {
+          await readView(registration);
+        } catch (err) {
+          // Only a store that refuses to mount over defaults throws here (the
+          // device-state opt-in): the Open is refused below, so the handle it
+          // took is given back now rather than held until the session ends.
+          if (handlesRef.current.get(registration) === repository.handle) {
+            handlesRef.current.delete(registration);
+          }
+          await rpcOver(endpoint, { op: 'repo.close', args: [repository.handle], session }).catch(
+            () => {},
+          );
+          throw err;
+        }
         if (sessionRef.current !== session) return;
         updateRepos((state) =>
           resolveRepo(state, key, {
@@ -1299,8 +1312,8 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       restoreArrangement(stored);
       const session = sessionRef.current;
       if (session === null) return;
-      for (const entry of reposRef.current.open) {
-        if (!before.has(entry.key)) void openOnService(entry.key, entry.path, session, true);
+      for (const added of reposRef.current.open) {
+        if (!before.has(added.key)) void openOnService(added.key, added.path, session, true);
       }
     };
     deviceRestoreRef.current = restoreFromTestDeviceState(
@@ -1351,10 +1364,12 @@ export function OrkProvider({ children }: { children: ReactNode }) {
           // marked restored, so nothing here reads it again or writes over it.
           // The repositories a successful restore put back are reopened below.
           const deviceState = await deviceRestoreRef.current.catch(() => false);
-          if (!deviceState && !restoredRef.current) {
-            restoredRef.current = true;
-            const stored = await readState();
-            if (stored !== null) restoreArrangement(stored);
+          if (!deviceState) {
+            if (!restoredRef.current) {
+              restoredRef.current = true;
+              const stored = await readState();
+              if (stored !== null) restoreArrangement(stored);
+            }
           }
           // Every repository this window has open is reacquired, in list
           // order. One that refuses is recorded and the next is still opened:
