@@ -234,6 +234,7 @@ interface Row {
   publication_ref: string | null;
   recovery_repository_id: string | null;
   recovery_ref: string | null;
+  recovery_installation_id: string | null;
   registered_at: string;
   verified_at: string | null;
   activated_at: string | null;
@@ -583,14 +584,17 @@ export class GraphRegistry {
           'ORK_VALIDATION',
         );
       }
-      let recovery: { repositoryId: string; ref: string } | null =
-        reserved?.recovery_repository_id == null ? null : { repositoryId: reserved.recovery_repository_id, ref: reserved.recovery_ref! };
+      let recovery: { repositoryId: string; ref: string; installationId: string } | null =
+        reserved?.recovery_repository_id == null
+          ? null
+          : { repositoryId: reserved.recovery_repository_id, ref: reserved.recovery_ref!, installationId: reserved.recovery_installation_id ?? reserved.installation_id };
       if (args.recovery !== null) {
         const target = await connector.resolve(args.recovery.selector);
         if (target.kind !== 'granted') throw evidenceRefusal(target, 'the recovery target');
         if (!target.repository.private) throw new OrkError('a recovery target must be a private repository', 'ORK_VALIDATION');
         if (target.grant.contents !== 'write') throw new OrkError('the GitHub App needs contents write on the recovery target', 'ORK_SCOPE_DENIED');
-        recovery = { repositoryId: target.repository.repositoryId, ref: args.recovery.ref };
+        // The installation the App reaches the recovery repository through: checkpoints check access, and upload, through it.
+        recovery = { repositoryId: target.repository.repositoryId, ref: args.recovery.ref, installationId: target.grant.installationId };
       }
 
       // Reserve (or refresh the reservation) before any storage work.
@@ -606,8 +610,8 @@ export class GraphRegistry {
           db.query(
             `insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle,
                storage, import_id, import_mode, verification_health, last_verified_at, fork_of, publication_ref,
-               recovery_repository_id, recovery_ref, registered_at)
-             values (?, 'github', ?, ?, ?, ?, 'staging', 'reserved', ?, 'new-graph', 'healthy', ?, ?, ?, ?, ?, ?)`,
+               recovery_repository_id, recovery_ref, recovery_installation_id, registered_at)
+             values (?, 'github', ?, ?, ?, ?, 'staging', 'reserved', ?, 'new-graph', 'healthy', ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             graphId,
             repository.repositoryId,
@@ -620,6 +624,7 @@ export class GraphRegistry {
             publicationRef,
             recovery?.repositoryId ?? null,
             recovery?.ref ?? null,
+            recovery?.installationId ?? null,
             at,
           );
           db.query("insert into graph_access (graph_id, access_state, reason, changed_at) values (?, 'connected', null, ?)").run(graphId, at);

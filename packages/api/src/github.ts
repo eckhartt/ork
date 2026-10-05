@@ -399,6 +399,7 @@ export class GitHubAppConnector implements GitHubConnector, PublicationCredentia
       owner: evidence.repository.owner,
       name: evidence.repository.name,
       credential: { username: 'x-access-token', secret: token.token },
+      private: evidence.repository.private,
     };
   }
 

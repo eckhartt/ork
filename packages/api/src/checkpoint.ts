@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { newUlid } from '@ork/core';
 import type { ManagedStateService } from '@ork/core/managed-state';
@@ -79,6 +79,8 @@ export const CHECKPOINT_DEADLINE_MS = 300_000;
 export const EXPORT_SCHEMA = 1;
 
 const EXPORT_KIND = 'ork-recovery-export';
+/** The durable reason a recovery target that is not (or no longer) private is blocked. */
+export const RECOVERY_NOT_PRIVATE = 'recovery-target-not-private';
 const MANIFEST_KIND = 'ork-recovery-manifest';
 
 /** Where a checkpoint step is, for test control at every upload and finalization boundary. */
@@ -92,6 +94,8 @@ export interface CheckpointHooks {
   afterCapture?: (checkpointId: string, graphIds: readonly string[]) => void | Promise<void>;
   /** Before each upload step of one part. Throwing fails that part at that boundary. */
   before?: (step: CheckpointStep, graphId: string, checkpointId: string) => void | Promise<void>;
+  /** After a push's remote inspection decided what to push, immediately before the push itself: a racer's window. */
+  beforePush?: (graphId: string, refs: readonly string[]) => void | Promise<void>;
   /** Inside the completion transaction, before it commits. Throwing fails it. */
   completing?: (checkpointIds: readonly string[]) => void;
 }
@@ -321,7 +325,10 @@ export function buildExport(db: Database, input: { checkpointId: string; created
         verificationReason: reg.verification_reason,
         lastVerifiedAt: reg.last_verified_at,
         publication: reg.publication_ref === null ? null : { ref: reg.publication_ref },
-        recovery: reg.recovery_repository_id === null ? null : { repositoryId: reg.recovery_repository_id, ref: reg.recovery_ref },
+        recovery:
+          reg.recovery_repository_id === null
+            ? null
+            : { repositoryId: reg.recovery_repository_id, ref: reg.recovery_ref, installationId: reg.recovery_installation_id },
         registeredAt: reg.registered_at,
         verifiedAt: reg.verified_at,
         activatedAt: reg.activated_at,
@@ -636,7 +643,7 @@ export class Checkpointer {
     return this.metadata.read((db) =>
       db
         .query<PartRow, string[]>(
-          `select p.*, k.created_at, k.service_id, r.installation_id, c.failures, c.retry_at
+          `select p.*, k.created_at, k.service_id, r.recovery_installation_id as installation_id, c.failures, c.retry_at
            from graph_checkpoint c
            join recovery_checkpoint_part p on p.checkpoint_id = c.inflight_checkpoint_id and p.graph_id = c.graph_id
            join recovery_checkpoint k on k.checkpoint_id = p.checkpoint_id
@@ -864,6 +871,9 @@ export class Checkpointer {
     const access = await this.within(signal, config.credentials.access(part.recovery_repository_id, part.installation_id));
     if (access.kind === 'degraded') throw new PartFailure(`provider-${access.reason}`);
     if (access.kind === 'not-granted') throw new PartFailure('recovery-access-not-granted');
+    // Private now, by the provider's current answer — not only at registration. A recovery repository made public (or
+    // transferred somewhere public) receives nothing: the obligation stays, blocked, with a durable reason.
+    if (access.private !== true) throw new PartFailure(RECOVERY_NOT_PRIVATE);
     const target: CheckpointTarget = {
       transport: config.transport,
       repository: config.transport.scheme === 'file' ? `${part.recovery_repository_id}.git` : `${access.owner}/${access.name}`,
@@ -890,34 +900,43 @@ export class Checkpointer {
     await pin('graph', part.revision);
     const exportBlob = (await git({ kind: 'store-file', file: exportPath }, 'store-export')).trim();
     const date = part.created_at;
-    const exportCommit = (
-      await git(
-        { kind: 'commit', checkpointId: part.checkpoint_id, entries: [{ name: 'export.json', blob: exportBlob }], message: `Ork recovery export ${part.checkpoint_id}\n`, date },
-        'export-commit',
-      )
-    ).trim();
+    // A commit's private index is this worker's scratch file: removed here, whatever the commit's outcome.
+    const commit = async (request: Extract<CheckpointRequest, { kind: 'commit' }>, what: string): Promise<string> => {
+      try {
+        return (await git(request, what)).trim();
+      } finally {
+        try {
+          unlinkSync(join(root, 'checkpoints', `${part.checkpoint_id}.index`));
+        } catch (err) {
+          // Absent is fine (a failed first step wrote none); anything else is left for the next commit's reset.
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.note({ graphId: part.graph_id, checkpointId: part.checkpoint_id, outcome: 'skipped', reason: 'index-cleanup' });
+        }
+      }
+    };
+    const exportCommit = await commit(
+      { kind: 'commit', checkpointId: part.checkpoint_id, entries: [{ name: 'export.json', blob: exportBlob }], message: `Ork recovery export ${part.checkpoint_id}\n`, date },
+      'export-commit',
+    );
     if (!FULL_ID.test(exportBlob) || !FULL_ID.test(exportCommit)) throw new PartFailure('export-commit-failed');
     await pin('export', exportCommit);
     const manifestText = `${canonicalJson(manifestDocument(part, exportBlob, exportCommit))}\n`;
     const manifestPath = checkpointFile(root, part.checkpoint_id, 'manifest');
     writeOnce(manifestPath, manifestText);
     const manifestBlob = (await git({ kind: 'store-file', file: manifestPath }, 'store-manifest')).trim();
-    const manifestCommit = (
-      await git(
-        {
-          kind: 'commit',
-          checkpointId: part.checkpoint_id,
-          entries: [
-            { name: 'export.json', blob: exportBlob },
-            { name: 'manifest.json', blob: manifestBlob },
-          ],
-          ...(part.previous_manifest === null ? {} : { parent: part.previous_manifest }),
-          message: `Ork recovery checkpoint ${part.checkpoint_id}\n\nOrk-Graph: ${part.graph_id}\nOrk-Revision: ${part.revision}\nOrk-Sequence: ${num(part.captured_sequence)}\n`,
-          date,
-        },
-        'manifest-commit',
-      )
-    ).trim();
+    const manifestCommit = await commit(
+      {
+        kind: 'commit',
+        checkpointId: part.checkpoint_id,
+        entries: [
+          { name: 'export.json', blob: exportBlob },
+          { name: 'manifest.json', blob: manifestBlob },
+        ],
+        ...(part.previous_manifest === null ? {} : { parent: part.previous_manifest }),
+        message: `Ork recovery checkpoint ${part.checkpoint_id}\n\nOrk-Graph: ${part.graph_id}\nOrk-Revision: ${part.revision}\nOrk-Sequence: ${num(part.captured_sequence)}\n`,
+        date,
+      },
+      'manifest-commit',
+    );
     if (!FULL_ID.test(manifestCommit)) throw new PartFailure('manifest-commit-failed');
     await pin('manifest', manifestCommit);
 
@@ -935,10 +954,12 @@ export class Checkpointer {
       }
       return found;
     };
-    const push = async (updates: Array<{ revision: string; ref: string }>) => {
+    // Every update is leased by core: an immutable ref must still be absent, the branch still what was observed.
+    const push = async (updates: Array<{ revision: string; ref: string; expect: string | null }>) => {
+      await this.within(signal, hooks?.beforePush?.(part.graph_id, updates.map((u) => u.ref)));
       const result = await this.within(signal, graph.checkpoint({ kind: 'push', target, updates, credential }, { signal }));
       if (result.code === 0) return;
-      // A rejected update: something else is there. Never forced; the obligation stays pending.
+      // A rejected update: something else is there, or moved since inspection. Never forced; the obligation stays pending.
       if (/^!\t/m.test(result.stdout)) throw new PartFailure('remote-rejected');
       throw new PartFailure(transportReason(result.stderr));
     };
@@ -956,8 +977,8 @@ export class Checkpointer {
     await at('artifacts');
     if (before.get(refs.graph) !== part.revision || before.get(refs.export) !== exportCommit) {
       await push([
-        ...(before.get(refs.graph) === part.revision ? [] : [{ revision: part.revision, ref: refs.graph }]),
-        ...(before.get(refs.export) === exportCommit ? [] : [{ revision: exportCommit, ref: refs.export }]),
+        ...(before.get(refs.graph) === part.revision ? [] : [{ revision: part.revision, ref: refs.graph, expect: null }]),
+        ...(before.get(refs.export) === exportCommit ? [] : [{ revision: exportCommit, ref: refs.export, expect: null }]),
       ]);
     }
     await at('verify-artifacts');
@@ -971,8 +992,8 @@ export class Checkpointer {
     await at('manifest');
     if (before.get(refs.manifest) !== manifestCommit || branch !== manifestCommit) {
       await push([
-        ...(before.get(refs.manifest) === manifestCommit ? [] : [{ revision: manifestCommit, ref: refs.manifest }]),
-        ...(branch === manifestCommit ? [] : [{ revision: manifestCommit, ref: part.recovery_ref }]),
+        ...(before.get(refs.manifest) === manifestCommit ? [] : [{ revision: manifestCommit, ref: refs.manifest, expect: null }]),
+        ...(branch === manifestCommit ? [] : [{ revision: manifestCommit, ref: part.recovery_ref, expect: branch ?? null }]),
       ]);
     }
     await at('verify-manifest');
@@ -1139,6 +1160,8 @@ export class Checkpointer {
     if (status.target === null) return { ...status, state: 'not-configured', upToDate: false };
     if (row.lifecycle !== 'active') return { ...status, state: 'blocked', reason: 'not-active' };
     if (this.options.config === null) return { ...status, state: 'blocked', reason: 'no-transport' };
+    // Not private: nothing is uploaded until the provider again answers private; the obligation is kept.
+    if (row.failure_reason === RECOVERY_NOT_PRIVATE) return { ...status, state: 'blocked', reason: RECOVERY_NOT_PRIVATE, ...retry };
     if (status.inFlight !== undefined) return { ...status, state: failures > 0 ? 'retrying' : 'in-flight', ...reason, ...retry };
     if (covered >= needed) return { ...status, state: status.lastRecoverable === undefined ? 'idle' : 'covered' };
     if (failures > 0) return { ...status, state: 'retrying', ...reason, ...retry };

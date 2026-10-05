@@ -84,6 +84,7 @@ export class FakeCredentials implements PublicationCredentialSource {
         owner: evidence.repository.owner,
         name: evidence.repository.name,
         credential: { username: 'x-access-token', secret: this.secret },
+        private: evidence.repository.private,
       };
     }
     if (evidence.kind === 'not-granted') return { kind: 'not-granted', reason: evidence.reason };

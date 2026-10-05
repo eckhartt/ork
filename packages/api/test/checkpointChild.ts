@@ -41,7 +41,7 @@ const { service, diagnosis } = await startApiService({
   publication: {
     transport: { scheme: 'file', root: config.remoteRoot },
     // A fixture-only grant: the file transport names the repository by its stable ID.
-    credentials: { access: async () => ({ kind: 'granted', owner: 'acme', name: 'fixture', credential: { username: 'x-access-token', secret: 'fixture-child-token' } }) },
+    credentials: { access: async () => ({ kind: 'granted', owner: 'acme', name: 'fixture', credential: { username: 'x-access-token', secret: 'fixture-child-token' }, private: true }) },
   },
   checkpoints: {
     scanMs: 0,

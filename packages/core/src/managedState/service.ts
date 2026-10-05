@@ -410,8 +410,16 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
     // retry time and safe failure reason, and its last recoverable
     // checkpoint. Worker bookkeeping: none of it advances a recovery-needed
     // sequence; only the completion transaction advances `covered`.
+    // `graph_registration.recovery_installation_id` is the App installation
+    // the private recovery repository was resolved through at registration
+    // (it may differ from the graph repository's); a registration made
+    // before it existed is given the graph's installation, which is all it
+    // could have been checked through, and the upload check verifies it.
     name: '0007-recovery-checkpoints',
     sql: `
+      alter table graph_registration add column recovery_installation_id text
+        check (recovery_installation_id is null or (recovery_installation_id glob '[1-9]*' and recovery_installation_id not glob '*[^0-9]*'));
+      update graph_registration set recovery_installation_id = installation_id where recovery_repository_id is not null;
       create table recovery_checkpoint (
         checkpoint_id text primary key,
         service_id text not null,

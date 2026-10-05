@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { gitSeam, type GitInvocation, type GitResult, type GitSeam, type GitSpawn } from '../git.js';
 import { isUlid } from '../ids.js';
@@ -616,9 +616,14 @@ function remoteOf(
  * own owner-only `checkpoints/<checkpoint ID>.export.json|manifest.json`;
  * the URL comes from the trusted transport and the repository the connector
  * named, the credential only through the child's environment. Never a
- * caller URL, path, refspec, `+`, `--force`, deletion or wildcard: a local
- * pin is created against the all-zero old value and never moves, and a
- * remote ref is only ever created or fast-forwarded by a plain push.
+ * caller URL, path, refspec, `+`, bare `--force`, deletion or wildcard: a
+ * local pin is created against the all-zero old value and never moves, and
+ * every remote update carries a lease built here from its validated ref and
+ * expected value — absent for an immutable checkpoint ref (create only),
+ * the observed commit for the recovery branch (compare-and-swap) — so a ref
+ * a racer wrote between inspection and push is refused, never moved.
+ * The commit's private index file is the caller's to remove: this module
+ * never unlinks.
  */
 export type CheckpointRequest =
   /** This checkpoint's local pins: `for-each-ref` under its prefix. */
@@ -638,8 +643,17 @@ export type CheckpointRequest =
     }
   /** `ls-remote --refs` of named checkpoint refs and the recovery branch. */
   | { kind: 'inspect'; target: CheckpointTarget; refs: string[]; credential?: PublicationCredential }
-  /** One atomic plain push of full object IDs to named checkpoint refs and the recovery branch. */
-  | { kind: 'push'; target: CheckpointTarget; updates: Array<{ revision: string; ref: string }>; credential?: PublicationCredential };
+  /**
+   * One atomic push of full object IDs to named checkpoint refs and the
+   * recovery branch, each under a lease: `expect` null means the ref must
+   * be absent; a full object ID means the ref must still be exactly that.
+   */
+  | {
+      kind: 'push';
+      target: CheckpointTarget;
+      updates: Array<{ revision: string; ref: string; expect: string | null }>;
+      credential?: PublicationCredential;
+    };
 
 /** The private recovery repository: the configured transport and the repository the connector named. */
 export interface CheckpointTarget {
@@ -729,11 +743,16 @@ export function checkpointArgs(
     }
     case 'push': {
       const updates = Array.isArray(request.updates) && request.updates.length > 0 && request.updates.length <= 4 ? request.updates : refuse('a push names 1 to 4 updates');
-      const refspecs = updates.map((u) => `${full(u?.revision)}:${remoteRef(u?.ref)}`);
+      const refs = updates.map((u) => remoteRef(u?.ref));
+      if (new Set(refs).size !== refs.length) refuse('a push names each ref once');
+      const refspecs = updates.map((u, i) => `${full(u.revision)}:${refs[i]}`);
+      if (!updates.every((u) => u.expect === null || (typeof u.expect === 'string' && FULL_COMMIT.test(u.expect)))) refuse('a lease expects absence or one full object ID');
+      // The lease is built here, per validated ref: empty (absent) or one full object ID. Never a caller option.
+      const leases = updates.map((u, i) => `--force-with-lease=${refs[i]}:${u.expect === null ? '' : full(u.expect)}`);
       const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
       return [
         {
-          args: [...base, 'push', '--porcelain', '--atomic', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', url, ...refspecs],
+          args: [...base, 'push', '--porcelain', '--atomic', '--no-verify', '--no-follow-tags', '--recurse-submodules=no', '--no-signed', ...leases, url, ...refspecs],
           env,
           remote: true,
         },
@@ -1037,7 +1056,9 @@ export interface ManagedGraph {
   /**
    * The recovery checkpoint worker's own supervised capability
    * (`checkpointArgs`). Never reachable through `spawn`. An aborted `signal`
-   * stops a remote child, as publication's does.
+   * stops a remote child, as publication's does. A `commit` leaves its
+   * private index file (`checkpoints/<checkpoint ID>.index`) for the caller
+   * to remove; the next commit's `read-tree --empty` resets it regardless.
    */
   checkpoint(request: CheckpointRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
@@ -1384,7 +1405,6 @@ class ManagedGraphImpl implements ManagedGraph {
         if (!FULL_COMMIT.test(tree)) return { code: 1, stdout: '', stderr: 'write-tree did not name a tree' };
       }
     }
-    if (request.kind === 'commit') rmSync(join(checkpointDirectory(this.input.root), `${request.checkpointId}.index`), { force: true });
     return last;
   }
 

@@ -4,10 +4,11 @@ import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { CHECKPOINT_COALESCE_MS, type CheckpointStep, type RecoveryStatus } from '../src/index.js';
+import { CHECKPOINT_COALESCE_MS, RECOVERY_NOT_PRIVATE, type CheckpointStep, type RecoveryStatus } from '../src/index.js';
 import {
   RECOVERY_REF,
   acceptedOf,
+  bare,
   catchUp,
   cpFixture,
   cpRef,
@@ -640,4 +641,158 @@ describe.skipIf(!READY)('no-op receipts and process death', () => {
       await stop(service);
     });
   }
+});
+
+describe.skipIf(!READY)('review fixes: recovery installation, privacy at upload, leased refs', () => {
+  it('M1: a recovery repository under another App installation is resolved, stored and uploaded through its own installation', async () => {
+    const f = await cpFixture();
+    // A private backup organisation with its own installation; the graph's installation cannot reach it.
+    f.gh.install('7002').grant('7002', { repositoryId: '1006', owner: 'backup-org', name: 'vault', private: true });
+    f.gh.grant('7001', { repositoryId: '1005', owner: 'acme', name: 'third', private: true });
+    // A strict provider: an installation token reaches only that installation's repositories (no search elsewhere).
+    // Asked through the graph's installation, the vault is not granted — what an unstored recovery installation would get.
+    const asked: string[] = [];
+    const lenient = f.credentials.access.bind(f.credentials);
+    f.credentials.access = async (repositoryId, installationId) => {
+      asked.push(`${repositoryId}@${installationId}`);
+      const evidence = await f.gh.check(repositoryId, installationId);
+      if (evidence.kind === 'granted' && evidence.grant.installationId !== installationId) return { kind: 'not-granted', reason: 'not-selected' };
+      return lenient(repositoryId, installationId);
+    };
+    expect((await f.credentials.access('1006', '7001')).kind).toBe('not-granted');
+    bare(f.remoteRoot, '1005');
+    const vault = bare(f.remoteRoot, '1006');
+    const reg = await f.service.registry.register(ADMIN, { repository: 'acme/third', recoveryRepository: 'backup-org/vault', recoveryRef: RECOVERY_REF });
+    const act = await f.service.registry.activate(ADMIN, { graph: reg.registration.graphId });
+    const stored = peek(f.roots, (db) =>
+      db.query('select installation_id as g, recovery_installation_id as r from graph_registration where graph_id = ?').get(reg.registration.graphId),
+    );
+    expect(stored).toEqual({ g: '7001', r: '7002' });
+    const c = { graphId: reg.registration.graphId, generation: act.generation, repositoryId: '1005', recoveryRepositoryId: '1006', recoveryRemote: vault, repo: '' };
+    await create(f, c);
+    await catchUp(f, c);
+    const s = status(f, c.graphId);
+    expect(s, JSON.stringify(s)).toMatchObject({ state: 'covered', upToDate: true });
+    expect(remoteRef(vault, RECOVERY_REF)).toBe(s.lastRecoverable!.manifestCommit);
+    expect(asked.filter((a) => a.startsWith('1006@'))).toEqual(expect.arrayContaining(['1006@7002']));
+    expect(asked.filter((a) => a === '1006@7001')).toHaveLength(1);
+    expect(exportOf(vault, s.lastRecoverable!.manifestCommit)).toMatchObject({
+      graph: { registration: { installationId: '7001', recovery: { repositoryId: '1006', installationId: '7002' } } },
+    });
+    // Losing that installation's grant blocks the target with its obligations kept; the graph's own installation is not asked instead.
+    f.gh.revoke('7002', '1006');
+    await create(f, c);
+    const report = await pass(f);
+    expect(report.failed).toEqual([{ graphId: c.graphId, reason: 'recovery-access-not-granted' }]);
+    expect(sequences(f, c).covered).toBeLessThan(sequences(f, c).needed);
+    await stop(f.service);
+  });
+
+  it('M2: a recovery repository made public receives nothing; the block is durable and visible, and lifts only when private again', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    const first = await covered(f, a);
+    const before = remoteRefs(a.recoveryRemote);
+    // The provider now answers public (made public, or transferred somewhere public) for the same stable repository.
+    f.gh.grant('7001', { repositoryId: '1002', owner: 'acme', name: 'plans-recovery', private: false });
+    await create(f, a);
+    const report = await pass(f);
+    expect(report.failed).toEqual([{ graphId: a.graphId, reason: RECOVERY_NOT_PRIVATE }]);
+    expect(remoteRefs(a.recoveryRemote)).toEqual(before);
+    expect(status(f, a.graphId)).toMatchObject({ state: 'blocked', reason: RECOVERY_NOT_PRIVATE, upToDate: false, lastRecoverable: { checkpointId: first.checkpointId } });
+    // Durable across restart: still blocked, still nothing uploaded.
+    await stop(f.service);
+    const service = await startCheckpointing(f);
+    const g = { ...f, service };
+    await service.checkpointer.settled();
+    expect(service.checkpointer.status(a.graphId)).toMatchObject({ state: 'blocked', reason: RECOVERY_NOT_PRIVATE });
+    expect(peek(f.roots, (db) => db.query('select failure_reason as r from graph_checkpoint where graph_id = ?').get(a.graphId))).toEqual({ r: RECOVERY_NOT_PRIVATE });
+    expect(remoteRefs(a.recoveryRemote)).toEqual(before);
+    // Private again: the retained obligation completes at its next retry.
+    f.gh.grant('7001', { repositoryId: '1002', owner: 'acme', name: 'plans-recovery', private: true });
+    f.clock.advance(300_000);
+    await service.checkpointer.settled();
+    await catchUp(g, a);
+    expect(service.checkpointer.status(a.graphId)).toMatchObject({ state: 'covered', upToDate: true });
+    await stop(service);
+  });
+
+  it('M3: a racer creating an immutable checkpoint ref at an ancestor between inspect and push is refused, the remote unchanged', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    await create(f, a);
+    await create(f, a);
+    const revision = acceptedOf(f, a);
+    const ancestor = git(a.repo, 'rev-parse', `${revision}^`);
+    let raced: string | null = null;
+    f.hooks.beforePush = (graphId, refs) => {
+      const graphRef = refs.find((r) => r.endsWith('/graph'));
+      if (graphId !== a.graphId || graphRef === undefined || raced !== null) return;
+      // A plain push would fast-forward this to the pinned revision and verification would then pass.
+      git(a.repo, 'push', '--quiet', a.recoveryRemote, `${ancestor}:${graphRef}`);
+      raced = graphRef;
+    };
+    const report = await pass(f);
+    expect(report.failed).toEqual([{ graphId: a.graphId, reason: 'remote-rejected' }]);
+    expect(remoteRef(a.recoveryRemote, raced!)).toBe(ancestor);
+    // Atomic: the export ref beside it was not created either, and no manifest or branch exists.
+    expect(Object.keys(remoteRefs(a.recoveryRemote)).sort()).toEqual([raced!]);
+    expect(status(f, a.graphId)).toMatchObject({ state: 'retrying', inFlight: { checkpointId: report.captured } });
+    // The retry sees a different object under the immutable ref: a conflict, never moved.
+    f.clock.advance(5_000);
+    await f.service.checkpointer.settled();
+    expect(status(f, a.graphId)).toMatchObject({ reason: 'remote-checkpoint-conflict', inFlight: { checkpointId: report.captured } });
+    expect(remoteRef(a.recoveryRemote, raced!)).toBe(ancestor);
+    expect(sequences(f, a).covered).toBe(0);
+    await stop(f.service);
+  });
+
+  it('M3: a racer moving the recovery branch to an older manifest between inspect and push is refused (compare-and-swap)', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    const m1 = await covered(f, a);
+    await create(f, a);
+    const m2 = await covered(f, a);
+    await create(f, a);
+    let raced = false;
+    f.hooks.beforePush = (graphId, refs) => {
+      if (graphId !== a.graphId || !refs.includes(RECOVERY_REF) || raced) return;
+      // Back to the first manifest — an ancestor of the new one, so a plain push would fast-forward over it.
+      git(a.recoveryRemote, 'update-ref', RECOVERY_REF, m1.manifestCommit);
+      raced = true;
+    };
+    const report = await pass(f);
+    expect(raced).toBe(true);
+    expect(report.failed).toEqual([{ graphId: a.graphId, reason: 'remote-rejected' }]);
+    expect(remoteRef(a.recoveryRemote, RECOVERY_REF)).toBe(m1.manifestCommit);
+    // Atomic: the new immutable manifest ref was not created beside the refused branch update.
+    expect(remoteRef(a.recoveryRemote, cpRef(report.captured!, a, 'manifest'))).toBeNull();
+    expect(status(f, a.graphId)).toMatchObject({ state: 'retrying', lastRecoverable: { checkpointId: m2.checkpointId } });
+    f.clock.advance(5_000);
+    await f.service.checkpointer.settled();
+    expect(status(f, a.graphId)).toMatchObject({ reason: 'recovery-ref-divergent' });
+    expect(remoteRef(a.recoveryRemote, RECOVERY_REF)).toBe(m1.manifestCommit);
+    await stop(f.service);
+  });
+
+  it('M4: a commit leaves no private index behind, whatever its outcome', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    await create(f, a);
+    let fail = true;
+    f.hooks.before = (step) => {
+      if (step === 'artifacts' && fail) {
+        fail = false;
+        throw new Error('injected after both commits');
+      }
+    };
+    const report = await pass(f);
+    const dir = join(f.roots.home, 'graphs', a.graphId, 'checkpoints');
+    const files = () => (Bun.spawnSync(['ls', dir]).stdout.toString().split('\n').filter((n) => n.length > 0)).sort();
+    expect(files()).toEqual([`${report.captured}.export.json`, `${report.captured}.manifest.json`]);
+    f.clock.advance(5_000);
+    await f.service.checkpointer.settled();
+    expect(files()).toEqual([`${report.captured}.export.json`, `${report.captured}.manifest.json`]);
+    await stop(f.service);
+  });
 });

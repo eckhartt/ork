@@ -144,7 +144,9 @@ describe.skipIf(!READY)('service migration 0006-history-import', () => {
     });
     expect(migrated.applied).toEqual(SERVICE_MIGRATIONS.slice(OLDER.length).map((m) => m.name));
     expect(migrated.applied[0]).toBe('0006-history-import');
-    expect(read('select * from graph_registration')).toEqual(before);
+    // Every row and column intact; later migrations (0007) may add columns beside them.
+    const after = read('select * from graph_registration') as Array<Record<string, unknown>>;
+    expect(after.map((row) => Object.fromEntries(Object.keys((before as Array<Record<string, unknown>>)[0]!).map((k) => [k, row[k]])))).toEqual(before);
 
     const again = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
     expect(again.diagnosis.state).toBe('ready');

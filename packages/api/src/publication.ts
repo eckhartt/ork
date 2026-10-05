@@ -92,7 +92,14 @@ export type PublicationTransport = PublicationRequest['target']['transport'];
 
 /** What the connector answers before an attempt: the stable repository's current name and a short-lived credential, or why not. */
 export type PublicationAccess =
-  | { kind: 'granted'; owner: string; name: string; credential: PublicationCredential }
+  | {
+      kind: 'granted';
+      owner: string;
+      name: string;
+      credential: PublicationCredential;
+      /** The provider's current visibility of the repository; checkpoints upload only to one positively private. */
+      private?: boolean;
+    }
   | { kind: 'not-granted'; reason: string }
   | { kind: 'degraded'; reason: DegradedReason };
 

@@ -71,19 +71,35 @@ describe('checkpointArgs', () => {
     refused({ kind: 'commit', checkpointId: CP, entries: [{ name: 'export.json', blob: REV }], message: 'm', date: 'yesterday' });
   });
 
-  it('reaches only the configured remote, with checkpoint refs and a refs/heads/ branch: plain atomic push, no force or deletion', () => {
-    const [push] = args({ kind: 'push', target, updates: [{ revision: REV, ref: GRAPH_REF }, { revision: REV, ref: 'refs/heads/ork-recovery' }] });
+  it('reaches only the configured remote, with checkpoint refs and a refs/heads/ branch: leased atomic push, no force or deletion', () => {
+    const PREV = 'b'.repeat(40);
+    const [push] = args({
+      kind: 'push',
+      target,
+      updates: [
+        { revision: REV, ref: GRAPH_REF, expect: null },
+        { revision: REV, ref: 'refs/heads/ork-recovery', expect: PREV },
+      ],
+    });
     const w = words(push!.args);
     expect(w.slice(0, 1)).toEqual(['push']);
     expect(w).toContain('--atomic');
+    // Built here per validated ref: create-only (expect absent) and compare-and-swap (expect the observed commit).
+    expect(w.filter((a) => a.startsWith('--force'))).toEqual([`--force-with-lease=${GRAPH_REF}:`, `--force-with-lease=refs/heads/ork-recovery:${PREV}`]);
     expect(w.slice(-3)).toEqual([`file://${join(root, '1002.git')}`, `${REV}:${GRAPH_REF}`, `${REV}:refs/heads/ork-recovery`]);
-    expect(w.join(' ')).not.toMatch(/--force|--mirror|--delete|\+/);
+    expect(w.join(' ')).not.toMatch(/--force(?!-with-lease=)|--mirror|--delete|\+/);
     for (const ref of [`+${GRAPH_REF}`, 'refs/tags/v1', 'refs/heads/*', `refs/ork-recovery/checkpoints/${CP}/${GRAPH}/other`, ':refs/heads/x', 'refs/heads/a..b']) {
-      refused({ kind: 'push', target, updates: [{ revision: REV, ref }] });
+      refused({ kind: 'push', target, updates: [{ revision: REV, ref, expect: null }] });
     }
-    refused({ kind: 'push', target, updates: [{ revision: '', ref: GRAPH_REF }] });
-    refused({ kind: 'push', target: { ...target, repository: '../1002.git' }, updates: [{ revision: REV, ref: GRAPH_REF }] });
-    refused({ kind: 'push', target: { transport: { scheme: 'ssh', host: 'x' }, repository: 'a/b' }, updates: [{ revision: REV, ref: GRAPH_REF }] });
+    // A lease's expected value is absent or one full object ID — never an option, a ref name or text.
+    for (const expectValue of ['', 'HEAD', 'main', `${PREV} --force`, 'b'.repeat(39)]) {
+      refused({ kind: 'push', target, updates: [{ revision: REV, ref: GRAPH_REF, expect: expectValue }] });
+    }
+    refused({ kind: 'push', target, updates: [{ revision: REV, ref: GRAPH_REF }] });
+    refused({ kind: 'push', target, updates: [{ revision: REV, ref: GRAPH_REF, expect: null }, { revision: REV, ref: GRAPH_REF, expect: null }] });
+    refused({ kind: 'push', target, updates: [{ revision: '', ref: GRAPH_REF, expect: null }] });
+    refused({ kind: 'push', target: { ...target, repository: '../1002.git' }, updates: [{ revision: REV, ref: GRAPH_REF, expect: null }] });
+    refused({ kind: 'push', target: { transport: { scheme: 'ssh', host: 'x' }, repository: 'a/b' }, updates: [{ revision: REV, ref: GRAPH_REF, expect: null }] });
     const [inspect] = args({ kind: 'inspect', target, refs: [GRAPH_REF] });
     expect(words(inspect!.args).slice(0, 2)).toEqual(['ls-remote', '--refs']);
     refused({ kind: 'inspect', target, refs: ['refs/*'] });
@@ -93,7 +109,7 @@ describe('checkpointArgs', () => {
     const [push] = args({
       kind: 'push',
       target: { transport: { scheme: 'https', host: 'github.com' }, repository: 'acme/plans-recovery' },
-      updates: [{ revision: REV, ref: GRAPH_REF }],
+      updates: [{ revision: REV, ref: GRAPH_REF, expect: null }],
       credential: { username: 'x-access-token', secret: 'fixture-secret-value' },
     });
     expect(push!.args.join(' ')).not.toContain('fixture-secret-value');
