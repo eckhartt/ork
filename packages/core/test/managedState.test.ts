@@ -23,16 +23,11 @@ import type { ServerMutationOutcome } from '../src/store.js';
 import {
   ENROLLMENT_FILE,
   ORK_ALREADY_INITIALIZED,
-  ORK_GIT_CONFIG,
   ORK_HOST_STATE_HELD,
-  ORK_MANAGED_ROOT,
   ORK_NOT_INITIALIZED,
   ORK_RECOVERY_REQUIRED,
   ORK_SCHEMA_NEWER,
-  ORK_SERVICE_HELD,
   ORK_WITNESS_WRITE,
-  ORK_REPO_HELD,
-  ORK_ADMISSION_CLOSED,
   ProtectedDatabase,
   SERVICE_MIGRATIONS,
   WITNESS_DIR,
@@ -47,7 +42,8 @@ import {
   type ManagedStateService,
   type Migration,
   type TransactionFaults,
-} from '../src/supervised.js';
+} from '../src/managedState.js';
+import { ORK_REPO_HELD, ORK_ADMISSION_CLOSED, ORK_GIT_CONFIG, ORK_MANAGED_ROOT, ORK_SERVICE_HELD } from '../src/supervised.js';
 import { OrkError } from '../src/types.js';
 
 /**
@@ -68,7 +64,7 @@ const HOST = serviceHostPath();
 const LINUX = process.platform === 'linux';
 const MODERN_GIT = process.env.ORK_MANAGED_TEST_GIT ?? null;
 const IDENTITY = { name: 'ork-test-service', email: 'service@ork.invalid' };
-const SUPERVISED = fileURLToPath(new URL('../src/supervised.ts', import.meta.url));
+const MANAGED_STATE = fileURLToPath(new URL('../src/managedState.ts', import.meta.url));
 const SERVICE_READY = LINUX && HOST !== null && MODERN_GIT !== null;
 
 /**
@@ -467,6 +463,82 @@ describe('a protected database and its witness', () => {
       expect(parseWitness(readFileSync(join(held.path, 'service.witness.json'), 'utf8'))!.sequence).toBe(1);
     } finally {
       db.close();
+      held.close();
+    }
+  });
+
+  it('an out-of-band commit while open — un-revoking without moving the sequence — closes admission before it is read or blessed', () => {
+    const { options, db, held } = fresh('service', MIGRATIONS);
+    try {
+      db.transact((tx) => tx.query("insert into fixture_credential values ('k1', 'read-write', 'revoked')").run());
+      const witness = readFileSync(join(held.path, 'service.witness.json'), 'utf8');
+      const rogue = new Database(options.path, { readwrite: true });
+      rogue.run("update fixture_credential set revoked_at = null where credential_id = 'k1'");
+      rogue.close();
+      // A read refuses rather than serving the un-revoked credential.
+      expectThrowsCode(() => db.read((tx) => tx.query('select revoked_at from fixture_credential').get()), ORK_RECOVERY_REQUIRED);
+      expect(db.admission).toMatchObject({ open: false, reason: expect.stringMatching(/written by another connection.*data_version/) });
+      // The next transaction refuses; the witness is not advanced over the edit.
+      expectThrowsCode(() => db.transact((tx) => tx.query("insert into fixture_credential values ('k2', 'read-only', null)").run()), ORK_RECOVERY_REQUIRED);
+      expect(readFileSync(join(held.path, 'service.witness.json'), 'utf8')).toBe(witness);
+      expect(rows(options.path, "select * from fixture_credential where credential_id = 'k2'")).toEqual([]);
+    } finally {
+      db.close();
+    }
+    try {
+      // Reopening finds the edit against the witness: same sequence, different state.
+      const reopened = ProtectedDatabase.open(options);
+      expect(reopened.database).toBeNull();
+      expect(reopened.verdict.reasons[0]!.message).toMatch(/logical state differs from the witness at the same sequence/);
+    } finally {
+      held.close();
+    }
+  });
+
+  it('the transaction checks for other writers under its own write lock, so an edit racing the check cannot slip in', () => {
+    const faults: TransactionFaults = {};
+    const { options, db, held } = fresh('service', MIGRATIONS, faults);
+    try {
+      db.transact((tx) => tx.query("insert into fixture_credential values ('k1', 'read-write', 'revoked')").run());
+      // While this transaction holds the write lock, another connection cannot commit at all.
+      let blocked: string | null = null;
+      faults.beforeWitness = () => {
+        const rogue = new Database(options.path, { readwrite: true });
+        try {
+          rogue.run('pragma busy_timeout = 0');
+          rogue.run("update fixture_credential set revoked_at = null where credential_id = 'k1'");
+        } catch (err) {
+          blocked = (err as Error).message;
+        } finally {
+          rogue.close();
+        }
+      };
+      db.transact((tx) => tx.query("insert into fixture_receipt values ('r', 'committed', 0, 'x')").run());
+      expect(blocked).toMatch(/locked|busy/i);
+      delete faults.beforeWitness;
+      expect(rows(options.path, "select revoked_at from fixture_credential where credential_id = 'k1'")).toEqual([{ revoked_at: 'revoked' }]);
+      // Its own commits never trip the check.
+      db.transact((tx) => tx.query("insert into fixture_receipt values ('s', 'committed', 0, 'x')").run());
+      expect(db.read((tx) => tx.query('select count(*) as n from fixture_receipt').get())).toEqual({ n: 2n });
+      expect(db.admission.open).toBe(true);
+    } finally {
+      db.close();
+      held.close();
+    }
+  });
+
+  it('a database edited between open and its first transaction is caught too', () => {
+    const { options, db, held } = fresh('service', MIGRATIONS);
+    db.close();
+    try {
+      const reopened = ProtectedDatabase.open(options).database!;
+      const rogue = new Database(options.path, { readwrite: true });
+      rogue.run("insert into fixture_credential values ('planted', 'read-write', null)");
+      rogue.close();
+      expectThrowsCode(() => reopened.transact(() => undefined), ORK_RECOVERY_REQUIRED);
+      expect(reopened.admission.state).toBe('maintenance');
+      reopened.close();
+    } finally {
       held.close();
     }
   });
@@ -912,7 +984,7 @@ describe.skipIf(!SERVICE_READY)('interruption after the witness, and controlled 
     writeFileSync(
       script,
       `
-      import { startManagedState, SERVICE_MIGRATIONS } from ${JSON.stringify(SUPERVISED)};
+      import { startManagedState, SERVICE_MIGRATIONS } from ${JSON.stringify(MANAGED_STATE)};
       const migrations = [...SERVICE_MIGRATIONS, ${JSON.stringify(FIXTURE)}];
       migrations[migrations.length - 1].onRestore = undefined;
       const { service, diagnosis } = await startManagedState({

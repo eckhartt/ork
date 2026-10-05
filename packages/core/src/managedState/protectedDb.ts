@@ -52,6 +52,19 @@ import {
  * indistinguishable, and re-enrollment would silently drop an acknowledged
  * transaction.
  *
+ * **Out-of-band writers while open.** Step 1 also compares SQLite's
+ * `data_version` with the value this connection recorded, inside the same
+ * write lock: any commit by another connection since this one last verified
+ * the state — even one that leaves the sequence alone, such as un-revoking a
+ * credential — changes it, and admission closes before the change can be
+ * read, let alone blessed by the next witness. Reads check it too, inside a
+ * read transaction, so a tampered row is never served. The baseline is taken
+ * under the write lock together with the state it vouches for (at create and
+ * open); this connection's own commits never change it. What `data_version`
+ * cannot see is a write that bypasses SQLite (raw page edits by a same-user
+ * program); like every deliberate bypass of these controls it is outside the
+ * exclusion boundary (§9), and such a file may not even be coherent SQLite.
+ *
  * If the process dies between 4 and 5, the witness leads the database and the
  * next start refuses into maintenance. If the witness may have advanced and
  * the commit then fails, or its outcome is unknown, admission to this
@@ -368,6 +381,10 @@ function configure(db: Database): void {
 
 const now = (): string => new Date().toISOString();
 
+/** This connection's `data_version`: changes whenever another connection commits. */
+const dataVersion = (db: Database): number =>
+  Number(db.query<{ data_version: bigint | number }, []>('pragma data_version').get()!.data_version);
+
 /** What `ProtectedDatabase.open` found. */
 export interface OpenVerdict {
   state: 'ready' | 'maintenance';
@@ -393,6 +410,8 @@ export class ProtectedDatabase {
     /** The held SQLite main file. */
     readonly mainFile: Retained,
     expected: Witness,
+    /** `data_version` when the state above was last verified on this connection. */
+    private readonly baselineVersion: number,
   ) {
     this.expectedState = expected;
   }
@@ -495,10 +514,11 @@ export class ProtectedDatabase {
         }
         witnessMayExist = true;
         options.faults?.beforeCommit?.();
+        const baseline = dataVersion(db);
         db.run('commit');
         const confirmed = { ...witness, committed: true };
         writeWitness(options.witnessDir, confirmed, options.faults?.confirm);
-        return new ProtectedDatabase(options, db, mainFile, confirmed);
+        return new ProtectedDatabase(options, db, mainFile, confirmed, baseline);
       } catch (err) {
         if (db.inTransaction) db.run('rollback');
         throw err;
@@ -563,7 +583,17 @@ export class ProtectedDatabase {
         return refuse(ORK_RECOVERY_REQUIRED, `${path} is in ${mode?.journal_mode ?? 'no'} journal mode; this service only writes WAL`);
       }
       configure(db);
-      const state = readDatabaseState(db, kind, options.migrations);
+      // The state and the data_version baseline are read under the write
+      // lock together, so no other connection can commit between them.
+      let state: DatabaseState;
+      let baseline: number;
+      db.run('begin immediate');
+      try {
+        state = readDatabaseState(db, kind, options.migrations);
+        baseline = dataVersion(db);
+      } finally {
+        db.run('rollback');
+      }
       verdict.database = state;
       if (state.kindRecorded !== kind) {
         verdict.reasons.push({ code: ORK_RECOVERY_REQUIRED, message: `${path} is a ${state.kindRecorded} database, not ${kind}` });
@@ -596,7 +626,7 @@ export class ProtectedDatabase {
         return { database: null, verdict };
       }
       verdict.state = 'ready';
-      return { database: new ProtectedDatabase(options, db, mainFile, witness!), verdict };
+      return { database: new ProtectedDatabase(options, db, mainFile, witness!, baseline), verdict };
     } catch (err) {
       close();
       return refuse((err as OrkError).code ?? ORK_RECOVERY_REQUIRED, (err as Error).message);
@@ -635,7 +665,30 @@ export class ProtectedDatabase {
   read<T>(fn: (db: Database) => T): T {
     if (!this.admissionState.open) this.refuseClosed();
     this.checkBoundary();
-    return fn(this.db);
+    if (this.inTransaction) return fn(this.db);
+    // One read snapshot: started by the first select, checked against the
+    // baseline, then read. A commit by another connection after the check
+    // is outside this snapshot and is caught by the next check.
+    const db = this.db;
+    db.run('begin');
+    try {
+      db.query('select sequence from ork_database where singleton = 1').get();
+      this.checkNoOtherWriter();
+      return fn(db);
+    } finally {
+      if (db.inTransaction) db.run('rollback');
+    }
+  }
+
+  /** Close admission if another connection has committed since the state was verified. */
+  private checkNoOtherWriter(): void {
+    const now = dataVersion(this.db);
+    if (now !== this.baselineVersion) {
+      this.closeAdmission(
+        `the ${this.kind} database was written by another connection while this service held it (data_version ${this.baselineVersion} → ${now})`,
+      );
+      this.refuseClosed();
+    }
   }
 
   /**
@@ -737,6 +790,7 @@ export class ProtectedDatabase {
 
   /** Inside the write lock: the database and the witness on disk must both still be what this process left. */
   private checkStillExpected(expected: Witness): void {
+    this.checkNoOtherWriter();
     const row = this.db
       .query<{ incarnation: string; sequence: bigint | number }, []>(
         'select incarnation, sequence from ork_database where singleton = 1',
