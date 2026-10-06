@@ -50,6 +50,9 @@ describe('the API server package', () => {
           (file === 'mcp.ts' && MCP_SDK_ENTRIES.includes(spec)) ||
           (file === 'oauth.ts' && OAUTH_PROVIDER_ENTRIES.includes(spec)) ||
           (file === 'providerStore.ts' && spec === 'better-auth/adapters') ||
+          // The restore procedure verifies a checkpoint in a disposable workspace that is never an enrolled service
+          // home: it opens that workspace's supervised runner itself, and nothing else in this package does.
+          (file === 'restore.ts' && spec === '@ork/core/supervised') ||
           CORE_ENTRIES.includes(spec);
         expect(ok, `${file}: ${spec}`).toBe(true);
       }
@@ -85,6 +88,7 @@ describe('the API server package', () => {
         'recovery.ts',
         'refusal.ts',
         'registry.ts',
+        'restore.ts',
         'serve.ts',
         'service.ts',
       ].sort(),

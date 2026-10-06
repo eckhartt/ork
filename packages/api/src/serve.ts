@@ -428,6 +428,17 @@ function appConnector(config: NonNullable<ServeConfig['github']>): GitHubAppConn
   }
 }
 
+/**
+ * The trusted GitHub transport and App credentials a configuration names —
+ * what stopped-service restore retrieval reaches the private recovery
+ * repositories through, exactly as checkpoints were uploaded. Null when the
+ * configuration names no HTTPS publication host or no App.
+ */
+export function configuredTransport(config: ServeConfig): { transport: { scheme: 'https'; host: string }; credentials: GitHubAppConnector } | null {
+  if (config.publication === undefined || config.github === undefined) return null;
+  return { transport: { scheme: 'https', host: config.publication.host }, credentials: appConnector(config.github) };
+}
+
 /** The service options a configuration composes to. */
 export function serviceOptions(config: ServeConfig, log: (record: ServeLogRecord) => void): ApiServiceOptions {
   const runner = serviceHostPath();

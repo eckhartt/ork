@@ -157,7 +157,42 @@ A recovery checkpoint pairs a pinned graph revision with a private, versioned, n
 - **Failures keep obligations.** A failed or partial upload, a failed completion, a divergent recovery branch or a conflicting immutable ref keeps the part in flight, the previous checkpoint current and the obligation pending. Nothing remote is overwritten or forced. A restart resumes the pinned part (its export is checked against its recorded hash) and never captures newer content under its ID. A part whose pinned export is lost is abandoned with its reason, and a new capture covers the obligation. One graph's failure never blocks or clears another's.
 - **Export.** It holds the graph's registration and GitHub identity, access state, enrollment (the generation only as provenance), non-secret publication and recovery configuration, import provenance, registration history, terminal receipts and tombstones, checkpoint history and audit. It also holds service-wide principals, credential records without hashes, and audit outcomes that name no graph. It never holds another graph's rows, a key hash (checked before writing), OAuth state (its database is never read), App secrets, stream tickets, drafts, caches or presence. Graph claim tokens are graph data and travel in the pinned graph history.
 - **Status.** `Checkpointer.status` reports needed and covered sequences, any in-flight checkpoint, failures and the last recoverable checkpoint. It appears in the `sync` answer beside `publication` and in `ork admin service status` as `checkpoints`. The `publicationStatus` capability stays unadvertised. Checkpoint history is immutable and never deleted (triggers).
-- **Not in this slice:** restore from a checkpoint, retention, and a read-only status read.
+- **Not in this slice:** retention and a read-only status read. Restore is the administrator procedure below.
+
+## Restore from a recovery checkpoint
+
+`restore.ts` and the stopped-service commands `ork-api maintenance fence` and `maintenance restore select|stage|activate` (ticket `01M44WRRXV`) bring a service's private recovery checkpoints back into a fresh home. This is the ordinary manual procedure. The operator's runbook is in `deploy/README.md`.
+
+It is not rollback software, not failover and not a restore API. No graph operation, data key or OAuth carrier reaches it.
+
+- **Fence.** `fenceService` (core) takes both ownership locks of the former service. It reads each graph's checkpoint coverage from metadata its witness vouches for, and writes `fence.json` into the former host state. After that:
+  - start refuses `ORK_SERVICE_FENCED`, and so does every maintenance command except `inspect`;
+  - a `planned` fence refuses unless every graph's accepted history and included metadata are in its last recoverable checkpoint.
+- **Select.** This step runs in a private empty workspace, never the target home. Through the graph's supervised restore capability (`ManagedGraph.restore`), it fetches the recovery branch and one checkpoint's three immutable refs into create-only `refs/ork/restore/…`, with `fetch.fsckObjects`, no `+`, no wildcard and no tags. It then verifies:
+  - the manifest and export commit trees;
+  - the export blob ID, SHA-256 and size;
+  - the export schema and the service's migration ledger, which must be a prefix of this build's;
+  - every identity;
+  - that no credential field beyond restorable history is present;
+  - `fsck --full`;
+  - the format-4 authority, the loader, and the history and content inventories.
+
+  `selection.json` and the verified exports stay in the workspace.
+- **Stage.** `initializeRestoredService` (core) initializes two empty roots under the original service ID with a new incarnation. In that first transaction it loads:
+  - registrations, held `needs-recovery: restore-staged: <restore ID>`;
+  - access, registration history and import provenance;
+  - terminal receipts and tombstones;
+  - publication configuration, with the restored revision as target;
+  - the restored checkpoint, as the last recoverable one, so the next checkpoint fast-forwards the recovery branch;
+  - recovery sequences;
+  - principals;
+  - credentials, revoked and without hashes;
+  - audit, at its original positions.
+
+  Each graph is then fetched again, proved identical to the selection and enrolled with a fresh generation. No OAuth state is created.
+- **Activate.** This step needs evidence about the former service: its fence record, or a declaration that it is lost. A planned fence must cover exactly the restored checkpoints; a catastrophic recovery must pass `acceptLoss`, and its report states the loss boundary per graph. Every start-time check runs again. Then `renewGenerations` activates all graphs in one protected transaction, with registration events, a `service.restore` audit per graph, the recovery obligation, and a `restore-activated` maintenance record.
+
+After activation, old keys and grants never work again. Included receipts answer as they did. Operations after the checkpoint answer `ORK_OPERATION_NOT_FOUND`, and former generations refuse `ORK_STALE_GENERATION`.
 
 ## Serving, health and packaging
 

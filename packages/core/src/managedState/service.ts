@@ -710,8 +710,13 @@ function statIds(path: string): { dev: bigint; ino: bigint } {
   }
 }
 
-/** Take the host-state lock, then the home lock, and hold both roots open. Offline operations only. */
-function own(layout: ManagedStateLayout): Owned {
+/**
+ * Take the host-state lock, then the home lock, and hold both roots open.
+ * Offline operations only. A fenced service (`fenceService`) is refused
+ * here unless the caller only reads (`allowFenced`): nothing brings a fenced
+ * home back into authority.
+ */
+function own(layout: ManagedStateLayout, allowFenced = false): Owned {
   checkLayout(layout);
   const hostLock = acquirePermanentLock(join(layout.hostState, HOST_LOCK), (p) =>
     heldBy(p, ORK_HOST_STATE_HELD, `the host state ${layout.hostState}`),
@@ -732,6 +737,10 @@ function own(layout: ManagedStateLayout): Owned {
       checkPrivateDir(witnessPath, 'the witness directory');
       witnessDir = retain(witnessPath, 'dir', 'the witness directory');
       held.push(witnessDir);
+    }
+    if (!allowFenced) {
+      const fence = readFence(hostDir);
+      if (fence !== null) throw fencedError(fence);
     }
     return {
       hostLock,
@@ -772,6 +781,42 @@ export interface InitializeReport {
  * the next start reports maintenance — never a second automatic attempt.
  */
 export function initializeManagedService(layout: ManagedStateLayout & { faults?: TransactionFaults }): InitializeReport {
+  return initializeHome(layout, newServiceId(), (db, serviceId) => logMaintenance(db, 'initialize', { serviceId }));
+}
+
+/** A service ID as initialization mints it. */
+export const SERVICE_ID_RE = /^svc-[0-9a-f]{32}$/;
+
+/**
+ * Explicit administrator initialization of a **restored** service
+ * (specification `01M44SZ5ZZ` §11: "Preserve the original stable service and
+ * graph IDs only for this deliberate replacement"). Exactly as
+ * `initializeManagedService` — two empty private roots, nothing adopted,
+ * witness first and then commit — except that the service keeps the
+ * original `serviceId` its checkpoint names, and `populate` loads the
+ * restored metadata in the very transaction that creates the database. The
+ * database gets a new random incarnation, as every created database does;
+ * no graph is enrolled (stores are enrolled afterwards, each with a fresh
+ * generation) and no OAuth state exists, so no grant can be restored.
+ * `provenance` is recorded in the maintenance log; it must not carry a
+ * secret.
+ */
+export function initializeRestoredService(
+  layout: ManagedStateLayout & { faults?: TransactionFaults },
+  input: { serviceId: string; provenance: Record<string, unknown>; populate: (db: Database) => void },
+): InitializeReport {
+  if (!SERVICE_ID_RE.test(input.serviceId)) throw new OrkError(`${input.serviceId} is not a service ID`, 'ORK_VALIDATION');
+  return initializeHome(layout, input.serviceId, (db, serviceId) => {
+    logMaintenance(db, 'restore-initialize', { serviceId, ...input.provenance });
+    input.populate(db);
+  });
+}
+
+function initializeHome(
+  layout: ManagedStateLayout & { faults?: TransactionFaults },
+  serviceId: string,
+  init: (db: Database, serviceId: string) => void,
+): InitializeReport {
   checkLayout(layout);
   for (const [root, what] of [
     [layout.home, 'service home'],
@@ -800,7 +845,6 @@ export function initializeManagedService(layout: ManagedStateLayout & { faults?:
     try {
       mkdirSync(join(layout.home, 'graphs'), { mode: 0o700 });
       owned.homeDir.sync();
-      const serviceId = newServiceId();
       const path = join(layout.home, SERVICE_DB);
       const database = ProtectedDatabase.create(
         {
@@ -816,7 +860,7 @@ export function initializeManagedService(layout: ManagedStateLayout & { faults?:
             now(),
             osActor(),
           );
-          logMaintenance(db, 'initialize', { serviceId });
+          init(db, serviceId);
         },
       );
       const expected = database.expected;
@@ -962,6 +1006,12 @@ export interface ManagedStateService {
    * a reused value. Ordinary restart never calls this.
    */
   renewGeneration(graphId: string, alongside?: (db: Database, generation: string) => void): string;
+  /**
+   * `renewGeneration` for several admitted, ready graphs at once: one fresh
+   * opaque generation each, all in one protected transaction with
+   * `alongside` — a restore's activation is all of its graphs or none.
+   */
+  renewGenerations(graphIds: readonly string[], alongside?: (db: Database, generations: ReadonlyMap<string, string>) => void): Map<string, string>;
   /**
    * Advance a graph's accepted head, compare-and-set from the head it
    * replaces, in one protected transaction with `alongside` — so whatever
@@ -1202,6 +1252,13 @@ export async function startManagedState(
       ORK_NOT_INITIALIZED,
       `no enrollment in ${options.hostState}: the service is not initialized, and ordinary start never initializes it`,
     );
+  }
+  // A fenced service was replaced by a restore: it never serves again.
+  try {
+    const fence = readFence(hostDir);
+    if (fence !== null) return stopWith('maintenance', ORK_SERVICE_FENCED, fencedError(fence).message);
+  } catch (err) {
+    return stopWith('maintenance', (err as OrkError).code ?? ORK_SERVICE_FENCED, (err as Error).message);
   }
   if (enrollment.home !== resolve(options.home) || enrollment.hostState !== resolve(options.hostState)) {
     return stopWith(
@@ -1606,6 +1663,23 @@ export async function startManagedState(
       if (state !== undefined) state.generation = generation;
       return generation;
     },
+    renewGenerations(graphIds, alongside) {
+      if (graphIds.length === 0 || new Set(graphIds).size !== graphIds.length) throw new OrkError('name each graph once', 'ORK_VALIDATION');
+      for (const graphId of graphIds) service.graph(graphId); // each admitted and ready, under this service's held lock
+      const generations = new Map(graphIds.map((graphId) => [graphId, random256()] as const));
+      metadata.transact((db) => {
+        for (const [graphId, generation] of generations) {
+          const changed = db.query('update graph_enrollment set generation = ? where graph_id = ?').run(generation, graphId).changes;
+          if (changed !== 1) throw new OrkError(`graph ${graphId} is not enrolled`, 'ORK_GRAPH_NOT_FOUND');
+        }
+        alongside?.(db, generations);
+      });
+      for (const [graphId, generation] of generations) {
+        const state = graphState.get(graphId);
+        if (state !== undefined) state.generation = generation;
+      }
+      return generations;
+    },
     recordAcceptedHead(graphId, from, to, alongside) {
       metadata.transact((db) => {
         const changed = db
@@ -1831,6 +1905,8 @@ export interface MaintenanceReport {
   database: DatabaseState | null;
   /** What the classification permits: re-enrollment of a validated state, or only a verified restore. */
   permits: 'reenroll' | 'verified-restore' | 'migrate-or-restore';
+  /** The fence a restore left on this replaced service, if any: it then never starts or is maintained again. */
+  fence: ServiceFence | null;
 }
 
 /** Open a database file read-write without creating it, for maintenance reads and repairs. */
@@ -1863,7 +1939,7 @@ function classify(witness: Witness | null, state: DatabaseState | null): Metadat
  * holders named, if either is held) and changes nothing.
  */
 export function inspectManagedState(layout: ManagedStateLayout): MaintenanceReport {
-  const owned = own(layout);
+  const owned = own(layout, true);
   try {
     return inspectOwned(layout, owned);
   } finally {
@@ -1898,7 +1974,7 @@ function inspectOwned(layout: ManagedStateLayout, owned: Owned): MaintenanceRepo
       : classification === 'schema-behind'
         ? 'migrate-or-restore'
         : 'verified-restore';
-  return { enrollment, homeDrift, databaseFileDrift, classification, witness, database, permits };
+  return { enrollment, homeDrift, databaseFileDrift, classification, witness, database, permits, fence: readFence(owned.hostDir) };
 }
 
 /**
@@ -2112,6 +2188,199 @@ export function restoreVerified(layout: ManagedStateLayout, input: { source: str
       },
     });
     return { ...inspectOwned(layout, owned), superseded };
+  } finally {
+    owned.release();
+  }
+}
+
+// ── fencing a replaced service ──────────────────────────────────────────
+
+/**
+ * The fence a checkpoint restore leaves on the service it replaces
+ * (specification `01M44SZ5ZZ` §11: "ensure the former service is
+ * stopped/fenced before publishing the endpoint"). A file in the protected
+ * host state, outside the replaceable home and outside the database, so it
+ * outlives the process that wrote it and needs no metadata transaction of
+ * the service it fences: ordinary start refuses it (`maintenance`,
+ * `ORK_SERVICE_FENCED`), and so does every maintenance command but
+ * inspection. Nothing removes it; a home is never brought back into
+ * authority. A same-user program deliberately deleting it is outside the
+ * exclusion boundary, like any other bypass of these controls (§9).
+ *
+ * Fencing requires both ownership locks, so the service and every survivor
+ * have exited. It records, read from the stopped service's own metadata,
+ * how much of each graph's accepted history its last recoverable checkpoint
+ * covers — the evidence a planned restore needs.
+ */
+export const FENCE_FILE = 'fence.json';
+const FENCE_FORMAT = 'ork-fence-v1';
+/** The service was fenced by a restore that replaced it. */
+export const ORK_SERVICE_FENCED = 'ORK_SERVICE_FENCED';
+
+/** One graph's coverage at the moment its service was fenced. */
+export interface FencedGraph {
+  graphId: string;
+  acceptedHead: string;
+  recoveryNeededSequence: number;
+  recoveryCoveredSequence: number;
+  inFlightCheckpoint: string | null;
+  /** Operations still reserved, committing or held unknown. */
+  unresolvedOperations: number;
+  lastCheckpoint: { checkpointId: string; sequence: number; revision: string; manifestCommit: string } | null;
+  /** Every accepted change of this graph — history and included metadata — is in its last recoverable checkpoint. */
+  covered: boolean;
+}
+
+export interface ServiceFence {
+  format: typeof FENCE_FORMAT;
+  serviceId: string;
+  /** `planned`: every accepted change was checkpointed first. `catastrophic`: the loss boundary is the last checkpoint. */
+  mode: 'planned' | 'catastrophic';
+  reason: string;
+  fencedAt: string;
+  /** The checked OS identity, never a caller-supplied string. */
+  fencedBy: string;
+  metadata: { classification: MetadataClassification; incarnation: string | null; sequence: number | null; digest: string | null };
+  /** Each enrolled graph's coverage; null when the metadata could not be read as a state its witness vouches for. */
+  graphs: FencedGraph[] | null;
+}
+
+const fencedError = (fence: ServiceFence): OrkError =>
+  new OrkError(
+    `service ${fence.serviceId} was fenced at ${fence.fencedAt} by ${fence.fencedBy} (${fence.mode}: ${fence.reason}) because a restore replaces it; ` +
+      'a fenced service never starts or is maintained again',
+    ORK_SERVICE_FENCED,
+  );
+
+/** The fence on this host state, if any. One that cannot be read still fences. */
+function readFence(hostState: Retained): ServiceFence | null {
+  const path = join(hostState.path, FENCE_FILE);
+  if (!present(path)) return null;
+  let value: ServiceFence;
+  try {
+    value = JSON.parse(readPrivate(path, 'the fence record')) as ServiceFence;
+  } catch (err) {
+    throw new OrkError(`${path} fences this service but cannot be read (${(err as Error).message}); it still fences`, ORK_SERVICE_FENCED);
+  }
+  if (value?.format !== FENCE_FORMAT || typeof value.serviceId !== 'string' || (value.mode !== 'planned' && value.mode !== 'catastrophic')) {
+    throw new OrkError(`${path} fences this service but is not a fence record this build reads; it still fences`, ORK_SERVICE_FENCED);
+  }
+  return value;
+}
+
+/** Each enrolled graph's checkpoint coverage, read from a database its witness vouches for. Reads only. */
+function fenceCoverage(path: string): FencedGraph[] {
+  const db = openExisting(path);
+  try {
+    db.run('begin');
+    try {
+      const n = (v: unknown): number => Number(v ?? 0);
+      return db
+        .query<{ graph_id: string; accepted_head: string }, []>('select graph_id, accepted_head from graph_enrollment order by graph_id')
+        .all()
+        .map((g) => {
+          const seq = db.query<{ needed: unknown; covered: unknown }, [string]>('select needed, covered from recovery_sequence where scope = ?').get(`graph:${g.graph_id}`);
+          const cp = db
+            .query<Record<string, unknown>, [string]>(
+              'select inflight_checkpoint_id, last_checkpoint_id, last_sequence, last_revision, last_manifest_commit from graph_checkpoint where graph_id = ?',
+            )
+            .get(g.graph_id);
+          const unresolved = n(
+            db
+              .query<{ n: unknown }, [string]>("select count(*) as n from operation_journal where graph_id = ? and phase in ('reserved', 'committing', 'unknown')")
+              .get(g.graph_id)?.n,
+          );
+          const last =
+            cp?.last_checkpoint_id == null
+              ? null
+              : {
+                  checkpointId: cp.last_checkpoint_id as string,
+                  sequence: n(cp.last_sequence),
+                  revision: cp.last_revision as string,
+                  manifestCommit: cp.last_manifest_commit as string,
+                };
+          const needed = n(seq?.needed);
+          const covered = n(seq?.covered);
+          const inFlight = (cp?.inflight_checkpoint_id as string | null | undefined) ?? null;
+          return {
+            graphId: g.graph_id,
+            acceptedHead: g.accepted_head,
+            recoveryNeededSequence: needed,
+            recoveryCoveredSequence: covered,
+            inFlightCheckpoint: inFlight,
+            unresolvedOperations: unresolved,
+            lastCheckpoint: last,
+            covered: last !== null && covered >= needed && inFlight === null && unresolved === 0 && last.revision === g.accepted_head,
+          };
+        });
+    } finally {
+      db.run('rollback');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Fence a stopped service that a restore replaces. Takes both ownership
+ * locks (refusing, with the holders named, while the service or a survivor
+ * still runs), reads each graph's checkpoint coverage from the metadata when
+ * its witness vouches for it, and writes the fence record durably into the
+ * host state. Changes nothing else: the database, witness, enrollment and
+ * every graph are kept exactly as they are, for inspection.
+ *
+ * `planned` refuses — writing nothing — unless the metadata is consistent
+ * and every graph's accepted history and included metadata are covered by
+ * its last recoverable checkpoint: start the service, request `sync`, let the
+ * checkpoint pass complete, stop it and fence again. `catastrophic` fences
+ * whatever is there and records what is known; the restore reports the loss
+ * boundary. A service already fenced answers its existing fence.
+ */
+export function fenceService(layout: ManagedStateLayout, input: { mode: 'planned' | 'catastrophic'; reason: string }): ServiceFence & { alreadyFenced: boolean } {
+  if (input.mode !== 'planned' && input.mode !== 'catastrophic') throw new OrkError('a fence is planned or catastrophic', 'ORK_VALIDATION');
+  if (typeof input.reason !== 'string' || !/^[^\0-\x1f\x7f]{1,500}$/.test(input.reason)) throw new OrkError('a fence names its reason in plain text', 'ORK_VALIDATION');
+  const owned = own(layout, true);
+  try {
+    const existing = readFence(owned.hostDir);
+    if (existing !== null) return { ...existing, alreadyFenced: true };
+    const report = inspectOwned(layout, owned);
+    if (report.enrollment === null) throw new OrkError('there is no enrolled service here to fence', ORK_NOT_INITIALIZED);
+    const vouched = report.classification === 'consistent' || report.classification === 'witness-leads';
+    const graphs = vouched && report.database !== null ? fenceCoverage(join(layout.home, SERVICE_DB)) : null;
+    if (input.mode === 'planned') {
+      if (report.classification !== 'consistent' || graphs === null) {
+        throw new OrkError(
+          `a planned recovery needs the service metadata consistent with its witness, and it is ${report.classification}; nothing was fenced`,
+          ORK_RECOVERY_REQUIRED,
+        );
+      }
+      const open = graphs.filter((g) => !g.covered);
+      if (open.length > 0) {
+        throw new OrkError(
+          `a planned recovery would lose accepted history: ${open
+            .map((g) => `graph ${g.graphId} (needed ${g.recoveryNeededSequence}, covered ${g.recoveryCoveredSequence}, ${g.unresolvedOperations} unresolved, last checkpoint ${g.lastCheckpoint?.checkpointId ?? 'none'})`)
+            .join('; ')}. Start the service, request sync, let its checkpoint complete, stop it and fence again; nothing was fenced`,
+          ORK_RECOVERY_REQUIRED,
+        );
+      }
+    }
+    const fence: ServiceFence = {
+      format: FENCE_FORMAT,
+      serviceId: report.enrollment.serviceId,
+      mode: input.mode,
+      reason: input.reason,
+      fencedAt: now(),
+      fencedBy: osActor(),
+      metadata: {
+        classification: report.classification,
+        incarnation: report.database?.incarnation ?? null,
+        sequence: report.database?.sequence ?? null,
+        digest: report.database?.digest ?? null,
+      },
+      graphs,
+    };
+    replaceDurably(owned.hostDir, FENCE_FILE, `${canonicalJson(fence)}\n`);
+    return { ...fence, alreadyFenced: false };
   } finally {
     owned.release();
   }
@@ -2503,7 +2772,7 @@ export function initializeOAuthState(layout: ManagedStateLayout & { faults?: Tra
 
 /** Inspect the OAuth state of a stopped service. Takes both locks; changes nothing. */
 export function inspectOAuthState(layout: ManagedStateLayout): OAuthInspection {
-  const owned = own(layout);
+  const owned = own(layout, true);
   try {
     const enrollment = readEnrollment(owned.hostDir);
     const enrolled = enrollment?.databases[OAUTH_KIND];

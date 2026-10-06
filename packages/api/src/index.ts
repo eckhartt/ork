@@ -49,3 +49,4 @@ export * from './checkpoint.js';
 export * from './health.js';
 export * from './serve.js';
 export * from './service.js';
+export * from './restore.js';

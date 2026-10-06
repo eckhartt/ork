@@ -777,6 +777,96 @@ export function checkpointArgs(
   }
 }
 
+// ── checkpoint restore ──────────────────────────────────────────────────
+
+/**
+ * The administrator restore procedure's own supervised capability
+ * (specification `01M44SZ5ZZ` §11: "retrieve and verify every referenced
+ * graph object/ref plus metadata hash, restore into inactive managed
+ * stores"). A closed set of fixed invocations built here from validated
+ * values, for a graph root that is not yet enrolled:
+ *
+ * - `fetch` copies exactly one checkpoint's three immutable remote refs —
+ *   `refs/ork-recovery/checkpoints/<checkpoint ID>/<graph ID>/graph|export|manifest`
+ *   — from the trusted transport and the repository the connector named into
+ *   create-only local refs `refs/ork/restore/<checkpoint ID>/graph|export|manifest`.
+ *   No `+`, no wildcard, no tags, no submodules, no FETCH_HEAD, no automatic
+ *   maintenance; every received object is checked (`fetch.fsckObjects`). The
+ *   credential reaches the child only through its environment.
+ * - `fetch-branch` copies the configured recovery branch — a chain of
+ *   manifest commits holding only export and manifest blobs — into
+ *   `refs/ork/restore/recovery-branch`, so its manifests can name the
+ *   checkpoint to select; `local-branch` reads where it is.
+ * - `blob` reads one of a checkpoint commit's two fixed files,
+ *   `export.json` or `manifest.json`, at a full commit ID.
+ * - `local-refs` lists this checkpoint's local restore refs.
+ *
+ * Inventory, object integrity and the data branch use the import capability
+ * (`importArgs`: `tree`, `commits`, `fsck`, `create-ref`), which already
+ * names nothing but the graph's own repository.
+ */
+export type RestoreRequest =
+  | { kind: 'fetch'; target: CheckpointTarget; checkpointId: string; graphId: string; credential?: PublicationCredential }
+  /** The configured recovery branch — its chain of manifest commits — into `refs/ork/restore/recovery-branch`. */
+  | { kind: 'fetch-branch'; target: CheckpointTarget; ref: string; credential?: PublicationCredential }
+  /** Where the fetched recovery branch is. */
+  | { kind: 'local-branch' }
+  | { kind: 'blob'; revision: string; name: 'export.json' | 'manifest.json' }
+  | { kind: 'local-refs'; checkpointId: string };
+
+/** A local restore ref: per checkpoint, one of three artifacts. */
+export function restoreRef(checkpointId: string, artifact: 'graph' | 'export' | 'manifest'): string {
+  return `refs/ork/restore/${checkpointId}/${artifact}`;
+}
+
+/** Where `fetch-branch` puts the recovery branch. */
+export const RESTORE_BRANCH_REF = 'refs/ork/restore/recovery-branch';
+
+/** Check one restore request and return what its child runs with. Throws `ORK_GIT_REFUSED`. */
+export function restoreArgs(request: RestoreRequest, identity: ManagedGitIdentity): { args: string[]; env: NodeJS.ProcessEnv; remote: boolean } {
+  const refuse = (why: string): never => {
+    throw new OrkError(`managed git refused restore: ${why}`, ORK_GIT_REFUSED);
+  };
+  const id = (value: unknown, what: string): string => (typeof value === 'string' && CHECKPOINT_ID.test(value) ? value : refuse(`${what} is one ULID`));
+  const local = [...enforcedConfig(identity)];
+  const fetchConfig = [
+    'fetch.fsckObjects=true',
+    'transfer.fsckObjects=true',
+    'fetch.recurseSubmodules=false',
+    'fetch.writeCommitGraph=false',
+    'fetch.prune=false',
+    'fetch.pruneTags=false',
+  ].flatMap((pair) => ['-c', pair]);
+  const fetch = ['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--no-auto-maintenance', '--no-auto-gc', '--refmap='];
+  switch (request?.kind) {
+    case 'fetch': {
+      const checkpointId = id(request.checkpointId, 'a checkpoint ID');
+      const graphId = id(request.graphId, 'a graph ID');
+      const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
+      const refspecs = (['graph', 'export', 'manifest'] as const).map(
+        (artifact) => `refs/ork-recovery/checkpoints/${checkpointId}/${graphId}/${artifact}:${restoreRef(checkpointId, artifact)}`,
+      );
+      return { args: [...base, ...fetchConfig, ...fetch, url, ...refspecs], env, remote: true };
+    }
+    case 'fetch-branch': {
+      const ref = typeof request.ref === 'string' && PUBLICATION_REF.test(request.ref) ? request.ref : refuse('the recovery branch is a configured refs/heads/ branch');
+      const { url, env, base } = remoteOf(request.target, request.credential, identity, refuse);
+      return { args: [...base, ...fetchConfig, ...fetch, url, `${ref}:${RESTORE_BRANCH_REF}`], env, remote: true };
+    }
+    case 'local-branch':
+      return { args: [...local, 'rev-parse', '--verify', '--quiet', RESTORE_BRANCH_REF], env: {}, remote: false };
+    case 'blob': {
+      const revision = typeof request.revision === 'string' && FULL_COMMIT.test(request.revision) ? request.revision : refuse('a revision is one full commit ID');
+      if (request.name !== 'export.json' && request.name !== 'manifest.json') refuse('a checkpoint file is export.json or manifest.json');
+      return { args: [...local, 'cat-file', 'blob', `${revision}:${request.name}`], env: {}, remote: false };
+    }
+    case 'local-refs':
+      return { args: [...local, 'for-each-ref', '--format=%(refname) %(objectname)', `refs/ork/restore/${id(request.checkpointId, 'a checkpoint ID')}/`], env: {}, remote: false };
+    default:
+      return refuse('unknown restore request');
+  }
+}
+
 // ── initial history import ──────────────────────────────────────────────
 
 /**
@@ -1075,6 +1165,12 @@ export interface ManagedGraph {
    * to remove; the next commit's `read-tree --empty` resets it regardless.
    */
   checkpoint(request: CheckpointRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
+  /**
+   * The administrator restore procedure's own supervised capability
+   * (`restoreArgs`). Never reachable through `spawn`. An aborted `signal`
+   * stops a remote child, as publication's does.
+   */
+  restore(request: RestoreRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
   /** Close this graph's admission with a reason; nothing further starts. */
@@ -1422,6 +1518,11 @@ class ManagedGraphImpl implements ManagedGraph {
       }
     }
     return last;
+  }
+
+  async restore(request: RestoreRequest, options: { signal?: AbortSignal } = {}): Promise<GitResult> {
+    const invocation = restoreArgs(request, this.input.identity);
+    return this.run(this.repository, () => invocation.args, true, invocation.env, invocation.remote ? options.signal : undefined);
   }
 
   holders(): HolderScan {

@@ -138,6 +138,80 @@ All of these run with the service stopped, and every command takes ownership fir
 
   Resume adopts nothing. If the remote is still not a fast-forward of the accepted history, publication pauses again.
 
+## Restoring from a recovery checkpoint (authorized operator action)
+
+This is the ordinary manual procedure that replaces a lost or retired service with a fresh home restored from its private GitHub recovery checkpoints. It is not rollback software. There is no automatic failover, no reverse-handover product, and no restore API reachable by a data key or connector. Every step runs with no service running against its roots. Nothing is deleted: a refused step keeps what it fetched or built for inspection.
+
+Record the time each step takes. There is no recovery-time promise.
+
+1. **Planned recovery: capture everything first.** While the former service is still healthy, request `ork sync` for each graph. Then watch `ork admin service status` until each graph's `checkpoints` state is `covered` and its last recoverable revision is the accepted head. Then stop the service.
+   *Catastrophic recovery:* skip this step. Anything accepted after each graph's last successful checkpoint is lost, and step 6 makes you say so.
+2. **Fence the former service.** If its home is reachable:
+
+   ```sh
+   ork-api maintenance fence --home <former home> --host-state <former host state> \
+     --mode planned|catastrophic --reason "<why>" --out <path for the fence record>
+   ```
+
+   The fence takes both ownership locks, so it refuses while the service or a surviving Git child still runs. It records how much of each graph its last checkpoint covers, and writes `fence.json` into the former host state.
+   - A fenced service never starts again (`ORK_SERVICE_FENCED`), and every maintenance command except `inspect` refuses it.
+   - `planned` refuses, fencing nothing, unless every graph is covered.
+   - If the former host is gone, there is nothing to fence: declare it lost in step 6.
+3. **Prepare the new service.** Write its configuration with fresh, empty, owner-only home and host-state directories. Use the same App and HTTPS publication host the checkpoints were uploaded with.
+4. **Select and verify** the last complete checkpoint of each graph, in a private empty workspace outside the home:
+
+   ```sh
+   ork-api maintenance restore select --config <new config> --workspace <empty dir> \
+     --source <recovery repository ID>:<installation ID>:refs/heads/<recovery ref> [--source …] \
+     [--expect-service <service ID>]
+   ```
+
+   Each recovery branch's head names its last complete checkpoint; `…@<checkpoint ID>` names an earlier one on the same branch. The command fetches that checkpoint's immutable refs through the supervised runner and verifies all of the following:
+   - every ref the manifest names, and the exact trees of its commits;
+   - the export's blob ID, SHA-256 and size;
+   - the export schema and migration ledger, which must be ones this build knows;
+   - the identities in the export against the manifest;
+   - `fsck --full` of the graph history;
+   - the format-4 manifest naming the same service and graph, and the core loader.
+
+   Anything missing, unexpected or incompatible refuses with a reason. `<workspace>/selection.json` is the verified manifest of this restore. Keep it.
+5. **Stage** into the new home:
+
+   ```sh
+   ork-api maintenance restore stage --config <new config> --workspace <dir> --report <new file>
+   ```
+
+   - The service keeps its original service ID and graph IDs, with a new database incarnation.
+   - Registrations, access and suspension, registration history, import provenance, terminal receipts and tombstones, publication configuration, principals and audit are restored.
+   - Every credential record is restored revoked and without its hash. No OAuth state exists.
+   - Each graph is fetched again, proved identical to the selection, and enrolled with a fresh generation.
+   - Every graph stays `needs-recovery` (`restore-staged`): not served, published or checkpointed.
+   - A graph that fails stays inactive with its files. Start again into fresh directories; a stage never adopts a home it already wrote.
+6. **Activate:**
+
+   ```sh
+   ork-api maintenance restore activate --config <new config> --fence <fence record> --report <new file>
+   ork-api maintenance restore activate --config <new config> --fence <fence record> --accept-loss --report <new file>
+   ork-api maintenance restore activate --config <new config> --former-lost "<why>" --accept-loss --report <new file>
+   ```
+
+   Use the first form for a planned fence, the second for a catastrophic fence, and the third when the former host is gone.
+   - Without evidence about the former service, activation refuses and the restore stays inactive.
+   - A planned fence must prove that each graph's last checkpoint is the one restored.
+   - A catastrophic recovery must name `--accept-loss`. The report then states, graph by graph, what is lost or unknown after the checkpoint.
+   - Every start-time check runs again. All graphs then become active together, each with another fresh generation, in one protected transaction.
+7. **Re-authenticate and reconnect:**
+   - Start the service.
+   - Issue new keys with `ork admin keys issue`. Old keys refuse `ORK_UNAUTHENTICATED`.
+   - With the service stopped, initialize a fresh OAuth state (`maintenance oauth init`). Then register connector clients and approve consent again.
+   - Clients keep their endpoint profiles, because the service ID is unchanged. Rebind each credential reference, then refresh snapshots.
+   - An uncertain save is settled by its original receipt. A receipt the checkpoint held answers as before.
+   - A save after the checkpoint answers `ORK_OPERATION_NOT_FOUND`, which does not prove it never ran. The draft is held with its text and is never resent.
+   - Any request naming the former generation refuses `ORK_STALE_GENERATION`.
+   - Publication that the former service made after the checkpoint is never overwritten. It pauses for the divergence procedure above.
+
+The fixture evidence for this procedure uses disposable homes and local bare repositories. It is not a live restore. Restoring real data, a real recovery installation, and real fencing of a production host are separate authorized actions.
+
 ## Gates that remain open
 
 This artifact and its disposable lifecycle evidence are a **limited service demonstration**. They are not production readiness, pilot approval or permission to expose hosted ingress.
