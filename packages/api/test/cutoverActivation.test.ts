@@ -175,14 +175,14 @@ describe.skipIf(!READY)('activating a verified import against the laptop fence',
     const events = service.registry.history(graphId);
     expect(events.map((e) => e.event)).toEqual(['reserved', 'import-bound', 'storage-started', 'store-enrolled', 'import-verified', 'activated']);
     expect(events.at(-1)!.detail).toMatchObject({ importId, candidateHead: candidate, importedHead: c.g.head, fence: { sourceHead: c.g.head, fencedHead: fence.fencedHead } });
-    expect(service.keys.audit().filter((a: { action: string }) => a.action === 'graph.activate-import')).toMatchObject([{ outcome: 'succeeded' }]);
+    expect(service.keys.audit().filter((a: { action: string }) => a.action === 'graph.import-activate')).toMatchObject([{ outcome: 'succeeded' }]);
     expect(await listed(service, graphId)).toMatchObject({ availability: 'available' });
 
     // Once only; and the server's abandon can no longer be had.
     expect((await refusal(service.registry.activateImported(ADMIN, { graph: graphId, capture: c.capture, fence }))).code).toBe('ORK_OBJECT_CONFLICT');
     const abandon = await refusal(service.registry.abandonImport(ADMIN, { graph: graphId }));
     expect(abandon.code).toBe('ORK_HANDOVER_ACTIVE');
-    expect(service.keys.audit().filter((a: { action: string }) => a.action === 'graph.abandon-import')).toMatchObject([{ outcome: 'refused' }]);
+    expect(service.keys.audit().filter((a: { action: string }) => a.action === 'graph.import-abandon')).toMatchObject([{ outcome: 'refused' }]);
 
     // Durable across an ordinary restart: same generation, still active.
     await stop(service);
@@ -202,7 +202,7 @@ describe.skipIf(!READY)('activating a verified import against the laptop fence',
     const attempts: Array<[string, Record<string, unknown>]> = [
       ['fence-authority', { fence: { ...fence, graphId: '01M48ZZZZZZZZZZZZZZZZZZZZ1' } }],
       ['fence-authority', { fence: { ...fence, serviceId: 'another-service' } }],
-      ['fence-import', { fence: { ...fence, handoverId: '01M48YYYYYYYYYYYYYYYYYYYY1' } }],
+      ['fence-import-id', { fence: { ...fence, handoverId: '01M48YYYYYYYYYYYYYYYYYYYY1' } }],
       ['fence-source-head', { fence: { ...fence, sourceHead: c.g.pushedHead } }],
       ['fence-manifest', { fence: { ...fence, fencedManifest: '{"format":3}\n' } }],
       ['fence-capture', { fence: { ...fence, manifestDigest: 'e'.repeat(64) } }],

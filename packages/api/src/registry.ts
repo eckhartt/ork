@@ -1192,7 +1192,7 @@ export class GraphRegistry {
         new RegistryError(`the fence and capture do not describe this verified import (${what}); nothing was activated`, ORK_IMPORT_MISMATCH, { graphId, reason: what });
       if (capture.digest !== imported.manifest_digest) throw mismatch('capture-digest');
       if (fence.manifestDigest !== imported.manifest_digest) throw mismatch('fence-capture');
-      if (fence.handoverId !== imported.import_id) throw mismatch('fence-import');
+      if (fence.handoverId !== imported.import_id) throw mismatch('fence-import-id');
       if (fence.graphId !== graphId || fence.serviceId !== serviceId) throw mismatch('fence-authority');
       if (fence.sourceHead !== capture.manifest.source.head || fence.sourceHead !== imported.source_head) throw mismatch('fence-source-head');
       if (fence.fencedManifest !== conversionManifestBytes({ serviceId, graphId })) throw mismatch('fence-manifest');
@@ -1211,7 +1211,7 @@ export class GraphRegistry {
       try {
         github = await checkLiveRemote(connector, { repositoryId: row.repository_id, installationId: evidence.grant.installationId, publicationRef: row.publication_ref }, capture.manifest);
       } catch (err) {
-        this.recordRefusal(admin, 'graph.activate-import', (err as OrkError).code ?? ORK_IMPORT_PAUSED, graphId);
+        this.recordRefusal(admin, 'graph.import-activate', (err as OrkError).code ?? ORK_IMPORT_PAUSED, graphId);
         throw new RegistryError(`${(err as Error).message}; the graph stays verified and inactive`, (err as OrkError).code ?? ORK_IMPORT_PAUSED, {
           graphId,
           reason: err instanceof ImportError ? err.reason : 'remote-unverified',
@@ -1241,7 +1241,7 @@ export class GraphRegistry {
           github,
         });
         recordAudit(db, {
-          action: 'graph.activate-import',
+          action: 'graph.import-activate',
           outcome: 'succeeded',
           administrator: admin.label,
           graphId,
@@ -1288,7 +1288,7 @@ export class GraphRegistry {
       const row = this.requireRow(graphId);
       if (row.import_mode !== 'local-history') throw new RegistryError(`graph ${graphId} is not an imported graph`, 'ORK_OBJECT_CONFLICT');
       if (row.lifecycle === 'active' || row.activated_at !== null) {
-        this.recordRefusal(admin, 'graph.abandon-import', 'ORK_HANDOVER_ACTIVE', graphId);
+        this.recordRefusal(admin, 'graph.import-abandon', 'ORK_HANDOVER_ACTIVE', graphId);
         throw new RegistryError(
           `graph ${graphId} is active: the server accepted authority at ${row.activated_at}. the original laptop authority is never resumed; recovery is the manual procedure that preserves the server's accepted edits`,
           'ORK_HANDOVER_ACTIVE',
@@ -1303,7 +1303,7 @@ export class GraphRegistry {
             .run(ABANDONED, graphId).changes;
           if (changed !== 1) throw new OrkError(`graph ${graphId} changed while abandoning`, 'ORK_OBJECT_CONFLICT');
           event(db, graphId, ABANDONED, { importId: row.import_id, reason: (input.reason as string | undefined) ?? null, previous: row.lifecycle });
-          recordAudit(db, { action: 'graph.abandon-import', outcome: 'succeeded', administrator: admin.label, graphId, detail: { importId: row.import_id } });
+          recordAudit(db, { action: 'graph.import-abandon', outcome: 'succeeded', administrator: admin.label, graphId, detail: { importId: row.import_id } });
           advanceGraphRecoveryNeeded(db, graphId);
         });
       }

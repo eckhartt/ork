@@ -269,7 +269,7 @@ After a completed cutover:
 | laptop `~/.ork/daemon-retired.json` | the retirement | exclusion |
 | HTPC `<home>/graphs/<graphId>/imports/<importId>.bundle` | the imported bundle | provenance |
 | HTPC graph repository | `refs/ork/import/<importId>/…`, the documented conversion commit, then accepted history | authority |
-| HTPC `service.db` | registration events `import-verified`, `activated` (fence, GitHub evidence); audit `graph.import-history`, `graph.activate-import` | audit |
+| HTPC `service.db` | registration events `import-verified`, `activated` (fence, GitHub evidence); audit `graph.import-history`, `graph.import-activate` | audit |
 
 ## Rehearsal evidence
 

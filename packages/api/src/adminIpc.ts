@@ -137,7 +137,7 @@ const AUDITED_GRAPH: Partial<Record<AdminCommand, string>> = {
   'graphs.disconnect': 'graph.disconnect',
   'graphs.reconnect': 'graph.reconnect',
   'graphs.importHistory': 'graph.import-history',
-  'graphs.activateImport': 'graph.activate-import',
+  'graphs.activateImport': 'graph.import-activate',
   'publication.resume': 'graph.publication.resume',
 };
 
