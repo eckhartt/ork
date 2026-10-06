@@ -123,6 +123,27 @@ export interface WriteAnswer<T = Record<string, unknown>> {
   revision?: string;
 }
 
+/** A profile as the desktop settings show it: never a key, only the label it is filed under and how to store one. */
+export interface ProfileSettings extends ProfileSummary {
+  credentialAccount: string;
+  storeHint: string;
+}
+
+export interface AssociationSettings {
+  checkout: string;
+  profileId: string;
+  serviceId: string;
+  graphId: string;
+  verifiedAt: string;
+}
+
+export interface ConnectionSettingsRead {
+  mode: DesktopMode;
+  profiles: ProfileSettings[];
+  associations: AssociationSettings[];
+  refused: Array<{ file: string; reason: string }>;
+}
+
 export type DraftAction = 'view' | 'recordBase' | 'edit' | 'submit' | 'reconcile' | 'rebase' | 'discardRecovery';
 
 export class RemoteGraphBridge {
@@ -182,5 +203,27 @@ export class RemoteGraphBridge {
 
   drafts<T = unknown>(ref: { serviceId: string; graphId: string }): Promise<T> {
     return this.call({ op: 'drafts', serviceId: ref.serviceId, graphId: ref.graphId });
+  }
+
+  // ── desktop settings (owner ruling D2) ──────────────────────────────
+
+  settings(): Promise<ConnectionSettingsRead> {
+    return this.call({ op: 'settings' });
+  }
+
+  /** Save a profile: identity, origin and the credential label. The key itself is never sent here. */
+  saveProfile(input: { profileId: string; serviceId: string; origin: string; account: string; replace: boolean }): Promise<{ profile: ProfileSettings }> {
+    return this.call({ op: 'saveProfile', ...input });
+  }
+
+  associate(input: { profileId: string; graphId: string; checkout: string; replace: boolean }): Promise<{
+    association: AssociationSettings;
+    graph: GraphListing;
+  }> {
+    return this.call({ op: 'associate', ...input });
+  }
+
+  setMode(mode: DesktopMode): Promise<{ mode: DesktopMode; appliesAt: 'next-launch' }> {
+    return this.call({ op: 'setMode', mode });
   }
 }

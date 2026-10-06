@@ -148,3 +148,21 @@ describe('the switcher', () => {
     expect(draw(two())).toContain('aria-label="open a repository"');
   });
 });
+
+describe('the settings entry (owner ruling D2)', () => {
+  const withSettings = (repos: ReposState) =>
+    renderToStaticMarkup(
+      createElement(SwitcherView, { repos, mark: () => 'none' as const, onSelect: () => {}, onClose: () => {}, onOpen: () => {}, onSettings: () => {} }),
+    );
+
+  it('is reachable from the welcome page: a bar with only the settings button when nothing is open', () => {
+    const out = withSettings(NO_REPOS);
+    expect(out).toContain('aria-label="connection settings"');
+    expect(out).not.toContain('role="tablist"');
+  });
+
+  it('sits beside open… when repositories are open, and is absent where no settings are wired', () => {
+    expect(withSettings(two())).toMatch(/open…<\/button><button[^>]*aria-label="connection settings"/);
+    expect(draw(two())).not.toContain('connection settings');
+  });
+});

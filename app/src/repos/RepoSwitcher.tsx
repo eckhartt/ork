@@ -1,4 +1,6 @@
+import { hasChassis } from '../data/chassis.js';
 import { useOrk } from '../data/connection.js';
+import { openConnectionSettings } from '../settings/ConnectionSettings.js';
 import { chassisInvoke, chooseRepo } from '../launch/open.js';
 import {
   flushAllDrafts,
@@ -131,6 +133,7 @@ export function SwitcherView({
   onSelect,
   onClose,
   onOpen,
+  onSettings,
 }: {
   repos: ReposState;
   /** What this registration's drafts want from the reader, if anything. */
@@ -138,8 +141,27 @@ export function SwitcherView({
   onSelect: (key: string) => void;
   onClose: (repo: OpenRepo) => void;
   onOpen: () => void;
+  /**
+   * Open the connection settings (owner ruling D2, ticket `01M44WRMWZ`). Where
+   * given, the bar is drawn even with nothing open, so the settings are
+   * reachable from the welcome page; without it the bar is exactly as before.
+   */
+  onSettings?: () => void;
 }) {
-  if (repos.open.length === 0) return null;
+  const settings =
+    onSettings === undefined ? null : (
+      <button type="button" aria-label="connection settings" onClick={onSettings} className="text-ink-400 hover:text-ink-50">
+        settings
+      </button>
+    );
+  if (repos.open.length === 0) {
+    if (settings === null) return null;
+    return (
+      <div className="flex items-center border-b border-ink-800 bg-ink-900 px-2 py-1 text-xs">
+        <span className="ml-auto">{settings}</span>
+      </div>
+    );
+  }
   const total = dockTotal(repos);
 
   return (
@@ -173,6 +195,7 @@ export function SwitcherView({
         >
           open…
         </button>
+        {settings}
       </span>
     </div>
   );
@@ -189,6 +212,7 @@ export function RepoSwitcher() {
       mark={(registration) => marks.get(registration) ?? 'none'}
       onSelect={selectRepository}
       onOpen={() => void chooseRepo(chassisInvoke)}
+      onSettings={hasChassis() ? openConnectionSettings : undefined}
       onClose={(repo) =>
         void closeRepo(
           {

@@ -317,3 +317,88 @@ describe('the stream', () => {
     expect(lines).toEqual([{ kind: 'end', code: 1006, reason: 'no stream ticket', error: { code: 'ORK_CREDENTIAL_UNAVAILABLE', message: 'no key is stored' } }]);
   });
 });
+
+describe('desktop settings through the bridge (owner ruling D2)', () => {
+  const call = (store: ClientPersistence, request: Record<string, unknown>, deps: Partial<Parameters<typeof answerGraphBridgeRequest>[1]> = {}) =>
+    answerGraphBridgeRequest(JSON.stringify(request), { store, ...deps });
+
+  it('saves a profile with a credential label and shows how to store the key — never taking or showing a key', async () => {
+    const { store } = home();
+    const saved = await call(store, { op: 'saveProfile', profileId: 'htpc', serviceId: SERVICE, origin: ORIGIN, account: 'gui-key' });
+    expect(saved).toMatchObject({ ok: true, result: { profile: { profileId: 'htpc', serviceId: SERVICE, origin: ORIGIN, credentialAccount: 'gui-key' } } });
+    const hint = (saved as { result: { profile: { storeHint: string } } }).result.profile.storeHint;
+    expect(hint).toMatch(/gui-key/);
+    expect(hint).not.toMatch(/ork1\./);
+    // A pasted key is never accepted as a label; an http origin and a bad service ID refuse; nothing is written.
+    for (const bad of [
+      { account: KEY },
+      { origin: 'http://ork.example.test' },
+      { serviceId: 'x' },
+    ]) {
+      const refused = await call(store, { op: 'saveProfile', profileId: 'other', serviceId: SERVICE, origin: ORIGIN, account: 'gui-key', ...bad });
+      expect(refused).toMatchObject({ ok: false, error: { code: 'ORK_VALIDATION' } });
+    }
+    expect(JSON.stringify(await call(store, { op: 'settings' }))).not.toContain(KEY);
+  });
+
+  it('replaces a profile only when asked, and never silently rebinds its service', async () => {
+    const { store } = home();
+    await call(store, { op: 'saveProfile', profileId: 'htpc', serviceId: SERVICE, origin: ORIGIN, account: 'gui-key' });
+    const again = await call(store, { op: 'saveProfile', profileId: 'htpc', serviceId: 'svc_other_0123456789', origin: ORIGIN, account: 'gui-key' });
+    expect(again).toMatchObject({ ok: false, error: { code: 'ORK_CONFLICT' } });
+    const replaced = await call(store, { op: 'saveProfile', profileId: 'htpc', serviceId: 'svc_other_0123456789', origin: ORIGIN, account: 'gui-key', replace: true });
+    expect(replaced).toMatchObject({ ok: true, result: { profile: { serviceId: 'svc_other_0123456789' } } });
+  });
+
+  it('associates a checkout only after the service confirms the graph, and lists it in the settings', async () => {
+    const { store } = home();
+    withProfile(store);
+    const checkout = join(box, `assoc${n}`);
+    mkdirSync(checkout);
+    const graphs = (graphId: string, availability = 'available') =>
+      service(() => ({ status: 200, body: successEnvelope({ serviceId: SERVICE, result: { graphs: [{ graphId, displayName: 'acme/plans', availability }] } }) })).fetch;
+    const other = '01K0000000000000000000000H';
+    expect(await call(store, { op: 'associate', profileId: 'htpc', graphId: GRAPH, checkout }, { fetch: graphs(other), lookup })).toMatchObject({
+      ok: false,
+      error: { code: 'ORK_GRAPH_NOT_FOUND' },
+    });
+    expect(await call(store, { op: 'associate', profileId: 'htpc', graphId: GRAPH, checkout }, { fetch: graphs(GRAPH, 'suspended'), lookup })).toMatchObject({
+      ok: false,
+      error: { code: 'ORK_UNAVAILABLE' },
+    });
+    const missingKey = async () => {
+      throw Object.assign(new Error('no key is stored'), { code: 'ORK_CREDENTIAL_UNAVAILABLE' });
+    };
+    expect(await call(store, { op: 'associate', profileId: 'htpc', graphId: GRAPH, checkout }, { fetch: graphs(GRAPH), lookup: missingKey })).toMatchObject({
+      ok: false,
+      error: { code: 'ORK_CREDENTIAL_UNAVAILABLE', outcome: 'refused' },
+    });
+    const made = await call(store, { op: 'associate', profileId: 'htpc', graphId: GRAPH, checkout }, { fetch: graphs(GRAPH), lookup });
+    expect(made).toMatchObject({ ok: true, result: { association: { profileId: 'htpc', serviceId: SERVICE, graphId: GRAPH, checkout }, graph: { displayName: 'acme/plans' } } });
+    expect(await call(store, { op: 'associate', profileId: 'htpc', graphId: GRAPH, checkout }, { fetch: graphs(GRAPH), lookup })).toMatchObject({
+      ok: false,
+      error: { code: 'ORK_CONFLICT' },
+    });
+    const listed = await call(store, { op: 'settings' });
+    expect(listed).toMatchObject({
+      ok: true,
+      result: {
+        mode: 'legacy',
+        profiles: [{ profileId: 'htpc', credentialAccount: 'fixture-gui' }],
+        associations: [{ checkout, profileId: 'htpc', serviceId: SERVICE, graphId: GRAPH }],
+        refused: [],
+      },
+    });
+    // The checkout now routes to the graph, exactly as the CLI would route it.
+    expect(await call(store, { op: 'route', checkout })).toMatchObject({ ok: true, result: { kind: 'remote', graphId: GRAPH } });
+  });
+
+  it('sets the desktop mode for the next launch, and refuses anything else', async () => {
+    const { store } = home();
+    expect(await call(store, { op: 'setMode', mode: 'direct' })).toEqual({ ok: true, result: { mode: 'direct', appliesAt: 'next-launch' } });
+    expect(readDesktopMode(store)).toBe('direct');
+    expect(await call(store, { op: 'setMode', mode: 'remote' })).toMatchObject({ ok: false, error: { code: 'ORK_BAD_REQUEST' } });
+    expect(await call(store, { op: 'setMode', mode: 'legacy', extra: 1 })).toMatchObject({ ok: false, error: { code: 'ORK_BAD_REQUEST' } });
+    expect(readDesktopMode(store)).toBe('direct');
+  });
+});

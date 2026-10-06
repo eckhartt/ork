@@ -53,7 +53,10 @@ import { STRUCTURAL_WRITES } from './structural.js';
  * definition and is neither advertised nor dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
  * receipt, and the publisher's current status beside them — publication is
- * never implied by acceptance. Every other catalogue operation answers
+ * never implied by acceptance. `publicationStatus` (owner ruling D3, ticket
+ * `01M44WRMWZ`) is the read-tier view of that same status, for any currently
+ * authorized reader: it records nothing, requests no catch-up and wakes no
+ * worker. Every other catalogue operation answers
  * `ORK_CAPABILITY_UNSUPPORTED` without dispatch. Arguments are validated
  * strictly by the shared RemoteContract before anything is reserved; a
  * missing generation, operation ID or body version refuses there, with no
@@ -87,6 +90,7 @@ export const SERVED_OPERATIONS = [
   'setBody',
   'sync',
   'claimInfo',
+  'publicationStatus',
   ...CLAIM_WRITES,
   ...ARTIFACT_WRITES,
   'setTitle',
@@ -116,7 +120,7 @@ const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'readLayout',
   'readAsset',
 ]);
-const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body', 'claimInfo', ...CATALOGUE]);
+const SERVED_READS: ReadonlySet<string> = new Set(['resolve', 'body', 'claimInfo', 'publicationStatus', ...CATALOGUE]);
 
 /** A graph-scoped answer: the result and the committed revision it describes. */
 export interface GraphAnswer {
@@ -219,6 +223,11 @@ export class GraphService {
       result = { node: nodeView(snapshot.graph.get(resolveRef(snapshot, args.ref as string))!) };
     } else if (name === 'claimInfo') {
       result = claimInfoOf(snapshot, args.nodeId as string);
+    } else if (name === 'publicationStatus') {
+      // Status only: the same safe metadata reads `sync` answers with, and
+      // nothing else — no journal entry, receipt, audit, wake or obligation.
+      // Accepted, published and recoverable stay three separate facts.
+      result = { acceptedRevision: snapshot.revision, publication: this.publicationStatus(graphId), recovery: this.recoveryStatus(graphId) };
     } else {
       const node = snapshot.graph.get(args.nodeId as string);
       if (node === undefined) throw new GraphRefusal('no such node', 'ORK_NOT_FOUND');

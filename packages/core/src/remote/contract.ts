@@ -242,6 +242,11 @@ export const OPERATIONS = {
     'A committed graph asset from the indexed inventory; never a path or URL.',
   ),
   claimInfo: read({ nodeId: req(nodeId, 'The node.') }, 'The current claim owner/token, or null.'),
+  publicationStatus: read(
+    {},
+    'Safe GitHub publication and recovery-checkpoint status: accepted, published and recoverable, reported separately. ' +
+      'A read: it records nothing, requests no catch-up and schedules no publication (that is `sync`).',
+  ),
 
   // Graph writes. Every one also requires expectGeneration and operationId.
   create: write(

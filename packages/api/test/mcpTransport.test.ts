@@ -374,7 +374,7 @@ describe.skipIf(!READY)('initialization, negotiation, tools/list, tools/call, no
         'ork_activity_log', 'ork_backlinks', 'ork_body', 'ork_capabilities', 'ork_create', 'ork_export', 'ork_frontier', 'ork_info',
         'ork_list', 'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
         'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
-        'ork_claim', 'ork_claim_info', 'ork_closeout', 'ork_force_release', 'ork_release',
+        'ork_claim', 'ork_claim_info', 'ork_closeout', 'ork_force_release', 'ork_release', 'ork_publication_status',
         'ork_add_types', 'ork_adopt_seed_types', 'ork_write_layout',
         'ork_set_title', 'ork_set_status', 'ork_set_parent', 'ork_retype', 'ork_add_edge', 'ork_remove_edge',
         'ork_set_bindings', 'ork_set_meta', 'ork_archive', 'ork_restore',
@@ -699,6 +699,30 @@ describe.skipIf(!READY)('HTTP and MCP writers share one lane, one journal and on
     expect([changedHttp.error.code, changedMcp.error.code]).toEqual(['ORK_OPERATION_ID_REUSED', 'ORK_OPERATION_ID_REUSED']);
     expect((await tool(f, 'ork_operation_status', { graphId: f.graphId, operationId: args.operationId }, f.reader.token)).env.result.receipt).toEqual(m.receipt);
     expect([headOf(f), commitCount(f)]).toEqual([head, count]);
+  });
+
+  it('publicationStatus is a read on both transports alike: read-only keys see it, and it records nothing (owner ruling D3)', async () => {
+    const f = await fixture();
+    await tool(f, 'ork_create', { graphId: f.graphId, ...createArgs(f) });
+    const head = headOf(f);
+    const count = commitCount(f);
+    const journalled = journalCount(f);
+    const listed = (await (await sdkClient(f)).listTools()).tools.find((t) => t.name === 'ork_publication_status')!;
+    expect(listed.annotations?.readOnlyHint).toBe(true);
+    const h = (await viaHttp(f, 'publicationStatus', {}, f.reader.token)).env;
+    const m = (await tool(f, 'ork_publication_status', { graphId: f.graphId }, f.reader.token)).env;
+    expect(h).toMatchObject({ ok: true, graphId: f.graphId, revision: head });
+    expect(h.receipt).toBeUndefined();
+    expect(h.result).toMatchObject({ acceptedRevision: head, publication: { state: 'not-configured', upToDate: false } });
+    expect(Object.keys(h.result).sort()).toEqual(['acceptedRevision', 'publication', 'recovery']);
+    expect(m).toEqual(h);
+    // Nothing reserved, nothing committed, no catch-up requested: it is not `sync`.
+    expect([journalCount(f), headOf(f), commitCount(f)]).toEqual([journalled, head, count]);
+    // Strict like every read: unknown arguments refuse; a stale expected generation refreshes.
+    // A key the contract does not know refuses; a write's field it does know is not accepted on a read.
+    expect((await viaHttp(f, 'publicationStatus', { force: true }, f.reader.token)).env.error.code).toBe('ORK_BAD_REQUEST');
+    expect((await viaHttp(f, 'publicationStatus', { operationId: randomUUID() }, f.reader.token)).env.error.code).toBe('ORK_VALIDATION');
+    expect((await viaHttp(f, 'publicationStatus', { expectGeneration: 'not-the-generation' }, f.reader.token)).env.error.code).toBe('ORK_STALE_GENERATION');
   });
 
   it('one operation ID crosses adapters: a retry on the other transport returns the outcome, never a second mutation', async () => {

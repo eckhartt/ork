@@ -22,7 +22,10 @@ export { availabilityLine, operationLine, publicationLine } from './statusText.j
  * - every write still **pending** or **unknown**, under its operation ID, with
  *   a Check that asks for its receipt — never a resend;
  * - **publication**: accepted, published and recoverable are three different
- *   facts, reported as the service reports them, with a Publish now that asks
+ *   facts, reported as the service reports them. They are read with the
+ *   read-only `publicationStatus` operation (owner ruling D3) on every new
+ *   revision, every 30 seconds while live, and on Refresh; any reader may use
+ *   it and it changes nothing. Publish now is the separate write that asks
  *   the service to catch up.
  *
  * Draft states (saved on this device, accepted, conflict, recovery copies)
@@ -48,7 +51,7 @@ export function RemoteStatusStrip({
   connection: StreamStatus | undefined;
   operations: TrackedOperation[];
   publication: PublicationFacts | undefined;
-  plane: Pick<RemotePlane, 'reconnect' | 'checkOperation' | 'dismissOperation' | 'requestPublication'>;
+  plane: Pick<RemotePlane, 'reconnect' | 'checkOperation' | 'dismissOperation' | 'requestPublication' | 'refreshPublication'>;
 }) {
   const line = availabilityLine(entry, connection);
   const pub = publicationLine(publication);
@@ -97,8 +100,16 @@ export function RemoteStatusStrip({
         <Tone tone={pub.tone}>{pub.text}</Tone>
         <button
           type="button"
-          onClick={() => void plane.requestPublication(entry.key)}
+          onClick={() => void plane.refreshPublication(entry.key)}
           className="ml-auto shrink-0 rounded border border-ink-700 px-1.5 py-0.5 text-ink-200 hover:text-ink-50"
+          title="Read the publication status again. A read only: it requests nothing and changes nothing; read-only keys may use it."
+        >
+          Refresh
+        </button>
+        <button
+          type="button"
+          onClick={() => void plane.requestPublication(entry.key)}
+          className="shrink-0 rounded border border-ink-700 px-1.5 py-0.5 text-ink-200 hover:text-ink-50"
           title="Ask the service to publish accepted history now (a durable catch-up request — never a pull, rebase or push from here)."
         >
           Publish now

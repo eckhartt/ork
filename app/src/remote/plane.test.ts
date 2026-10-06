@@ -171,3 +171,78 @@ describe('two graphs in one window', () => {
     expect(t.plane.publication(k1)).toMatchObject({ acceptedRevision: rev(1), publication: { state: 'retrying' }, recovery: { state: 'pending' }, error: null });
   });
 });
+
+describe('publication status, read-only (owner ruling D3)', () => {
+  const statusAnswer = (graphId: string, state: string, revision = rev(1)) => ({
+    result: { acceptedRevision: revision, publication: { state, publishedRevision: state === 'published' ? revision : null }, recovery: { state: 'covered' } },
+    graphId,
+    generation: GEN,
+    revision,
+  });
+
+  it('is read with the read-only operation when a revision arrives, and polled while live — never a sync', async () => {
+    const timers = new ManualTimers();
+    let state = 'pending';
+    const native = new FakeNative((r) => (r.op === 'read' && r.name === 'publicationStatus' ? statusAnswer(r.graphId as string, state) : {}));
+    const plane = new RemotePlane(native, new RemoteGraphBridge((r) => native.request(r)), { timers });
+    await plane.start();
+    const k1 = plane.open(ref(G1), null, 'a');
+    await settle();
+    const id = native.opened[0]!.stream;
+    native.hello(id);
+    native.snapshot(id, native.subscriptions(id)[0]![0], G1, 1, rev(1));
+    await settle();
+    expect(plane.publication(k1)).toMatchObject({ source: 'status', acceptedRevision: rev(1), publication: { state: 'pending' }, error: null });
+    state = 'published';
+    timers.runAll(); // the 30-second poll
+    await settle();
+    expect(plane.publication(k1)!.publication).toMatchObject({ state: 'published' });
+    const writes = native.requests.filter((r) => r.op === 'write');
+    expect(writes).toEqual([]);
+    expect(native.requests.filter((r) => r.name === 'publicationStatus').every((r) => r.op === 'read')).toBe(true);
+    plane.dispose();
+  });
+
+  it('keeps the last facts when a later read fails, and says the status is not refreshed', async () => {
+    let fail = false;
+    const native = new FakeNative((r) => {
+      if (r.op === 'read' && r.name === 'publicationStatus') {
+        if (fail) throw { code: 'ORK_UNAVAILABLE', message: 'the service could not be read', outcome: 'refused' };
+        return statusAnswer(r.graphId as string, 'published');
+      }
+      return {};
+    });
+    const plane = new RemotePlane(native, new RemoteGraphBridge((r) => native.request(r)), { timers: new ManualTimers() });
+    await plane.start();
+    const k1 = plane.open(ref(G1), null, 'a');
+    await plane.refreshPublication(k1);
+    fail = true;
+    await plane.refreshPublication(k1);
+    expect(plane.publication(k1)).toMatchObject({ publication: { state: 'published' }, error: null, refreshError: 'the service could not be read' });
+  });
+
+  it('says plainly when a service does not offer the read, and drops an answer for a graph closed meanwhile', async () => {
+    const native = new FakeNative((r) => {
+      if (r.op === 'read' && r.name === 'publicationStatus') throw { code: 'ORK_CAPABILITY_UNSUPPORTED', message: 'not served', outcome: 'refused' };
+      return {};
+    });
+    const plane = new RemotePlane(native, new RemoteGraphBridge((r) => native.request(r)), { timers: new ManualTimers() });
+    await plane.start();
+    const k1 = plane.open(ref(G1), null, 'a');
+    await plane.refreshPublication(k1);
+    expect(plane.publication(k1)!.error).toMatch(/does not report publication status to readers/);
+
+    let release!: (v: unknown) => void;
+    const slow = new FakeNative((r) => (r.name === 'publicationStatus' ? new Promise((res) => (release = res)) : {}));
+    const p2 = new RemotePlane(slow, new RemoteGraphBridge((r) => slow.request(r)), { timers: new ManualTimers() });
+    await p2.start();
+    const k = p2.open(ref(G1), null, 'a');
+    const pending = p2.refreshPublication(k);
+    await settle();
+    p2.close(k);
+    p2.open(ref(G1), null, 'a');
+    release(statusAnswer(G1, 'published'));
+    await pending;
+    expect(p2.publication(k)).toBeUndefined();
+  });
+});

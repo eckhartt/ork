@@ -592,7 +592,7 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
       expect(env).toMatchObject({ ok: true, contractVersion: 1, serviceId: service.managed.serviceId });
       expect(env).not.toHaveProperty('graphId');
       const parsed = parseCapabilities((env as { result: unknown }).result);
-      expect(parsed.operations).toEqual(['activityLog', 'addEdge', 'addTypes', 'adoptSeedTypes', 'archive', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'removeEdge', 'resolve', 'restore', 'retype', 'search', 'setBindings', 'setBody', 'setMeta', 'setParent', 'setStatus', 'setTitle', 'snapshot', 'sync', 'writeLayout']);
+      expect(parsed.operations).toEqual(['activityLog', 'addEdge', 'addTypes', 'adoptSeedTypes', 'archive', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'publicationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'removeEdge', 'resolve', 'restore', 'retype', 'search', 'setBindings', 'setBody', 'setMeta', 'setParent', 'setStatus', 'setTitle', 'snapshot', 'sync', 'writeLayout']);
       expect(parsed).toMatchObject({ receipts: true, preconditions: ['body-v1', 'object-v1'], snapshotStream: true, serviceId: service.managed.serviceId });
       expect(caps.headers['cache-control']).toBe('no-store');
 

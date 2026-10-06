@@ -605,6 +605,47 @@ describe.skipIf(!READY)('the desktop on two migrated graphs, with no daemon', ()
     expect(((await invoke(A, 'body', { nodeId: ids.child })).result as { body: string }).body).toBe('hung first, then newer typing');
   });
 
+  it('reads publication status as a read: three facts, no receipt, no journal entry, no commit (owner ruling D3)', async () => {
+    const journal = () =>
+      service!.managed.metadata.read((db) => Number((db.query('select count(*) as n from operation_journal').get() as { n: number | bigint }).n));
+    const before = [journal(), head(A), commits(A)];
+    await win.plane.refreshPublication(win.kA);
+    const facts = win.plane.publication(win.kA)!;
+    expect(facts).toMatchObject({ source: 'status', error: null, acceptedRevision: head(A) });
+    expect(facts.publication).toHaveProperty('state');
+    expect(facts.recovery).toHaveProperty('state');
+    expect([journal(), head(A), commits(A)]).toEqual(before);
+    expect(publicationLine(facts).text).toMatch(/^accepted .* · published .* · recoverable /);
+  });
+
+  it('configures connections through the settings bridge: profile, verified association, routing and mode (owner ruling D2)', async () => {
+    const chassis = new Chassis(env);
+    const bridge = new RemoteGraphBridge((r) => chassis.request(r));
+    const saved = await bridge.saveProfile({ profileId: 'settings', serviceId: service!.managed.serviceId, origin, account: 'fixture-desktop', replace: false });
+    expect(saved.profile).toMatchObject({ profileId: 'settings', credentialAccount: 'fixture-desktop' });
+    expect(saved.profile.storeHint).toMatch(/fixture-desktop/);
+    await expect(bridge.saveProfile({ profileId: 'settings', serviceId: service!.managed.serviceId, origin, account: 'fixture-desktop', replace: false })).rejects.toMatchObject({ code: 'ORK_CONFLICT' });
+    const checkout = join(box, 'checkouts', 'settings-b');
+    mkdirSync(checkout, { recursive: true });
+    const listed = await bridge.graphs('settings');
+    expect(listed.graphs.map((g) => g.graphId).sort()).toEqual([A, B].sort());
+    const made = await bridge.associate({ profileId: 'settings', graphId: B, checkout, replace: false });
+    expect(made.association).toMatchObject({ profileId: 'settings', graphId: B, checkout });
+    expect(await bridge.route({ checkout })).toMatchObject({ kind: 'remote', profileId: 'settings', graphId: B });
+    const settings = await bridge.settings();
+    expect(settings.profiles.map((p) => p.profileId).sort()).toEqual(['htpc', 'settings']);
+    expect(settings.associations.map((a) => a.checkout)).toContain(checkout);
+    expect(JSON.stringify(settings)).not.toContain(rw.token);
+    expect(JSON.stringify(chassis.printed)).not.toContain(rw.token);
+    expect(await bridge.setMode('legacy')).toEqual({ mode: 'legacy', appliesAt: 'next-launch' });
+    expect(await bridge.mode()).toBe('legacy');
+    expect(await bridge.setMode('direct')).toMatchObject({ mode: 'direct' });
+    // The CLI sees exactly what the settings wrote.
+    const shown = await ork(['remote', 'profile', 'show', 'settings', '--json']);
+    expect(JSON.parse(shown.stdout).profile).toMatchObject({ profileId: 'settings', credential: { account: 'fixture-desktop' } });
+    expect(readdirSync(checkout)).toEqual([]);
+  });
+
   it('reports publication as three facts, separately from acceptance', async () => {
     await win.plane.requestPublication(win.kA);
     const facts = win.plane.publication(win.kA)!;

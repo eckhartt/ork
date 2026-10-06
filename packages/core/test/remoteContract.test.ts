@@ -314,6 +314,7 @@ const MINIMAL: Record<OperationName, Record<string, unknown>> = {
   readLayout: { canvasId: 'main' },
   readAsset: { assetId: 'logo_1' },
   claimInfo: { nodeId: NODE },
+  publicationStatus: {},
   create: { type: 'feature', title: 'T' },
   setBody: { nodeId: NODE, body: 'b', expectBodyVersion: BV },
   setTitle: { nodeId: NODE, title: 'T', expectVersion: OV },
@@ -346,7 +347,7 @@ describe('the operation catalogue', () => {
       [
         'capabilities', 'listGraphs', 'operationStatus',
         'info', 'snapshot', 'resolve', 'body', 'search', 'list', 'frontier', 'context', 'backlinks',
-        'export', 'nodeHistory', 'activityLog', 'readPrompt', 'readLayout', 'readAsset', 'claimInfo',
+        'export', 'nodeHistory', 'activityLog', 'readPrompt', 'readLayout', 'readAsset', 'claimInfo', 'publicationStatus',
         'create', 'setBody', 'setTitle', 'setStatus', 'setParent', 'retype', 'addEdge', 'removeEdge',
         'setBindings', 'setMeta', 'claim', 'release', 'forceRelease', 'archive', 'restore',
         'writeLayout', 'addTypes', 'adoptSeedTypes', 'closeout', 'sync',

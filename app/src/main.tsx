@@ -7,6 +7,7 @@ import { LaunchGate } from './launch/LaunchGate.js';
 import { NavigationDriver } from './nav/driver.js';
 import { RepoSwitcher } from './repos/RepoSwitcher.js';
 import { QuitFlush } from './state/QuitBanner.js';
+import { ConnectionSettingsHost } from './settings/ConnectionSettings.js';
 import { router } from './routes.js';
 import './styles.css';
 
@@ -43,6 +44,7 @@ createRoot(document.getElementById('root')!).render(
       <QuitFlush />
       <DockBadge />
       <NavigationDriver />
+      <ConnectionSettingsHost />
       <div className="flex h-full flex-col">
         <RepoSwitcher />
         <div className="min-h-0 flex-1">

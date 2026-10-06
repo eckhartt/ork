@@ -65,14 +65,23 @@ export interface TrackedOperation {
   at: number;
 }
 
-/** What the last publication catch-up request answered: three separate facts, never one. */
+/**
+ * What the service last said about publishing this graph: three separate
+ * facts, never one. `source` says how it was learned — the read-only
+ * `publicationStatus` read (owner ruling D3), which changes nothing, or the
+ * answer to an explicit `sync` catch-up request.
+ */
 export interface PublicationFacts {
   key: string;
   at: number;
+  source: 'status' | 'sync';
   acceptedRevision: string | null;
   publication: Record<string, unknown>;
   recovery: Record<string, unknown>;
+  /** The request itself failed: there are no facts to show. */
   error: string | null;
+  /** A later status read failed; the facts above are the last ones the service gave. */
+  refreshError: string | null;
 }
 
 /** The service-shaped event the activity feed and other listeners refresh on. */
@@ -90,6 +99,9 @@ export interface RemotePlaneOptions {
 
 const TRACK_LIMIT = 64;
 
+/** How often a live graph's publication status is read again: GitHub sync moves without a graph commit. */
+export const PUBLICATION_POLL_MS = 30_000;
+
 export class RemotePlane {
   private readonly entries = new Map<string, RemoteGraphEntry>();
   private readonly streams = new Map<string, ProfileStream>();
@@ -101,6 +113,8 @@ export class RemotePlane {
   private incarnations = 0;
   private version = 0;
   private unlisten: (() => void) | null = null;
+  private poll: unknown = null;
+  private readonly statusInFlight = new Map<string, Promise<void>>();
   /** Lines can be heard: only then may a stream be opened, or its first lines would be lost. */
   private listening = false;
   private readonly newOperationId: () => string;
@@ -122,6 +136,7 @@ export class RemotePlane {
       for (const profile of this.streams.values()) if (profile.handleLine(stream, line)) return;
     });
     this.listening = true;
+    this.schedulePoll();
     // Every graph opened before this (or still open after a dispose) is followed now.
     for (const entry of this.entries.values()) this.streamFor(entry.ref.profileId).follow(entry.ref.graphId);
   }
@@ -132,6 +147,28 @@ export class RemotePlane {
     this.unlisten?.();
     this.unlisten = null;
     this.listening = false;
+    if (this.poll !== null) this.timers().clearTimeout(this.poll);
+    this.poll = null;
+  }
+
+  private timers(): Timers {
+    return (
+      this.options.timers ?? {
+        setTimeout: (fn, ms) => setTimeout(fn, ms),
+        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      }
+    );
+  }
+
+  /** Read every live graph's publication status again, on a slow cadence. */
+  private schedulePoll(): void {
+    if (this.poll !== null) return;
+    this.poll = this.timers().setTimeout(() => {
+      this.poll = null;
+      if (!this.listening) return;
+      for (const entry of this.entries.values()) if (entry.availability === 'live') void this.refreshPublication(entry.key);
+      this.schedulePoll();
+    }, PUBLICATION_POLL_MS);
   }
 
   // ── reading ─────────────────────────────────────────────────────────
@@ -263,6 +300,7 @@ export class RemotePlane {
       entry.code = null;
       // Configuration is not on the stream: read it for exactly this revision.
       if (moved || entry.info === null) void this.refreshInfo(entry.key, entry.incarnation, state.generation, state.revision);
+      if (moved) void this.refreshPublication(entry.key);
       for (const listener of this.eventListeners) listener({ type: 'repo.event', registration: entry.key, remote: true });
     }
     this.changed();
@@ -336,8 +374,49 @@ export class RemotePlane {
         { outcome: 'refused' },
       );
     }
-    if (op === 'sync') this.notePublication(key, result as Record<string, unknown>, null);
+    if (op === 'sync') this.notePublication(key, result as Record<string, unknown>, null, 'sync');
     return result as T;
+  }
+
+  /**
+   * Read the graph's publication status — the read-only `publicationStatus`
+   * operation: any reader may, and it records nothing, requests nothing and
+   * changes nothing. Accepted only for the graph and incarnation it was
+   * asked about; a service that does not offer it says so in the facts.
+   */
+  refreshPublication(key: string): Promise<void> {
+    // One read per graph at a time; a caller arriving meanwhile waits for that one.
+    const running = this.statusInFlight.get(key);
+    if (running !== undefined) return running;
+    const read = this.readPublication(key).finally(() => this.statusInFlight.delete(key));
+    this.statusInFlight.set(key, read);
+    return read;
+  }
+
+  private async readPublication(key: string): Promise<void> {
+    const entry = this.entries.get(key);
+    if (entry === undefined) return;
+    const { incarnation } = entry;
+    try {
+      const answer = await this.bridge.read<Record<string, unknown>>(entry.ref, 'publicationStatus');
+      const now = this.entries.get(key);
+      if (now === undefined || now.incarnation !== incarnation || answer.graphId !== now.ref.graphId) return;
+      this.notePublication(key, answer.result, null, 'status');
+    } catch (err) {
+      const now = this.entries.get(key);
+      if (now === undefined || now.incarnation !== incarnation) return;
+      const e = err as { code?: string; message?: string };
+      const message =
+        e.code === 'ORK_CAPABILITY_UNSUPPORTED'
+          ? 'this service does not report publication status to readers; Publish now asks for it'
+          : (e.message ?? String(err));
+      // A failed read never replaces facts the service gave earlier; it is shown beside them.
+      const previous = this.publications.get(key);
+      if (previous !== undefined && previous.error === null) {
+        this.publications.set(key, { ...previous, refreshError: message });
+        this.changed();
+      } else this.notePublication(key, null, message, 'status');
+    }
   }
 
   /** Ask the service to publish now, and keep what it says about accepted, published and recoverable. */
@@ -345,18 +424,20 @@ export class RemotePlane {
     try {
       await this.call(key, 'sync');
     } catch (err) {
-      this.notePublication(key, null, (err as Error).message);
+      this.notePublication(key, null, (err as Error).message, 'sync');
     }
   }
 
-  private notePublication(key: string, result: Record<string, unknown> | null, error: string | null): void {
+  private notePublication(key: string, result: Record<string, unknown> | null, error: string | null, source: PublicationFacts['source']): void {
     this.publications.set(key, {
       key,
       at: this.now(),
+      source,
       acceptedRevision: typeof result?.acceptedRevision === 'string' ? result.acceptedRevision : null,
       publication: (result?.publication as Record<string, unknown> | undefined) ?? { state: 'unknown' },
       recovery: (result?.recovery as Record<string, unknown> | undefined) ?? { state: 'unknown' },
       error,
+      refreshError: null,
     });
     this.changed();
   }

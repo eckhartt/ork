@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import { EXIT_UNKNOWN, OrkError, statusNames, type OrkConfig } from '@ork/core';
 import {
@@ -638,6 +638,93 @@ export async function remoteCreate(session: RemoteSession, input: RemoteCreateIn
 
 // ── `ork remote` ──────────────────────────────────────────────────────
 
+// ── configuration shared by the CLI and the desktop settings ──────────
+
+/**
+ * Record an endpoint profile: the service ID it must answer as, its HTTPS
+ * origin and the OS credential-store label its key is filed under — never
+ * the key. An existing profile is replaced only when asked explicitly.
+ */
+export function saveProfile(
+  store: ClientPersistence,
+  input: { profileId: string; serviceId: string; origin: string; account: string; replace: boolean },
+): EndpointProfile {
+  const next = makeProfile({ profileId: input.profileId, serviceId: input.serviceId, origin: input.origin, account: input.account });
+  const current = store.readRecord(PROFILE_KIND, input.profileId, profileReader);
+  if (current.state === 'refused') unreadable('profile', current);
+  if (current.state === 'ok' && !input.replace) {
+    throw new OrkError(`profile '${input.profileId}' already exists; pass --replace to reconfigure it explicitly`, 'ORK_CONFLICT');
+  }
+  casOrRefuse(store, PROFILE_KIND, input.profileId, current.revision, next, profileReader);
+  return next;
+}
+
+/**
+ * Associate a checkout with a graph on a profile, once the service confirms
+ * that graph is registered and available. An existing association is
+ * replaced only when asked explicitly; nothing is inferred from a remote URL.
+ */
+export async function associateCheckout(
+  store: ClientPersistence,
+  deps: RemoteDeps,
+  input: { profileId: string; graphId: string; checkout: string; replace: boolean },
+): Promise<{ association: GraphAssociation; graph: { graphId: string; displayName: string; availability: string; reason?: string } }> {
+  if (!GRAPH_ID_RE.test(input.graphId)) throw new OrkError('--graph-id expects a full graph ULID', 'ORK_VALIDATION');
+  const p = readProfileRecord(store, input.profileId);
+  if (p === null) throw new OrkError(`no remote profile '${input.profileId}' is configured on this device`, ORK_REMOTE_NOT_CONFIGURED);
+  const path = realOrAbsolute(input.checkout);
+  if (!existsSync(path) || !statSync(path).isDirectory()) throw new OrkError(`${path} is not a directory`, 'ORK_VALIDATION');
+  const session = openRemote({ kind: 'remote', via: 'graph', profile: p, selection: { profileId: p.profileId, serviceId: p.serviceId, graphId: input.graphId } }, { ...deps, store });
+  const list = await session.client.listGraphs();
+  const graph = list.graphs.find((g) => g.graphId === input.graphId);
+  if (graph === undefined) {
+    throw new OrkError(`service ${p.serviceId} has no registered graph ${input.graphId}; nothing was associated`, 'ORK_GRAPH_NOT_FOUND');
+  }
+  if (graph.availability !== 'available') {
+    throw new OrkError(`graph ${input.graphId} is ${graph.reason ?? 'unavailable'}; nothing was associated`, 'ORK_UNAVAILABLE');
+  }
+  const current = store.readRecord(ASSOCIATION_KIND, path, associationReader);
+  if (current.state === 'refused') unreadable('association', current);
+  if (current.state === 'ok' && !input.replace) {
+    throw new OrkError(`${path} is already associated with ${current.value.serviceId}/${current.value.graphId}; pass --replace to change it`, 'ORK_CONFLICT');
+  }
+  const association: GraphAssociation = {
+    v: REMOTE_PROFILE_VERSION,
+    profileId: p.profileId,
+    serviceId: p.serviceId,
+    graphId: input.graphId,
+    checkout: path,
+    verifiedAt: new Date().toISOString(),
+  };
+  casOrRefuse(store, ASSOCIATION_KIND, path, current.revision, association, associationReader);
+  return { association, graph };
+}
+
+/** Every association on this device, read back through the validated record path. */
+export function listAssociations(store: ClientPersistence): { associations: GraphAssociation[]; refused: Array<{ file: string; reason: string }> } {
+  const dir = join(store.root, 'records', ASSOCIATION_KIND);
+  const associations: GraphAssociation[] = [];
+  const refused: Array<{ file: string; reason: string }> = [];
+  if (!existsSync(dir)) return { associations, refused };
+  for (const name of readdirSync(dir).sort()) {
+    if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
+    let key: unknown;
+    try {
+      key = (JSON.parse(readFileSync(join(dir, name), 'utf8')) as { key?: unknown }).key;
+    } catch {
+      key = undefined;
+    }
+    if (typeof key !== 'string') {
+      refused.push({ file: name, reason: 'not a readable association record' });
+      continue;
+    }
+    const read = store.readRecord(ASSOCIATION_KIND, key, associationReader);
+    if (read.state === 'ok') associations.push(read.value);
+    else refused.push({ file: name, reason: read.state === 'refused' ? read.reason : 'the record is not filed under its own key' });
+  }
+  return { associations, refused };
+}
+
 export interface RemoteProgramOptions {
   /** The checkout selected by --repo / ORK_REPO / cwd, for `associate`. */
   checkout: () => string;
@@ -661,14 +748,7 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
     .action((profileId: string, opts: { origin: string; serviceId: string; credential: string; replace?: boolean; json?: boolean }) => {
       const json = !!opts.json;
       try {
-        const next = makeProfile({ profileId, serviceId: opts.serviceId, origin: opts.origin, account: opts.credential });
-        const s = store();
-        const current = s.readRecord(PROFILE_KIND, profileId, profileReader);
-        if (current.state === 'refused') unreadable('profile', current);
-        if (current.state === 'ok' && !opts.replace) {
-          throw new OrkError(`profile '${profileId}' already exists; pass --replace to reconfigure it explicitly`, 'ORK_CONFLICT');
-        }
-        casOrRefuse(s, PROFILE_KIND, profileId, current.revision, next, profileReader);
+        const next = saveProfile(store(), { profileId, serviceId: opts.serviceId, origin: opts.origin, account: opts.credential, replace: !!opts.replace });
         if (json) printJson({ profile: next, saved: true });
         else {
           process.stdout.write(`profile ${profileId}: ${next.origin} as service ${next.serviceId}\n`);
@@ -723,37 +803,14 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
     .action(async (opts: { profile: string; graphId: string; checkout?: string; replace?: boolean; json?: boolean }) => {
       const json = !!opts.json;
       try {
-        if (!GRAPH_ID_RE.test(opts.graphId)) throw new OrkError('--graph-id expects a full graph ULID', 'ORK_VALIDATION');
-        const s = store();
-        const p = readProfileRecord(s, opts.profile);
-        if (p === null) throw new OrkError(`no remote profile '${opts.profile}' is configured on this device`, ORK_REMOTE_NOT_CONFIGURED);
-        const path = realOrAbsolute(opts.checkout ?? options.checkout());
-        if (!existsSync(path) || !statSync(path).isDirectory()) throw new OrkError(`${path} is not a directory`, 'ORK_VALIDATION');
-        const session = openRemote({ kind: 'remote', via: 'graph', profile: p, selection: { profileId: p.profileId, serviceId: p.serviceId, graphId: opts.graphId } }, { ...deps(), store: s });
-        const list = await session.client.listGraphs();
-        const graph = list.graphs.find((g) => g.graphId === opts.graphId);
-        if (graph === undefined) {
-          throw new OrkError(`service ${p.serviceId} has no registered graph ${opts.graphId}; nothing was associated`, 'ORK_GRAPH_NOT_FOUND');
-        }
-        if (graph.availability !== 'available') {
-          throw new OrkError(`graph ${opts.graphId} is ${graph.reason ?? 'unavailable'}; nothing was associated`, 'ORK_UNAVAILABLE');
-        }
-        const current = s.readRecord(ASSOCIATION_KIND, path, associationReader);
-        if (current.state === 'refused') unreadable('association', current);
-        if (current.state === 'ok' && !opts.replace) {
-          throw new OrkError(`${path} is already associated with ${current.value.serviceId}/${current.value.graphId}; pass --replace to change it`, 'ORK_CONFLICT');
-        }
-        const association: GraphAssociation = {
-          v: REMOTE_PROFILE_VERSION,
-          profileId: p.profileId,
-          serviceId: p.serviceId,
+        const { association, graph } = await associateCheckout(store(), deps(), {
+          profileId: opts.profile,
           graphId: opts.graphId,
-          checkout: path,
-          verifiedAt: new Date().toISOString(),
-        };
-        casOrRefuse(s, ASSOCIATION_KIND, path, current.revision, association, associationReader);
+          checkout: opts.checkout ?? options.checkout(),
+          replace: !!opts.replace,
+        });
         if (json) printJson({ association, graph });
-        else process.stdout.write(`${path} → ${p.serviceId}/${opts.graphId} (${graph.displayName}) via profile ${p.profileId}\n`);
+        else process.stdout.write(`${association.checkout} → ${association.serviceId}/${association.graphId} (${graph.displayName}) via profile ${association.profileId}\n`);
       } catch (err) {
         failRemote(err, json);
       }

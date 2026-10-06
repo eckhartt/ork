@@ -27,12 +27,15 @@ import {
   type OperationName,
   type RemoteFetch,
 } from '@ork/core/remote';
-import { osCredentialLookup, type CredentialLookup } from './credentials.js';
+import { osCredentialLookup, storeHint, type CredentialLookup } from './credentials.js';
 import {
   ORK_REMOTE_NOT_CONFIGURED,
   openRemote,
   REMOTE_RECORD_KINDS,
+  associateCheckout,
+  listAssociations,
   readProfileRecord,
+  saveProfile,
   recordedWrite,
   remoteStore,
   selectRoute,
@@ -70,7 +73,21 @@ import { fail, printJson } from './ui.js';
  * store or falls back to one. A failure is the answer.
  */
 
-export const GRAPH_BRIDGE_OPS = ['mode', 'profiles', 'route', 'graphs', 'read', 'write', 'status', 'draft', 'drafts'] as const;
+export const GRAPH_BRIDGE_OPS = [
+  'mode',
+  'profiles',
+  'route',
+  'graphs',
+  'read',
+  'write',
+  'status',
+  'draft',
+  'drafts',
+  'settings',
+  'saveProfile',
+  'associate',
+  'setMode',
+] as const;
 export type GraphBridgeOp = (typeof GRAPH_BRIDGE_OPS)[number];
 
 export const DRAFT_ACTIONS = ['view', 'recordBase', 'edit', 'submit', 'reconcile', 'rebase', 'discardRecovery'] as const;
@@ -187,6 +204,43 @@ export function listProfiles(store: ClientPersistence): {
   return { profiles, refused };
 }
 
+/**
+ * A profile as the desktop settings show it: its identity, origin and the
+ * credential-store label its key is filed under, with the platform command
+ * that puts a key there. Never the key: the settings never take or show one.
+ */
+function profileSummary(profile: EndpointProfile): {
+  profileId: string;
+  serviceId: string;
+  origin: string;
+  credentialAccount: string;
+  storeHint: string;
+} {
+  return {
+    profileId: profile.profileId,
+    serviceId: profile.serviceId,
+    origin: profile.origin,
+    credentialAccount: profile.credential.account,
+    storeHint: storeHint(profile.credential),
+  };
+}
+
+/** Everything the desktop settings show about connections on this device, in one read. */
+function settings(store: ClientPersistence): Record<string, unknown> {
+  const listed = listProfiles(store);
+  const profiles = listed.profiles.map((p) => {
+    const profile = readProfileRecord(store, p.profileId);
+    return profile === null ? p : profileSummary(profile);
+  });
+  const associations = listAssociations(store);
+  return {
+    mode: readDesktopMode(store),
+    profiles,
+    associations: associations.associations.map((a) => ({ checkout: a.checkout, profileId: a.profileId, serviceId: a.serviceId, graphId: a.graphId, verifiedAt: a.verifiedAt })),
+    refused: [...listed.refused, ...associations.refused],
+  };
+}
+
 // ── one request ───────────────────────────────────────────────────────
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -226,6 +280,10 @@ const ALLOWED: Record<GraphBridgeOp, readonly string[]> = {
   status: ['profileId', 'graphId', 'operationId'],
   draft: ['profileId', 'key', 'action', 'base', 'text', 'expectedRevision', 'recoveryId'],
   drafts: ['serviceId', 'graphId'],
+  settings: [],
+  saveProfile: ['profileId', 'serviceId', 'origin', 'account', 'replace'],
+  associate: ['profileId', 'graphId', 'checkout', 'replace'],
+  setMode: ['mode'],
 };
 
 function stringArg(args: Record<string, unknown>, name: string): string {
@@ -330,6 +388,32 @@ export async function answerGraphBridgeRequest(text: string, deps: GraphBridgeDe
       }
       case 'draft':
         return { ok: true, result: await draft(store, deps, args) };
+      case 'settings':
+        return { ok: true, result: settings(store) };
+      case 'saveProfile': {
+        const profile = saveProfile(store, {
+          profileId: stringArg(args, 'profileId'),
+          serviceId: stringArg(args, 'serviceId'),
+          origin: stringArg(args, 'origin'),
+          account: stringArg(args, 'account'),
+          replace: args.replace === true,
+        });
+        return { ok: true, result: { profile: profileSummary(profile) } };
+      }
+      case 'associate': {
+        const answer = await associateCheckout(
+          store,
+          { lookup: definiteLookup(deps.lookup ?? osCredentialLookup), ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }) },
+          { profileId: stringArg(args, 'profileId'), graphId: stringArg(args, 'graphId'), checkout: stringArg(args, 'checkout'), replace: args.replace === true },
+        );
+        return { ok: true, result: answer };
+      }
+      case 'setMode': {
+        const mode = args.mode;
+        if (mode !== 'direct' && mode !== 'legacy') return refused(ORK_BAD_REQUEST, "the desktop mode is 'direct' or 'legacy'");
+        writeDesktopMode(store, mode);
+        return { ok: true, result: { mode: readDesktopMode(store), appliesAt: 'next-launch' } };
+      }
       case 'drafts': {
         const filter: { serviceId?: string; graphId?: string } = {};
         if (args.serviceId !== undefined) filter.serviceId = stringArg(args, 'serviceId');

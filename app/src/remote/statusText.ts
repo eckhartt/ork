@@ -49,18 +49,18 @@ export function operationLine(op: TrackedOperation): string {
 }
 
 export function publicationLine(facts: PublicationFacts | undefined): { text: string; tone: 'quiet' | 'danger' } {
-  if (facts === undefined) return { text: 'publication not checked', tone: 'quiet' };
-  if (facts.error !== null) return { text: `publication request failed — ${facts.error}`, tone: 'danger' };
+  if (facts === undefined) return { text: 'publication status not read yet', tone: 'quiet' };
+  if (facts.error !== null) return { text: `publication status unavailable — ${facts.error}`, tone: 'danger' };
   const p = facts.publication;
   const r = facts.recovery;
   const pState = typeof p.state === 'string' ? p.state : 'unknown';
   const rState = typeof r.state === 'string' ? r.state : 'unknown';
   const why = typeof p.reason === 'string' ? ` (${p.reason})` : '';
+  const stale = facts.refreshError === null ? '' : ` — last known; not refreshed: ${facts.refreshError}`;
   return {
     text:
       `accepted ${short(facts.acceptedRevision)} · published ${short(p.publishedRevision)} ${pState}${why}` +
-      ` · recoverable ${rState}`,
-    tone: PUBLICATION_TROUBLE.has(pState) ? 'danger' : 'quiet',
+      ` · recoverable ${rState}${stale}`,
+    tone: PUBLICATION_TROUBLE.has(pState) || facts.refreshError !== null ? 'danger' : 'quiet',
   };
 }
-
