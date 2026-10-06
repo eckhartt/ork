@@ -474,10 +474,19 @@ describe.skipIf(!OPENSSL)('ork against a migrated graph, with no daemon and no c
     const viaEnv = await ork(home, ['body', 'the-node', '--json'], { env: { ORK_REPO: checkout } });
     expect([viaEnv.code, parse(viaEnv).id]).toEqual([0, NODE]);
 
-    for (const args of [['ls', '--json'], ['status', 'the-node', 'done', '--json'], ['init', '--json']]) {
-      const run = await ork(home, args, { cwd: checkout });
-      expect([run.code, parse(run).error.code], args.join(' ')).toEqual([1, 'ORK_CAPABILITY_UNSUPPORTED']);
+    // Graph commands are answered by the service now (ticket 01M44WRK8P), and only by it. This narrow fixture
+    // advertises no `list`, so `ls` refuses by negotiation; its nodes carry no status/type version, so `status`
+    // refuses before sending a write; `init` would seed a local branch for a migrated graph and refuses outright.
+    const writes = () => fixture.requests.filter((r) => /\/operations\/(setStatus|list)$/.test(r.path)).length;
+    for (const [args, code] of [
+      [['ls', '--json'], 'ORK_CAPABILITY_UNSUPPORTED'],
+      [['status', 'the-node', 'done', '--json'], 'ORK_PRECONDITION_REQUIRED'],
+      [['init', '--json'], 'ORK_CAPABILITY_UNSUPPORTED'],
+    ] as const) {
+      const run = await ork(home, [...args], { cwd: checkout });
+      expect([run.code, parse(run).error.code, parse(run).error.outcome ?? 'refused'], args.join(' ')).toEqual([1, code, 'refused']);
     }
+    expect(writes()).toBe(0);
     noLocalService(home);
   });
 

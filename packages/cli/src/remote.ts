@@ -271,7 +271,7 @@ export function openRemote(route: Extract<Route, { kind: 'remote' }>, deps: Remo
   return { client, selection: route.selection, profile, store };
 }
 
-function observe(session: RemoteSession, generation: string | undefined): void {
+export function observe(session: RemoteSession, generation: string | undefined): void {
   if (generation === undefined) return;
   const key = `${session.selection.serviceId}/${session.selection.graphId}`;
   try {
@@ -337,7 +337,7 @@ export function remoteNodeJson(
   return out;
 }
 
-function remoteNodeLine(node: RemoteNode): string {
+export function remoteNodeLine(node: RemoteNode): string {
   const fm = node.fm as Record<string, unknown>;
   const archived = fm.archived === true ? '  [📦 archived]' : '';
   return `${String(fm.id).slice(0, 10).toLowerCase()}  ${String(fm.status).padEnd(8)} ${String(fm.type).padEnd(9)} ${String(fm.title)}${archived}`;
@@ -463,7 +463,7 @@ function settle(session: RemoteSession, operationId: string, state: PendingOpera
   }
 }
 
-function newOperationId(given: string | undefined): string {
+export function newOperationId(given: string | undefined): string {
   if (given === undefined) return randomUUID();
   if (!OPERATION_ID_RE.test(given)) {
     throw new RemoteError('--operation-id must be 16–128 letters, digits, - or _', 'ORK_VALIDATION', { outcome: 'refused' });
@@ -581,7 +581,7 @@ export async function remoteBody(
 }
 
 /** The node a write produced: from its answer, or — for a replayed answer that carries only identities — read back. */
-async function nodeAfter(session: RemoteSession, result: Record<string, unknown>, nodeId: string): Promise<RemoteNode> {
+export async function nodeAfter(session: RemoteSession, result: Record<string, unknown>, nodeId: string): Promise<RemoteNode> {
   if (result.node !== undefined) return result.node as RemoteNode;
   return (await session.client.resolve(session.selection.graphId, nodeId)).result.node;
 }

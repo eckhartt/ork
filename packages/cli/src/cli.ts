@@ -86,6 +86,32 @@ import {
   type Route,
 } from './remote.js';
 import { registerDrafts, remoteBodyWithDrafts } from './drafts.js';
+import {
+  deferredObservation,
+  localRefusal,
+  remoteAddTypes,
+  remoteArchive,
+  remoteBacklinks,
+  remoteBind,
+  remoteClaim,
+  remoteCloseout,
+  remoteEdge,
+  remoteExport,
+  remoteFieldWrite,
+  remoteFrontier,
+  remoteList,
+  remoteLog,
+  remoteMeta,
+  remoteMissingSeedTypes,
+  remoteParent,
+  remotePrompt,
+  remoteRelease,
+  remoteSearch,
+  remoteSync,
+  remoteTaxonomy,
+  type RemoteTypeAdditions,
+} from './remoteCommands.js';
+import type { RemoteSession } from './remote.js';
 
 /**
  * Readers hang up: `ork export | head`, `ork search … | jq -r '.results[0]'`.
@@ -163,6 +189,33 @@ interface Ctx {
   json: boolean;
 }
 
+/**
+ * Run one command against its migrated graph's service. The answer — or the
+ * refusal, or the unknown outcome with its operation ID — is the command's
+ * answer: nothing local runs after it, whatever happened.
+ */
+async function withRemote(
+  route: Extract<Route, { kind: 'remote' }>,
+  json: boolean,
+  run: (session: RemoteSession) => Promise<void>,
+): Promise<void> {
+  try {
+    await run(openRemote(route));
+  } catch (err) {
+    failRemote(err, json);
+  }
+}
+
+/** Refuse a command for a migrated graph, with whatever typed details the refusal carries. */
+function refuseRemote(err: OrkError, json: boolean): never {
+  const details = (err as { details?: Record<string, unknown> }).details;
+  if (json && details !== undefined) {
+    printJson({ error: { code: err.code, message: err.message, details } });
+    process.exit(1);
+  }
+  fail(err.message, json, err.code);
+}
+
 async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Promise<void> {
   let client: OrkClient | null = null;
   // A migrated graph is answered by its service or not at all: commands not
@@ -193,6 +246,17 @@ async function withClient(json: boolean, run: (ctx: Ctx) => Promise<void>): Prom
   } finally {
     await client?.close().catch(() => {});
   }
+}
+
+/**
+ * The two answers a graph command has: its migrated graph's service, or —
+ * for an unmigrated checkout — the local client, unchanged. Decided before
+ * anything local runs; there is no path from the first to the second.
+ */
+function remoteOr(json: boolean, remote: (session: RemoteSession) => Promise<void>, local: (ctx: Ctx) => Promise<void>): Promise<void> {
+  const route = routeOrFail(json);
+  if (route.kind === 'remote') return withRemote(route, json, remote);
+  return withClient(json, local);
 }
 
 async function readStdin(): Promise<string> {
@@ -295,6 +359,10 @@ program
   .description('create (or adopt) the orchestrator data branch in this repo')
   .option('--json', 'machine-readable output')
   .action(async (opts: { json?: boolean }) => {
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      refuseRemote(localRefusal(route, 'init', 'its service already owns the graph, and init would seed a local data branch beside it'), !!opts.json);
+    }
     let client: OrkClient | null = null;
     try {
       // Through the service, like everything else: "Init, format migration,
@@ -481,6 +549,19 @@ daemonCommand
   .option('--json', 'machine-readable output')
   .action(async (opts: { repo?: string; json?: boolean }) => {
     const json = !!opts.json;
+    // A migrated checkout is never opened by a local service: that would be a
+    // second, stale writer of a graph the service owns.
+    let route: Route;
+    try {
+      // `--graph` names a migrated graph outright, whatever --repo says; otherwise the checkout decides.
+      const { graph, repo } = program.opts<{ graph?: string; repo?: string }>();
+      route = selectRoute(graph !== undefined ? { graph, store: remoteStore() } : { repo: opts.repo ?? repo, store: remoteStore() });
+    } catch (err) {
+      fail((err as Error).message, json, (err as { code?: string }).code ?? 'ORK_ERROR');
+    }
+    if (route.kind === 'remote') {
+      refuseRemote(localRefusal(route, 'daemon start', 'the checkout is associated with a migrated graph, and a local service would be a second writer of it'), json);
+    }
     try {
       const report = await startService({ repo: opts.repo ?? process.cwd() });
       const refusal = refusalOf(report);
@@ -593,6 +674,10 @@ program
   .action(async () => {
     let client: SocketClient | null = null;
     try {
+      const route = orkRoute();
+      if (route.kind === 'remote') {
+        throw localRefusal(route, 'ui-credentials', 'it starts the local service, which never opens a migrated checkout');
+      }
       client = await connectHomeService(orkCheckout());
       await client.openSession();
       const credentials = await client.uiCredentials();
@@ -675,6 +760,10 @@ program
   .option('--json', 'machine-readable output')
   .action(async (ref: string | undefined, opts: Record<string, unknown>) => {
     validated(!!opts.json, () => checkFilters(opts as Filters));
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      return withRemote(route, !!opts.json, (session) => remoteList(session, ref, opts as Filters & { tree?: boolean }, !!opts.json));
+    }
     // The listing is the RemoteContract `list` query answered by the shared
     // adapter over this client's snapshot — see `listing.ts`. What default
     // visibility hides, how a named root anchors the walk, and how the hidden
@@ -754,8 +843,14 @@ program
   .description('frame and select a node in the open ork window')
   .option('--new-tab', "open a new tab on the node's neighbourhood instead of using the one on screen")
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { newTab?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+  .action(async (ref: string, opts: { newTab?: boolean; json?: boolean }) => {
+    const route = routeOrFail(!!opts.json);
+    if (route.kind === 'remote') {
+      // Local desktop navigation for a migrated graph is not built, and the
+      // daemon is never its stand-in.
+      refuseRemote(localRefusal(route, 'zoom', 'local desktop navigation for a migrated graph is not available yet, and the local daemon is never used for it'), !!opts.json);
+    }
+    return withClient(!!opts.json, async ({ client, json }) => {
       // Resolved first, so a typo is a typo whether or not the app is running.
       const node = await client.resolve(ref);
       // Every client is a socket client now, so this is a type assertion
@@ -795,8 +890,8 @@ program
       }
       if (json) printJson({ id: node.fm.id, newTab, navigation, outcome, reason });
       else process.stdout.write(`zoomed ${shortId(node.fm.id)}${where} — ${node.fm.title}\n`);
-    }),
-  );
+    });
+  });
 
 /**
  * The tether surface — a worker session declaring the node it is working on.
@@ -838,6 +933,17 @@ function requireDaemon(client: OrkClient, json: boolean): asserts client is Sock
   }
 }
 
+/**
+ * The observation commands: daemon tethers locally, and for a migrated graph
+ * unsupported with liveness unknown — v1 has no tether, presence or Follow,
+ * and an invented "untethered" would be a fabricated liveness answer.
+ */
+function observationOrLocal(command: string, json: boolean, run: (ctx: Ctx) => Promise<void>): Promise<void> {
+  const route = routeOrFail(json);
+  if (route.kind === 'remote') refuseRemote(deferredObservation(route, command), json);
+  return withClient(json, run);
+}
+
 program
   .command('tether <ref>')
   .description('tether the calling atc session to a node — its work, declared')
@@ -845,7 +951,7 @@ program
   .option('--retether', 'move an existing tether to this node')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { session?: string; retether?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    observationOrLocal('tether', !!opts.json, async ({ client, json }) => {
       // Resolved first, so a typo is a typo whether or not a daemon is up.
       const node = await client.resolve(ref);
       requireDaemon(client, json);
@@ -874,7 +980,7 @@ program
   .description("clear a node's tether, whoever holds it — the close-out step")
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    observationOrLocal('untether', !!opts.json, async ({ client, json }) => {
       const node = await client.resolve(ref);
       requireDaemon(client, json);
       const response = await client.send('untether', [node.fm.id]);
@@ -895,7 +1001,7 @@ program
   .description('list live tethers — which atc session works on which node')
   .option('--json', 'machine-readable output')
   .action(async (opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    observationOrLocal('tethers', !!opts.json, async ({ client, json }) => {
       requireDaemon(client, json);
       const response = await client.send('tethers', []);
       if (!response.ok) fail(response.error.message, json, response.error.code);
@@ -953,7 +1059,7 @@ program
   .description('git history of a node (the audit log is git itself)')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteLog(session, ref, !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       const history = await client.nodeHistory(node.fm.id);
       if (json) {
@@ -976,7 +1082,7 @@ program
   .option('--json', 'machine-readable output')
   .action(async (query: string, opts: Filters & { json?: boolean }) => {
     validated(!!opts.json, () => checkFilters(opts));
-    return withClient(!!opts.json, async ({ client, json }) => {
+    return remoteOr(!!opts.json, (session) => remoteSearch(session, query, opts, !!opts.json), async ({ client, json }) => {
       if (query.trim() === '') throw new Error('search needs a non-empty query');
       const snapshot = await client.snapshot();
       // The RemoteContract `search` query, answered by the shared adapter. It
@@ -1007,7 +1113,7 @@ program
   .description('nodes whose edges point at this one — the inverse frontmatter cannot express')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteBacklinks(session, ref, !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       const snapshot = await client.snapshot();
       const links = backlinksOf(snapshot, node.fm.id);
@@ -1034,7 +1140,7 @@ program
   .option('--blocked', 'the complement: children still in play that are blocked, and by what')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { tree?: boolean; blocked?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteFrontier(session, ref, opts, !!opts.json), async ({ client, json }) => {
       const map = await client.resolve(ref);
       // Takeability is a function of the node AND the config that declares
       // which types are actionable and what each status means, so the frontier
@@ -1068,7 +1174,7 @@ program
   .description('print a template from the data branch (wayfinder-map.md, close.md, feature.md …)')
   .option('--json', 'machine-readable output')
   .action(async (name: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remotePrompt(session, name, !!opts.json), async ({ client, json }) => {
       // Templates are seeded once, by `init`. A repo initialized before a
       // template existed has no branch copy of it, and the template being
       // unreachable in every existing repo would make shipping a new one
@@ -1096,7 +1202,7 @@ program
   .option('--json', 'machine-readable output (export is JSON either way)')
   .action(async () =>
     // Export IS the JSON contract, so failures report as JSON regardless.
-    withClient(true, async ({ client }) => {
+    remoteOr(true, (session) => remoteExport(session), async ({ client }) => {
       const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
       printJson({
         format: EXPORT_FORMAT,
@@ -1194,19 +1300,19 @@ program
     });
   });
 
-const simpleMutations: [string, string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
-  ['status <ref> <status>', "set status (the node type's own names — `ork info` lists them)", (c, id, s) => c.setStatus(id, s as NodeStatus)],
-  ['retitle <ref> <title>', 'set the title (frontmatter is authoritative; slug never changes)', (c, id, t) => c.setTitle(id, t)],
-  ['retype <ref> <type>', 'retype a node (validated against the target type)', (c, id, t) => c.retype(id, t)],
+const simpleMutations: [string, 'status' | 'retitle' | 'retype', string, (client: OrkClient, id: string, arg: string) => Promise<unknown>][] = [
+  ['status <ref> <status>', 'status', "set status (the node type's own names — `ork info` lists them)", (c, id, s) => c.setStatus(id, s as NodeStatus)],
+  ['retitle <ref> <title>', 'retitle', 'set the title (frontmatter is authoritative; slug never changes)', (c, id, t) => c.setTitle(id, t)],
+  ['retype <ref> <type>', 'retype', 'retype a node (validated against the target type)', (c, id, t) => c.retype(id, t)],
 ];
 
-for (const [signature, description, run] of simpleMutations) {
+for (const [signature, verb, description, run] of simpleMutations) {
   program
     .command(signature)
     .description(description)
     .option('--json', 'machine-readable output')
     .action(async (ref: string, arg: string, opts: { json?: boolean }) =>
-      withClient(!!opts.json, async ({ client, json }) => {
+      remoteOr(!!opts.json, (session) => remoteFieldWrite(session, verb, ref, arg, !!opts.json), async ({ client, json }) => {
         const node = await client.resolve(ref);
         const updated = (await run(client, node.fm.id, arg)) as Awaited<ReturnType<OrkClient['resolve']>>;
         if (json) printJson(nodeJson(updated));
@@ -1221,7 +1327,7 @@ program
   .option('--root', 'make the node a root')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, newParent: string | undefined, opts: { root?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteParent(session, ref, newParent, !!opts.root, !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       if (!opts.root && !newParent) throw new Error('pass a new parent ref or --root');
       const parent = opts.root ? null : (await client.resolve(newParent!)).fm.id;
@@ -1241,7 +1347,7 @@ for (const [verb, method] of [
     .description(`${verb === 'add' ? 'add' : 'remove'} an edge (relates|implements|supersedes|blocks)`)
     .option('--json', 'machine-readable output')
     .action(async (ref: string, type: string, target: string, opts: { json?: boolean }) =>
-      withClient(!!opts.json, async ({ client, json }) => {
+      remoteOr(!!opts.json, (session) => remoteEdge(session, verb, ref, type, target, !!opts.json), async ({ client, json }) => {
         const from = await client.resolve(ref);
         const to = await client.resolve(target);
         const updated = await client[method](from.fm.id, { type, to: to.fm.id });
@@ -1265,7 +1371,7 @@ program
       if (Object.keys(built).length === 0) throw new Error('pass --pr and/or --branch');
       return built;
     });
-    return withClient(!!opts.json, async ({ client, json }) => {
+    return remoteOr(!!opts.json, (session) => remoteBind(session, ref, patch, !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       const updated = await client.setBindings(node.fm.id, patch);
       if (json) printJson(nodeJson(updated));
@@ -1278,7 +1384,7 @@ program
   .description('set meta entries (k=v; empty value deletes the key)')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, pairs: string[], opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteMeta(session, ref, parseMeta(pairs), !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       const updated = await client.setMeta(node.fm.id, parseMeta(pairs));
       if (json) printJson(nodeJson(updated));
@@ -1298,7 +1404,7 @@ program
   .option('--owner <label>', 'take the claim under this owner label')
   .option('--json', 'machine-readable output')
   .action(async (ref: string, opts: { owner?: string; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteClaim(session, ref, opts.owner, !!opts.json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       // No owner is inspection, not a claim with a missing argument: it is the
       // recovery path after an acquisition whose response was lost, and the
@@ -1370,22 +1476,23 @@ program
   .option('--token <token>', 'the token acquisition returned')
   .option('--force', 'break the claim without its token')
   .option('--json', 'machine-readable output')
-  .action(async (ref: string, opts: { token?: string; force?: boolean; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
-      // The two are separate operations and naming both is a mistake worth
-      // refusing: a force that also carried a token would look like the token
-      // had been checked.
-      if (opts.force === true && opts.token !== undefined) {
-        fail('--force breaks a claim without checking its token; do not pass --token with it', json, 'ORK_VALIDATION');
-      }
-      if (opts.force !== true && opts.token === undefined) {
-        fail(
-          'release needs the claim token: `ork release <ref> --token <token>` (read it with ' +
-            '`ork claim <ref> --json`), or break the claim deliberately with --force',
-          json,
-          'ORK_VALIDATION',
-        );
-      }
+  .action(async (ref: string, opts: { token?: string; force?: boolean; json?: boolean }) => {
+    const json = !!opts.json;
+    // The two are separate operations and naming both is a mistake worth
+    // refusing: a force that also carried a token would look like the token
+    // had been checked.
+    if (opts.force === true && opts.token !== undefined) {
+      fail('--force breaks a claim without checking its token; do not pass --token with it', json, 'ORK_VALIDATION');
+    }
+    if (opts.force !== true && opts.token === undefined) {
+      fail(
+        'release needs the claim token: `ork release <ref> --token <token>` (read it with ' +
+          '`ork claim <ref> --json`), or break the claim deliberately with --force',
+        json,
+        'ORK_VALIDATION',
+      );
+    }
+    return remoteOr(json, (session) => remoteRelease(session, ref, opts, json), async ({ client, json }) => {
       const node = await client.resolve(ref);
       const given =
         opts.force === true
@@ -1407,8 +1514,8 @@ program
           ? 'nothing was claimed\n'
           : `released ${given.owner}'s claim${given.forced ? ' (forced — its token was not checked)' : ''}\n`,
       );
-    }),
-  );
+    });
+  });
 
 /**
  * Read a body, or replace the body you read (`01M21W85DD`).
@@ -1527,7 +1634,7 @@ for (const [verb, method, description] of [
     .description(description)
     .option('--json', 'machine-readable output')
     .action(async (ref: string, opts: { json?: boolean }) =>
-      withClient(!!opts.json, async ({ client, json }) => {
+      remoteOr(!!opts.json, (session) => remoteArchive(session, verb, ref, !!opts.json), async ({ client, json }) => {
         const node = await client.resolve(ref);
         const updated = await client[method](node.fm.id);
         if (json) printJson(nodeJson(updated));
@@ -1538,10 +1645,10 @@ for (const [verb, method, description] of [
 
 program
   .command('sync')
-  .description('pull --rebase and push the data branch')
+  .description('pull --rebase and push the data branch (a migrated graph: request publication catch-up)')
   .option('--json', 'machine-readable output')
   .action(async (opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteSync(session, !!opts.json), async ({ client, json }) => {
       const result = await client.sync();
       if (json) printJson(result);
       else {
@@ -1598,8 +1705,34 @@ function renderTypeAdditions(result: AddTypesResult, nothingToDo: string): void 
   );
 }
 
+/**
+ * A migrated graph's taxonomy write, in the local lines. The service answers
+ * with the names it added and the new configuration version; the block it
+ * wrote is the graph's (`ork info` shows it), not echoed here.
+ */
+function renderRemoteTypeAdditions(result: RemoteTypeAdditions, nothingToDo: string): void {
+  const out = process.stdout;
+  if (result.added.length === 0) {
+    out.write(`${nothingToDo}\n`);
+    return;
+  }
+  for (const name of result.added) out.write(`added type ${name}\n`);
+  if (result.present.length > 0) out.write(`already on branch: ${result.present.join(', ')}\n`);
+  const gated = result.added.flatMap((name) => gatedSkillsFor(name));
+  out.write(
+    gated.length > 0
+      ? `hint: run \`ork write-skill\` to regenerate the skills — it now installs ${gated.join(', ')} too\n`
+      : 'hint: run `ork write-skill` to regenerate the skills from the new taxonomy\n',
+  );
+}
+
 /** Said by the adopt path whichever way it is reached — dry run or not. */
 const NOTHING_TO_ADOPT = 'every seed type is already on this branch — nothing to do';
+
+/** `ork config add-type` for a migrated graph: the service's `addTypes`, in the local lines. */
+function remoteAddType(session: RemoteSession, name: string, json: boolean): Promise<void> {
+  return remoteAddTypes(session, [name], json, (result) => renderRemoteTypeAdditions(result, `${name} is already on this branch — nothing to do`));
+}
 
 const configCmd = program.command('config').description("the data branch's taxonomy");
 
@@ -1609,7 +1742,7 @@ configCmd
   .description('add a node type to this branch — the seed block if the name is a seed type')
   .option('--json', 'machine-readable output')
   .action(async (name: string, opts: { json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteAddType(session, name, !!opts.json), async ({ client, json }) => {
       const result = await client.addTypes([name]);
       if (json) printJson(result);
       else {
@@ -1869,6 +2002,8 @@ const migrate = program
       dryRun?: boolean;
       json?: boolean;
     }) => {
+      const route = routeOrFail(!!opts.json);
+      if (route.kind === 'remote') return migrateRemote(route, opts);
       // The format-3 conversion. First, because it is the one this build's
       // migrate-required refusal names, and because the flags below belong to
       // the older conversion and have no meaning for it.
@@ -1958,6 +2093,42 @@ const migrate = program
       }
     },
   );
+
+/**
+ * `ork migrate` for a migrated graph. Adopting seed types is a taxonomy write
+ * the service serves (`adoptSeedTypes`; `--dry-run` reads only). The format
+ * rewrite and the shared-daemon conversion are local maintenance of a branch
+ * the service now owns, and refuse.
+ */
+function migrateRemote(
+  route: Extract<Route, { kind: 'remote' }>,
+  opts: { sharedDaemon?: boolean; adoptSeedTypes?: boolean; overrides?: string; dryRun?: boolean; json?: boolean },
+): Promise<void> {
+  const json = !!opts.json;
+  if (!opts.adoptSeedTypes || opts.sharedDaemon) {
+    refuseRemote(localRefusal(route, 'ork migrate', 'its format and conversion are the service\'s to manage; only --adopt-seed-types is a graph operation'), json);
+  }
+  if (opts.overrides) {
+    fail('--overrides sets per-node statuses in the format migration; it has no meaning for --adopt-seed-types', json, 'ORK_USAGE');
+  }
+  return withRemote(route, json, async (session) => {
+    if (opts.dryRun) {
+      const { missing, labels } = await remoteMissingSeedTypes(session);
+      if (json) {
+        printJson({ adoptSeedTypes: true, dryRun: true, missing, ...labels });
+        return;
+      }
+      if (missing.length === 0) {
+        process.stdout.write(`${NOTHING_TO_ADOPT}\n`);
+        return;
+      }
+      for (const name of missing) process.stdout.write(`would add type ${name} — the seed block, verbatim\n`);
+      process.stdout.write('dry run — nothing written\n');
+      return;
+    }
+    await remoteAddTypes(session, 'seed', json, (result) => renderRemoteTypeAdditions(result, NOTHING_TO_ADOPT));
+  });
+}
 
 /**
  * The two options a `migrate` subcommand shares with its ancestors.
@@ -2072,6 +2243,15 @@ registerDrafts(program, { route: orkRoute });
 
 const session = program.command('session').description('worker session records');
 
+/** `ork session close` for a migrated graph: the same checks, then the service's sanctioned `closeout`. */
+async function remoteSessionClose(
+  remote: RemoteSession,
+  opts: { node: string; title?: string; stdin?: boolean; file?: string; json?: boolean },
+): Promise<void> {
+  const summary = (await bodyFromFlags({ stdin: opts.stdin, file: opts.file })) ?? '';
+  return remoteCloseout(remote, opts.node, summary, opts.title, !!opts.json);
+}
+
 session
   .command('close')
   .description('write the mandatory close-out summary as a session node')
@@ -2081,7 +2261,7 @@ session
   .option('--file <path>', 'read the summary from a file')
   .option('--json', 'machine-readable output')
   .action(async (opts: { node: string; title?: string; stdin?: boolean; file?: string; json?: boolean }) =>
-    withClient(!!opts.json, async ({ client, json }) => {
+    remoteOr(!!opts.json, (session) => remoteSessionClose(session, opts), async ({ client, json }) => {
       const target = await client.resolve(opts.node);
       const summary = ((await bodyFromFlags({ stdin: opts.stdin, file: opts.file })) ?? '').trim();
       if (summary === '') {
@@ -2123,6 +2303,11 @@ session
  * — with the substitution announced on stderr, never on stdout.
  */
 async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 'defaults' }> {
+  // A migrated graph's taxonomy is its service's — and an answer the service
+  // could not give is the command's answer, never the defaults standing in
+  // for a graph that exists.
+  const route = orkRoute();
+  if (route.kind === 'remote') return { config: await remoteTaxonomy(openRemote(route)), source: 'graph' };
   let client: OrkClient | null = null;
   try {
     client = await openClient(orkCheckout());
