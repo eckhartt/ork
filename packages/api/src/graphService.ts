@@ -20,6 +20,7 @@ import type { RecoveryStatus } from './checkpoint.js';
 import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
 import { CLAIM_WRITES, claimInfoOf } from './claims.js';
 import { ARTIFACT_WRITES } from './artifacts.js';
+import { STRUCTURAL_WRITES } from './structural.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
@@ -35,6 +36,7 @@ import { ARTIFACT_WRITES } from './artifacts.js';
  * (`claims.ts`): `claimInfo` from the same snapshot, `claim`, conditional
  * `release`, `forceRelease` of the inspected claim and the sanctioned
  * `closeout` session record, as writes through the same lane; and the
+ * structural edits through the same lane, comparing only their replaced fields; and the
  * taxonomy and graph-owned layout writes (`artifacts.ts`): `addTypes` and
  * `adoptSeedTypes` against the complete configuration version, and
  * `writeLayout` against one canvas's layout version. `context` is
@@ -78,9 +80,19 @@ export const SERVED_OPERATIONS = [
   'claimInfo',
   ...CLAIM_WRITES,
   ...ARTIFACT_WRITES,
+  'setTitle',
+  'setStatus',
+  'setParent',
+  'retype',
+  'addEdge',
+  'removeEdge',
+  'setBindings',
+  'setMeta',
+  'archive',
+  'restore',
 ] as const satisfies readonly OperationName[];
 
-const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...CLAIM_WRITES, ...ARTIFACT_WRITES]);
+const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...CLAIM_WRITES, ...ARTIFACT_WRITES, ...STRUCTURAL_WRITES]);
 const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'info',
   'snapshot',

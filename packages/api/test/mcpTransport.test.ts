@@ -376,6 +376,8 @@ describe.skipIf(!READY)('initialization, negotiation, tools/list, tools/call, no
         'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
         'ork_claim', 'ork_claim_info', 'ork_closeout', 'ork_force_release', 'ork_release',
         'ork_add_types', 'ork_adopt_seed_types', 'ork_write_layout',
+        'ork_set_title', 'ork_set_status', 'ork_set_parent', 'ork_retype', 'ork_add_edge', 'ork_remove_edge',
+        'ork_set_bindings', 'ork_set_meta', 'ork_archive', 'ork_restore',
       ].sort(),
     );
     // The client validates structuredContent against each tool's output schema itself.
@@ -548,7 +550,7 @@ describe.skipIf(!READY)('tool schemas derive from RemoteContract; only enabled o
     const head = headOf(f);
     const journalled = journalCount(f);
     const names = [
-      'ork_set_title', 'ork_session_close', 'ork_tether', 'ork_add_edge', 'ork_context', 'ork_set_meta',
+      'ork_session_close', 'ork_tether', 'ork_context',
       'ork_keys_issue', 'ork_register', 'ork_activate', 'ork_rpc', 'daemon.request', 'ork_exec', 'ork_pty', 'ork_atc_launch',
       'ork_read_file', 'ork_fetch_url', 'create', 'setBody', 'ORK_CREATE', '../ork_create', '',
     ];

@@ -1,7 +1,10 @@
 import {
   OrkBodyConflictError,
+  OrkObjectConflictError,
   SERVER_MANIFEST_FORMAT,
+  assertStructuralPreconditions,
   bodyVersion,
+  isStructuralOperation,
   newUlid,
   type CreateNodeInput,
   type Graph,
@@ -9,6 +12,7 @@ import {
   type OrkStore,
   type ServerMutationOptions,
   type ServerMutationOutcome,
+  type StructuralOperation,
 } from '@ork/core';
 import { ORK_RECOVERY_REQUIRED, type ManagedStateService } from '@ork/core/managed-state';
 import { DEFAULT_LIMITS, canonicalBody, isErrorCode, nodeVersions, type ErrorCode, type Receipt } from '@ork/core/remote';
@@ -39,6 +43,7 @@ import {
   type ArtifactObservation,
   type ArtifactWriteName,
 } from './artifacts.js';
+import { structuralEdit } from './structural.js';
 
 /**
  * GraphAuthority — one registered graph's write admission, serialized
@@ -122,7 +127,7 @@ export class GraphRefusal extends OrkError {
   }
 }
 
-export type WriteName = 'create' | 'setBody' | 'sync' | ClaimWriteName | ArtifactWriteName;
+export type WriteName = 'create' | 'setBody' | 'sync' | ClaimWriteName | ArtifactWriteName | StructuralOperation;
 
 /** A write as GraphService prepared it: contract-validated arguments and their digest. */
 export interface PreparedWrite {
@@ -164,6 +169,7 @@ function contractCode(err: unknown): ErrorCode {
 /** Details a currently authorized reader may receive for a refusal: a body conflict's current text, a stale generation's current value. */
 function detailsOf(err: unknown): Record<string, unknown> | undefined {
   if (err instanceof GraphRefusal) return err.details;
+  if (err instanceof OrkObjectConflictError) return err.details;
   if (err instanceof OrkBodyConflictError) {
     return { nodeId: err.id, body: err.body, bodyVersion: err.bodyVersion, expectBodyVersion: err.expected };
   }
@@ -400,6 +406,12 @@ export class GraphAuthority {
       checkClaimWrite(prepared.operation, prepared.args, snapshot, row.reserved_node_id);
     } else if (isArtifactWrite(prepared.operation)) {
       checkArtifactWrite(prepared.operation, prepared.args, snapshot, observed);
+    } else if (isStructuralOperation(prepared.operation)) {
+      // The edit's own versions against the lane-current snapshot; the store compares them again in its queue.
+      const edit = structuralEdit(prepared.operation, prepared.args);
+      const node = graph.get(edit.nodeId);
+      if (node === undefined) throw new GraphRefusal(`no node ${edit.nodeId}`, 'ORK_NOT_FOUND');
+      assertStructuralPreconditions(node.fm, edit);
     }
   }
 
@@ -494,6 +506,8 @@ export class GraphAuthority {
         outcome = await mutateClaimWrite(store, prepared.operation, prepared.args, row.reserved_node_id, identity);
       } else if (isArtifactWrite(prepared.operation)) {
         outcome = await mutateArtifactWrite(store, prepared.operation, prepared.args, identity);
+      } else if (isStructuralOperation(prepared.operation)) {
+        outcome = await store.serverEditNode(structuralEdit(prepared.operation, prepared.args), identity);
       } else {
         const a = prepared.args;
         outcome = await store.serverSetBody(a.nodeId as string, a.body as string, a.expectBodyVersion as string, identity);

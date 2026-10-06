@@ -592,7 +592,7 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
       expect(env).toMatchObject({ ok: true, contractVersion: 1, serviceId: service.managed.serviceId });
       expect(env).not.toHaveProperty('graphId');
       const parsed = parseCapabilities((env as { result: unknown }).result);
-      expect(parsed.operations).toEqual(['activityLog', 'addTypes', 'adoptSeedTypes', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'resolve', 'search', 'setBody', 'snapshot', 'sync', 'writeLayout']);
+      expect(parsed.operations).toEqual(['activityLog', 'addEdge', 'addTypes', 'adoptSeedTypes', 'archive', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'removeEdge', 'resolve', 'restore', 'retype', 'search', 'setBindings', 'setBody', 'setMeta', 'setParent', 'setStatus', 'setTitle', 'snapshot', 'sync', 'writeLayout']);
       expect(parsed).toMatchObject({ receipts: true, preconditions: ['body-v1', 'object-v1'], snapshotStream: false, serviceId: service.managed.serviceId });
       expect(caps.headers['cache-control']).toBe('no-store');
 
@@ -667,11 +667,11 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
     const before = await head();
     const opId = randomBytes(12).toString('hex');
     const createBody = JSON.stringify({ expectGeneration: g.generation, operationId: opId, type: 'feature', title: 'x' });
-    const titleBody = JSON.stringify({
+    const layoutBody = JSON.stringify({
       expectGeneration: g.generation,
       operationId: opId,
-      nodeId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
-      title: 'x',
+      canvasId: 'main',
+      layout: {},
       expectVersion: `object-v1:${'0'.repeat(64)}`,
     });
 
@@ -679,7 +679,7 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
     const denied = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/create`, token: ro.token, body: createBody });
     expect([denied.status, denied.json.error.code]).toEqual([403, 'ORK_SCOPE_DENIED']);
     // A read/write key reaches the route; an operation this build does not serve runs nothing and reserves nothing.
-    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/setTitle`, token: rw.token, body: titleBody });
+    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/writeLayout`, token: rw.token, body: layoutBody });
     expect([unsupported.status, unsupported.json.error.code]).toEqual([409, 'ORK_CAPABILITY_UNSUPPORTED']);
     const receipt = await req(service, { path: `/v1/graphs/${g.graphId}/operations/${opId}`, token: rw.token });
     expect([receipt.status, receipt.json.error.code]).toEqual([404, 'ORK_OPERATION_NOT_FOUND']);

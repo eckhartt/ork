@@ -66,6 +66,16 @@ import {
 import { validateFrontmatter } from './validate.js';
 import { claimVersion, configVersionOf, isLayoutDocument, layoutVersionOf } from './remote/versions.js';
 import {
+  applyStructuralEdit,
+  assertStructuralPreconditions,
+  isStructuralOperation,
+  sameFrontmatter,
+  structuralAllowsFrozen,
+  structuralRewritesRecord,
+  structuralSubject,
+  type StructuralEdit,
+} from './structural.js';
+import {
   CLAIM_KEY,
   CLAIM_TOKEN_KEY,
   OrkAppAuthoredError,
@@ -1919,6 +1929,47 @@ export class OrkStore {
       }
     }
     return readFile(path, 'utf8');
+  }
+
+  /**
+   * One structural edit — title, status, parent, type, one edge, a metadata
+   * or binding patch, archive or restore — compared against exactly the
+   * semantic object it replaces (`structural.ts`) inside this queued
+   * mutation, then held to every rule the local edit is (`preparePatch`):
+   * freeze with its archive/restore exception, app-authored provenance for
+   * title and type, the protected claim fields, the live configuration,
+   * parent and edge targets inside this graph and cycles. An edit that leaves
+   * the node saying what it already said is a `noop`: no commit.
+   */
+  async serverEditNode(edit: StructuralEdit, op: ServerMutationOptions): Promise<ServerMutationOutcome<OrkNode>> {
+    return this.serverMutate(op, async (graph) => {
+      const named: unknown = (edit as { operation?: unknown } | null)?.operation;
+      if (!isStructuralOperation(named)) throw new OrkError(`'${String(named)}' is not a structural edit`, 'ORK_VALIDATION');
+      const existing = graph.get(edit.nodeId);
+      if (!existing) throw new OrkError(`no node ${edit.nodeId}`, 'ORK_NOT_FOUND');
+      assertStructuralPreconditions(existing.fm, edit);
+      if (edit.operation === 'setMeta') refuseProtectedMeta(edit.patch, 'a metadata patch');
+      const node = this.preparePatch(
+        graph,
+        edit.nodeId,
+        (draft) => applyStructuralEdit(draft.fm, edit, (fm, type) => this.translateStatus(fm, type)),
+        {
+          rewritesRecord: structuralRewritesRecord(edit.operation),
+          allowFrozen: structuralAllowsFrozen(edit.operation),
+        },
+      );
+      return {
+        file: node.file,
+        content: serializeNodeFile(node.fm, node.body),
+        subject: structuralSubject(edit, existing.fm, node.fm),
+        affectedIds: [edit.nodeId],
+        reservedIds: [],
+        result: node,
+        // Compared canonically, so a hand-formatted file saying the same
+        // thing is not rewritten into a commit that changes nothing.
+        unchanged: sameFrontmatter(existing.fm, node.fm) && node.body === existing.body,
+      };
+    });
   }
 
   /**

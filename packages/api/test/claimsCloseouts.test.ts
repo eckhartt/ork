@@ -208,8 +208,8 @@ describe.skipIf(!READY)('claims and close-outs over HTTP and MCP', () => {
     for (const name of ['claimInfo', 'claim', 'release', 'forceRelease', 'closeout']) expect(SERVED_OPERATIONS).toContain(name);
     const caps = await send(`${f.service.http.url}/v1/capabilities`, { headers: { authorization: `Bearer ${f.reader.token}` } });
     expect(caps.json.result.operations).toEqual(expect.arrayContaining(['claimInfo', 'claim', 'release', 'forceRelease', 'closeout']));
-    // Still not served by this slice: generic metadata writes, status moves and anything execution-shaped.
-    for (const name of ['setMeta', 'setStatus', 'setTitle', 'retype']) expect(SERVED_OPERATIONS).not.toContain(name);
+    // The composed structural prerequisite serves these graph edits; execution stays outside the catalogue.
+    for (const name of ['setMeta', 'setStatus', 'setTitle', 'retype']) expect(SERVED_OPERATIONS).toContain(name);
     const listed = await send(f.mcp.url, {
       method: 'POST',
       headers: { accept: ACCEPT, 'content-type': 'application/json', 'mcp-protocol-version': LATEST_PROTOCOL_VERSION, authorization: `Bearer ${f.reader.token}` },

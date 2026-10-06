@@ -825,6 +825,8 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
       'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
       'ork_claim', 'ork_claim_info', 'ork_closeout', 'ork_force_release', 'ork_release',
       'ork_add_types', 'ork_adopt_seed_types', 'ork_write_layout',
+      'ork_set_title', 'ork_set_status', 'ork_set_parent', 'ork_retype', 'ork_add_edge', 'ork_remove_edge',
+      'ork_set_bindings', 'ork_set_meta', 'ork_archive', 'ork_restore',
     ].sort());
     const body = (await client.callTool({ name: 'ork_body', arguments: { graphId: f.graphId, nodeId } })) as any;
     expect(body.structuredContent.result.body).toBe('from the CLI');

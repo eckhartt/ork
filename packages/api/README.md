@@ -16,7 +16,7 @@ The headless graph service from *Centralized Ork API/server v1 — spec* (`01M44
 
 Core never imports this package, and clients never need it.
 
-What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `info`, `snapshot`, `resolve`, `body`, `search`, `list`, `frontier`, `backlinks`, `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and `readAsset` (see [Graph reads](#graph-reads)); the writes `create` and conditional `setBody`; the `sync` catch-up request; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. `context` is deferred beyond v1 by owner ruling: it has no definition. It, like every other unserved catalogue graph operation, answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. The same operations are MCP tools, served by the service only behind its OAuth connector (below). Streams and the remaining operations are later slices.
+What this package serves today: authenticated `GET /v1/capabilities` and `GET /v1/graphs`; the graph reads `info`, `snapshot`, `resolve`, `body`, `search`, `list`, `frontier`, `backlinks`, `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and `readAsset` (see [Graph reads](#graph-reads)); the writes `create` and conditional `setBody`; the structural edits `setTitle`, `setStatus`, `setParent`, `retype`, `addEdge`, `removeEdge`, `setBindings`, `setMeta`, `archive` and `restore` (see [Structural edits](#structural-edits)); the claim/closeout and taxonomy/layout writes; the `sync` catch-up request; and receipt lookup, `GET /v1/graphs/{graphId}/operations/{operationId}`. `context` is deferred beyond v1 by owner ruling: it has no definition. It, like every other unserved catalogue graph operation, answers `ORK_CAPABILITY_UNSUPPORTED` and is not dispatched. The same operations are MCP tools, served by the service only behind its OAuth connector (below). Streams and the remaining operations are later slices.
 
 ## MCP
 
@@ -101,12 +101,32 @@ Every read answers one committed revision and names it, with the service, graph 
 ## Graph edits and receipts
 
 - **Reads** answer from the graph's last immutable committed snapshot, labelled with the service, graph, generation and the revision it is. A read never touches the worktree, so it never returns a partially written file. A stale `expectGeneration` refuses with the current one.
-- **Every write** names `expectGeneration` and a client `operationId` (16–128 of `A-Za-z0-9_-`); `setBody` also names `expectBodyVersion`. A missing one refuses before anything is reserved, and so does a generation that is not the current one (`ORK_STALE_GENERATION`, no receipt). An existing ID still answers its recorded outcome.
+- **Every write** names `expectGeneration` and a client `operationId` (16–128 of `A-Za-z0-9_-`); `setBody` also names `expectBodyVersion`, and structural edits name the object-v1 version of what they replace. A missing one refuses before anything is reserved, and so does a generation that is not the current one (`ORK_STALE_GENERATION`, no receipt). An existing ID still answers its recorded outcome.
 - **Reservation** is durable before the write is queued: the journal row holds actor, credential, the canonical request digest, the request generation and, for `create`, the node ID the commit will use. The same actor, digest and ID returns the existing outcome; anything else under that ID refuses `ORK_OPERATION_ID_REUSED`. Rotation keeps the actor. Any currently authorized reader can look a receipt up; that never lets them resubmit it.
 - **One lane per graph.** Generation and preconditions are checked against the lane-current snapshot, then rechecked with the credential, tier and graph availability inside the authorization gate. There, the starting revision is captured and the operation recorded as committing. Exactly one mutation follows, through the store's `server*` seam, with the operation marker in the content commit.
 - **Finalization** puts the receipt, its audit, the accepted head, the publication target and the recovery-needed sequence in one protected transaction. A no-op or rejection makes no commit and still finalizes its receipt, audit and recovery sequence.
 - **Uncertainty closes write admission.** An uncertain store outcome, or a commit or no-op whose finalization did not commit, answers `ORK_RECOVERY_REQUIRED` with an `unknown` receipt. Writes stay closed until restart reconciliation (below) establishes an outcome. Nothing is retried, and no fresh ID is minted.
 - **Delivery rechecks access.** A body, receipt or write answer is delivered only if the key and graph are still valid at that moment. A write that already crossed its cutoff stays committed and keeps its receipt.
+
+## Structural edits
+
+Each structural edit names the `object-v1` version of exactly the semantic object it replaces — the token reads already carry in `versions` — and nothing else, so unrelated edits to one node stay independent:
+
+| Operation | Compares | Changes |
+| --- | --- | --- |
+| `setTitle` | `title` | the title |
+| `setStatus` | `statusType` | the status |
+| `retype` | `statusType` and the whole non-body `frontmatter` | the type, and the status by category |
+| `setParent` | `parent` | the parent, or none (`null`) |
+| `addEdge`, `removeEdge` | that `(edgeType, to)` tuple's membership | that tuple |
+| `setMeta`, `setBindings` | every touched key in `expectVersions`, all or none | the touched keys; `null` deletes only that key |
+| `archive`, `restore` | `archived` | the archived flag; never the status |
+
+- **Where it is compared.** In the lane against the committed snapshot, again inside the authorization gate, and again by the store (`serverEditNode`) inside its queued mutation. A moved slot refuses `ORK_OBJECT_CONFLICT` (409) with a rejected receipt; its details name every moved slot with its expected and current version, never a value. A key or tuple a node does not carry has the absent version.
+- **The graph's own rules still hold**, through the store's shared `preparePatch`: the live configuration's statuses, types, edge types and bindings; parent and edge targets inside this graph only (another graph's node is `ORK_NOT_FOUND`); cycles (`ORK_CYCLE`); frozen nodes refuse every edit but `archive`/`restore`; app-authored records refuse `setTitle` and `retype`, and nothing is retyped into one (`ORK_FROZEN`); `claimed`/`claimToken` never appear in a patch, and an unrelated edit leaves a held claim intact.
+- **No-ops.** An edit that leaves the node saying what it already said — the same title, an edge already present under its present version, a delete of an absent key — makes no commit and finalizes a `committed`, `changed: false` receipt.
+- **Bodies.** A structural edit never moves `bodyVersion`; a body save prepared before it still lands, unless the node's new status has frozen it.
+- **Commits and recovery.** Each edit is one commit of the node's one file carrying its marker, under the local path's subject (`node: retitle <id>`, `node: meta <id>`, …). Its result descriptor is `{ nodeId, bodyVersion }`, the shape restart reconciliation reconstructs from the committed file, so a recovered answer equals a live one.
 
 ## Restart reconciliation
 
