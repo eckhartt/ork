@@ -463,20 +463,21 @@ mod tests {
 
     /// A stand-in stream program: prints what it is given back as frames,
     /// and an `end` when its stdin closes. The relay, the ordering and the
-    /// close path are the chassis's; the program is `/bin/sh`.
+    /// close path are the chassis's; the program is a script `/bin/sh` reads
+    /// in the CLI's place. It is read, never executed: a file just written can
+    /// be briefly held open by a fork in a parallel test, and executing it then
+    /// fails with "Text file busy".
     fn fake_stream(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let bun = dir.join("bun");
-        let script = "#!/bin/sh\n# $1 is the cli, then: remote-graph stream --profile <id>\n\
+        let cli = dir.join("stream.sh");
+        let script = "# $1 onward: remote-graph stream --profile <id>\n\
              echo '{\"kind\":\"open\",\"epoch\":\"e\"}'\n\
              while IFS= read -r line; do\n\
                case \"$line\" in *close*) break;; esac\n\
                echo \"{\\\"kind\\\":\\\"frame\\\",\\\"frame\\\":$line}\"\n\
              done\n\
              echo '{\"kind\":\"end\",\"code\":1000,\"reason\":\"closed\"}'\n";
-        std::fs::write(&bun, script).unwrap();
-        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (bun, dir.join("ork.mjs"))
+        std::fs::write(&cli, script).unwrap();
+        (std::path::PathBuf::from("/bin/sh"), cli)
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -524,17 +525,17 @@ mod tests {
 
     #[test]
     fn a_process_that_dies_silently_still_ends() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("silent");
-        let bun = dir.join("bun");
-        let script = "#!/bin/sh\necho '{\"kind\":\"open\",\"epoch\":\"e\"}'\nexit 3\n";
-        std::fs::write(&bun, script).unwrap();
-        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Read by `/bin/sh`, never executed: see `fake_stream`.
+        let cli = dir.join("silent.sh");
+        let script = "echo '{\"kind\":\"open\",\"epoch\":\"e\"}'\nexit 3\n";
+        std::fs::write(&cli, script).unwrap();
+        let sh = Path::new("/bin/sh");
         let streams = Arc::new(Streams::default());
         let (tx, rx) = mpsc::channel::<String>();
         let tx = Mutex::new(tx);
         streams
-            .open(&bun, &dir.join("ork.mjs"), "/usr/bin:/bin", "htpc", move |_, line| {
+            .open(sh, &cli, "/usr/bin:/bin", "htpc", move |_, line| {
                 let _ = tx.lock().unwrap().send(line);
             })
             .unwrap();
