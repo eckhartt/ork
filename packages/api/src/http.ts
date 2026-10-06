@@ -12,6 +12,10 @@ import {
   type OperationSpec,
   type Receipt,
   OPERATION_ID_RE,
+  STREAM_PROTOCOL,
+  STREAM_ROUTE,
+  STREAM_TICKETS_ROUTE,
+  ticketFromProtocols,
 } from '@ork/core/remote';
 import { OrkError } from '@ork/core/types';
 import type { Authorizer, GraphDirectory } from './access.js';
@@ -19,6 +23,8 @@ import type { AccessNeed, Principal } from './credentials.js';
 import type { GraphService } from './graphService.js';
 import { AdmissionController, type AdmissionTicket } from './admission.js';
 import { Refusal, asRefusal, refusalEnvelope } from './refusal.js';
+import type { StreamConnection, StreamHub } from './streams.js';
+import type { StreamTickets } from './streamTickets.js';
 
 /**
  * HTTP ingress for the v1 contract (specification `01M44SZ5ZZ` §4):
@@ -48,6 +54,13 @@ import { Refusal, asRefusal, refusalEnvelope } from './refusal.js';
  *    answer was being prepared gets a refusal, not the data. A write that
  *    crossed its cutoff stays committed and keeps its receipt; only its
  *    delivery is refused.
+ *
+ * The snapshot stream has two routes beside these. `POST
+ * STREAM_TICKETS_ROUTE` is an ordinary authenticated route (read tier, an
+ * empty object, a required allowed `Origin`) answering a memory-only ticket.
+ * `GET STREAM_ROUTE` is the WebSocket upgrade, handled before routing: no
+ * bearer key, only a ticket in the subprotocol list, redeemed against the
+ * request's `Origin` (see `upgrade` below and `streams.ts`).
  *
  * Answers are contract envelopes with fixed, safe messages: no server path,
  * no internal error text. The log receives one record per request — request
@@ -114,7 +127,22 @@ export interface HttpIngressOptions {
   log?: (record: IngressLogRecord) => void;
   /** Test control: awaited after the answer is prepared and before the final recheck. */
   beforeRespond?: (point: RespondPoint) => void | Promise<void>;
+  /**
+   * The snapshot-plus-event stream (`streams.ts`): ticket issuance at
+   * `STREAM_TICKETS_ROUTE` and the WebSocket upgrade at `STREAM_ROUTE`.
+   * Absent: both routes answer `ORK_CAPABILITY_UNSUPPORTED`.
+   */
+  streams?: { tickets: StreamTickets; hub: StreamHub };
 }
+
+/** What a stream socket carries between upgrade and close. */
+interface StreamSocketData {
+  principal: Principal;
+  connection?: StreamConnection;
+}
+
+/** A client stream frame is small: a subscribe or an unsubscribe. */
+const STREAM_CLIENT_FRAME_BYTES = 16 * 1024;
 
 export interface HttpIngress {
   readonly url: string;
@@ -141,7 +169,7 @@ interface Routed {
   route: string;
   need: AccessNeed;
   graphId?: string;
-  answer: (principal: Principal, body: Record<string, unknown> | null) => Promise<Answer>;
+  answer: (principal: Principal, body: Record<string, unknown> | null, req: Request) => Promise<Answer>;
 }
 
 /** Read a request body up to `limit` bytes; one byte more is a refusal, and the rest is never read. */
@@ -206,6 +234,26 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
     if (path === CAPABILITIES_ROUTE) {
       if (method !== 'GET') throw new Refusal('ORK_BAD_REQUEST', 'method');
       return { route: CAPABILITIES_ROUTE, need: 'read', answer: async () => ({ result: capabilities }) };
+    }
+    if (path === STREAM_TICKETS_ROUTE) {
+      if (method !== 'POST') throw new Refusal('ORK_BAD_REQUEST', 'method');
+      return {
+        route: STREAM_TICKETS_ROUTE,
+        need: 'read',
+        answer: async (principal, body, req) => {
+          if (options.streams === undefined) throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+          if (body === null || Object.keys(body).length > 0) throw new Refusal('ORK_BAD_REQUEST', 'unknown-field');
+          // A ticket is bound to the Origin that asked for it; a stream needs one (already checked allowed).
+          const origin = req.headers.get('origin');
+          if (origin === null) throw new Refusal('ORK_SCOPE_DENIED', 'origin-required');
+          try {
+            return { result: options.streams.tickets.mint(principal, origin) };
+          } catch (err) {
+            if ((err as OrkError).code === 'ORK_LIMIT') throw new Refusal('ORK_LIMIT', 'stream-tickets', 'admission');
+            throw err;
+          }
+        },
+      };
     }
     if (path === GRAPHS_ROUTE) {
       if (method !== 'GET') throw new Refusal('ORK_BAD_REQUEST', 'method');
@@ -299,7 +347,7 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
         body = parsed as Record<string, unknown>;
       }
       delivery = { principal, routed };
-      const answer = await routed.answer(principal, body);
+      const answer = await routed.answer(principal, body, req);
       await options.beforeRespond?.({ route: routeName, principal });
       // Deliver only to a key that is still valid now, for a graph still available now.
       authorizer.recheck(principal, routed.need, routed.graphId);
@@ -326,15 +374,75 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
     }
   };
 
-  const server = Bun.serve({
+  /**
+   * The stream upgrade, strictly: an allowed Host; `GET` with a WebSocket
+   * upgrade and no query string; a present, allowed, non-null `Origin`; and
+   * a ticket in the subprotocol list, redeemed (and so spent) against that
+   * Origin and this epoch with the key rechecked. No bearer key is accepted
+   * here and nothing about the ticket is logged. Only then does the socket
+   * open, as one connection of the hub.
+   */
+  const upgrade = (req: Request, server: Bun.Server<StreamSocketData>): { response?: Response; credentialId?: string; code?: string } => {
+    try {
+      const host = (req.headers.get('host') ?? '').toLowerCase();
+      if (!allowedHosts.has(host)) throw new Refusal('ORK_BAD_REQUEST', 'host-not-allowed');
+      if (req.method !== 'GET' || (req.headers.get('upgrade') ?? '').toLowerCase() !== 'websocket') {
+        throw new Refusal('ORK_BAD_REQUEST', 'upgrade-required');
+      }
+      const url = new URL(req.url);
+      if (url.search !== '' || req.url.includes('#')) throw new Refusal('ORK_BAD_REQUEST', 'query-not-accepted');
+      const origin = req.headers.get('origin');
+      if (origin === null || origin === 'null' || !allowedOrigins.has(origin)) throw new Refusal('ORK_SCOPE_DENIED', 'origin-not-allowed');
+      const streams = options.streams;
+      if (streams === undefined) throw new Refusal('ORK_CAPABILITY_UNSUPPORTED', 'operation-not-served');
+      const principal = streams.tickets.redeem(ticketFromProtocols(req.headers.get('sec-websocket-protocol')), origin);
+      try {
+        streams.hub.admit(principal);
+      } catch (err) {
+        const code = (err as OrkError).code;
+        throw code === 'ORK_LIMIT' ? new Refusal('ORK_LIMIT', 'stream-connections', 'admission') : new Refusal('ORK_UNAVAILABLE', 'stopping');
+      }
+      const upgraded = server.upgrade(req, { data: { principal }, headers: { 'sec-websocket-protocol': STREAM_PROTOCOL } });
+      if (!upgraded) throw new Refusal('ORK_BAD_REQUEST', 'upgrade-failed');
+      return { credentialId: principal.credentialId };
+    } catch (err) {
+      const refusal = asRefusal(err);
+      return { response: refuse(refusal), code: refusal.code };
+    }
+  };
+
+  /** The request's path, or null when its URL does not parse — `handle` refuses that with an envelope. */
+  const pathOf = (req: Request): string | null => {
+    try {
+      return new URL(req.url).pathname;
+    } catch {
+      return null;
+    }
+  };
+
+  const server = Bun.serve<StreamSocketData>({
     hostname,
     port: options.port ?? 0,
     // A backstop above the contract limit; the handler refuses first and with an envelope.
     maxRequestBodySize: limits.requestBytes * 4,
     development: false,
-    async fetch(req) {
+    async fetch(req, server) {
       const started = performance.now();
       const requestId = randomBytes(8).toString('hex');
+      if (pathOf(req) === STREAM_ROUTE) {
+        const outcome = upgrade(req, server);
+        log({
+          requestId,
+          at: new Date().toISOString(),
+          method: req.method === 'GET' || req.method === 'POST' ? req.method : 'OTHER',
+          route: STREAM_ROUTE,
+          status: outcome.response?.status ?? 101,
+          ...(outcome.code === undefined ? {} : { code: outcome.code }),
+          ...(outcome.credentialId === undefined ? {} : { credentialId: outcome.credentialId }),
+          durationMs: Math.round(performance.now() - started),
+        });
+        return outcome.response;
+      }
       const outcome = await handle(req);
       log({
         requestId,
@@ -350,6 +458,26 @@ export function startHttpIngress(options: HttpIngressOptions): HttpIngress {
     },
     error() {
       return refuse(new Refusal('ORK_UNAVAILABLE', 'internal'));
+    },
+    websocket: {
+      maxPayloadLength: STREAM_CLIENT_FRAME_BYTES,
+      open(ws) {
+        const hub = options.streams?.hub;
+        if (hub === undefined) return ws.close(1011, 'unavailable');
+        ws.data.connection = hub.connect(ws.data.principal, ws);
+      },
+      message(ws, message) {
+        const connection = ws.data.connection;
+        if (connection === undefined) return;
+        if (typeof message !== 'string') return connection.terminate(1003, 'protocol');
+        void connection.receive(message);
+      },
+      drain(ws) {
+        ws.data.connection?.drain();
+      },
+      close(ws) {
+        ws.data.connection?.terminate();
+      },
     },
   });
   const port = server.port!;

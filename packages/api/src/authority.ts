@@ -113,6 +113,35 @@ export interface CommittedSnapshot {
   readonly graph: Graph;
 }
 
+/**
+ * One committed graph change, as the lane announces it to stream
+ * subscribers: only a real content commit, finalized and reloaded — never a
+ * no-op, a rejection, a `sync` request or publication news.
+ */
+export interface CommittedEvent {
+  generation: string;
+  /** The graph's stream sequence within this process (this service epoch): one per committed change. */
+  sequence: number;
+  previousRevision: string;
+  revision: string;
+  snapshot: CommittedSnapshot;
+}
+
+/** A stream subscriber's lane-side half. Called inside the lane; must not wait on it. */
+export interface GraphEventListener {
+  committed(event: CommittedEvent): void;
+  /** The read view can no longer follow commits: the subscriber must end and resubscribe later. */
+  lost(reason: 'snapshot-unavailable'): void;
+}
+
+/** What a subscription captured in one lane step, with the listener already installed. */
+export interface SubscriptionBoundary {
+  generation: string;
+  sequence: number;
+  snapshot: CommittedSnapshot;
+  unsubscribe(): void;
+}
+
 /** A refusal with contract-safe details, and the receipt when the operation has one. */
 export class GraphRefusal extends OrkError {
   constructor(
@@ -189,6 +218,11 @@ export class GraphAuthority {
   private closing = false;
   /** Operations this process is running now, by operation ID. */
   private readonly inFlight = new Map<string, Promise<WriteAnswer>>();
+  /** Committed changes announced in this process; a restart starts again under a new epoch. */
+  private sequence = 0;
+  private readonly listeners = new Set<GraphEventListener>();
+  /** Set when a commit's snapshot could not be reloaded: the read view no longer follows commits. */
+  private unstreamable = false;
 
   constructor(private readonly options: GraphAuthorityOptions) {
     this.graphId = options.graphId;
@@ -272,6 +306,74 @@ export class GraphAuthority {
       this.loading = null;
     });
     return this.loading;
+  }
+
+  // ── the stream boundary ───────────────────────────────────────────────
+
+  /**
+   * Install a stream subscriber and capture what it starts from — the
+   * immutable committed snapshot, the generation and the stream sequence —
+   * as one step in the lane. A commit is announced from inside the lane
+   * after its snapshot moved, so it is either already in this snapshot or
+   * the listener hears it as the next sequence: never neither, never both.
+   */
+  subscribe(listener: GraphEventListener): Promise<SubscriptionBoundary> {
+    return this.lane(async () => {
+      if (this.unstreamable) {
+        throw new GraphRefusal('the committed view cannot follow this graph until it is reconciled', 'ORK_UNAVAILABLE', {
+          reason: 'snapshot-unavailable',
+        });
+      }
+      const snapshot = this.current ?? (await this.load());
+      const generation = this.generation();
+      this.listeners.add(listener);
+      return {
+        generation,
+        sequence: this.sequence,
+        snapshot,
+        unsubscribe: () => {
+          this.listeners.delete(listener);
+        },
+      };
+    });
+  }
+
+  /**
+   * Announce one committed change. Only `run` calls this, inside the lane,
+   * after the snapshot moved. The generation is the one the write was
+   * checked against inside the lane — no further read that could fail after
+   * the commit.
+   */
+  private announce(generation: string, previousRevision: string): void {
+    this.sequence += 1;
+    const event: CommittedEvent = {
+      generation,
+      sequence: this.sequence,
+      previousRevision,
+      revision: this.current!.revision,
+      snapshot: this.current!,
+    };
+    for (const listener of [...this.listeners]) {
+      try {
+        listener.committed(event);
+      } catch {
+        // A subscriber's failure is its own; the commit and the other subscribers stand.
+      }
+    }
+  }
+
+  /** The read view stopped following commits: every subscriber ends, and none may start. */
+  private unfollow(): void {
+    this.unstreamable = true;
+    const listeners = [...this.listeners];
+    this.listeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener.lost('snapshot-unavailable');
+      } catch {
+        // As above.
+      }
+    }
   }
 
   // ── writes ────────────────────────────────────────────────────────────
@@ -553,6 +655,13 @@ export class GraphAuthority {
         } catch (err) {
           // The outcome is durable; only the read view could not move. Writes wait for a reload that works.
           this.closeWrites(`the committed snapshot could not be reloaded: ${(err as Error).message}`);
+          // Subscribers cannot be shown this commit: they end rather than skip it.
+          this.unfollow();
+        }
+        if (!this.unstreamable) {
+          // The reloaded view must be exactly this commit; anything else is a chain subscribers cannot follow.
+          if (this.current!.revision === outcome.revision) this.announce(row.request_generation, base);
+          else this.unfollow();
         }
         return {
           receipt: receiptOf(this.reread(row), false),

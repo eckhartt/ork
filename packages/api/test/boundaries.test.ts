@@ -93,6 +93,8 @@ describe('the API server package', () => {
         'serve.ts',
         'service.ts',
         'structural.ts',
+        'streamTickets.ts',
+        'streams.ts',
       ].sort(),
     );
     const core = resolve(SRC, '../../core/src');
@@ -103,6 +105,16 @@ describe('the API server package', () => {
     const http = imports(join(SRC, 'http.ts'));
     expect(http.filter((s) => /adminIpc|service-admin|managed-state|supervised|child_process|node:fs|bun:ffi|bun:sqlite/.test(s))).toEqual([]);
     expect(code(join(SRC, 'http.ts'))).not.toMatch(/Bun\.spawn|spawnSync|execFile|readFileSync|writeFileSync|\.issue\(|\.revoke\(|\.rotate\(/);
+  });
+
+  it('the stream hub and its tickets import no administrator, filesystem, process, store or daemon module, and mutate nothing', () => {
+    for (const file of ['streams.ts', 'streamTickets.ts']) {
+      expect(
+        imports(join(SRC, file)).filter((s) => /adminIpc|service-admin|managed-state|supervised|child_process|node:fs|bun:ffi|bun:sqlite|daemon|protocol|pty|atc|journal|registry/.test(s)),
+        file,
+      ).toEqual([]);
+      expect(code(join(SRC, file)), file).not.toMatch(/Bun\.spawn|spawnSync|execFile|readFileSync|writeFileSync|\.write\(|\.transact\(|server[A-Z]\w+\(/);
+    }
   });
 
   it('mutates a graph only through the store\'s server seam: no legacy mutator, sync, daemon dispatcher or execution module', () => {

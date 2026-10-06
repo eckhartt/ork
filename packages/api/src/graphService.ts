@@ -12,7 +12,16 @@ import {
 } from '@ork/core/remote';
 import { OrkError } from '@ork/core/types';
 import type { Authorizer } from './access.js';
-import { GraphAuthority, GraphRefusal, nodeView, type AuthorityFaults, type WriteName } from './authority.js';
+import {
+  GraphAuthority,
+  GraphRefusal,
+  nodeView,
+  type AuthorityFaults,
+  type CommittedSnapshot,
+  type GraphEventListener,
+  type SubscriptionBoundary,
+  type WriteName,
+} from './authority.js';
 import type { Principal } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import type { PublicationStatus } from './publication.js';
@@ -217,6 +226,27 @@ export class GraphService {
       result = { nodeId: node.fm.id, body: canonicalBody(node.body), bodyVersion: bodyVersion(node.body), versions: view.versions };
     }
     return { result, graphId, generation, revision: snapshot.revision };
+  }
+
+  /**
+   * The stream boundary for a graph (`streams.ts`): the listener installed
+   * and the committed snapshot, generation and sequence captured in one lane
+   * step. The caller has checked access.
+   */
+  subscribe(graphId: string, listener: GraphEventListener): Promise<SubscriptionBoundary> {
+    return this.authority(graphId).subscribe(listener);
+  }
+
+  /** A captured committed snapshot as the served complete `snapshot` read answers it. */
+  async renderSnapshot(graphId: string, snapshot: CommittedSnapshot, generation: string): Promise<unknown> {
+    const answer = await this.reads.answer('snapshot', {}, {
+      graphId,
+      snapshot,
+      generation,
+      graph: this.options.managed.graph(graphId),
+      artifactBytes: DEFAULT_LIMITS.assetResponseBytes,
+    });
+    return answer.result;
   }
 
   /** The publisher's status now, or what is known without one: the obligation is durable, publication unknown. */
