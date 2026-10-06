@@ -366,10 +366,11 @@ describe.skipIf(!READY)('writes need generation and a stable operation ID; preco
     const generation = f.service.managed.renewGeneration(f.graphId);
     const stale = setBodyRequest(f, nodeId, 'my edit', bodyVersion('first draft'));
     const old = strict(await http(f.service, op(f, 'setBody'), f.writer.token, { body: stale }));
-    expect(old).toMatchObject({
-      error: { code: 'ORK_STALE_GENERATION', details: { currentGeneration: generation } },
-      receipt: { state: 'rejected', errorCode: 'ORK_STALE_GENERATION', generation: f.generation },
-    });
+    expect(old).toMatchObject({ error: { code: 'ORK_STALE_GENERATION', details: { currentGeneration: generation } }, generation });
+    // Refused before anything was reserved: no receipt, no tombstone claiming the ID — it may be the retry of an
+    // operation a former authority accepted (01M44WRRXV).
+    expect(old.receipt).toBeUndefined();
+    expect(() => f.service.graphs.authority(f.graphId).receipt(stale.operationId)).toThrow(expect.objectContaining({ code: 'ORK_OPERATION_NOT_FOUND' }));
     expect([headOf(f), commitCount(f)]).toEqual([head, count]);
   });
 

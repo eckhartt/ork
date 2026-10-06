@@ -100,7 +100,7 @@ Every read answers one committed revision and names it, with the service, graph 
 ## Graph edits and receipts
 
 - **Reads** answer from the graph's last immutable committed snapshot, labelled with the service, graph, generation and the revision it is. A read never touches the worktree, so it never returns a partially written file. A stale `expectGeneration` refuses with the current one.
-- **Every write** names `expectGeneration` and a client `operationId` (16–128 of `A-Za-z0-9_-`); `setBody` also names `expectBodyVersion`. A missing one refuses before anything is reserved.
+- **Every write** names `expectGeneration` and a client `operationId` (16–128 of `A-Za-z0-9_-`); `setBody` also names `expectBodyVersion`. A missing one refuses before anything is reserved, and so does a generation that is not the current one (`ORK_STALE_GENERATION`, no receipt). An existing ID still answers its recorded outcome.
 - **Reservation** is durable before the write is queued: the journal row holds actor, credential, the canonical request digest, the request generation and, for `create`, the node ID the commit will use. The same actor, digest and ID returns the existing outcome; anything else under that ID refuses `ORK_OPERATION_ID_REUSED`. Rotation keeps the actor. Any currently authorized reader can look a receipt up; that never lets them resubmit it.
 - **One lane per graph.** Generation and preconditions are checked against the lane-current snapshot, then rechecked with the credential, tier and graph availability inside the authorization gate. There, the starting revision is captured and the operation recorded as committing. Exactly one mutation follows, through the store's `server*` seam, with the operation marker in the content commit.
 - **Finalization** puts the receipt, its audit, the accepted head, the publication target and the recovery-needed sequence in one protected transaction. A no-op or rejection makes no commit and still finalizes its receipt, audit and recovery sequence.
@@ -192,7 +192,15 @@ It is not rollback software, not failover and not a restore API. No graph operat
   Each graph is then fetched again, proved identical to the selection and enrolled with a fresh generation. No OAuth state is created.
 - **Activate.** This step needs evidence about the former service: its fence record, or a declaration that it is lost. A planned fence must cover exactly the restored checkpoints; a catastrophic recovery must pass `acceptLoss`, and its report states the loss boundary per graph. Every start-time check runs again. Then `renewGenerations` activates all graphs in one protected transaction, with registration events, a `service.restore` audit per graph, the recovery obligation, and a `restore-activated` maintenance record.
 
-After activation, old keys and grants never work again. Included receipts answer as they did. Operations after the checkpoint answer `ORK_OPERATION_NOT_FOUND`, and former generations refuse `ORK_STALE_GENERATION`.
+- **Merging graphs' exports.** Graphs checkpoint independently, so their exports can be from different times. Service-wide facts are merged oldest to newest:
+  - the newest view of a principal wins;
+  - a revocation is never undone;
+  - audit rows, and a credential's actor, tier, issue time and predecessor, cannot change: any disagreement refuses `export-conflict`, as does one label claimed by two principals;
+  - an export field this build does not know refuses (`unknown-field`) rather than being dropped.
+
+After activation, old keys and grants never work again. Included receipts answer as they did.
+
+An operation after the checkpoint answers `ORK_OPERATION_NOT_FOUND`, with `details.outcome: "unknown"` and the restore's provenance. A write naming any other generation refuses `ORK_STALE_GENERATION` before anything is reserved. As a result, an identical retry of a lost operation leaves its ID unknown and never records a false `rejected`. The CLI's `op retry` keeps the record unknown, and `op status` reports unknown.
 
 ## Serving, health and packaging
 

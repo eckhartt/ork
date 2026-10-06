@@ -328,9 +328,30 @@ function parseJson(text: string, what: string): Json {
 const CREDENTIAL_FIELDS = ['actorId', 'credentialId', 'issuedAt', 'replaces', 'revokedAt', 'revokedReason', 'tier'];
 
 /** What one verified export must hold, checked against its manifest and this build. */
+/** The sections an export of this schema holds; anything else is not something this build knows how to restore. */
+const EXPORT_FIELDS = ['audit', 'checkpointId', 'createdAt', 'credentials', 'graph', 'kind', 'principals', 'schema', 'service'];
+const EXPORT_GRAPH_FIELDS = Object.keys({
+  access: true,
+  checkpoints: true,
+  enrollment: true,
+  graphId: true,
+  import: true,
+  operations: true,
+  pinned: true,
+  publication: true,
+  registration: true,
+  registrationEvents: true,
+});
+
+function onlyKnown(value: Json, allowed: readonly string[], what: string): void {
+  const unknown = Object.keys(value).filter((k) => !allowed.includes(k));
+  if (unknown.length > 0) refuse('unknown-field', `${what} holds ${unknown.join(', ')}, which this build does not restore; it refuses rather than drop it`, { fields: unknown });
+}
+
 function checkExport(doc: Json, manifest: Json): void {
   if (doc.kind !== EXPORT_KIND) refuse('malformed', 'export.json is not a recovery export');
   if (doc.schema !== EXPORT_SCHEMA) refuse('incompatible-schema', `the export schema is ${String(doc.schema)}; this build restores schema ${EXPORT_SCHEMA}`, { schema: doc.schema });
+  onlyKnown(doc, EXPORT_FIELDS, 'the export');
   if (doc.checkpointId !== manifest.checkpointId) refuse('identity-mismatch', 'the export names another checkpoint than its manifest');
   const service = asObject(doc.service, 'the export service');
   if (service.serviceId !== manifest.serviceId) refuse('identity-mismatch', 'the export names another service than its manifest');
@@ -342,6 +363,7 @@ function checkExport(doc: Json, manifest: Json): void {
     refuse('incompatible-schema', 'the exporting service\'s metadata schema is not one this build knows (newer or foreign); restore it with a build that does', { ledger });
   }
   const graph = asObject(doc.graph, 'the export graph');
+  onlyKnown(graph, EXPORT_GRAPH_FIELDS, 'the export graph');
   if (graph.graphId !== manifest.graphId) refuse('identity-mismatch', 'the export names another graph than its manifest');
   const enrollment = asObject(graph.enrollment, 'the export enrollment');
   const pinned = asObject(graph.pinned, 'the export pin');
@@ -686,7 +708,18 @@ export function restoredRows(selection: Selection, exports: Map<string, Json>, r
     map.set(key, row);
   };
   const text = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
-  for (const g of selection.graphs) {
+  // Graphs checkpoint independently, so their exports may be from different times. Service-wide facts are merged
+  // oldest first, newest last: a newer export's view of a principal wins, a revocation is never undone, and anything
+  // that cannot have changed (an audit row, a credential's actor, tier, issue time or predecessor) must agree.
+  const byTime = [...selection.graphs].sort((x, y) =>
+    x.checkpointCreatedAt === y.checkpointCreatedAt ? (x.checkpointId < y.checkpointId ? -1 : x.checkpointId > y.checkpointId ? 1 : 0) : x.checkpointCreatedAt < y.checkpointCreatedAt ? -1 : 1,
+  );
+  const fixed = (prior: Row, row: Row, keys: string[], what: string, key: string): void => {
+    for (const k of keys) {
+      if (prior[k] !== row[k]) refuse('export-conflict', `two checkpoints contradict each other about ${what} ${key}: its ${k} cannot change`, { [what]: key, field: k });
+    }
+  };
+  for (const g of byTime) {
     const doc = exports.get(g.graphId)!;
     const graph = asObject(doc.graph, 'graph');
     const reg = asObject(graph.registration, 'registration');
@@ -811,23 +844,32 @@ export function restoredRows(selection: Selection, exports: Map<string, Json>, r
     });
     sequences.push({ scope: `graph:${g.graphId}`, needed: g.capturedSequence, covered: g.capturedSequence });
     for (const p of doc.principals as Json[]) {
-      same(principals as Map<string | number, Row>, String(p.actorId), { actor_id: text(p.actorId), label: text(p.label), created_at: text(p.createdAt) }, 'principal');
+      const row: Row = { actor_id: text(p.actorId), label: text(p.label), created_at: text(p.createdAt) };
+      const prior = principals.get(String(p.actorId));
+      if (prior !== undefined) fixed(prior, row, ['created_at'], 'principal', String(p.actorId));
+      // The newer export's label is the principal's display label now.
+      principals.set(String(p.actorId), row);
     }
     for (const c of doc.credentials as Json[]) {
-      same(
-        credentials as Map<string | number, Row>,
-        String(c.credentialId),
-        {
-          credential_id: text(c.credentialId),
-          actor_id: text(c.actorId),
-          tier: text(c.tier),
-          issued_at: text(c.issuedAt),
-          revoked_at: text(c.revokedAt),
-          revoked_reason: text(c.revokedReason),
-          replaces: text(c.replaces),
-        },
-        'credential',
-      );
+      const row: Row = {
+        credential_id: text(c.credentialId),
+        actor_id: text(c.actorId),
+        tier: text(c.tier),
+        issued_at: text(c.issuedAt),
+        revoked_at: text(c.revokedAt),
+        revoked_reason: text(c.revokedReason),
+        replaces: text(c.replaces),
+      };
+      const prior = credentials.get(String(c.credentialId));
+      if (prior !== undefined) {
+        fixed(prior, row, ['actor_id', 'tier', 'issued_at', 'replaces'], 'credential', String(c.credentialId));
+        // A revocation is recorded once and never undone: the first one any export holds wins.
+        if (prior.revoked_at !== null) {
+          row.revoked_at = prior.revoked_at ?? null;
+          row.revoked_reason = prior.revoked_reason ?? null;
+        }
+      }
+      credentials.set(String(c.credentialId), row);
     }
     for (const a of doc.audit as Json[]) {
       same(
@@ -864,7 +906,7 @@ export function restoredRows(selection: Selection, exports: Map<string, Json>, r
   const labels = new Map<string, string>();
   for (const p of principals.values()) {
     const prior = labels.get(p.label as string);
-    if (prior !== undefined && prior !== p.actor_id) refuse('export-conflict', `two principals share the label ${String(p.label)}`);
+    if (prior !== undefined && prior !== p.actor_id) refuse('export-conflict', `two principals claim the label ${String(p.label)} in the newest view of the checkpoints`, { label: p.label });
     labels.set(p.label as string, p.actor_id as string);
   }
   const byPosition = (m: Map<number, Row>): Row[] => [...m.entries()].sort((a, b) => a[0] - b[0]).map(([, r]) => r);

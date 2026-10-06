@@ -156,6 +156,12 @@ Record the time each step takes. There is no recovery-time promise.
    The fence takes both ownership locks, so it refuses while the service or a surviving Git child still runs. It records how much of each graph its last checkpoint covers, and writes `fence.json` into the former host state.
    - A fenced service never starts again (`ORK_SERVICE_FENCED`), and every maintenance command except `inspect` refuses it.
    - `planned` refuses, fencing nothing, unless every graph is covered.
+   - The fence is honoured by this build and later ones. An **older artifact** reinstalled on the former home would not read it. So also retire the former service:
+     - disable and remove its systemd unit;
+     - remove or quarantine its artifact directory;
+     - remove its tunnel route.
+
+     Like any same-user deletion of these files, removing the fence record deliberately is outside the exclusion boundary.
    - If the former host is gone, there is nothing to fence: declare it lost in step 6.
 3. **Prepare the new service.** Write its configuration with fresh, empty, owner-only home and host-state directories. Use the same App and HTTPS publication host the checkpoints were uploaded with.
 4. **Select and verify** the last complete checkpoint of each graph, in a private empty workspace outside the home:
@@ -207,7 +213,8 @@ Record the time each step takes. There is no recovery-time promise.
    - Clients keep their endpoint profiles, because the service ID is unchanged. Rebind each credential reference, then refresh snapshots.
    - An uncertain save is settled by its original receipt. A receipt the checkpoint held answers as before.
    - A save after the checkpoint answers `ORK_OPERATION_NOT_FOUND`, which does not prove it never ran. The draft is held with its text and is never resent.
-   - Any request naming the former generation refuses `ORK_STALE_GENERATION`.
+   - Any request naming the former generation refuses `ORK_STALE_GENERATION` **before anything is reserved**. So an identical retry of a lost operation never becomes a definite rejection: its ID stays unknown.
+   - On a restored graph, a missing receipt says so machine-readably: `ORK_OPERATION_NOT_FOUND` with `details: { outcome: "unknown", restored: { restoreId, checkpointId, restoredAt, mode, acceptedAfterCheckpoint } }`. `ork remote op status` reports it as unknown (exit 3) and keeps the record.
    - Publication that the former service made after the checkpoint is never overwritten. It pauses for the divergence procedure above.
 
 The fixture evidence for this procedure uses disposable homes and local bare repositories. It is not a live restore. Restoring real data, a real recovery installation, and real fencing of a production host are separate authorized actions.

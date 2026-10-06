@@ -443,6 +443,9 @@ describe.skipIf(!READY)('witness mismatch closes admission before any repair; a 
     expect((await retry(service, g, 'create', r)).code).toBe('ORK_STALE_GENERATION');
     expect((await retry(service, g, 'setBody', p)).code).toBe('ORK_OPERATION_ID_REUSED');
     expect(commitCount(f)).toBe(count);
+    // The stale retries reserved nothing: Q and R are still unknown, never a definite rejection under their IDs.
+    expect(() => receiptOf(service, g, q.operationId)).toThrow(/not proof/);
+    expect(() => receiptOf(service, g, r.operationId)).toThrow(/not proof/);
     expect(await titled(service, g, 'Created after the backup')).toBe(1);
     // The held older-generation operation does not close the new authority.
     expect((await retry(service, g, 'setBody', setBodyArgs(g, 'under the new generation', 'q landed'))).receipt).toMatchObject({ state: 'committed' });

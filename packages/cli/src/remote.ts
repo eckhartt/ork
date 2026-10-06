@@ -408,13 +408,23 @@ export async function recordedWrite(
   } else {
     casOrRefuse(session.store, OPERATION_KIND, operationId, 0, record, operationReader);
   }
-  return sendRecorded(session, operation, checked);
+  return sendRecorded(session, operation, checked, 'first');
 }
 
+/**
+ * Send a recorded write and settle its record from the answer. `first` is the
+ * one send `recordedWrite` makes; `retry` resends a record whose earlier send
+ * was uncertain. A stale-generation refusal that carries no receipt was given
+ * before anything was reserved: for the first send that is a definite "not
+ * applied", but for a retry it says nothing about the original send — which a
+ * former authority may have committed before a restore — so the record stays
+ * unknown under its ID.
+ */
 async function sendRecorded(
   session: RemoteSession,
   operation: OperationName,
   checked: Record<string, unknown>,
+  send: 'first' | 'retry',
 ): Promise<{ result: Record<string, unknown>; receipt: Receipt; generation?: string; revision?: string }> {
   const operationId = checked.operationId as string;
   try {
@@ -427,7 +437,9 @@ async function sendRecorded(
       if (err.generation !== undefined) observe(session, err.generation);
       const current = (err.details as { currentGeneration?: unknown }).currentGeneration;
       if (typeof current === 'string') observe(session, current);
-      if (err.outcome === 'rejected' || err.outcome === 'refused') settle(session, operationId, 'rejected', err.receipt ?? null);
+      const staleBeforeReservation = err.code === 'ORK_STALE_GENERATION' && err.receipt === undefined;
+      if (staleBeforeReservation) settle(session, operationId, send === 'first' ? 'rejected' : 'unknown', null);
+      else if (err.outcome === 'rejected' || err.outcome === 'refused') settle(session, operationId, 'rejected', err.receipt ?? null);
       else settle(session, operationId, 'unknown', err.receipt ?? null);
     }
     throw err;
@@ -775,7 +787,20 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
       try {
         const rec = recorded(operationId);
         const session = sessionFor(rec);
-        const { result } = await session.client.operationStatus(rec.graphId, operationId);
+        let result: { receipt: Receipt };
+        try {
+          ({ result } = await session.client.operationStatus(rec.graphId, operationId));
+        } catch (err) {
+          // No receipt is never proof nothing ran. On a restored graph the service says so machine-readably: the
+          // operation is unknown (it may have been accepted after the restored checkpoint), and the record stays open.
+          if (err instanceof RemoteError && err.code === 'ORK_OPERATION_NOT_FOUND' && (err.details as { outcome?: unknown }).outcome === 'unknown') {
+            const restored = (err.details as { restored?: unknown }).restored;
+            if (json) printJson({ operationId, operation: rec.operation, graphId: rec.graphId, serviceId: rec.serviceId, receipt: null, outcome: 'unknown', restored });
+            else process.stdout.write(`${operationId}  ${rec.operation}  unknown (no receipt after a restore; not proof it never ran — reconcile explicitly)\n`);
+            process.exit(EXIT_UNKNOWN);
+          }
+          throw err;
+        }
         const receipt = result.receipt;
         if (receipt.state === 'committed' || receipt.state === 'rejected') settle(session, operationId, receipt.state, receipt);
         if (json) printJson({ operationId, operation: rec.operation, graphId: rec.graphId, serviceId: rec.serviceId, receipt });
@@ -798,7 +823,7 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
           throw new OrkError(`operation ${operationId} is already ${rec.state}; there is nothing to resend — ask for its receipt`, 'ORK_VALIDATION');
         }
         const session = sessionFor(rec);
-        const answer = await sendRecorded(session, rec.operation, rec.args);
+        const answer = await sendRecorded(session, rec.operation, rec.args, 'retry');
         if (json) printJson({ operationId, operation: rec.operation, receipt: answer.receipt, result: answer.result });
         else process.stdout.write(`${operationId}  ${rec.operation}  committed @ ${String(answer.receipt.revision).slice(0, 12)}\n`);
       } catch (err) {

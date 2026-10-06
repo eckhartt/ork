@@ -273,6 +273,20 @@ export class GraphAuthority {
     // An existing operation is answered whatever the admission: it is a read of its outcome.
     const existing = this.metadata.read((db) => readJournal(db, this.graphId, operationId));
     if (existing !== null) return this.replay(existing, prepared);
+    // A request naming another authority generation is refused before anything is reserved. It may be the identical
+    // retry of an operation a former authority accepted and a restore lost: a durable rejection of its ID here would
+    // turn that loss into a false definite outcome and claim the ID for ever. Nothing is recorded; the ID stays
+    // unknown. (A generation that moves while a reserved write is queued is still rejected in the lane.)
+    const current = this.generation();
+    if (args.expectGeneration !== current) {
+      throw new GraphRefusal(
+        'the authority generation has moved; refresh and reconcile',
+        'ORK_STALE_GENERATION',
+        { currentGeneration: current, ...this.restoredDetails() },
+        undefined,
+        { generation: current },
+      );
+    }
     if (closed !== null) {
       throw new GraphRefusal(`graph ${this.graphId} is not admitting writes: ${closed}`, this.closedCode(), { reason: 'write-admission-closed' });
     }
@@ -595,12 +609,46 @@ export class GraphAuthority {
   receipt(operationId: string): Receipt {
     const row = this.metadata.read((db) => readJournal(db, this.graphId, operationId));
     if (row === null) {
+      const restored = this.restoredDetails();
       throw new GraphRefusal(
         `no operation ${operationId} is recorded for this graph; that is not proof a lost request never ran across a restore`,
         'ORK_OPERATION_NOT_FOUND',
+        // On a restored graph, machine-readably: an operation the restored checkpoint does not hold is unknown, not absent.
+        restored.restored === undefined ? undefined : { outcome: 'unknown', ...restored },
       );
     }
     return receiptOf(row, this.inFlight.has(operationId));
+  }
+
+  /**
+   * Safe, machine-readable provenance of the restore this graph's authority
+   * came from, when it did: the restore, the checkpoint it restored, when it
+   * was activated and what the restore knew about changes accepted after it.
+   * Empty for a graph that was never restored.
+   */
+  private restoredDetails(): { restored?: Record<string, unknown> } {
+    const row = this.metadata.read((db) =>
+      db
+        .query<{ at: string; detail: string }, [string]>("select at, detail from registration_event where graph_id = ? and event = 'restored' order by position desc limit 1")
+        .get(this.graphId),
+    );
+    if (row === null) return {};
+    let detail: Record<string, unknown>;
+    try {
+      detail = JSON.parse(row.detail) as Record<string, unknown>;
+    } catch {
+      detail = {};
+    }
+    const pick = (k: string) => (typeof detail[k] === 'string' ? { [k]: detail[k] } : {});
+    return {
+      restored: {
+        restoredAt: row.at,
+        ...pick('restoreId'),
+        ...pick('checkpointId'),
+        ...pick('mode'),
+        ...pick('acceptedAfterCheckpoint'),
+      },
+    };
   }
 
   /** Stop admitting writes and let everything in the lane settle. */

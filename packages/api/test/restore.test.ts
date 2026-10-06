@@ -1,6 +1,6 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -9,6 +9,8 @@ import { bodyVersion, RemoteClient, type RemoteFetch } from '@ork/core/remote';
 import { fenceService, inspectManagedState, migrateInMaintenance, reenrollValidated, SERVICE_MIGRATIONS } from '@ork/core/managed-state';
 import {
   activateRestore,
+  readSelection,
+  restoredRows,
   selectCheckpoint,
   stageRestore,
   type ApiService,
@@ -154,6 +156,26 @@ function crashChild(config: Omit<RestoreChildConfig, 'runner' | 'git' | 'identit
   writeFileSync(path, JSON.stringify({ ...config, ...RUNTIME }));
   const result = spawnSync(process.execPath, [CHILD, path], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, ATC_SESSION_ID: '' } });
   return { signal: result.signal, stdout: result.stdout };
+}
+
+/** Every permanent lock file under these roots. */
+function lockFiles(roots: Roots): string[] {
+  const graphs = join(roots.home, 'graphs');
+  return [
+    join(roots.home, 'service.lock'),
+    join(roots.hostState, 'host.lock'),
+    ...(existsSync(graphs) ? readdirSync(graphs).map((g) => join(graphs, g, 'graph.lock')) : []),
+  ].filter((p) => existsSync(p));
+}
+
+/** Bounded poll until a killed child's runner and Git descendants have released every lock they inherited. */
+async function drained(roots: Roots): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (lockFiles(roots).every((lock) => spawnSync('flock', ['-n', lock, 'true']).status === 0)) return;
+    await new Promise((done) => setTimeout(done, 25));
+  }
+  throw new Error('the killed restore child\'s descendants still hold its locks');
 }
 
 describe.skipIf(!READY)('planned recovery: everything accepted is restored under fresh authority and authentication', () => {
@@ -487,7 +509,28 @@ describe.skipIf(!READY)('catastrophic recovery: the last checkpoint is the bound
     await expect(device.client().operationStatus(a.graphId, lostOperation.operationId)).rejects.toMatchObject({ code: 'ORK_OPERATION_NOT_FOUND' });
     expect(commits(repo)).toBe(count);
     // An identical retry of the lost request — the old ID, the old generation — cannot write.
-    await expect(device.client().write(a.graphId, 'setBody', lostOperation.args)).rejects.toMatchObject({ code: 'ORK_STALE_GENERATION' });
+    await expect(device.client().write(a.graphId, 'setBody', lostOperation.args)).rejects.toMatchObject({ code: 'ORK_STALE_GENERATION', outcome: 'unknown' });
+    // … and through GraphService itself, the boundary HTTP and MCP share: refused before anything is reserved.
+    const viaService = await refusal(restored.graphs.invoke(restored.keys.authenticate(reissued.token), a.graphId, 'setBody', lostOperation.args));
+    expect(viaService.code).toBe('ORK_STALE_GENERATION');
+    expect(commits(repo)).toBe(count);
+    // The retries record nothing: the lost ID is still unknown — never a definite rejection — and says so machine-readably.
+    expect(peek(roots, (db) => db.query('select phase from operation_journal where operation_id = ?').get(lostOperation.operationId))).toBeNull();
+    const notFound = await device
+      .client()
+      .operationStatus(a.graphId, lostOperation.operationId)
+      .then(
+        () => null,
+        (err: { code: string; details: Record<string, unknown> }) => err,
+      );
+    expect(notFound).toMatchObject({
+      code: 'ORK_OPERATION_NOT_FOUND',
+      details: { outcome: 'unknown', restored: { restoreId: activated.restoreId, checkpointId: selection.graphs[0]!.checkpointId, mode: 'catastrophic', acceptedAfterCheckpoint: 'unknown' } },
+    });
+    // The draft, reconciled again after those retries, is still held unknown under its original ID with its text.
+    const again = device.saver(a.graphId, lostNode);
+    expect(await again.reconcile()).toMatchObject({ outcome: 'held' });
+    expect(again.view().record!.inFlight).toMatchObject({ operationId: lostOperation.operationId, state: 'unknown' });
     expect(commits(repo)).toBe(count);
     expect(generationOf(roots, a.graphId)).not.toBe(formerGeneration);
     // The node created after the checkpoint is not in the restored graph: an explicit loss, not a silent re-creation.
@@ -619,6 +662,12 @@ describe.skipIf(!READY)('selection verifies every object, ref, hash and schema, 
     forge(a.recoveryRemote, checkpointId, a.graphId, { export: (d) => ((d.credentials as Array<Record<string, unknown>>)[0]!.secretHash = 'f'.repeat(64)) });
     expect(await attempt('export-secret', [sourceOf(a)])).toMatchObject({ reason: 'export-secret' });
     reset();
+    forge(a.recoveryRemote, checkpointId, a.graphId, { export: (d) => (d.surprise = true) });
+    expect(await attempt('unknown-export-field', [sourceOf(a)])).toMatchObject({ reason: 'unknown-field' });
+    reset();
+    forge(a.recoveryRemote, checkpointId, a.graphId, { export: (d) => ((d.graph as Record<string, unknown>).surprise = true) });
+    expect(await attempt('unknown-graph-field', [sourceOf(a)])).toMatchObject({ reason: 'unknown-field' });
+    reset();
     forge(a.recoveryRemote, checkpointId, a.graphId, { manifest: (m) => ((m.graph as Record<string, unknown>).format = 3) });
     expect(await attempt('format', [sourceOf(a)])).toMatchObject({ reason: expect.stringMatching(/^(incompatible-format|identity-mismatch)$/) });
     reset();
@@ -691,6 +740,7 @@ describe.skipIf(!READY)('a crash inside staging or activation never leaves a hal
     const crashed = crashChild({ step: 'stage', ...partial, workspace: ws, remoteRoot: f.remoteRoot, point: 'stage-enroll-before-commit' });
     expect(crashed.signal).toBe('SIGKILL');
     expect(crashed.stdout).toContain('KILL stage-enroll-before-commit');
+    await drained(partial);
     // The partial home: its metadata waits on an unconfirmed witness — maintenance, nothing admitted, nothing served.
     const started = await start(partial, f.gh);
     expect(started.service).toBeNull();
@@ -713,6 +763,7 @@ describe.skipIf(!READY)('a crash inside staging or activation never leaves a hal
       const stagedGenerations = generations();
       const crashed = crashChild({ step: 'activate', ...roots, remoteRoot: f.remoteRoot, former: { fence }, point });
       expect(crashed.signal).toBe('SIGKILL');
+      await drained(roots);
       // Nothing activated: every registration still staged, every generation the staged one.
       expect(peek(roots, (db) => (db.query("select count(*) as n from graph_registration where lifecycle = 'active'").get() as { n: number }).n)).toBe(0);
       expect(generations()).toEqual(stagedGenerations);
@@ -732,6 +783,178 @@ describe.skipIf(!READY)('a crash inside staging or activation never leaves a hal
       await stop(restored);
     }, 300_000);
   }
+});
+
+describe.skipIf(!READY)('graphs restored from checkpoints taken at different times form one coherent service', () => {
+  it('keys rotated, revoked and issued between the checkpoints merge newest-wins with revocation monotonic; true contradictions still refuse', async () => {
+    const f = await cpFixture();
+    const { a, b } = f;
+    await create(f, a, 'a plan');
+    await create(f, b, 'b plan');
+    await catchUp(f, a, b);
+    const older = f.service.checkpointer.status(a.graphId).lastRecoverable!;
+    // a's recovery target becomes unreachable: it keeps its older checkpoint while b's continue (§11).
+    renameSync(a.recoveryRemote, `${a.recoveryRemote}.away`);
+    const writerBefore = f.service.keys.list().find((k) => k.name === 'writer')!;
+    const readerBefore = f.service.keys.list().find((k) => k.name === 'reader')!;
+    const rotated = (await admin(f.roots, 'keys.rotate', { key: 'writer' })) as IssuedKey & { revoked: { credentialId: string } };
+    await admin(f.roots, 'keys.revoke', { key: 'reader' });
+    const later = await newKey(f.roots, 'issued-later', 'read');
+    f.clock.advance(60_000);
+    await catchUp(f, b);
+    expect(sequences(f, b).covered).toBe(sequences(f, b).needed);
+    expect(f.service.checkpointer.status(a.graphId).lastRecoverable!.checkpointId).toBe(older.checkpointId);
+    renameSync(`${a.recoveryRemote}.away`, a.recoveryRemote);
+    await stop(f.service);
+    const fence = fenceService(f.roots, { mode: 'catastrophic', reason: 'staggered checkpoints (fixture)' });
+
+    const ws = workspace();
+    const selection = await selectCheckpoint(transportOf(f), { workspace: ws, sources: [sourceOf(a), sourceOf(b)] });
+    const at = (g: GraphUnderTest) => selection.graphs.find((x) => x.graphId === g.graphId)!;
+    expect(at(a).checkpointId).toBe(older.checkpointId);
+    expect(at(a).checkpointCreatedAt < at(b).checkpointCreatedAt).toBe(true);
+    const roots = makeRoots();
+    const staged = await stageRestore(transportOf(f), { ...roots, workspace: ws });
+    expect(staged.complete).toBe(true);
+    const creds = peek(roots, (db) => db.query('select credential_id, revoked_at, revoked_reason, secret_hash, replaces from credential order by credential_id').all() as Array<Record<string, string | null>>);
+    const by = (id: string) => creds.find((c) => c.credential_id === id)!;
+    // The newest view of each credential, revocation never undone, every one hashless.
+    expect(by(writerBefore.credentialId)).toMatchObject({ revoked_reason: expect.stringMatching(/rotat/) });
+    expect(by(rotated.credentialId)).toMatchObject({ replaces: writerBefore.credentialId, revoked_reason: 'restore' });
+    expect(by(readerBefore.credentialId)).toMatchObject({ revoked_reason: 'revoked' });
+    expect(by(later.credentialId)).toMatchObject({ revoked_reason: 'restore' });
+    expect(creds.every((c) => c.secret_hash === null && c.revoked_at !== null)).toBe(true);
+    // Audit from both exports, each row once at its original position.
+    const positions = peek(roots, (db) => (db.query('select position from audit_event order by position').all() as Array<{ position: number }>).map((r) => r.position));
+    expect(new Set(positions).size).toBe(positions.length);
+    expect(peek(roots, (db) => (db.query("select count(*) as n from audit_event where action = 'key.rotate'").get() as { n: number }).n)).toBe(1);
+    const activated = await activateRestore(RUNTIME, { ...roots, former: { fence }, acceptLoss: true });
+    expect(activated.loss.find((l) => l.graphId === a.graphId)).toMatchObject({ acceptedAfterCheckpoint: 'lost' });
+    expect(activated.loss.find((l) => l.graphId === b.graphId)).toMatchObject({ acceptedAfterCheckpoint: 'none' });
+
+    // A true contradiction — something that cannot change — still refuses, whatever the order.
+    const { exports } = readSelection(ws);
+    const clone = (): Map<string, Record<string, unknown>> => new Map([...exports].map(([k, v]) => [k, JSON.parse(JSON.stringify(v)) as Record<string, unknown>]));
+    const audit = clone();
+    const shared = (audit.get(a.graphId)!.audit as Array<Record<string, unknown>>).find((r) => r.graphId === null)!;
+    shared.action = 'tampered';
+    expect(() => restoredRows(selection, audit, 'R')).toThrow(expect.objectContaining({ reason: 'export-conflict' }));
+    const tier = clone();
+    (tier.get(b.graphId)!.credentials as Array<Record<string, unknown>>).find((c) => c.credentialId === writerBefore.credentialId)!.tier = 'read';
+    expect(() => restoredRows(selection, tier, 'R')).toThrow(expect.objectContaining({ reason: 'export-conflict' }));
+    const born = clone();
+    (born.get(b.graphId)!.principals as Array<Record<string, unknown>>)[0]!.createdAt = '2000-01-01T00:00:00.000Z';
+    expect(() => restoredRows(selection, born, 'R')).toThrow(expect.objectContaining({ reason: 'export-conflict' }));
+  }, 300_000);
+});
+
+// ── the built CLI across a restore ───────────────────────────────────
+
+const OPENSSL = spawnSync('openssl', ['version']).status === 0;
+const ORK = join(__dirname, '../../cli/dist/main.js');
+
+describe.skipIf(!READY || !OPENSSL)('the built CLI never turns a lost operation into a rejection', () => {
+  it('op status and op retry of a write lost after the checkpoint stay unknown; nothing is written or reserved', async () => {
+    const f = await cpFixture();
+    const { a } = f;
+    const serviceId = serviceIdOf(f.roots);
+    let current: ApiService = f.service;
+    // A TLS front for whichever service is current, trusted the ordinary way; it can lose the next write's reply.
+    const dir = join(box, `cli-${(n += 1)}`);
+    mkdirSync(join(dir, 'bin'), { recursive: true, mode: 0o700 });
+    const cert = join(dir, 'cert.pem');
+    spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-keyout', join(dir, 'key.pem'), '-out', cert, '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1']);
+    const front = { loseNextWrite: false };
+    const proxy = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      tls: { cert: readFileSync(cert, 'utf8'), key: readFileSync(join(dir, 'key.pem'), 'utf8') },
+      async fetch(req) {
+        const url = new URL(req.url);
+        const headers = new Headers(req.headers);
+        headers.delete('host');
+        const answer = await fetch(`${current.http.url}${url.pathname}${url.search}`, { method: req.method, headers, body: req.method === 'POST' ? await req.text() : undefined });
+        if (req.method === 'POST' && url.pathname.endsWith('/operations/setBody') && front.loseNextWrite) {
+          front.loseNextWrite = false;
+          await answer.text();
+          return new Response('<html>502 bad gateway</html>', { status: 502 });
+        }
+        return answer;
+      },
+    });
+    try {
+      const keyFile = join(dir, 'key');
+      writeFileSync(keyFile, f.writer.token, { mode: 0o600 });
+      writeFileSync(join(dir, 'bin', 'secret-tool'), `#!/bin/sh\n[ "$1 $2 $3 $4 $5" = "lookup service ork account restore-cli" ] && cat '${keyFile}' && exit 0\nexit 1\n`, { mode: 0o755 });
+      const home = join(dir, 'home');
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(join(dir, 'nowhere'));
+      // Asynchronous: the TLS front runs in this process, so a blocking spawn would starve it.
+      const ork = (...args: string[]): Promise<{ code: number; json: Record<string, any> }> =>
+        new Promise((done) => {
+          execFile(
+            process.execPath,
+            [ORK, ...args, '--json'],
+            {
+              cwd: join(dir, 'nowhere'),
+              timeout: 60_000,
+              env: { ...process.env, ORK_HOME: home, ORK_SOCKET: join(dir, 'no-daemon.sock'), ORK_REPO: '', PATH: `${join(dir, 'bin')}:${process.env.PATH}`, NODE_EXTRA_CA_CERTS: cert },
+            },
+            (err, stdout, stderr) => {
+              let json: Record<string, any>;
+              try {
+                json = JSON.parse(stdout) as Record<string, any>;
+              } catch {
+                json = { raw: stdout, stderr };
+              }
+              done({ code: err ? ((err as { code?: number }).code ?? 1) : 0, json });
+            },
+          );
+        });
+      expect((await ork('remote', 'profile', 'add', 'htpc', '--origin', `https://localhost:${proxy.port}`, '--service-id', serviceId, '--credential', 'restore-cli')).code).toBe(0);
+      const g = ['--graph', `htpc:${a.graphId}`];
+      const nodeId = ((await create(f, a, 'CLI target')).result as { nodeId: string }).nodeId;
+      await catchUp(f, a);
+      // After the checkpoint: the CLI's write commits on the former service, and its reply is lost.
+      const read = await ork(...g, 'body', nodeId);
+      expect(read.code, JSON.stringify(read.json)).toBe(0);
+      front.loseNextWrite = true;
+      const lost = await ork(...g, 'body', nodeId, '--text', 'accepted after the checkpoint', '--expect-body-version', read.json.bodyVersion);
+      expect(lost.code).toBe(3);
+      const id = lost.json.error.operationId as string;
+      expect(peek(f.roots, (db) => (db.query('select phase from operation_journal where operation_id = ?').get(id) as { phase: string }).phase)).toBe('committed');
+      await stop(f.service);
+
+      const ws = workspace();
+      await selectCheckpoint(transportOf(f), { workspace: ws, sources: [sourceOf(a)] });
+      const roots = makeRoots();
+      await stageRestore(transportOf(f), { ...roots, workspace: ws });
+      await activateRestore(RUNTIME, { ...roots, former: { lost: { reason: 'CLI fixture' } }, acceptLoss: true });
+      current = await startCheckpointing({ ...f, roots });
+      writeFileSync(keyFile, (await newKey(roots, 'cli-after-restore')).token); // rebind the credential reference
+      const repo = join(roots.home, 'graphs', a.graphId, 'repo');
+      const count = commits(repo);
+
+      const status = await ork('remote', 'op', 'status', id);
+      expect(status.code).toBe(3);
+      expect(status.json).toMatchObject({ operationId: id, receipt: null, outcome: 'unknown', restored: { mode: 'catastrophic', acceptedAfterCheckpoint: 'unknown' } });
+      const retried = await ork('remote', 'op', 'retry', id);
+      expect(retried.code).toBe(3);
+      expect(retried.json.error).toMatchObject({ code: 'ORK_STALE_GENERATION', outcome: 'unknown' });
+      // Still unknown after the retry: on the device, on the service, and nothing written or reserved.
+      const after = await ork('remote', 'op', 'status', id);
+      expect(after.code).toBe(3);
+      expect(after.json).toMatchObject({ outcome: 'unknown', receipt: null });
+      expect(peek(roots, (db) => db.query('select phase from operation_journal where operation_id = ?').get(id))).toBeNull();
+      expect(commits(repo)).toBe(count);
+      // A second retry is still possible and still harmless: the record kept its request.
+      expect((await ork('remote', 'op', 'retry', id)).code).toBe(3);
+      expect(commits(repo)).toBe(count);
+      await stop(current);
+    } finally {
+      proxy.stop(true);
+    }
+  }, 300_000);
 });
 
 // ── the administrator's commands, as their own process ────────────────
