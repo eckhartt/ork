@@ -142,17 +142,23 @@ describe('list — default visibility', () => {
     expect(plain.hiddenReasons).toEqual([{ reason: 'archived', count: 1 }]);
   });
 
-  it('PRESERVED LEGACY: the hidden-count walk does not re-anchor a named root that fails the filters', () => {
-    // `ork ls <map> --archived` at the starting commit: the listing anchors on
-    // the (unarchived) map and shows B, but the comparison walk filters the
-    // map out, adopts its archived children onto the top level and so counts
-    // nothing under it — S2 goes uncounted. Kept byte-for-byte in this slice
-    // and reported for a ruling: the specification's "same root/depth walk"
-    // would count it.
+  it('the hidden-count walk anchors on a named root that fails the filters, as the shown walk does', () => {
+    // Owner ruling G1 on graph reads (01M44WR3DT), replacing the former
+    // PRESERVED LEGACY pin, which recorded hidden 0 for both questions:
+    // `ork ls <map> --archived` anchors both walks on the (unarchived) map,
+    // so the archived session S2 under it, hidden by its type, is counted.
     const anchored = list({ archived: 'only' }, ROOT);
     expect(ids(anchored)).toEqual([B]);
-    expect(anchored.hidden).toBe(0);
-    expect(list({ categories: ['todo'] }, ROOT).hidden).toBe(0);
+    expect(anchored.hidden).toBe(1);
+    expect(anchored.hiddenReasons).toEqual([{ reason: 'archived', count: 1 }]);
+    // `ork ls <map> --category todo`: the map is active, and the archived todo B under it is counted.
+    const todo = list({ categories: ['todo'] }, ROOT);
+    expect(ids(todo)).toEqual([A]);
+    expect(todo.hidden).toBe(1);
+    expect(todo.hiddenReasons).toEqual([{ reason: 'archived', count: 1 }]);
+    // Never the root itself, and never a node outside its subtree.
+    expect(list({ categories: ['todo'], recursive: true }, ROOT).hiddenReasons).toEqual([{ reason: 'archived', count: 1 }]);
+    expect(list({ types: ['feature'], archived: 'only', recursive: true }, ROOT).hidden).toBe(0);
   });
 
   it('honours a config with more hidden types, and hides none without a config', () => {

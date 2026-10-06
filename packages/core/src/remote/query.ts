@@ -28,8 +28,9 @@
  *   whose parent was filtered out is adopted onto the top level, so a filter
  *   never hides a node behind an ancestor it removed.
  * - **list** reports `hidden`: the same walk repeated with both default gates
- *   open and every explicit filter kept, minus what was shown — attributed to
- *   `archived` first, then to the hidden type.
+ *   open and every explicit filter kept — anchored on the same named root —
+ *   minus what was shown, attributed to `archived` first, then to the hidden
+ *   type.
  * - **search** has the archived axis and the explicit filters but *no*
  *   hidden-type gate: a query for words a session record holds finds it.
  * - **backlinks** answer every incoming edge, archived and hidden sources
@@ -473,16 +474,12 @@ export function evaluateList(
   // was shown. A node both archived and of a hidden type is claimed by the
   // archived axis, because it would be hidden even if its type were not.
   //
-  // KNOWN DISCREPANCY, preserved deliberately. Unlike the shown walk, this one
-  // does not re-anchor a named root that fails the explicit filters, so its
-  // children are adopted onto the top level and nothing under the root is
-  // counted: `ls <map> --archived` or `--category todo` under-reports hidden
-  // nodes, often as 0. That is `ork ls` exactly as it was, and this slice must
-  // not change its output. Specification §4's "the same root/depth walk"
-  // reads as counting them; the ruling belongs to the remote `list` owner
-  // (graph-reads / full operation parity) before that ships. The fix is one
-  // line — push `root` into `open` as above — and moves CLI and server
-  // together. Pinned by `remoteQuery.test.ts` "PRESERVED LEGACY".
+  // The comparison walk anchors on the named root exactly as the shown walk
+  // does, even when the root fails the explicit filters: otherwise the root's
+  // children would be adopted onto the top level and nothing under it would be
+  // counted (`ls <map> --archived` or `--category todo` reporting 0). Owner
+  // ruling on graph reads (`01M44WR3DT`, G1): fixed for the CLI and the remote
+  // `list` together, as specification §4's "the same root/depth walk" reads.
   const shown = new Set(entries.map((entry) => entry.node.fm.id));
   const open = filterNodes(
     everyone,
@@ -490,6 +487,7 @@ export function evaluateList(
     filters,
     hiddenTypes,
   );
+  if (root && !open.includes(root)) open.push(root);
   const reasons = new Map<string, number>();
   let hidden = 0;
   for (const entry of walkTree({ ...snapshot, nodes: open }, rootId, maxDepth)) {

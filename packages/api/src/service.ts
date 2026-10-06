@@ -171,7 +171,7 @@ export interface ApiService {
 
 /**
  * What this build serves, and nothing more: the service reads, receipt
- * lookup, the graph read catalogue but the held `list` and `context`, the
+ * lookup, the graph read catalogue but the deferred `context`, the
  * `create`/`setBody` writes, the `sync` catch-up request and the claim and
  * close-out operations, with the precondition families those operations
  * name, durable receipts and revision-bound history cursors.
