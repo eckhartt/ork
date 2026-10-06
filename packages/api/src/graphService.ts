@@ -56,7 +56,7 @@ import { STRUCTURAL_WRITES } from './structural.js';
  * never implied by acceptance. `publicationStatus` (owner ruling D3, ticket
  * `01M44WRMWZ`) is the read-tier view of that same status, for any currently
  * authorized reader: it records nothing, requests no catch-up and wakes no
- * worker. Every other catalogue operation answers
+ * worker, and its recovery half is `readerRecoveryView` — health only. Every other catalogue operation answers
  * `ORK_CAPABILITY_UNSUPPORTED` without dispatch. Arguments are validated
  * strictly by the shared RemoteContract before anything is reserved; a
  * missing generation, operation ID or body version refuses there, with no
@@ -148,6 +148,28 @@ export interface GraphServiceOptions {
   };
 }
 
+/**
+ * Recovery status as a read-tier principal may see it (spec §11: recovery
+ * metadata is always private; readers may inspect *safe* status). Kept:
+ * state, whether it is up to date, the failure count and safe reason, retry
+ * and attempt times, and the last recoverable checkpoint's sequence, graph
+ * revision and time. Dropped: the private recovery repository's ID and ref,
+ * checkpoint IDs, manifest commits, the in-flight checkpoint and the
+ * internal sequence counters. `sync` (a write) keeps the full status.
+ */
+export function readerRecoveryView(status: RecoveryStatus | { state: 'unavailable' }): Record<string, unknown> {
+  if (!('upToDate' in status)) return { state: status.state };
+  const view: Record<string, unknown> = { state: status.state, upToDate: status.upToDate, failures: status.failures };
+  if (status.reason !== undefined) view.reason = status.reason;
+  if (status.retryAt !== undefined) view.retryAt = status.retryAt;
+  if (status.lastAttemptAt !== undefined) view.lastAttemptAt = status.lastAttemptAt;
+  if (status.lastRecoverable !== undefined) {
+    const { sequence, revision, at } = status.lastRecoverable;
+    view.lastRecoverable = { sequence, revision, at };
+  }
+  return view;
+}
+
 export class GraphService {
   private readonly authorities = new Map<string, GraphAuthority>();
   private readonly reads = new GraphReads();
@@ -224,10 +246,16 @@ export class GraphService {
     } else if (name === 'claimInfo') {
       result = claimInfoOf(snapshot, args.nodeId as string);
     } else if (name === 'publicationStatus') {
-      // Status only: the same safe metadata reads `sync` answers with, and
-      // nothing else — no journal entry, receipt, audit, wake or obligation.
-      // Accepted, published and recoverable stay three separate facts.
-      result = { acceptedRevision: snapshot.revision, publication: this.publicationStatus(graphId), recovery: this.recoveryStatus(graphId) };
+      // Status only — no journal entry, receipt, audit, wake or obligation.
+      // Accepted, published and recoverable stay three separate facts. The
+      // publication half is about the graph's own repository; the recovery
+      // half is projected for readers: its health, never the private
+      // recovery repository's identity, ref, checkpoint IDs or commits.
+      result = {
+        acceptedRevision: snapshot.revision,
+        publication: this.publicationStatus(graphId),
+        recovery: readerRecoveryView(this.recoveryStatus(graphId)),
+      };
     } else {
       const node = snapshot.graph.get(args.nodeId as string);
       if (node === undefined) throw new GraphRefusal('no such node', 'ORK_NOT_FOUND');

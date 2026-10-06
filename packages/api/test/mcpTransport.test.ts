@@ -715,6 +715,12 @@ describe.skipIf(!READY)('HTTP and MCP writers share one lane, one journal and on
     expect(h.receipt).toBeUndefined();
     expect(h.result).toMatchObject({ acceptedRevision: head, publication: { state: 'not-configured', upToDate: false } });
     expect(Object.keys(h.result).sort()).toEqual(['acceptedRevision', 'publication', 'recovery']);
+    // The recovery half is health only, on both transports: no private target, checkpoint ID or commit.
+    for (const env of [h, m]) {
+      expect(Object.keys(env.result.recovery).every((k: string) => ['state', 'upToDate', 'failures', 'reason', 'retryAt', 'lastAttemptAt', 'lastRecoverable'].includes(k))).toBe(true);
+      expect(env.result.recovery).not.toHaveProperty('target');
+      expect(env.result.recovery).not.toHaveProperty('inFlight');
+    }
     expect(m).toEqual(h);
     // Nothing reserved, nothing committed, no catch-up requested: it is not `sync`.
     expect([journalCount(f), headOf(f), commitCount(f)]).toEqual([journalled, head, count]);

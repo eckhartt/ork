@@ -246,3 +246,85 @@ describe('publication status, read-only (owner ruling D3)', () => {
     expect(p2.publication(k)).toBeUndefined();
   });
 });
+
+describe('publication status reads are ordered (review L1)', () => {
+  /** A service whose status reads are answered by hand, in any order. */
+  function controlled() {
+    const pending: Array<{ graphId: string; resolve: (state: string) => void }> = [];
+    let syncState = 'published';
+    const native = new FakeNative((r) => {
+      if (r.op === 'read' && r.name === 'publicationStatus') {
+        return new Promise((res) => pending.push({ graphId: r.graphId as string, resolve: (state) => res({ result: { acceptedRevision: rev(1), publication: { state }, recovery: { state: 'covered' } }, graphId: r.graphId, generation: GEN, revision: rev(1) }) }));
+      }
+      if (r.op === 'write' && r.name === 'sync') {
+        const args = r.args as { operationId: string };
+        return {
+          result: { acceptedRevision: rev(1), publication: { state: syncState }, recovery: { state: 'pending' } },
+          receipt: { operationId: args.operationId, graphId: G1, generation: GEN, state: 'committed', changed: false, affectedIds: [], revision: rev(1) },
+          graphId: G1,
+        };
+      }
+      return {};
+    });
+    const plane = new RemotePlane(native, new RemoteGraphBridge((r) => native.request(r)), { timers: new ManualTimers() });
+    return { native, plane, pending, setSync: (s: string) => (syncState = s) };
+  }
+
+  async function live(t: ReturnType<typeof controlled>) {
+    await t.plane.start();
+    const key = t.plane.open(ref(G1), null, 'a');
+    await settle();
+    const id = t.native.opened[0]!.stream;
+    t.native.hello(id);
+    t.native.snapshot(id, t.native.subscriptions(id)[0]![0], G1, 1, rev(1));
+    await settle();
+    return { key, id };
+  }
+
+  it('a status read started before a sync cannot overwrite what the sync answered', async () => {
+    const t = controlled();
+    const { key } = await live(t); // the revision's read is now pending
+    expect(t.pending).toHaveLength(1);
+    t.setSync('pending');
+    await t.plane.requestPublication(key);
+    expect(t.plane.publication(key)).toMatchObject({ source: 'sync', publication: { state: 'pending' } });
+    t.pending.shift()!.resolve('idle'); // the older read lands late
+    await settle();
+    expect(t.plane.publication(key)).toMatchObject({ source: 'sync', publication: { state: 'pending' } });
+  });
+
+  it('a refresh during a read queues one fresh read, shared by every caller meanwhile', async () => {
+    const t = controlled();
+    const { key, id } = await live(t);
+    // A new revision arrives while the first read is out: it must not reuse that older read.
+    t.native.event(id, t.native.subscriptions(id)[0]![0], G1, 2, rev(1), rev(2));
+    const manual = t.plane.refreshPublication(key);
+    const another = t.plane.refreshPublication(key);
+    await settle();
+    expect(t.pending).toHaveLength(1); // the queued read has not started yet
+    t.pending.shift()!.resolve('pending');
+    await settle();
+    expect(t.pending).toHaveLength(1); // exactly one fresh read, for all of them
+    t.pending.shift()!.resolve('published');
+    await Promise.all([manual, another]);
+    expect(t.plane.publication(key)).toMatchObject({ source: 'status', publication: { state: 'published' } });
+    expect(t.native.requests.filter((r) => r.name === 'publicationStatus')).toHaveLength(2);
+  });
+
+  it('a reopened graph never joins or receives its previous incarnation’s read, and closing resets its order', async () => {
+    const t = controlled();
+    const { key } = await live(t);
+    const old = t.pending.shift()!; // the first incarnation's read, still out
+    t.plane.close(key);
+    t.plane.open(ref(G1), null, 'a');
+    const fresh = t.plane.refreshPublication(key);
+    await settle();
+    expect(t.pending).toHaveLength(1); // a new read, not the old one joined
+    old.resolve('idle');
+    await settle();
+    expect(t.plane.publication(key)).toBeUndefined();
+    t.pending.shift()!.resolve('published');
+    await fresh;
+    expect(t.plane.publication(key)).toMatchObject({ publication: { state: 'published' } });
+  });
+});

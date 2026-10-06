@@ -738,6 +738,14 @@ describe.skipIf(!READY)('codes, tokens and lifetimes: single use, PKCE, exact re
     expect(write.env.error.code).toBe('ORK_SCOPE_DENIED');
     expect(headOf(f)).toBe(head);
     expect((await tool(f, read.access, 'ork_list_graphs', {})).env.ok).toBe(true);
+    // A read grant reads publication status: health only, nothing recorded, nothing committed.
+    const status = (await tool(f, read.access, 'ork_publication_status', { graphId: f.graphId })).env;
+    expect(status.ok).toBe(true);
+    expect(status.receipt).toBeUndefined();
+    expect(Object.keys(status.result).sort()).toEqual(['acceptedRevision', 'publication', 'recovery']);
+    expect(Object.keys(status.result.recovery).every((k: string) => ['state', 'upToDate', 'failures', 'reason', 'retryAt', 'lastAttemptAt', 'lastRecoverable'].includes(k))).toBe(true);
+    expect(status.result.recovery).not.toHaveProperty('target');
+    expect(headOf(f)).toBe(head);
   });
 });
 

@@ -3,6 +3,8 @@ import { RemoteClient, parseEnvelope, type RemoteFetch } from '@ork/core/remote'
 import { serviceHostPath } from '@ork/core';
 import { ADMIN, GIT, admin, peek } from './recoveryFixture.js';
 import { REF, acceptedOf, edit, pubFixture, remoteHead, settle, type PubFixture } from './publicationFixture.js';
+import { RECOVERY_REF, catchUp, cpFixture, create, sync as cpSync } from './checkpointFixture.js';
+import { stop } from './recoveryFixture.js';
 
 /**
  * Read-only publication status (owner ruling D3 in ticket `01M44WRMWZ`;
@@ -101,5 +103,42 @@ describe.skipIf(!READY)('publication status for readers', () => {
     const answer = await client.read<{ publication: { state: string } }>(f.graphId, 'publicationStatus', {});
     expect(answer).toMatchObject({ graphId: f.graphId, revision: acceptedOf(f) });
     expect(answer.result.publication.state).toBe('idle');
+  });
+});
+
+describe.skipIf(!READY)('the recovery half is health only (review M1: recovery metadata is private)', () => {
+  it("a reader sees the last recoverable checkpoint's sequence, revision and time — never the private repository, ref, checkpoint IDs or commits", async () => {
+    const f = await cpFixture();
+    await create(f, f.a);
+    await catchUp(f, f.a);
+    const full = f.service.checkpointer.status(f.a.graphId);
+    expect(full).toMatchObject({ state: 'covered', upToDate: true, target: { repositoryId: f.a.recoveryRepositoryId, ref: RECOVERY_REF } });
+    const manifestCommit = full.lastRecoverable!.manifestCommit;
+    const checkpointId = full.lastRecoverable!.checkpointId;
+    const journal = () => peek(f.roots, (db) => Number((db.query('select count(*) as n from operation_journal').get() as { n: number | bigint }).n));
+    const before = journal();
+    const res = await fetch(`${f.service.http.url}/v1/graphs/${f.a.graphId}/operations/publicationStatus`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${f.reader.token}`, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const text = await res.text();
+    const env = JSON.parse(text);
+    expect(env.ok).toBe(true);
+    expect(env.result.recovery).toEqual({
+      state: 'covered',
+      upToDate: true,
+      failures: 0,
+      ...(full.lastAttemptAt === undefined ? {} : { lastAttemptAt: full.lastAttemptAt }),
+      lastRecoverable: { sequence: full.lastRecoverable!.sequence, revision: full.lastRecoverable!.revision, at: full.lastRecoverable!.at },
+    });
+    for (const secret of [f.a.recoveryRepositoryId, RECOVERY_REF, manifestCommit, checkpointId, 'plans-recovery']) {
+      expect(text, secret).not.toContain(secret);
+    }
+    expect(journal()).toBe(before);
+    // The write that requests catch-up keeps its full answer for writers.
+    const synced = await cpSync(f, f.a);
+    expect((synced.result as { recovery: Record<string, unknown> }).recovery).toHaveProperty('target');
+    await stop(f.service);
   });
 });

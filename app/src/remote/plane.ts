@@ -114,7 +114,20 @@ export class RemotePlane {
   private version = 0;
   private unlisten: (() => void) | null = null;
   private poll: unknown = null;
-  private readonly statusInFlight = new Map<string, Promise<void>>();
+  /**
+   * Status reads per graph incarnation (`key#incarnation`): the read running,
+   * and at most one fresh read queued behind it. A reopened graph never joins
+   * a read its previous incarnation started.
+   */
+  private readonly statusReads = new Map<string, { running: Promise<void>; queued: Promise<void> | null }>();
+  /**
+   * Publication facts are ordered by when the window learned them: a status
+   * read takes its sequence when it starts, a `sync` answer when it arrives.
+   * An answer older than the facts already shown is dropped, so a status read
+   * begun before a sync can never overwrite what the sync answered.
+   */
+  private publicationSeq = 0;
+  private readonly publicationApplied = new Map<string, number>();
   /** Lines can be heard: only then may a stream be opened, or its first lines would be lost. */
   private listening = false;
   private readonly newOperationId: () => string;
@@ -149,6 +162,7 @@ export class RemotePlane {
     this.listening = false;
     if (this.poll !== null) this.timers().clearTimeout(this.poll);
     this.poll = null;
+    this.statusReads.clear();
   }
 
   private timers(): Timers {
@@ -255,6 +269,7 @@ export class RemotePlane {
     );
     if (stream !== undefined && !stillWanted) stream.unfollow(entry.ref.graphId);
     this.publications.delete(key);
+    this.publicationApplied.delete(key);
     this.changed();
   }
 
@@ -374,7 +389,7 @@ export class RemotePlane {
         { outcome: 'refused' },
       );
     }
-    if (op === 'sync') this.notePublication(key, result as Record<string, unknown>, null, 'sync');
+    if (op === 'sync') this.notePublication(key, result as Record<string, unknown>, null, 'sync', (this.publicationSeq += 1));
     return result as T;
   }
 
@@ -385,26 +400,52 @@ export class RemotePlane {
    * asked about; a service that does not offer it says so in the facts.
    */
   refreshPublication(key: string): Promise<void> {
-    // One read per graph at a time; a caller arriving meanwhile waits for that one.
-    const running = this.statusInFlight.get(key);
-    if (running !== undefined) return running;
-    const read = this.readPublication(key).finally(() => this.statusInFlight.delete(key));
-    this.statusInFlight.set(key, read);
-    return read;
+    const entry = this.entries.get(key);
+    if (entry === undefined) return Promise.resolve();
+    const slot = `${key}#${entry.incarnation}`;
+    const reads = this.statusReads.get(slot);
+    if (reads === undefined) {
+      // Nothing running: read now.
+      const running = this.readPublication(key, entry.incarnation).finally(() => this.settleRead(slot, running));
+      this.statusReads.set(slot, { running, queued: null });
+      return running;
+    }
+    // One is running and may have started before whatever prompted this
+    // request: queue exactly one fresh read behind it, shared by every caller
+    // that asks meanwhile.
+    if (reads.queued === null) {
+      reads.queued = reads.running.then(() => this.readPublication(key, entry.incarnation));
+    }
+    return reads.queued;
   }
 
-  private async readPublication(key: string): Promise<void> {
+  /** The running read finished: promote the queued one, if any, or free the slot. */
+  private settleRead(slot: string, finished: Promise<void>): void {
+    const reads = this.statusReads.get(slot);
+    if (reads === undefined || reads.running !== finished) return;
+    if (reads.queued === null) {
+      this.statusReads.delete(slot);
+      return;
+    }
+    const next = reads.queued;
+    reads.running = next;
+    reads.queued = null;
+    void next.finally(() => this.settleRead(slot, next));
+  }
+
+  private async readPublication(key: string, incarnation: number): Promise<void> {
     const entry = this.entries.get(key);
-    if (entry === undefined) return;
-    const { incarnation } = entry;
+    if (entry === undefined || entry.incarnation !== incarnation) return;
+    const seq = (this.publicationSeq += 1);
     try {
       const answer = await this.bridge.read<Record<string, unknown>>(entry.ref, 'publicationStatus');
       const now = this.entries.get(key);
       if (now === undefined || now.incarnation !== incarnation || answer.graphId !== now.ref.graphId) return;
-      this.notePublication(key, answer.result, null, 'status');
+      this.notePublication(key, answer.result, null, 'status', seq);
     } catch (err) {
       const now = this.entries.get(key);
       if (now === undefined || now.incarnation !== incarnation) return;
+      if ((this.publicationApplied.get(key) ?? 0) > seq) return; // newer facts already arrived
       const e = err as { code?: string; message?: string };
       const message =
         e.code === 'ORK_CAPABILITY_UNSUPPORTED'
@@ -414,8 +455,9 @@ export class RemotePlane {
       const previous = this.publications.get(key);
       if (previous !== undefined && previous.error === null) {
         this.publications.set(key, { ...previous, refreshError: message });
+        this.publicationApplied.set(key, seq);
         this.changed();
-      } else this.notePublication(key, null, message, 'status');
+      } else this.notePublication(key, null, message, 'status', seq);
     }
   }
 
@@ -424,11 +466,20 @@ export class RemotePlane {
     try {
       await this.call(key, 'sync');
     } catch (err) {
-      this.notePublication(key, null, (err as Error).message, 'sync');
+      this.notePublication(key, null, (err as Error).message, 'sync', (this.publicationSeq += 1));
     }
   }
 
-  private notePublication(key: string, result: Record<string, unknown> | null, error: string | null, source: PublicationFacts['source']): void {
+  /** Apply facts learned at `seq`, unless newer facts are already shown. */
+  private notePublication(
+    key: string,
+    result: Record<string, unknown> | null,
+    error: string | null,
+    source: PublicationFacts['source'],
+    seq: number,
+  ): void {
+    if ((this.publicationApplied.get(key) ?? 0) > seq) return;
+    this.publicationApplied.set(key, seq);
     this.publications.set(key, {
       key,
       at: this.now(),
