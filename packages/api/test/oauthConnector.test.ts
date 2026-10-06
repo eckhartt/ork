@@ -821,7 +821,7 @@ describe.skipIf(!READY)('an approved disposable connector reads and edits throug
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(tools).toEqual([
       'ork_activity_log', 'ork_backlinks', 'ork_body', 'ork_capabilities', 'ork_create', 'ork_export', 'ork_frontier', 'ork_info',
-      'ork_list', 'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
+      'ork_list', 'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_publication_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
       'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
       'ork_claim', 'ork_claim_info', 'ork_closeout', 'ork_force_release', 'ork_release',
       'ork_add_types', 'ork_adopt_seed_types', 'ork_write_layout',
