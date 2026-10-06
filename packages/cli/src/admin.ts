@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/service-admin';
@@ -36,9 +37,9 @@ interface KeyRecordView {
 
 const socketFor = (hostState: string): string => join(isAbsolute(hostState) ? hostState : resolve(hostState), ADMIN_SOCKET_NAME);
 
-async function call(opts: { hostState: string; json?: boolean }, command: AdminCommand, args: Record<string, unknown>) {
+async function call(opts: { hostState: string; json?: boolean }, command: AdminCommand, args: Record<string, unknown>, timeoutMs?: number) {
   try {
-    return await adminRequest(socketFor(opts.hostState), command, args);
+    return await adminRequest(socketFor(opts.hostState), command, args, timeoutMs === undefined ? {} : { timeoutMs });
   } catch (err) {
     const details = (err as { details?: Record<string, unknown> }).details;
     if (details !== undefined && !opts.json) process.stderr.write(`details: ${JSON.stringify(details)}\n`);
@@ -230,8 +231,107 @@ export function registerAdminCommands(program: Command): void {
         );
     });
 
+  registerHandoverCommands(graphs, hostState);
   registerOAuthCommands(admin, hostState);
   registerOperatingCommands(admin, hostState);
+}
+
+/** Long administrator commands: an import verifies a whole history, so the answer may take minutes. */
+const IMPORT_TIMEOUT_MS = 30 * 60_000;
+const ACTIVATE_TIMEOUT_MS = 10 * 60_000;
+
+const readJsonFile = (path: string, what: string): unknown => {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  } catch (err) {
+    throw Object.assign(new Error(`${what} ${path} is not readable JSON: ${(err as Error).message}`), { code: 'ORK_VALIDATION' });
+  }
+};
+
+/** Write a record to a new file only: the abandon proof is carried to the laptop, never overwritten. */
+const writeNewFile = (path: string, value: unknown): void => {
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+};
+
+/**
+ * `ork admin graphs import-history | activate-import | abandon-import` — the
+ * server half of the stopped-service cutover (specification `01M44SZ5ZZ`
+ * §10). The capture directory is named by its absolute path on the server
+ * host (the operator copies it there); the fence record is the file the
+ * laptop's `ork handover fence` wrote; the abandon answer is written to a new
+ * file for the laptop's `ork handover resume-original`.
+ */
+function registerHandoverCommands(graphs: Command, hostState: readonly [string, string]): void {
+  graphs
+    .command('import-history [repository]')
+    .description('stage and verify a captured local history as an inactive graph, or resume one by --import-id; never activates')
+    .requiredOption(...hostState)
+    .requiredOption('--capture <dir>', 'the capture directory (manifest.json + history.bundle), absolute path on this host')
+    .option('--import-id <id>', 'resume the import that reserved this ID, with the same capture')
+    .option('--publication-ref <ref>', 'publish graph history to this branch ref once active')
+    .option('--publish-public', 'allow publication to a public repository')
+    .option('--json', 'machine-readable output')
+    .action(async (repository: string | undefined, opts: { hostState: string; capture: string; importId?: string; publicationRef?: string; publishPublic?: boolean; json?: boolean }) => {
+      const args: Record<string, unknown> = { capture: opts.capture };
+      if (repository !== undefined) args.repository = repository;
+      if (opts.importId !== undefined) args.importId = opts.importId;
+      if (opts.publicationRef !== undefined) args.publicationRef = opts.publicationRef;
+      if (opts.publishPublic) args.publishPublic = true;
+      const report = (await call(opts, 'graphs.importHistory', args, IMPORT_TIMEOUT_MS)) as {
+        registration: GraphRegistrationView;
+        manifestDigest: string;
+        verification: { candidateHead: string };
+        inactive: { statement: string };
+      };
+      if (opts.json) printJson(report);
+      else
+        process.stdout.write(
+          `verified ${graphLine(report.registration)}\nimport ${report.registration.importId}  capture ${report.manifestDigest.slice(0, 12)}  candidate ${report.verification.candidateHead}\n${report.inactive.statement}\n`,
+        );
+    });
+
+  graphs
+    .command('activate-import <graphId>')
+    .description("activate a verified import once the laptop's former copy is fenced and routed: fresh generation, active lifecycle, one transaction")
+    .requiredOption(...hostState)
+    .requiredOption('--capture <dir>', 'the capture the import is bound to, absolute path on this host')
+    .requiredOption('--fence <file>', 'the fence record `ork handover fence` wrote on the laptop')
+    .option('--json', 'machine-readable output')
+    .action(async (graphId: string, opts: { hostState: string; capture: string; fence: string; json?: boolean }) => {
+      let fence: unknown;
+      try {
+        fence = readJsonFile(opts.fence, 'the fence record');
+      } catch (err) {
+        return fail((err as Error).message, !!opts.json, 'ORK_VALIDATION');
+      }
+      const report = (await call(opts, 'graphs.activateImport', { graph: graphId, capture: opts.capture, fence }, ACTIVATE_TIMEOUT_MS)) as {
+        registration: GraphRegistrationView;
+        generation: string;
+        acceptedHead: string;
+      };
+      if (opts.json) printJson(report);
+      else process.stdout.write(`activated ${graphLine(report.registration)}\naccepted head ${report.acceptedHead}; fresh generation issued\n`);
+    });
+
+  graphs
+    .command('abandon-import <graphId>')
+    .description('before activation only: end a verified import for good, so the laptop may resume its original authority')
+    .requiredOption(...hostState)
+    .option('--reason <text>', 'why (recorded)')
+    .option('--out <file>', 'write the abandon record (the proof the laptop needs) to this new file')
+    .option('--json', 'machine-readable output')
+    .action(async (graphId: string, opts: { hostState: string; reason?: string; out?: string; json?: boolean }) => {
+      const proof = await call(opts, 'graphs.abandonImport', opts.reason === undefined ? { graph: graphId } : { graph: graphId, reason: opts.reason });
+      if (opts.out !== undefined) {
+        try {
+          writeNewFile(opts.out, proof);
+        } catch (err) {
+          return fail(`the import is abandoned, but ${opts.out} could not be written: ${(err as Error).message}; rerun to read the record again`, !!opts.json, 'ORK_IO');
+        }
+      }
+      if (opts.json) printJson(proof);
+      else process.stdout.write(`abandoned import of ${graphId}: it never activated and never will${opts.out === undefined ? '' : `; proof written to ${opts.out}`}\n`);
+    });
 }
 
 /**

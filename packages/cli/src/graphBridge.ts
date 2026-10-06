@@ -1,8 +1,8 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Command } from 'commander';
-import { OrkError } from '@ork/core';
+import { OrkError, bodyVersion, canonicalBody } from '@ork/core';
 import {
   DraftSaver,
   makeBase,
@@ -43,6 +43,8 @@ import {
   type RemoteSession,
 } from './remote.js';
 import { fail, printJson } from './ui.js';
+import { captureLegacyDraft } from '@ork/core/handover';
+import { handoverPrepared } from './handover.js';
 
 /**
  * The desktop chassis's native bridge to migrated graphs (ticket
@@ -87,6 +89,10 @@ export const GRAPH_BRIDGE_OPS = [
   'saveProfile',
   'associate',
   'setMode',
+  // The stopped-service handover: is the old window asked to flush its
+  // drafts at quit, and the durable flush of one draft (no network, no daemon).
+  'handover',
+  'captureDraft',
 ] as const;
 export type GraphBridgeOp = (typeof GRAPH_BRIDGE_OPS)[number];
 
@@ -269,6 +275,16 @@ export function answerOf(err: unknown): GraphBridgeAnswer {
   return answer;
 }
 
+/**
+ * The base a legacy window says its draft was typed against, kept only when
+ * its version describes its canonical body — otherwise none, never a wrong one.
+ */
+function capturedBase(value: unknown): { body: string; bodyVersion: string } | null {
+  if (!isObject(value) || typeof value.body !== 'string' || typeof value.bodyVersion !== 'string') return null;
+  const body = canonicalBody(value.body);
+  return bodyVersion(body) === value.bodyVersion ? { body, bodyVersion: value.bodyVersion } : null;
+}
+
 /** The arguments each op takes, beside `op`. Anything else refuses before any work. */
 const ALLOWED: Record<GraphBridgeOp, readonly string[]> = {
   mode: [],
@@ -284,6 +300,8 @@ const ALLOWED: Record<GraphBridgeOp, readonly string[]> = {
   saveProfile: ['profileId', 'serviceId', 'origin', 'account', 'replace'],
   associate: ['profileId', 'graphId', 'checkout', 'replace'],
   setMode: ['mode'],
+  handover: [],
+  captureDraft: ['checkout', 'registration', 'nodeId', 'text', 'base', 'recoveries', 'status', 'captureId'],
 };
 
 function stringArg(args: Record<string, unknown>, name: string): string {
@@ -346,6 +364,24 @@ export async function answerGraphBridgeRequest(text: string, deps: GraphBridgeDe
     switch (op as GraphBridgeOp) {
       case 'mode':
         return { ok: true, result: { mode: readDesktopMode(store) } };
+      case 'handover':
+        return { ok: true, result: { captureDrafts: handoverPrepared(store) } };
+      case 'captureDraft': {
+        // Durable before it answers: the window reports a draft flushed only on this answer.
+        const checkout = realpathSync(stringArg(args, 'checkout'));
+        const saved = captureLegacyDraft(store, {
+          checkout,
+          registration: stringArg(args, 'registration'),
+          nodeId: stringArg(args, 'nodeId'),
+          text: args.text === null ? null : typeof args.text === 'string' ? args.text : (() => { throw new OrkError("'text' is a string or null", ORK_BAD_REQUEST); })(),
+          base: capturedBase(args.base),
+          recoveries: (Array.isArray(args.recoveries) ? args.recoveries : []) as Array<{ text: string; reason: string; code: string | null }>,
+          status: stringArg(args, 'status'),
+          capturedAt: new Date().toISOString(),
+          captureId: stringArg(args, 'captureId'),
+        });
+        return { ok: true, result: { captured: true, revision: saved.revision, checkout } };
+      }
       case 'profiles':
         return { ok: true, result: listProfiles(store) };
       case 'route':

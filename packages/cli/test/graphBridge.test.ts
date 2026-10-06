@@ -24,6 +24,7 @@ import {
   type StreamSocket,
 } from '../src/graphBridge.js';
 import { REMOTE_RECORD_KINDS } from '../src/remote.js';
+import { listLegacyDrafts } from '@ork/core/handover';
 
 /**
  * The desktop's native bridge to migrated graphs (`01M44WRMWZ`), unit by
@@ -400,5 +401,53 @@ describe('desktop settings through the bridge (owner ruling D2)', () => {
     expect(await call(store, { op: 'setMode', mode: 'remote' })).toMatchObject({ ok: false, error: { code: 'ORK_BAD_REQUEST' } });
     expect(await call(store, { op: 'setMode', mode: 'legacy', extra: 1 })).toMatchObject({ ok: false, error: { code: 'ORK_BAD_REQUEST' } });
     expect(readDesktopMode(store)).toBe('direct');
+  });
+});
+
+describe('the stopped-service handover through the bridge', () => {
+  const capture = (store: ClientPersistence, extra: Record<string, unknown> = {}) =>
+    answerGraphBridgeRequest(
+      JSON.stringify({
+        op: 'captureDraft',
+        checkout: box,
+        registration: 'registration-plans',
+        nodeId: '01K00000000000000000000NOD',
+        text: 'typed in the old window  ',
+        base: { body: 'The base.', bodyVersion: bodyVersion('The base.') },
+        recoveries: [{ text: 'lost to a conflict', reason: 'someone else saved first', code: 'ORK_BODY_CONFLICT' }],
+        status: 'error',
+        captureId: 'capture-1',
+        ...extra,
+      }),
+      { store, lookup: async () => { throw new Error('no key may be read'); }, fetch: async () => { throw new Error('nothing may be sent'); } },
+    );
+
+  it('says whether the old window is asked to flush, from the device record only', async () => {
+    const { store } = home();
+    expect(await answerGraphBridgeRequest('{"op":"handover"}', { store })).toEqual({ ok: true, result: { captureDrafts: false } });
+    store.casRecord('handover-prep', 'drafts', 0, { v: 1, captureDrafts: true, setAt: new Date().toISOString() }, id);
+    expect(await answerGraphBridgeRequest('{"op":"handover"}', { store })).toEqual({ ok: true, result: { captureDrafts: true } });
+    expect(await answerGraphBridgeRequest('{"op":"handover","home":"/elsewhere"}', { store })).toMatchObject({ ok: false, error: { code: 'ORK_BAD_REQUEST' } });
+  });
+
+  it('writes a flushed draft durably, exact text and recovery copies, without the network; a later flush keeps the earlier text', async () => {
+    const { store } = home();
+    const answer = await capture(store);
+    expect(answer).toMatchObject({ ok: true, result: { captured: true, revision: 1 } });
+    const listed = listLegacyDrafts(store).drafts.map((d) => d.draft);
+    expect(listed).toMatchObject([{ text: 'typed in the old window  ', base: { body: 'The base.' }, recoveries: [{ text: 'lost to a conflict' }], registration: 'registration-plans' }]);
+    await capture(store, { text: 'typed again', recoveries: [] });
+    const again = listLegacyDrafts(store).drafts.map((d) => d.draft)[0]!;
+    expect(again.text).toBe('typed again');
+    expect(again.recoveries.map((r) => r.text)).toEqual(expect.arrayContaining(['typed in the old window  ', 'lost to a conflict']));
+  });
+
+  it('records no base rather than a wrong one, and refuses a capture that holds no text at all', async () => {
+    const { store } = home();
+    expect(await capture(store, { base: { body: 'The base.', bodyVersion: bodyVersion('Another body.') } })).toMatchObject({ ok: true });
+    expect(listLegacyDrafts(store).drafts[0]!.draft.base).toBeNull();
+    const empty = home().store;
+    expect(await capture(empty, { text: null, recoveries: [] })).toMatchObject({ ok: false, error: { code: 'ORK_DEVICE_STATE_BAD_PATCH' } });
+    expect(await capture(empty, { checkout: '/does/not/exist/anywhere' })).toMatchObject({ ok: false });
   });
 });

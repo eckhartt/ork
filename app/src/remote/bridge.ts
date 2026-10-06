@@ -226,4 +226,26 @@ export class RemoteGraphBridge {
   setMode(mode: DesktopMode): Promise<{ mode: DesktopMode; appliesAt: 'next-launch' }> {
     return this.call({ op: 'setMode', mode });
   }
+
+  // ── the stopped-service handover ────────────────────────────────────
+
+  /** Whether `ork handover prepare-drafts` asked this window to flush its drafts at quit. */
+  async handover(): Promise<{ captureDrafts: boolean }> {
+    const answer = await this.call<{ captureDrafts?: unknown }>({ op: 'handover' });
+    return { captureDrafts: answer.captureDrafts === true };
+  }
+
+  /** Flush one legacy draft durably to this device. Resolves only once it is on disk. */
+  captureDraft(input: {
+    checkout: string;
+    registration: string;
+    nodeId: string;
+    text: string | null;
+    base: { body: string; bodyVersion: string } | null;
+    recoveries: Array<{ text: string; reason: string; code: string | null }>;
+    status: string;
+    captureId: string;
+  }): Promise<{ captured: true; revision: number; checkout: string }> {
+    return this.call({ op: 'captureDraft', ...input });
+  }
 }

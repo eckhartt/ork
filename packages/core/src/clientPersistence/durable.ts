@@ -80,7 +80,7 @@ export function ensurePrivateDir(dir: string): void {
 }
 
 /** Push a directory's entries to the disk. Unlike the service helper, a failure throws. */
-function fsyncDir(dir: string, faults: DurableFaults = {}): void {
+export function fsyncDir(dir: string, faults: DurableFaults = {}): void {
   faults.fsyncDir?.(dir);
   const fd = openSync(dir, 'r');
   try {

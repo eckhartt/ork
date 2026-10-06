@@ -469,6 +469,21 @@ describe('the per-record compare-and-swap primitive', () => {
     );
     expect(codeOf(() => store.readRecord('../x', 'k', readNote))).toBe(ORK_DEVICE_STATE_BAD_PATCH);
   });
+
+  it('removes a record only at its current revision, keeping a copy aside; a stale removal removes nothing', () => {
+    const store = openClientPersistence(root);
+    const key = '/laptop/plans';
+    expect(store.removeRecord('note', key, 0, readNote)).toEqual({ ok: true, removed: false, aside: null });
+    store.casRecord('note', key, 0, { text: 'first' }, readNote);
+    store.casRecord('note', key, 1, { text: 'second' }, readNote);
+    const stale = store.removeRecord('note', key, 1, readNote);
+    expect(stale).toEqual({ ok: false, code: ORK_DEVICE_STATE_CONFLICT, current: { state: 'ok', revision: 2, value: { text: 'second' } } });
+    const removed = store.removeRecord('note', key, 2, readNote);
+    expect(removed).toMatchObject({ ok: true, removed: true });
+    expect(store.readRecord('note', key, readNote)).toEqual({ state: 'absent', revision: 0 });
+    const aside = (removed as { aside: string }).aside;
+    expect(JSON.parse(readFileSync(aside, 'utf8'))).toMatchObject({ v: 1, kind: 'note', key, revision: 2, value: { text: 'second' } });
+  });
 });
 
 describe('several processes at once', () => {

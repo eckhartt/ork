@@ -219,6 +219,15 @@ Record the time each step takes. There is no recovery-time promise.
 
 The fixture evidence for this procedure uses disposable homes and local bare repositories. It is not a live restore. Restoring real data, a real recovery installation, and real fencing of a production host are separate authorized actions.
 
+## Moving an existing laptop graph here
+
+`CUTOVER.md` beside this file is the pilot runbook for the stopped-service handover. It covers:
+- the laptop's draft flush, capture, fence, routing and device-state conversion;
+- the server's import, activation and pre-activation abandon;
+- where an interruption leaves each side, and the recovery procedures.
+
+Running it on a real graph needs Nicholas's explicit operational approval.
+
 ## Gates that remain open
 
 This artifact and its disposable lifecycle evidence are a **limited service demonstration**. They are not production readiness, pilot approval or permission to expose hosted ingress.

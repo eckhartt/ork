@@ -24,6 +24,7 @@
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import {
+  assertDaemonNotRetired,
   CONTROL_VERSION,
   ORK_SERVICE_STARTING,
   OrkError,
@@ -278,6 +279,10 @@ export async function startService(input: {
   repo?: string;
   timeoutMs?: number;
 }): Promise<ServiceReport> {
+  // A retired home's daemon is never elected again: refused before the host
+  // is asked, so no process is spawned to find out (specification
+  // `01M44SZ5ZZ` §10).
+  assertDaemonNotRetired(homeOf());
   const args = ['start', '--bun', process.execPath];
   // The daemon entry is named explicitly rather than left to the host's own
   // derivation. In a packaged set they are siblings and the two agree; in a

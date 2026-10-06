@@ -53,6 +53,7 @@ import {
 } from './service.js';
 import { backlinksOf, frontierOf } from './query.js';
 import { registerAdminCommands } from './admin.js';
+import { registerHandover } from './handover.js';
 import {
   migrationPruneCommand,
   migrationRecoverCommand,
@@ -2257,6 +2258,7 @@ registerDeviceState(program);
 // ── remote graphs ─────────────────────────────────────────────────────
 
 registerRemote(program, { checkout: () => checkoutFor(program.opts<{ repo?: string }>().repo) });
+registerHandover(program, { checkout: () => checkoutFor(program.opts<{ repo?: string }>().repo) });
 registerDrafts(program, { route: orkRoute });
 registerGraphBridge(program);
 registerDesktopMode(program.commands.find((command) => command.name() === 'remote')!);

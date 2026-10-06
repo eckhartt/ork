@@ -267,6 +267,12 @@ interface Entry {
   status: DraftStatus;
   /** Set for a migrated graph's node: its durable record on this device. */
   remote: RemoteEntry | null;
+  /**
+   * A legacy draft flushed to this device for the handover: the signature of
+   * exactly what was captured, so quit counts it saved only while nothing has
+   * changed since (`legacyBuffers`, `markCaptured`).
+   */
+  captured: string | null;
 }
 
 /**
@@ -507,6 +513,7 @@ function entryFor(nodeId: string, scope: string = draftScope()): Entry {
       remote: isRemoteKey(scope)
         ? { persisted: 0, record: null, base: null, ids: new Map(), busy: null, net: null, submitQueued: false }
         : null,
+      captured: null,
     };
     entries.set(key, entry);
   }
@@ -1273,7 +1280,7 @@ export async function flushAllDrafts(at?: string): Promise<void> {
  * held or errored, or text that is simply still unsaved after the flush.
  */
 export function unsavedIn(at: string): string | null {
-  const mine = [...entries.values()].filter((entry) => entry.scope === at);
+  let mine = [...entries.values()].filter((entry) => entry.scope === at);
   if (isRemoteKey(at)) {
     // A migrated graph's durable text and recovery copies are on this device and
     // come back on reopen; only typing that never became durable is unsaved.
@@ -1287,6 +1294,9 @@ export function unsavedIn(at: string): string | null {
   // flush can never clear: "unresolved recovery copies count as unsaved during
   // close" (specification `01M21RJYQP`, decision 5). It is reported first
   // because it is the one the reader has to answer by hand.
+  // Text the handover flushed to this device, unchanged since, is saved there.
+  const capturedNow = (entry: Entry): boolean => entry.captured !== null && entry.captured === bufferSignature(entry);
+  mine = mine.filter((entry) => !capturedNow(entry));
   const recovering = mine.flatMap((entry) => entry.recovery);
   if (recovering.length > 0) {
     return recovering.length === 1
@@ -1300,6 +1310,62 @@ export function unsavedIn(at: string): string | null {
   return outstanding.length === 1
     ? 'one draft is still unsaved'
     : `${outstanding.length} drafts are still unsaved`;
+}
+
+// ── the stopped-service handover ────────────────────────────────────────
+
+/**
+ * One legacy window buffer, as the handover flushes it to this device
+ * (specification `01M44SZ5ZZ` §8: "Flush current in-memory drafts through
+ * the new persistence interface before closing the old application").
+ *
+ * Every non-migrated entry holding anything the reader typed — pending text
+ * (materialized from the live document), held or errored text, and every
+ * in-memory recovery copy. `base` is the body the text was typed against,
+ * where this window knows it; the flush re-derives its version and records
+ * none rather than a wrong one.
+ */
+export interface LegacyBuffer {
+  scope: string;
+  nodeId: string;
+  text: string | null;
+  base: { body: string; bodyVersion: string } | null;
+  recoveries: Array<{ text: string; reason: string; code: string | null }>;
+  status: string;
+  /** What exactly was read, so a later keystroke makes it unsaved again. */
+  signature: string;
+}
+
+function bufferSignature(entry: Entry): string {
+  return JSON.stringify([entry.read !== null ? entry.read() : entry.pending, entry.recovery.map((r) => [r.id, r.text])]);
+}
+
+/** Every legacy buffer this window holds work in, text materialized. */
+export function legacyBuffers(): LegacyBuffer[] {
+  const out: LegacyBuffer[] = [];
+  for (const entry of entries.values()) {
+    if (entry.remote !== null || isRemoteKey(entry.scope)) continue;
+    const text = materialize(entry);
+    if (text === null && entry.recovery.length === 0) continue;
+    const body = entry.saved ?? entry.observed;
+    out.push({
+      scope: entry.scope,
+      nodeId: entry.nodeId,
+      text,
+      base: body !== null && entry.base !== null ? { body, bodyVersion: entry.base } : null,
+      recoveries: entry.recovery.map((r) => ({ text: r.text, reason: r.reason, code: r.code })),
+      status: entry.status.state,
+      signature: bufferSignature(entry),
+    });
+  }
+  return out;
+}
+
+/** Record that exactly this buffer is durable on this device now. */
+export function markCaptured(scope: string, nodeId: string, signature: string): void {
+  const entry = entries.get(draftKey(scope, nodeId));
+  if (entry === undefined) return;
+  entry.captured = signature;
 }
 
 /** The newest recovery copy one node is holding in one repository, if any. */

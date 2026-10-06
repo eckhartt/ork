@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  assertDaemonNotRetired,
   homeOf,
   homeLockPath,
   homeSocketPath,
@@ -738,6 +739,10 @@ export class OrkDaemon {
     // a second daemon could win the real lock and open a second store for the
     // same home, which is the one thing this design exists to prevent.
     assertHoldsLock(opts.homeLockFd, home);
+    // A retired home is never served again, whoever elected this process:
+    // refused before a socket is bound or a byte of state is opened
+    // (specification `01M44SZ5ZZ` §10, whole-daemon retirement).
+    assertDaemonNotRetired(home);
 
     // The service opens no repository at start. `--repo` is a hint it records
     // and nothing more; every graph it serves arrives through `repo.open`,

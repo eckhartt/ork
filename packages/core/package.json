@@ -34,6 +34,10 @@
       "types": "./dist/historyImport.d.ts",
       "default": "./dist/historyImport.js"
     },
+    "./handover": {
+      "types": "./dist/handover.d.ts",
+      "default": "./dist/handover.js"
+    },
     "./service-admin": {
       "types": "./dist/serviceAdmin.d.ts",
       "default": "./dist/serviceAdmin.js"

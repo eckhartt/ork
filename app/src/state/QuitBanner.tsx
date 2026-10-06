@@ -1,7 +1,10 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 import { useOrk } from '../data/connection.js';
-import { draftScopes, flushAllDrafts, forgetDrafts, unsavedIn } from '../editor/drafts.js';
+import { draftScopes, flushAllDrafts, forgetDrafts, legacyBuffers, markCaptured, unsavedIn } from '../editor/drafts.js';
+import { captureLegacyDrafts } from '../handover/legacyCapture.js';
+import { RemoteGraphBridge } from '../remote/bridge.js';
+import { chassisRemoteNative } from '../remote/native.js';
 import { flushArrangement } from './arrangement.js';
 import { discardPendingSaves, saveState } from './saves.js';
 import {
@@ -107,9 +110,21 @@ export function QuitNotice({
 }
 
 /** Every store this window's quit reaches, bound once. */
-function windowSteps(disconnect: () => Promise<void>) {
+function windowSteps(disconnect: () => Promise<void>, checkoutOf: (registration: string) => string | null) {
   return {
-    flushDrafts: () => flushAllDrafts(),
+    flushDrafts: async () => {
+      await flushAllDrafts();
+      // A prepared handover: whatever is still only in this page's memory goes to this device, durably.
+      if (hasChassis()) {
+        await captureLegacyDrafts({
+          bridge: new RemoteGraphBridge(chassisRemoteNative().request),
+          buffers: legacyBuffers,
+          checkoutOf,
+          markCaptured,
+          captureId: () => globalThis.crypto.randomUUID(),
+        });
+      }
+    },
     scopes: () => draftScopes(),
     unsavedIn,
     flushView: () => flushArrangement(),
@@ -129,6 +144,9 @@ function windowSteps(disconnect: () => Promise<void>) {
 export function QuitFlush(): React.ReactElement | null {
   const state = useSyncExternalStore(subscribeQuit, quitState, quitState);
   const { rpcOn, repos } = useOrk();
+  // The checkout behind each open registration, read at quit time rather than captured at mount.
+  const checkouts = useRef(new Map<string, string>());
+  checkouts.current = new Map(repos.open.flatMap((entry) => (entry.registration === null ? [] : [[entry.registration, entry.path] as const])));
 
   useEffect(() => {
     if (!hasChassis()) return;
@@ -142,9 +160,12 @@ export function QuitFlush(): React.ReactElement | null {
       const stop = await listenForThisWindow<Ask>('ork:flush-drafts', (generation) => {
         noteQuitFlushing();
         void flushForQuit(
-          windowSteps(async () => {
-            await rpcOn(null, 'session.close');
-          }),
+          windowSteps(
+            async () => {
+              await rpcOn(null, 'session.close');
+            },
+            (registration) => checkouts.current.get(registration) ?? null,
+          ),
         ).then((verdict) => {
           if (verdict.ok) clearQuitBlocked();
           else noteQuitBlocked(verdict.blockers);

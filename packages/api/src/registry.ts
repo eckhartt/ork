@@ -6,7 +6,7 @@ import { canonicalJson } from '@ork/core/remote';
 import { ORK_RECOVERY_REQUIRED, type ManagedStateService } from '@ork/core/managed-state';
 import { OrkError } from '@ork/core/types';
 import { ImportError, ORK_IMPORT_MISMATCH, ORK_IMPORT_PAUSED, readCapture, type HistoryManifest } from '@ork/core/history-import';
-import { populateImport, smokeDerivative, verifyImport, type SmokeReport, type VerificationReport } from './historyImport.js';
+import { conversionManifestBytes, populateImport, smokeDerivative, verifyImport, type SmokeReport, type VerificationReport } from './historyImport.js';
 import { recordAudit, type AdministratorIdentity, type KeyStore, type KeyTier } from './credentials.js';
 import type { AuthorizationGate } from './gate.js';
 import {
@@ -122,6 +122,72 @@ export interface ActivationReport extends RegistrationReport {
     /** Always false: the stamp refuses openers that read it; it fences no running process. */
     processFencing: false;
     note: string;
+  };
+}
+
+/** What `activateImported` reports. */
+export interface ImportActivationReport extends ActivationReport {
+  acceptedHead: string;
+  importId: string;
+  github: LiveRefCheck[];
+  fence: { sourceHead: string; fencedHead: string };
+}
+
+/** The server's proof, for the laptop, that an import was abandoned and never activated. */
+export interface AbandonRecord {
+  ork: 'handover-abandon';
+  v: 1;
+  serviceId: string;
+  graphId: string;
+  importId: string;
+  lifecycle: Lifecycle;
+  activatedAt: null;
+  abandonedAt: string;
+}
+
+/** The lifecycle reason an abandoned import keeps forever. */
+export const ABANDONED = 'handover-abandoned';
+
+/** The laptop's fence record, as activation reads it. */
+export interface FenceArg {
+  handoverId: string;
+  serviceId: string;
+  graphId: string;
+  manifestDigest: string;
+  bundleSha256: string;
+  sourceHead: string;
+  fencedHead: string;
+  fencedManifest: string;
+  fencedAt: string;
+  recoveryRefs: { source: string; fenced: string };
+}
+
+const OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function readFenceArg(value: unknown): FenceArg {
+  const v = value as Record<string, unknown> | null;
+  const bad = (what: string) => new OrkError(`the fence record is not one \`ork handover fence\` wrote (${what})`, 'ORK_VALIDATION');
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) throw bad('not an object');
+  if (v.ork !== 'handover-fence' || v.v !== 1) throw bad('kind');
+  for (const k of ['handoverId', 'serviceId', 'graphId', 'manifestDigest', 'bundleSha256', 'sourceHead', 'fencedHead', 'fencedManifest', 'fencedAt'] as const) {
+    if (typeof v[k] !== 'string') throw bad(k);
+  }
+  if (!OID_RE.test(v.sourceHead as string) || !OID_RE.test(v.fencedHead as string)) throw bad('heads');
+  const verified = v.verified as Record<string, unknown> | undefined;
+  if (verified?.ref !== 'server-authority') throw bad('the fence did not read back a server-authority ref');
+  const refs = v.recoveryRefs as Record<string, unknown> | undefined;
+  if (typeof refs?.source !== 'string' || typeof refs?.fenced !== 'string') throw bad('recoveryRefs');
+  return {
+    handoverId: v.handoverId as string,
+    serviceId: v.serviceId as string,
+    graphId: v.graphId as string,
+    manifestDigest: v.manifestDigest as string,
+    bundleSha256: v.bundleSha256 as string,
+    sourceHead: v.sourceHead as string,
+    fencedHead: v.fencedHead as string,
+    fencedManifest: v.fencedManifest as string,
+    fencedAt: v.fencedAt as string,
+    recoveryRefs: { source: refs.source, fenced: refs.fenced },
   };
 }
 
@@ -761,6 +827,10 @@ export class GraphRegistry {
           throw new RegistryError(`import ${reserved.import_id} is already ${reserved.lifecycle}; there is nothing to resume`, 'ORK_OBJECT_CONFLICT', { graphId: reserved.graph_id });
         }
         if (reserved.access_state === 'suspended') throw new RegistryError(`graph ${reserved.graph_id} is suspended; it is restored only by reconnect`, 'ORK_GRAPH_SUSPENDED');
+        if (reserved.lifecycle_reason === ABANDONED) {
+          // The laptop may have resumed its original authority on this proof: never verified or activated again.
+          throw new RegistryError(`import ${reserved.import_id} was abandoned before activation; it never resumes`, 'ORK_OBJECT_CONFLICT', { graphId: reserved.graph_id, reason: ABANDONED });
+        }
         const bound = this.importRow(reserved.graph_id)!;
         if (bound.manifest_digest !== capture.digest) {
           this.recordRefusal(admin, 'graph.import-history', ORK_IMPORT_MISMATCH, reserved.graph_id);
@@ -1060,6 +1130,193 @@ export class GraphRegistry {
           note:
             'the format-4 stamp makes local entrypoints refuse this graph and older builds reject it; it does not stop, drain or fence any process that is already running',
         },
+      };
+    });
+  }
+
+  /**
+   * Activate imported history: the stopped-service cutover's server step
+   * (specification `01M44SZ5ZZ` §10). "Before activation, keep the laptop
+   * copy as a recovery artifact, stamp/fence its former active copy,
+   * establish direct routing and prove the stopped old service cannot resume
+   * a migrated local writer. Activation then durably records the verified
+   * server head, fresh generation and active lifecycle under exclusive
+   * ownership."
+   *
+   * Takes the capture the import is bound to (by digest) and the laptop's
+   * fence record, and refuses unless every fact lines up: the registration
+   * is a verified local-history import that never activated; the fence names
+   * this service, graph and import, moved the laptop branch off exactly the
+   * captured head, and carries exactly the server-authority manifest; GitHub
+   * — read live, now — still holds nothing the capture lacks; App access is
+   * positively granted; the store passes every start-time check at the
+   * verified candidate head. Then one protected transaction renews the
+   * generation and records the active lifecycle, the activation event (with
+   * the fence and GitHub evidence) and its audit: active with a fresh
+   * generation, or still verified — never in between, and never guessed.
+   *
+   * A refusal changes nothing (a store check that fails marks
+   * needs-recovery, as `activate` does). The fence is the operator's
+   * evidence carried from the laptop: the server checks it is the right one,
+   * not that the laptop still holds it — that is what the runbook's
+   * read-backs and the laptop's own refusal checks are for.
+   */
+  activateImported(admin: AdministratorIdentity, input: Record<string, unknown>): Promise<ImportActivationReport> {
+    return this.exclusive(async () => {
+      strictArgs(input, ['graph', 'capture', 'fence']);
+      const graphId = checkGraphId(input.graph);
+      if (typeof input.capture !== 'string' || !isAbsolute(input.capture)) throw new OrkError('name the capture directory by absolute path', 'ORK_VALIDATION');
+      const fence = readFenceArg(input.fence);
+      const row = this.requireRow(graphId);
+      if (row.import_mode !== 'local-history') {
+        throw new RegistryError(`graph ${graphId} is a new graph; it activates with \`graphs activate\``, 'ORK_OBJECT_CONFLICT');
+      }
+      if (row.access_state === 'suspended') throw new RegistryError(`graph ${graphId} is suspended`, 'ORK_GRAPH_SUSPENDED');
+      if (row.lifecycle === 'active' || row.activated_at !== null) {
+        throw new RegistryError(`graph ${graphId} is already active; activation happens once`, 'ORK_OBJECT_CONFLICT', { graphId, lifecycle: row.lifecycle });
+      }
+      if (row.lifecycle !== 'verified') {
+        throw new RegistryError(`graph ${graphId} is ${row.lifecycle}${row.lifecycle_reason === null ? '' : ` (${row.lifecycle_reason})`}; only a verified import activates`, 'ORK_OBJECT_CONFLICT', {
+          graphId,
+          lifecycle: row.lifecycle,
+          reason: row.lifecycle_reason,
+        });
+      }
+      const imported = this.importRow(graphId);
+      if (imported === null || imported.phase !== 'verified' || imported.candidate_head === null) {
+        throw new RegistryError(`graph ${graphId}'s import is not verified`, 'ORK_OBJECT_CONFLICT');
+      }
+      const capture = readCapture(input.capture);
+      const serviceId = this.options.managed.serviceId;
+      const mismatch = (what: string): RegistryError =>
+        new RegistryError(`the fence and capture do not describe this verified import (${what}); nothing was activated`, ORK_IMPORT_MISMATCH, { graphId, reason: what });
+      if (capture.digest !== imported.manifest_digest) throw mismatch('capture-digest');
+      if (fence.manifestDigest !== imported.manifest_digest) throw mismatch('fence-capture');
+      if (fence.handoverId !== imported.import_id) throw mismatch('fence-import');
+      if (fence.graphId !== graphId || fence.serviceId !== serviceId) throw mismatch('fence-authority');
+      if (fence.sourceHead !== capture.manifest.source.head || fence.sourceHead !== imported.source_head) throw mismatch('fence-source-head');
+      if (fence.fencedManifest !== conversionManifestBytes({ serviceId, graphId })) throw mismatch('fence-manifest');
+      if (fence.bundleSha256 !== capture.manifest.bundle.sha256) throw mismatch('fence-bundle');
+
+      const connector = this.connector();
+      const evidence = await connector.check(row.repository_id, row.installation_id);
+      if (evidence.kind === 'not-granted') {
+        await this.suspend(graphId, 'access-removed', { provider: true });
+        throw evidenceRefusal(evidence, 'activation');
+      }
+      if (evidence.kind !== 'granted') throw evidenceRefusal(evidence, 'activation');
+      this.lastChecked.set(graphId, now());
+      // GitHub now, after verification and after the fence: still nothing the capture lacks.
+      let github: LiveRefCheck[];
+      try {
+        github = await checkLiveRemote(connector, { repositoryId: row.repository_id, installationId: evidence.grant.installationId, publicationRef: row.publication_ref }, capture.manifest);
+      } catch (err) {
+        this.recordRefusal(admin, 'graph.activate-import', (err as OrkError).code ?? ORK_IMPORT_PAUSED, graphId);
+        throw new RegistryError(`${(err as Error).message}; the graph stays verified and inactive`, (err as OrkError).code ?? ORK_IMPORT_PAUSED, {
+          graphId,
+          reason: err instanceof ImportError ? err.reason : 'remote-unverified',
+          ...(err instanceof ImportError ? err.details : {}),
+        });
+      }
+      const reasons = await this.options.managed.checkGraphNow(graphId);
+      if (reasons.length > 0) {
+        this.needsRecovery(graphId, 'activation', new Error(reasons[0]!.message));
+        throw new RegistryError(`graph ${graphId} no longer verifies: ${reasons[0]!.message}`, ORK_RECOVERY_REQUIRED);
+      }
+      const head = this.options.managed.diagnosis().graphs[graphId]?.acceptedHead ?? null;
+      if (head !== imported.candidate_head) {
+        throw new RegistryError(`graph ${graphId}'s accepted head ${String(head).slice(0, 12)} is not the verified candidate ${imported.candidate_head.slice(0, 12)}`, ORK_IMPORT_MISMATCH, { graphId, reason: 'candidate-head' });
+      }
+      const activatedAt = now();
+      const generation = this.options.managed.renewGeneration(graphId, (db) => {
+        const changed = db
+          .query("update graph_registration set lifecycle = 'active', activated_at = ? where graph_id = ? and lifecycle = 'verified' and activated_at is null")
+          .run(activatedAt, graphId).changes;
+        if (changed !== 1) throw new OrkError(`graph ${graphId} changed while activating`, 'ORK_OBJECT_CONFLICT');
+        event(db, graphId, 'activated', {
+          importId: imported.import_id,
+          candidateHead: imported.candidate_head,
+          importedHead: imported.source_head,
+          fence: { sourceHead: fence.sourceHead, fencedHead: fence.fencedHead, fencedAt: fence.fencedAt, recoveryRefs: fence.recoveryRefs },
+          github,
+        });
+        recordAudit(db, {
+          action: 'graph.activate-import',
+          outcome: 'succeeded',
+          administrator: admin.label,
+          graphId,
+          detail: { repositoryId: row.repository_id, importId: imported.import_id, candidateHead: imported.candidate_head, fencedHead: fence.fencedHead },
+        });
+        advanceGraphRecoveryNeeded(db, graphId);
+      });
+      return {
+        ...this.report(this.requireRow(graphId)),
+        generation,
+        acceptedHead: imported.candidate_head,
+        importId: imported.import_id,
+        github,
+        fence: { sourceHead: fence.sourceHead, fencedHead: fence.fencedHead },
+        format: {
+          manifestFormat: SERVER_MANIFEST_FORMAT,
+          requires: [SERVER_AUTHORITY_CAPABILITY],
+          processFencing: false,
+          note: 'the laptop copy was stamped and fenced before this; the stamp refuses openers, it stops no running process — the laptop daemon is stopped and retired by the handover',
+        },
+      };
+    });
+  }
+
+  /**
+   * Abandon an import before it ever activated — the one pre-handover way
+   * back (specification `01M44SZ5ZZ` §10: "If verification failed before
+   * handover, retain the original laptop authority and resume it only after
+   * confirming the server never activated").
+   *
+   * Atomic against activation (both run one at a time here, and the update
+   * is conditional on never having activated): an active graph refuses, and
+   * an abandoned one can never activate — the reservation ends
+   * needs-recovery with reason `handover-abandoned`, which neither
+   * activation nor an import resume accepts. The answer is the proof the
+   * laptop's `resume-original` requires. History, files and the capture
+   * binding are all kept.
+   */
+  abandonImport(admin: AdministratorIdentity, input: Record<string, unknown>): Promise<AbandonRecord> {
+    return this.exclusive(async () => {
+      strictArgs(input, ['graph', 'reason']);
+      const graphId = checkGraphId(input.graph);
+      if (input.reason !== undefined && (typeof input.reason !== 'string' || input.reason.length > 500)) throw new OrkError('reason is a short text', 'ORK_VALIDATION');
+      const row = this.requireRow(graphId);
+      if (row.import_mode !== 'local-history') throw new RegistryError(`graph ${graphId} is not an imported graph`, 'ORK_OBJECT_CONFLICT');
+      if (row.lifecycle === 'active' || row.activated_at !== null) {
+        this.recordRefusal(admin, 'graph.abandon-import', 'ORK_HANDOVER_ACTIVE', graphId);
+        throw new RegistryError(
+          `graph ${graphId} is active: the server accepted authority at ${row.activated_at}. the original laptop authority is never resumed; recovery is the manual procedure that preserves the server's accepted edits`,
+          'ORK_HANDOVER_ACTIVE',
+          { graphId, lifecycle: row.lifecycle, activatedAt: row.activated_at },
+        );
+      }
+      const at = now();
+      if (row.lifecycle_reason !== ABANDONED) {
+        this.metadata.transact((db) => {
+          const changed = db
+            .query("update graph_registration set lifecycle = 'needs-recovery', lifecycle_reason = ? where graph_id = ? and lifecycle != 'active' and activated_at is null")
+            .run(ABANDONED, graphId).changes;
+          if (changed !== 1) throw new OrkError(`graph ${graphId} changed while abandoning`, 'ORK_OBJECT_CONFLICT');
+          event(db, graphId, ABANDONED, { importId: row.import_id, reason: (input.reason as string | undefined) ?? null, previous: row.lifecycle });
+          recordAudit(db, { action: 'graph.abandon-import', outcome: 'succeeded', administrator: admin.label, graphId, detail: { importId: row.import_id } });
+          advanceGraphRecoveryNeeded(db, graphId);
+        });
+      }
+      const after = this.requireRow(graphId);
+      return {
+        ork: 'handover-abandon',
+        v: 1,
+        serviceId: this.options.managed.serviceId,
+        graphId,
+        importId: after.import_id,
+        lifecycle: after.lifecycle,
+        activatedAt: null,
+        abandonedAt: this.history(graphId).filter((e) => e.event === ABANDONED).at(-1)?.at ?? at,
       };
     });
   }

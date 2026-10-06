@@ -34,7 +34,7 @@ use serde_json::Value;
 pub const REMOTE_GRAPH_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The only operations a webview may ask the bridge for.
-pub const REMOTE_GRAPH_OPS: [&str; 13] = [
+pub const REMOTE_GRAPH_OPS: [&str; 15] = [
     "mode",
     "profiles",
     "route",
@@ -48,6 +48,8 @@ pub const REMOTE_GRAPH_OPS: [&str; 13] = [
     "saveProfile",
     "associate",
     "setMode",
+    "handover",
+    "captureDraft",
 ];
 
 /// The bridge gave no readable answer. For a write the page holds the

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { OrkError } from '../types.js';
 import {
   DEVICE_RECORD_VERSION,
@@ -27,6 +27,7 @@ import {
 import {
   DEVICE_LOCK_TIMEOUT_MS,
   ensurePrivateDir,
+  fsyncDir,
   withDeviceLock,
   writePrivateDocument,
   type DurableFaults,
@@ -130,7 +131,18 @@ export interface ClientPersistence {
    * last-writer-wins replacement.
    */
   casRecord<T>(kind: string, key: string, expectedRevision: number, value: T, read: RecordReader<T>): RecordWrite<T>;
+  /**
+   * Remove one record at exactly `expectedRevision`: a durable copy is set
+   * aside first (`*.removed-<stamp>.json`), then the record is unlinked and
+   * its directory synced. A stale revision is a conflict and removes nothing.
+   */
+  removeRecord<T>(kind: string, key: string, expectedRevision: number, read: RecordReader<T>): RecordRemoval<T>;
 }
+
+/** The outcome of a removal. A conflict carries what is there now. */
+export type RecordRemoval<T> =
+  | { ok: true; removed: boolean; aside: string | null }
+  | { ok: false; code: typeof ORK_DEVICE_STATE_CONFLICT; current: RecordRead<T> };
 
 function fail(code: string, message: string): OrkError {
   return new OrkError(message, code);
@@ -431,6 +443,30 @@ export function openClientPersistence(root: string, options: ClientPersistenceOp
         const revision = expectedRevision + 1;
         writeRecord(path, kind, key, revision, checked.value);
         return { ok: true, revision, value: checked.value };
+      });
+    },
+
+    removeRecord(kind, key, expectedRevision, read) {
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+        throw fail(ORK_DEVICE_STATE_BAD_PATCH, 'the expected revision is not a whole number');
+      }
+      const path = recordPath(kind, key);
+      return locked(() => {
+        const { raw: _raw, ...current } = recordAt(path, kind, key, read) as RecordRead<never> & { raw?: unknown };
+        if (current.state === 'refused') {
+          throw fail(current.code, `${current.reason}; the record is left as it is and nothing was removed`);
+        }
+        if (current.revision !== expectedRevision) return { ok: false, code: ORK_DEVICE_STATE_CONFLICT, current };
+        if (current.state === 'absent') return { ok: true, removed: false, aside: null };
+        const aside = `${path.replace(/\.json$/, '')}.removed-${stamp()}.json`;
+        writePrivateDocument(aside, readFileSync(path), faults);
+        try {
+          unlinkSync(path);
+        } catch (err) {
+          throw fail(ORK_DEVICE_STATE_WRITE_FAILED, `could not remove ${path}: ${(err as Error).message}`);
+        }
+        fsyncDir(dirname(path), faults);
+        return { ok: true, removed: true, aside };
       });
     },
   };

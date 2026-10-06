@@ -136,6 +136,8 @@ const AUDITED_GRAPH: Partial<Record<AdminCommand, string>> = {
   'graphs.activate': 'graph.activate',
   'graphs.disconnect': 'graph.disconnect',
   'graphs.reconnect': 'graph.reconnect',
+  'graphs.importHistory': 'graph.import-history',
+  'graphs.activateImport': 'graph.activate-import',
   'publication.resume': 'graph.publication.resume',
 };
 
@@ -178,6 +180,12 @@ async function dispatch(
       return registry.disconnect(admin, args);
     case 'graphs.reconnect':
       return registry.reconnect(admin, args);
+    case 'graphs.importHistory':
+      return registry.importHistory(admin, args);
+    case 'graphs.activateImport':
+      return registry.activateImported(admin, args);
+    case 'graphs.abandonImport':
+      return registry.abandonImport(admin, args);
     case 'graphs.verify': {
       const graph = args.graph === undefined ? undefined : graphArg(args);
       if (graph === null || Object.keys(args).some((k) => k !== 'graph')) throw new OrkError('graphs.verify takes an optional graph ID', 'ORK_VALIDATION');
@@ -329,6 +337,8 @@ export function startAdminIpc(options: AdminIpcOptions): Promise<AdminIpc> {
         return;
       }
       const command = request.command;
+      // Admitted: a long command (an import verifies a whole history) is not an idle peer.
+      socket.setTimeout(0);
       try {
         const result = await dispatch(options, admin, command, args as Record<string, unknown>);
         log({ peer: { pid: peer.pid, uid: peer.uid }, command, outcome: 'ok' });

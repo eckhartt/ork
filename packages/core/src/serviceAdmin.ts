@@ -43,6 +43,13 @@ export const ADMIN_COMMANDS = [
   'graphs.disconnect',
   'graphs.reconnect',
   'graphs.verify',
+  // The stopped-service cutover (specification `01M44SZ5ZZ` §10): the initial
+  // local-history import into inactive staging, activation of a verified
+  // import against the laptop's fence, and the pre-activation abandon whose
+  // answer is the laptop's proof that the server never activated.
+  'graphs.importHistory',
+  'graphs.activateImport',
+  'graphs.abandonImport',
   // The OAuth connector (specification `01M44SZ5ZZ` §3): manual client
   // registration, the owner's request-bound approval, and grants.
   'oauth.clients.register',

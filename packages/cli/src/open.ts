@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 import {
   ORK_SOCKET_OVERRIDE_STALE,
   OrkError,
+  assertDaemonNotRetired,
   homeOf,
   homeSocketPath,
   socketOverrideStaleMessage,
@@ -103,6 +104,9 @@ export async function connectOverride(socket: string): Promise<SocketClient> {
  * use it (user story 1).
  */
 export async function connectHomeService(checkout: string): Promise<SocketClient> {
+  // Whole-daemon retirement: a retired home has no local service to join or
+  // elect, override or not. Nothing here is a fallback for a migrated graph.
+  assertDaemonNotRetired(homeOf());
   const explicit = process.env.ORK_SOCKET;
   // An exported ORK_SOCKET that doesn't answer, or answers for another home,
   // is an error and not a fallback: worker sessions must never become second

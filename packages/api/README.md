@@ -340,12 +340,30 @@ Success sets the registration to `verified`. It stays inactive: it is not served
 - A different capture (any other manifest digest) refuses `manifest-mismatch` and changes nothing.
 - A new-graph reservation never becomes an import. A verified, active or suspended registration does not resume. `reconnect` never touches storage.
 
-Not in this slice:
+The administrator socket serves it as `graphs.importHistory` (`ork admin graphs import-history`); transporting the capture to the server is an operator copy.
 
-- an administrator IPC command for `importHistory`;
-- live pilot capture;
-- activation or cutover of imported history: fencing the former writer, routing, a fresh generation, retiring the daemon;
-- transporting a capture from the laptop to the server.
+## Stopped-service cutover
+
+`deploy/CUTOVER.md` is the pilot runbook (ticket `01M44WRXYP`, specification §8, §10). The server half is two registry operations, both served only on the administrator socket:
+
+- **`activateImported`** (`graphs.activateImport`, `ork admin graphs activate-import`). It activates a verified local-history import against the laptop's fence record. It refuses, changing nothing, unless all of these hold:
+  - the capture is the one the import is bound to (by digest);
+  - the fence names this service, graph and import, moved the laptop off exactly the captured head, and carries exactly the documented format-4 manifest;
+  - the live GitHub refs still hold nothing the capture lacks;
+  - App access is positively granted;
+  - the store checks at the verified candidate head.
+
+  One protected transaction (`renewGeneration`) then records the active lifecycle, the fresh generation, the `activated` event with the fence and GitHub evidence, its audit and recovery obligation. The ordinary `activate` still refuses imported history.
+- **`abandonImport`** (`graphs.abandonImport`, `ork admin graphs abandon-import`). It is accepted only before activation, and refuses an active graph with `ORK_HANDOVER_ACTIVE`. It ends the import for good as `needs-recovery: handover-abandoned`, which neither activation nor an import resume accepts. Its answer is the proof the laptop's `ork handover resume-original` requires.
+
+The laptop half is `@ork/core/handover` and `ork handover …`:
+- the old window's durable draft flush;
+- capture;
+- the fence on the former local copy;
+- explicit routing to the still-staging graph;
+- the one-time device-state conversion from the stopped daemon;
+- whole-daemon retirement (`daemon-retired.json`, refused by `OrkDaemon.start` and the CLI's election);
+- the pre-activation `resume-original`.
 
 ## Paths must be canonical
 

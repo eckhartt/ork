@@ -667,7 +667,7 @@ export function saveProfile(
 export async function associateCheckout(
   store: ClientPersistence,
   deps: RemoteDeps,
-  input: { profileId: string; graphId: string; checkout: string; replace: boolean },
+  input: { profileId: string; graphId: string; checkout: string; replace: boolean; pendingActivation?: boolean },
 ): Promise<{ association: GraphAssociation; graph: { graphId: string; displayName: string; availability: string; reason?: string } }> {
   if (!GRAPH_ID_RE.test(input.graphId)) throw new OrkError('--graph-id expects a full graph ULID', 'ORK_VALIDATION');
   const p = readProfileRecord(store, input.profileId);
@@ -680,8 +680,17 @@ export async function associateCheckout(
   if (graph === undefined) {
     throw new OrkError(`service ${p.serviceId} has no registered graph ${input.graphId}; nothing was associated`, 'ORK_GRAPH_NOT_FOUND');
   }
-  if (graph.availability !== 'available') {
-    throw new OrkError(`graph ${input.graphId} is ${graph.reason ?? 'unavailable'}; nothing was associated`, 'ORK_UNAVAILABLE');
+  // A handover routes the checkout before the server activates (specification
+  // `01M44SZ5ZZ` §10): explicitly, and only to a graph the service lists as
+  // staging. Until activation every graph command through it answers
+  // unavailable — no side is guessed active, and nothing local starts.
+  const staging = input.pendingActivation === true && graph.availability === 'unavailable' && graph.reason === 'staging';
+  if (graph.availability !== 'available' && !staging) {
+    throw new OrkError(
+      `graph ${input.graphId} is ${graph.reason ?? 'unavailable'}; nothing was associated` +
+        (input.pendingActivation === true ? ' (a pending-activation route accepts only a staging graph)' : ''),
+      'ORK_UNAVAILABLE',
+    );
   }
   const current = store.readRecord(ASSOCIATION_KIND, path, associationReader);
   if (current.state === 'refused') unreadable('association', current);
@@ -698,6 +707,24 @@ export async function associateCheckout(
   };
   casOrRefuse(store, ASSOCIATION_KIND, path, current.revision, association, associationReader);
   return { association, graph };
+}
+
+/**
+ * Remove the association for exactly this checkout, only if it still names
+ * the expected service and graph. Used by a handover's pre-activation
+ * recovery; a copy of the removed record is kept aside.
+ */
+export function dissociateCheckout(store: ClientPersistence, input: { checkout: string; serviceId: string; graphId: string }): { removed: boolean } {
+  const path = realOrAbsolute(input.checkout);
+  const current = store.readRecord(ASSOCIATION_KIND, path, associationReader);
+  if (current.state === 'refused') unreadable('association', current);
+  if (current.state === 'absent') return { removed: false };
+  if (current.value.serviceId !== input.serviceId || current.value.graphId !== input.graphId) {
+    throw new OrkError(`${path} is associated with ${current.value.serviceId}/${current.value.graphId}, not this handover's graph; left as it is`, 'ORK_CONFLICT');
+  }
+  const removed = store.removeRecord(ASSOCIATION_KIND, path, current.revision, associationReader);
+  if (!removed.ok) throw new OrkError('the association changed while it was being removed; nothing was removed — try again', removed.code);
+  return { removed: removed.removed };
 }
 
 /** Every association on this device, read back through the validated record path. */
@@ -799,8 +826,9 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
     .requiredOption('--graph-id <graphId>', 'the graph ID (from `ork remote graphs`)')
     .option('--checkout <path>', 'the checkout (default: --repo, ORK_REPO, else cwd)')
     .option('--replace', 'explicitly replace an existing association for this checkout')
+    .option('--pending-activation', 'route to a graph the service still lists as staging (a handover, before activation)')
     .option('--json', 'machine-readable output')
-    .action(async (opts: { profile: string; graphId: string; checkout?: string; replace?: boolean; json?: boolean }) => {
+    .action(async (opts: { profile: string; graphId: string; checkout?: string; replace?: boolean; pendingActivation?: boolean; json?: boolean }) => {
       const json = !!opts.json;
       try {
         const { association, graph } = await associateCheckout(store(), deps(), {
@@ -808,6 +836,7 @@ export function registerRemote(program: Command, options: RemoteProgramOptions):
           graphId: opts.graphId,
           checkout: opts.checkout ?? options.checkout(),
           replace: !!opts.replace,
+          pendingActivation: !!opts.pendingActivation,
         });
         if (json) printJson({ association, graph });
         else process.stdout.write(`${association.checkout} → ${association.serviceId}/${association.graphId} (${graph.displayName}) via profile ${association.profileId}\n`);
