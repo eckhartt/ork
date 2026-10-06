@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -694,6 +694,30 @@ describe.skipIf(!READY)('suspension cuts graph streams off', () => {
     expect(await client.until((fr) => fr.type === 'refused' && fr.subscriptionId === refusedToken.subscriptionId)).toMatchObject({
       error: { code: 'ORK_GRAPH_SUSPENDED' },
     });
+    expect(client.isClosed).toBe(false);
+    client.close();
+  });
+
+  it('an integrity hold (tampering detected by the next Git-backed write) closes that graph\'s subscriptions as unavailable, leaves the other graph streaming, and refuses new ones', async () => {
+    const f = await fixture();
+    const client = await Client.open(f);
+    const one = await client.snapshot(f.graphId);
+    const two = await client.snapshot(f.otherGraphId);
+    const managedGraph = f.service.managed.graph(f.graphId);
+    // Tamper with the served graph's managed repository after open (release acceptance, row 19).
+    appendFileSync(join(f.roots.home, 'graphs', f.graphId, 'repo', '.git', 'config'), '[core]\n\tfsmonitor = /bin/false\n');
+    const detecting = await op(f, 'create', { ...writeArgs(f, randomUUID()), type: 'feature', title: 'Meets the tampering', body: 'x' });
+    expect([detecting.env.ok, detecting.env.error?.code]).toEqual([false, 'ORK_UNAVAILABLE']);
+    expect(managedGraph.hold).toMatchObject({ code: 'ORK_GIT_CONFIG' });
+    expect(await client.until((fr) => fr.type === 'closed' && fr.subscriptionId === one.token.subscriptionId)).toMatchObject({
+      reason: 'graph-unavailable',
+      code: 'ORK_UNAVAILABLE',
+    });
+    expect(JSON.stringify(client.frames)).not.toMatch(/fsmonitor|tamper|\.git\//);
+    const other = await create(f, 'Still streaming', f.otherGraphId);
+    expect(await client.until((fr) => fr.type === 'event' && fr.graphId === f.otherGraphId)).toMatchObject({ subscriptionId: two.token.subscriptionId, revision: other.revision });
+    const refusedToken = client.subscribe(f.graphId);
+    expect(await client.until((fr) => fr.type === 'refused' && fr.subscriptionId === refusedToken.subscriptionId)).toMatchObject({ error: { code: 'ORK_UNAVAILABLE' } });
     expect(client.isClosed).toBe(false);
     client.close();
   });

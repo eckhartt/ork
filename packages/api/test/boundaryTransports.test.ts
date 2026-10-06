@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,7 @@ import { ADMIN_SOCKET_NAME, adminRequest, type AdminCommand } from '@ork/core/se
 import {
   MCP_PATH,
   namedKeyCarrier,
+  serviceReport,
   startApiService,
   startMcpIngress,
   type AdministratorIdentity,
@@ -130,7 +131,7 @@ function namedKeyMcp(service: ApiService): McpIngress {
  * own HTTP ingress (named keys), a named-key MCP ingress, and the production
  * OAuth connector ingress (`/mcp` behind the loopback issuer).
  */
-async function fixture(repos: readonly Repo[] = ['plans'], activate: readonly Repo[] = repos): Promise<Fixture> {
+async function fixture(repos: readonly Repo[] = ['plans'], activate: readonly Repo[] = repos, http?: ApiServiceOptions['http']): Promise<Fixture> {
   let gh = new FakeGitHub().install('7001');
   REPOS.forEach((name, i) => (gh = gh.grant('7001', { repositoryId: String(1001 + i), owner: 'acme', name })));
   const base = join(box, `s${(n += 1)}`);
@@ -149,6 +150,7 @@ async function fixture(repos: readonly Repo[] = ['plans'], activate: readonly Re
     identity: IDENTITY,
     github: gh,
     reconcileIntervalMs: 0,
+    ...(http === undefined ? {} : { http }),
     connector: { issuer, port, rateLimits: { token: { max: 10_000, windowMs: 60_000 }, browser: { max: 10_000, windowMs: 60_000 } } },
   };
   const { service, diagnosis } = await startApiService(options);
@@ -441,6 +443,7 @@ describe.skipIf(!READY)('malicious Git configuration in a served graph refuses o
 
     for (const [i, kind] of TAMPERS.entries()) {
       const g = f.graphs[kind];
+      let detecting = true;
       // Each carrier is the first to meet some tampered graph: detection is not one adapter's.
       for (const carrier of [...CARRIERS.slice(i % 3), ...CARRIERS.slice(0, i % 3)]) {
         const label = `${kind} via ${carrier}`;
@@ -450,7 +453,12 @@ describe.skipIf(!READY)('malicious Git configuration in a served graph refuses o
         ];
         for (const w of writes) {
           refusedSafely(f, evil, w, carrier, 'ORK_UNAVAILABLE', `${label} write`);
-          expect(w.env.receipt, label).toMatchObject({ state: 'rejected', changed: false, errorCode: 'ORK_UNAVAILABLE', revision: heads[kind] });
+          // Only a write reserved before the tampering was detected carries a (rejected) receipt: the
+          // first one, unless a background Git-backed check got there first. From then on the graph is
+          // held, and every write refuses before any reservation.
+          if (detecting && w.env.receipt !== undefined) expect(w.env.receipt, label).toMatchObject({ state: 'rejected', changed: false, errorCode: 'ORK_UNAVAILABLE', revision: heads[kind] });
+          else expect(w.env.receipt, label).toBeUndefined();
+          detecting = false;
         }
         for (const [name, args] of [['snapshot', {}], ['nodeHistory', { nodeId: nodes[kind] }]] as const) {
           refusedSafely(f, evil, await op(f, access, carrier, g.graphId, name, args), carrier, 'ORK_UNAVAILABLE', `${label} ${name}`);
@@ -591,6 +599,7 @@ describe.skipIf(!READY)('malicious Git configuration in a served graph refuses o
     const made = await viaHttp(f, g.graphId, 'create', createArgs(g, { title: 'Seed' }));
     const nodeId = made.env.result.nodeId;
     const head = headOf(f, g);
+    const managedGraph = f.service.managed.graph(g.graphId);
     tamper(f, g, 'fsmonitor', evil);
     // Before any Git child has met the tampering, an in-memory read is answered from the last
     // validated commit (no Git runs). Whether such a read must refuse is an owner question
@@ -599,46 +608,236 @@ describe.skipIf(!READY)('malicious Git configuration in a served graph refuses o
       const write = await op(f, access, carrier, g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'x', expectBodyVersion: bodyVersion('first draft') });
       refusedSafely(f, evil, write, carrier, 'ORK_UNAVAILABLE', `write via ${carrier} on a tampered graph`);
     }
-    expect(f.service.managed.graph(g.graphId).admission).toMatchObject({ open: false, reason: expect.stringMatching(/tampering detected/) });
+    expect(managedGraph.admission).toMatchObject({ open: false, reason: expect.stringMatching(/tampering detected/) });
+    expect(managedGraph.hold).toMatchObject({ code: 'ORK_GIT_CONFIG' });
+    // Held: managed state no longer hands the graph out, and says why only to the administrator.
+    expect(() => f.service.managed.graph(g.graphId)).toThrow(expect.objectContaining({ code: 'ORK_RECOVERY_REQUIRED' }));
     expect(headOf(f, g)).toBe(head);
     expect(ran(evil)).toEqual([]);
   }, 60_000);
 
-  // DEFECT (release acceptance, open, Medium): once a graph's admission has closed for tampering, the
-  // live diagnosis still reports it ready, so the directory keeps it available: catalogue reads are
-  // still answered from the in-memory committed snapshot on every carrier, and discovery lists it as
-  // available, until a restart holds it in needs-recovery. No Git child runs and only the last
-  // validated commit is served. Recorded as an expected failure: it turns red once this is fixed,
-  // and must then become an ordinary test.
-  it.fails('DEFECT: once held for tampering, a graph refuses every read on every carrier and is discovered as needs-recovery, before restart', async () => {
-    const f = await fixture(['plans', 'fsmonitor']);
+  it('once tampering is detected the graph is held: every read, write, receipt and status refuses on every carrier, discovery and health say needs-recovery without detail, the other graph serves; restart keeps the hold and a repaired graph reopens', async () => {
+    let f = await fixture(['plans', 'fsmonitor']);
     const evil = join(f.base, 'evil');
     mkdirSync(evil);
     const { access } = await oauthClient(f);
     const g = f.graphs.fsmonitor;
+    const plans = f.graphs.plans;
     const made = await viaHttp(f, g.graphId, 'create', createArgs(g, { title: 'Seed' }));
-    const nodeId = made.env.result.nodeId;
+    const nodeId: string = made.env.result.nodeId;
+    const committedOp: string = made.env.receipt.operationId;
+    const planNode = (await viaHttp(f, plans.graphId, 'create', createArgs(plans, { title: 'Beside it' }))).env.result.nodeId as string;
+    const head = headOf(f, g);
+    const config = join(repoOf(f, g), '.git', 'config');
+    const pristine = readFileSync(config, 'utf8');
+    const managedGraph = f.service.managed.graph(g.graphId);
     tamper(f, g, 'fsmonitor', evil);
-    const write = await op(f, access, 'http', g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'x', expectBodyVersion: bodyVersion('first draft') });
-    refusedSafely(f, evil, write, 'http', 'ORK_UNAVAILABLE', 'detecting write');
-    expect(f.service.managed.graph(g.graphId).admission).toMatchObject({ open: false, reason: expect.stringMatching(/tampering detected/) });
-    expect(ran(evil)).toEqual([]);
-    // From here the graph is held. Spec row 19: every operation through either transport refuses.
-    const observed: Record<string, unknown> = {};
+
+    // Detection: the next Git-backed operation meets the tampering, refuses, and holds the graph.
+    const detect = await op(f, access, 'mcp', g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'x', expectBodyVersion: bodyVersion('first draft') });
+    refusedSafely(f, evil, detect, 'mcp', 'ORK_UNAVAILABLE', 'detecting write');
+    expect(managedGraph.hold).toMatchObject({ code: 'ORK_GIT_CONFIG', reason: expect.stringMatching(/tampering detected/) });
+    const rows = journalCount(f, g);
+
+    // Held: every graph operation refuses on every carrier, before any reservation and with nothing of the graph in it.
+    const reads: Array<[string, Record<string, unknown>]> = [
+      ['body', { nodeId }],
+      ['info', {}],
+      ['snapshot', {}],
+      ['nodeHistory', { nodeId }],
+      ['activityLog', {}],
+      ['resolve', { ref: nodeId }],
+      ['search', { query: 'Seed' }],
+      ['export', {}],
+      ['publicationStatus', {}],
+      ['operationStatus', { operationId: committedOp }],
+    ];
     for (const carrier of CARRIERS) {
-      const read = await op(f, access, carrier, g.graphId, 'body', { nodeId });
-      observed[`body via ${carrier}`] = [read.env.ok, read.env.error?.code];
+      // HTTP reads a receipt on its own route (below), not as a posted operation.
+      for (const [name, args] of reads.filter(([name]) => carrier !== 'http' || name !== 'operationStatus')) {
+        const answer = await op(f, access, carrier, g.graphId, name, args);
+        refusedSafely(f, evil, answer, carrier, 'ORK_UNAVAILABLE', `${name} via ${carrier} on a held graph`);
+        expect(answer.env, `${name} via ${carrier}`).not.toHaveProperty('result');
+        expect(answer.text, `${name} via ${carrier}`).not.toContain(nodeId);
+      }
+      for (const [name, args] of [
+        ['setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'held', expectBodyVersion: bodyVersion('first draft') }],
+        ['create', createArgs(g, { title: 'Into a held graph' })],
+      ] as const) {
+        const answer = await op(f, access, carrier, g.graphId, name, args);
+        refusedSafely(f, evil, answer, carrier, 'ORK_UNAVAILABLE', `${name} via ${carrier} on a held graph`);
+        expect(answer.env.receipt, `${name} via ${carrier}`).toBeUndefined();
+      }
     }
-    observed.discovery = await graphList(f);
-    observed.diagnosis = f.service.managed.diagnosis().graphs[g.graphId]!.state;
-    expect(observed).toEqual({
-      ...Object.fromEntries(CARRIERS.map((c) => [`body via ${c}`, [false, 'ORK_UNAVAILABLE']])),
-      discovery: [
-        ['acme/plans', 'available', undefined],
-        ['acme/fsmonitor', 'unavailable', 'needs-recovery'],
-      ],
-      diagnosis: 'needs-recovery',
-    });
+    // The HTTP receipt route refuses the same way.
+    const receipt = await send(`${f.service.http.url}/v1/graphs/${g.graphId}/operations/${committedOp}`, { headers: { authorization: `Bearer ${f.reader.token}` } });
+    expect([receipt.status, receipt.json.error.code]).toEqual([503, 'ORK_UNAVAILABLE']);
+    expect(receipt.text).not.toContain(nodeId);
+    expect([journalCount(f, g), headOf(f, g)]).toEqual([rows, head]);
+
+    // Discovery, health and the private diagnosis: needs-recovery; only the administrator's diagnosis says why.
+    expect(await graphList(f)).toEqual([
+      ['acme/plans', 'available', undefined],
+      ['acme/fsmonitor', 'unavailable', 'needs-recovery'],
+    ]);
+    const health = serviceReport(f.service, 'fixture');
+    expect(health).toMatchObject({ ready: false, state: 'needs-recovery', graphs: { total: 2, ready: 1, needsRecovery: 1 } });
+    expect(health.reasons).toContain('ORK_GIT_CONFIG');
+    expect(JSON.stringify(health)).not.toMatch(/tamper|fsmonitor|\/tmp|\.git/);
+    expect(f.service.managed.diagnosis().graphs[g.graphId]).toMatchObject({ state: 'needs-recovery', reasons: [{ code: 'ORK_GIT_CONFIG', message: expect.stringMatching(/tampering detected/) }] });
+    expect(f.service.managed.diagnosis().graphs[plans.graphId]!.state).toBe('ready');
+
+    // The other graph is untouched: reads and writes on every carrier.
+    let version = bodyVersion('first draft');
+    for (const carrier of CARRIERS) {
+      const saved = await op(f, access, carrier, plans.graphId, 'setBody', { expectGeneration: plans.generation, operationId: randomUUID(), nodeId: planNode, body: `beside, via ${carrier}`, expectBodyVersion: version });
+      expect(saved.env, carrier).toMatchObject({ ok: true, receipt: { state: 'committed', changed: true } });
+      version = saved.env.result.bodyVersion;
+      expect((await op(f, access, carrier, plans.graphId, 'body', { nodeId: planNode })).env.result.body, carrier).toBe(`beside, via ${carrier}`);
+    }
+    expect(ran(evil)).toEqual([]);
+
+    // Restart with the tampering still there: held again, at open.
+    f = await restart(f);
+    expect(f.service.managed.diagnosis().graphs[g.graphId]).toMatchObject({ state: 'needs-recovery', reasons: [{ code: 'ORK_GIT_CONFIG' }] });
+    refusedSafely(f, evil, await viaHttp(f, g.graphId, 'body', { nodeId }), 'http', 'ORK_UNAVAILABLE', 'body after restart');
+
+    // Repaired (the configuration restored byte for byte) and restarted: the graph reopens, validated, with its history.
+    writeFileSync(config, pristine);
+    f = await restart(f);
+    expect(f.service.managed.diagnosis().graphs[g.graphId]!.state).toBe('ready');
+    expect(f.service.managed.graph(g.graphId).hold).toBeNull();
+    expect((await graphList(f)).find(([name]) => name === 'acme/fsmonitor')).toEqual(['acme/fsmonitor', 'available', undefined]);
+    for (const carrier of CARRIERS) {
+      expect((await op(f, access, carrier, g.graphId, 'body', { nodeId })).env.result.body, carrier).toBe('first draft');
+    }
+    const after = await viaHttp(f, g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'repaired', expectBodyVersion: bodyVersion('first draft') });
+    expect(after.env).toMatchObject({ ok: true, receipt: { state: 'committed', changed: true } });
+    // The receipt committed before the hold was kept, and reads again once the graph is recovered.
+    for (const carrier of ['mcp', 'oauth'] as const) {
+      expect((await op(f, access, carrier, g.graphId, 'operationStatus', { operationId: committedOp })).env.result.receipt, carrier).toMatchObject({ operationId: committedOp, state: 'committed', changed: true });
+    }
+    const kept = await send(`${f.service.http.url}/v1/graphs/${g.graphId}/operations/${committedOp}`, { headers: { authorization: `Bearer ${f.reader.token}` } });
+    expect([kept.status, kept.json.result.receipt]).toEqual([200, expect.objectContaining({ operationId: committedOp, state: 'committed', changed: true })]);
+    expect(ran(evil)).toEqual([]);
+  }, 90_000);
+
+  it('a replaced lock file and a replaced graph root hold their graphs the same way: every carrier refuses, discovery says needs-recovery, the other graph serves', async () => {
+    const f = await fixture(['plans', 'hooks', 'filter']);
+    const evil = join(f.base, 'evil');
+    mkdirSync(evil);
+    const { access } = await oauthClient(f);
+    const nodes: Record<string, string> = {};
+    for (const repo of ['plans', 'hooks', 'filter'] as const) {
+      nodes[repo] = (await viaHttp(f, f.graphs[repo].graphId, 'create', createArgs(f.graphs[repo], { title: 'Seed' }))).env.result.nodeId;
+    }
+    const lockGraph = f.graphs.hooks;
+    const rootGraph = f.graphs.filter;
+    const handles = { lock: f.service.managed.graph(lockGraph.graphId), root: f.service.managed.graph(rootGraph.graphId) };
+    const heads = { lock: headOf(f, lockGraph), root: headOf(f, rootGraph) };
+    // A lock file replaced under the held descriptor.
+    rmSync(handles.lock.lockPath);
+    writeFileSync(handles.lock.lockPath, '');
+    // A graph root replaced under the held directory: same lock inode (hard link), same repository, new root directory.
+    const graphsDir = join(f.roots.home, 'graphs');
+    const oldRoot = join(graphsDir, rootGraph.graphId);
+    const newRoot = join(f.base, 'replacement-root');
+    mkdirSync(newRoot, { mode: 0o700 });
+    linkSync(join(oldRoot, 'graph.lock'), join(newRoot, 'graph.lock'));
+    renameSync(join(oldRoot, 'repo'), join(newRoot, 'repo'));
+    renameSync(oldRoot, join(f.base, 'displaced-root'));
+    renameSync(newRoot, oldRoot);
+
+    // The next Git-backed operation on each detects it.
+    for (const [g, node] of [[lockGraph, nodes.hooks!], [rootGraph, nodes.filter!]] as const) {
+      const w = await viaHttp(f, g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId: node, body: 'x', expectBodyVersion: bodyVersion('first draft') });
+      refusedSafely(f, evil, w, 'http', 'ORK_UNAVAILABLE', `detecting write on ${g.graphId}`);
+      expect(w.text).not.toContain(f.base);
+    }
+    expect(handles.lock.hold).toMatchObject({ code: 'ORK_MANAGED_ROOT', reason: expect.stringMatching(/no longer names the lock/) });
+    expect(handles.root.hold).toMatchObject({ code: 'ORK_MANAGED_ROOT', reason: expect.stringMatching(/replaced|removed|unlinked/) });
+    for (const [g, node, head] of [[lockGraph, nodes.hooks!, heads.lock], [rootGraph, nodes.filter!, heads.root]] as const) {
+      for (const carrier of CARRIERS) {
+        for (const [name, args] of [
+          ['body', { nodeId: node }],
+          ['snapshot', {}],
+          ['setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId: node, body: 'held', expectBodyVersion: bodyVersion('first draft') }],
+        ] as const) {
+          const answer = await op(f, access, carrier, g.graphId, name, args);
+          refusedSafely(f, evil, answer, carrier, 'ORK_UNAVAILABLE', `${name} via ${carrier} on ${g.graphId}`);
+          expect(answer.env.receipt).toBeUndefined();
+          expect(answer.text).not.toContain(node);
+        }
+      }
+      expect(headOf(f, g)).toBe(head);
+      expect(f.service.managed.diagnosis().graphs[g.graphId]).toMatchObject({ state: 'needs-recovery', reasons: [{ code: 'ORK_MANAGED_ROOT' }] });
+    }
+    expect(await graphList(f)).toEqual([
+      ['acme/plans', 'available', undefined],
+      ['acme/hooks', 'unavailable', 'needs-recovery'],
+      ['acme/filter', 'unavailable', 'needs-recovery'],
+    ]);
+    const health = serviceReport(f.service, 'fixture');
+    expect(health).toMatchObject({ ready: false, state: 'needs-recovery', graphs: { total: 3, ready: 1, needsRecovery: 2 } });
+    expect(JSON.stringify(health)).not.toContain(f.roots.home);
+    for (const carrier of CARRIERS) {
+      const plans = f.graphs.plans;
+      const saved = await op(f, access, carrier, plans.graphId, 'create', createArgs(plans, { title: `beside, via ${carrier}` }));
+      expect(saved.env, carrier).toMatchObject({ ok: true, receipt: { state: 'committed' } });
+    }
+  }, 90_000);
+
+  it('an answer prepared before a hold is withheld at delivery, while an answer delivered across a planned close is not affected and marks nothing held', async () => {
+    let gate: { reached: () => void; release: Promise<void> } | null = null;
+    const http = {
+      beforeRespond: async (point: { route: string }) => {
+        const g = gate;
+        if (g === null || !point.route.endsWith('/operations/{operation}')) return;
+        gate = null;
+        g.reached();
+        await g.release;
+      },
+    };
+    const hold = (): { reached: Promise<void>; release: () => void } => {
+      let reached!: () => void;
+      let release!: () => void;
+      const r = new Promise<void>((res) => (reached = res));
+      gate = { reached, release: new Promise<void>((res) => (release = res)) };
+      return { reached: r, release };
+    };
+    const f = await fixture(['plans', 'fsmonitor'], ['plans', 'fsmonitor'], http);
+    const evil = join(f.base, 'evil');
+    mkdirSync(evil);
+    const g = f.graphs.fsmonitor;
+    const nodeId: string = (await viaHttp(f, g.graphId, 'create', createArgs(g, { title: 'Seed' }))).env.result.nodeId;
+
+    // A planned close of another graph's admission (as a maintenance swap does) while an answer is in flight:
+    // the answer is delivered and nothing reads as held.
+    const plans = f.graphs.plans;
+    const planNode: string = (await viaHttp(f, plans.graphId, 'create', createArgs(plans, { title: 'Planned' }))).env.result.nodeId;
+    const plansGraph = f.service.managed.graph(plans.graphId);
+    const p1 = hold();
+    const inFlight = viaHttp(f, plans.graphId, 'body', { nodeId: planNode });
+    await p1.reached;
+    plansGraph.closeAdmission('a maintenance swap (fixture)');
+    p1.release();
+    expect((await inFlight).env).toMatchObject({ ok: true, result: { body: 'first draft' } });
+    expect(plansGraph.hold).toBeNull();
+    expect(f.service.managed.diagnosis().graphs[plans.graphId]!.state).toBe('ready');
+
+    // A read answered from memory, held at delivery; meanwhile tampering is detected; the answer is withheld.
+    const p2 = hold();
+    const prepared = viaHttp(f, g.graphId, 'body', { nodeId });
+    await p2.reached;
+    tamper(f, g, 'fsmonitor', evil);
+    const detect = await op(f, '', 'mcp', g.graphId, 'setBody', { expectGeneration: g.generation, operationId: randomUUID(), nodeId, body: 'x', expectBodyVersion: bodyVersion('first draft') });
+    refusedSafely(f, evil, detect, 'mcp', 'ORK_UNAVAILABLE', 'detecting write');
+    p2.release();
+    const withheld = await prepared;
+    refusedSafely(f, evil, withheld, 'http', 'ORK_UNAVAILABLE', 'answer prepared before the hold');
+    expect(withheld.env).not.toHaveProperty('result');
+    expect(withheld.text).not.toContain('first draft');
+    expect(ran(evil)).toEqual([]);
   }, 60_000);
 });
 

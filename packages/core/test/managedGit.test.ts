@@ -17,6 +17,7 @@ import {
   ORK_GIT_CONFIG,
   ORK_GIT_REFUSED,
   ORK_GIT_UNSUPPORTED,
+  ORK_MANAGED_ROOT,
   ORK_REPO_HELD,
   ORK_RUNNER_UNAVAILABLE,
   ORK_SERVICE_HELD,
@@ -981,6 +982,60 @@ describe.skipIf(!LINUX || HOST === null || MODERN_GIT === null)('a disposable ma
     } finally {
       await service.stop();
     }
+  }, 60_000);
+
+  it('an integrity hold is recorded only when tampering or a replaced lock is detected, never for a planned close or drain', async () => {
+    const home = await makeHome('hold');
+    const told: Array<[string, string]> = [];
+    const service = await openManagedService({ home, runner: HOST!, git: MODERN_GIT!, identity: IDENTITY, onGraphHeld: (id, hold) => told.push([id, hold.code]) });
+    const probe = { args: ['rev-parse', '--verify', 'HEAD'], env: {} };
+    try {
+      // A planned close (a maintenance swap) and a drain close admission and record no hold.
+      const planned = await service.openGraph(newUlid(), { create: true });
+      await planned.store({ create: true });
+      planned.closeAdmission('a maintenance swap (fixture)');
+      expect(planned.admission).toMatchObject({ open: false, reason: 'a maintenance swap (fixture)' });
+      expect(planned.hold).toBeNull();
+      await expectRefused(planned.spawn({ cwd: planned.repository, ...probe }), ORK_ADMISSION_CLOSED);
+      expect(planned.hold).toBeNull();
+      await planned.close();
+      const drained = await service.openGraph(newUlid(), { create: true });
+      await drained.store({ create: true });
+      await drained.close();
+      expect(drained.hold).toBeNull();
+
+      // Tampering after validation: the next Git-backed invocation detects it and holds the graph, once.
+      const tamperedId = newUlid();
+      const tampered = await service.openGraph(tamperedId, { create: true });
+      await tampered.store({ create: true });
+      expect(tampered.hold).toBeNull();
+      await appendFile(join(tampered.repository, '.git', 'config'), '[core]\n\tfsmonitor = /bin/false\n');
+      await expectRefused(tampered.spawn({ cwd: tampered.repository, ...probe }), ORK_GIT_CONFIG);
+      expect(tampered.hold).toMatchObject({ code: ORK_GIT_CONFIG, reason: expect.stringMatching(/tampering detected/) });
+      expect(tampered.admission.open).toBe(false);
+      await expectRefused(tampered.spawn({ cwd: tampered.repository, ...probe }), ORK_ADMISSION_CLOSED);
+
+      // A lock file replaced under the held descriptor: a hold too.
+      const lockedId = newUlid();
+      const locked = await service.openGraph(lockedId, { create: true });
+      await locked.store({ create: true });
+      rmSync(locked.lockPath);
+      writeFileSync(locked.lockPath, '');
+      await expectRefused(locked.spawn({ cwd: locked.repository, ...probe }), ORK_ADMISSION_CLOSED);
+      expect(locked.hold).toMatchObject({ code: ORK_MANAGED_ROOT, reason: expect.stringMatching(/no longer names the lock/) });
+      expect(told).toEqual([
+        [tamperedId, ORK_GIT_CONFIG],
+        [lockedId, ORK_MANAGED_ROOT],
+      ]);
+
+      // Closing a held graph keeps its hold; it never adds or clears one.
+      await tampered.close();
+      expect(tampered.hold).toMatchObject({ code: ORK_GIT_CONFIG });
+    } finally {
+      await service.stop();
+    }
+    // The service stopping drains every graph: no further hold is reported.
+    expect(told).toHaveLength(2);
   }, 60_000);
 
   it('runs due auto-maintenance inside the commit, leaving nothing detached, and maintenance explicitly', async () => {

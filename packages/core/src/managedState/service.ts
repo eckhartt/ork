@@ -18,6 +18,7 @@ import {
   OrkHeldError,
   ORK_MANAGED_ROOT,
   ORK_SERVICE_HELD,
+  type IntegrityHold,
   type ManagedGraph,
   type ManagedService,
   type ManagedServiceOptions,
@@ -960,8 +961,19 @@ export interface ManagedStateService {
   readonly managed: ManagedService;
   /** The current runtime state: a closed metadata admission is maintenance. */
   readonly state: Exclude<RuntimeState, 'starting'>;
-  /** The diagnosis at start, with graph states kept current since. */
+  /**
+   * The diagnosis at start, with graph states kept current since. An
+   * admitted graph whose admission closed on an integrity hold
+   * (`ManagedGraph.hold`) reads as `needs-recovery`, with the hold as its
+   * reason, until it is reopened and validated again.
+   */
   diagnosis(): Diagnosis;
+  /**
+   * Hear each graph that an integrity hold takes out of service while
+   * running (once per hold, synchronously at detection). Returns the
+   * unsubscribe.
+   */
+  onGraphHeld(listener: (graphId: string) => void): () => void;
   /** An admitted graph, or a refusal naming its state. */
   graph(graphId: string): ManagedGraph;
   /** The graph's current authority generation (opaque, 256-bit). */
@@ -1278,9 +1290,20 @@ export async function startManagedState(
     );
   }
 
+  const heldListeners = new Set<(graphId: string) => void>();
+  const graphHeld = (graphId: string, hold: IntegrityHold): void => {
+    for (const listener of [...heldListeners]) {
+      try {
+        listener(graphId);
+      } catch {
+        // A listener never changes what was detected.
+      }
+    }
+    options.onGraphHeld?.(graphId, hold);
+  };
   let managed: ManagedService;
   try {
-    managed = await openManagedService(options);
+    managed = await openManagedService({ ...options, onGraphHeld: graphHeld });
   } catch (err) {
     if (err instanceof OrkHeldError) return stopWith('held-by-survivors', err.code!, err.message, err.holders);
     return stopWith('maintenance', (err as OrkError).code ?? ORK_RECOVERY_REQUIRED, (err as Error).message);
@@ -1472,9 +1495,16 @@ export async function startManagedState(
   };
   for (const row of rows) graphState.set(row.graph_id, await openChecked(row));
 
+  /** A graph's state now: a ready graph whose admission closed on an integrity hold needs recovery. */
+  const liveState = (graphId: string, g: GraphDiagnosis): GraphDiagnosis => {
+    const hold = g.state === 'ready' ? (admitted.get(graphId)?.hold ?? null) : null;
+    return hold === null
+      ? { ...g, reasons: [...g.reasons] }
+      : { ...g, state: 'needs-recovery', reasons: [{ code: hold.code, message: hold.reason }], holders: null };
+  };
   const overall = (): Diagnosis['state'] => {
     if (closedReason !== null || !metadata.admission.open) return 'maintenance';
-    const states = [...graphState.values()].map((g) => g.state);
+    const states = [...graphState].map(([id, g]) => liveState(id, g).state);
     if (states.includes('held-by-survivors')) return 'held-by-survivors';
     if (states.includes('needs-recovery')) return 'needs-recovery';
     return 'ready';
@@ -1492,7 +1522,7 @@ export async function startManagedState(
     oauth: oauthNow(),
     state: overall(),
     reasons: closedReason !== null ? [{ code: ORK_RECOVERY_REQUIRED, message: closedReason }] : [...diagnosis.reasons],
-    graphs: Object.fromEntries([...graphState].map(([id, g]) => [id, { ...g }])),
+    graphs: Object.fromEntries([...graphState].map(([id, g]) => [id, liveState(id, g)])),
   });
 
   const requireRow = (graphId: string): GraphRow => {
@@ -1512,12 +1542,18 @@ export async function startManagedState(
       return overall();
     },
     diagnosis: snapshot,
+    onGraphHeld(listener) {
+      heldListeners.add(listener);
+      return () => heldListeners.delete(listener);
+    },
     graph(graphId) {
       if (closedReason !== null || !metadata.admission.open) {
         throw new OrkError(`service metadata is in maintenance: ${closedReason ?? metadata.admission.reason}`, ORK_RECOVERY_REQUIRED);
       }
       const graph = admitted.get(graphId);
-      const state = graphState.get(graphId);
+      const held = graphState.get(graphId);
+      // A graph held for a detected integrity failure is not ready, whatever it was at open.
+      const state = held === undefined ? undefined : liveState(graphId, held);
       if (graph === undefined || state?.state !== 'ready') {
         throw new OrkError(
           `graph ${graphId} is ${state?.state ?? 'not enrolled'}${state?.reasons[0] ? `: ${state.reasons[0].message}` : ''}`,

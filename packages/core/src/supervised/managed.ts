@@ -58,9 +58,14 @@ import { supervisedRunner, type SupervisedRunner, type Supervision, type Survivo
  * of the files the service never writes has appeared, and re-checks the Git
  * link state (`checkGitLinks`). Any difference is reported as tampering:
  * the graph's admission closes (`ORK_GIT_CONFIG`) and stays closed until the
- * graph is reopened and validated again. The enforced arguments and
- * environment still neutralize what a change could do in the window between
- * a check and Git reading the file; the recheck is what *reports* it.
+ * graph is reopened and validated again. That closure is an **integrity
+ * hold** (`ManagedGraph.hold`), as is a replaced lock file or a failed root
+ * boundary: unlike a planned close (drain, stop, a maintenance swap), it
+ * means the graph is no longer what was validated, and the service reports
+ * it as needing recovery everywhere, not merely as closed to Git. The
+ * enforced arguments and environment still neutralize what a change could
+ * do in the window between a check and Git reading the file; the recheck is
+ * what *reports* it.
  */
 
 /** The oldest Git the managed service runs (§9: the orphan-worktree path, and `GIT_ATTR_SOURCE`). */
@@ -110,6 +115,12 @@ export interface ManagedServiceOptions {
   /** The Git executable by absolute path. Never PATH. */
   git: string;
   identity: ManagedGitIdentity;
+  /**
+   * Told, once per graph, when a graph's admission closes on an integrity
+   * hold (never on a planned close). Called synchronously at detection;
+   * whatever it throws is ignored.
+   */
+  onGraphHeld?: (graphId: string, hold: IntegrityHold) => void;
 }
 
 /** What a drain found: who Git left behind, and who still holds the lock. */
@@ -129,6 +140,18 @@ export interface StopReport {
 export interface Admission {
   open: boolean;
   reason: string | null;
+}
+
+/**
+ * A detected integrity failure that holds a graph until it is reopened and
+ * validated again: its configuration or Git link state changed after
+ * validation (`ORK_GIT_CONFIG`), or its lock file or root is no longer the
+ * one held (`ORK_MANAGED_ROOT`, or the boundary's own code). A planned close
+ * — drain, stop, a maintenance swap — is never a hold.
+ */
+export interface IntegrityHold {
+  code: string;
+  reason: string;
 }
 
 // ── the policy, pure ────────────────────────────────────────────────────
@@ -1173,7 +1196,13 @@ export interface ManagedGraph {
   restore(request: RestoreRequest, options?: { signal?: AbortSignal }): Promise<GitResult>;
   /** Other processes holding this graph's lock right now. */
   holders(): HolderScan;
-  /** Close this graph's admission with a reason; nothing further starts. */
+  /**
+   * The integrity hold that closed this graph's admission, once one has;
+   * null for an open graph and for a planned close (`closeAdmission`,
+   * `close`, the service stopping).
+   */
+  readonly hold: IntegrityHold | null;
+  /** Close this graph's admission with a reason; nothing further starts. A planned close: never a hold. */
   closeAdmission(reason: string): void;
   /** Close admission, wait for every runner and descendant, report, release the lock. */
   close(): Promise<DrainReport>;
@@ -1294,6 +1323,7 @@ export async function openManagedService(options: ManagedServiceOptions): Promis
           template,
           serviceAdmission: admission,
           boundary: openOptions.boundary,
+          onHeld: (hold) => options.onGraphHeld?.(graphId, hold),
           onClosed: () => graphs.delete(graphId),
         });
         await graph.prepare(openOptions.create === true);
@@ -1333,6 +1363,7 @@ class ManagedGraphImpl implements ManagedGraph {
   readonly spawn: GitSpawn;
   readonly seam: GitSeam;
   private readonly own: Admission = { open: true, reason: null };
+  private heldBy: IntegrityHold | null = null;
   private format: 'sha1' | 'sha256' = 'sha1';
   private readonly scope: InvocationScope;
   private closing: Promise<DrainReport> | null = null;
@@ -1350,6 +1381,7 @@ class ManagedGraphImpl implements ManagedGraph {
       template: string;
       serviceAdmission: Admission;
       boundary?: () => void;
+      onHeld?: (hold: IntegrityHold) => void;
       onClosed: () => void;
     },
   ) {
@@ -1377,11 +1409,30 @@ class ManagedGraphImpl implements ManagedGraph {
     return this.input.runner.survivorRecords;
   }
 
+  get hold(): IntegrityHold | null {
+    return this.heldBy === null ? null : { ...this.heldBy };
+  }
+
   closeAdmission(reason: string): void {
     if (!this.own.open) return;
     this.own.open = false;
     this.own.reason = reason;
     this.input.runner.closeAdmission();
+  }
+
+  /** An integrity failure was detected: close admission and record the hold, once; tell the owner. */
+  private holdAdmission(code: string, reason: string): void {
+    if (this.heldBy !== null || !this.own.open) {
+      this.closeAdmission(reason);
+      return;
+    }
+    this.heldBy = { code, reason };
+    this.closeAdmission(reason);
+    try {
+      this.input.onHeld?.({ ...this.heldBy });
+    } catch {
+      // The owner's listener never changes what was detected.
+    }
   }
 
   /**
@@ -1401,13 +1452,13 @@ class ManagedGraphImpl implements ManagedGraph {
       current = null;
     }
     if (current === null || current.dev !== this.input.lock.dev || current.ino !== this.input.lock.ino) {
-      this.closeAdmission(`the lock file ${this.lockPath} no longer names the lock this graph holds`);
+      this.holdAdmission(ORK_MANAGED_ROOT, `the lock file ${this.lockPath} no longer names the lock this graph holds`);
       throw new OrkError(`graph ${this.graphId}: ${this.own.reason}`, ORK_ADMISSION_CLOSED);
     }
     try {
       this.input.boundary?.();
     } catch (err) {
-      this.closeAdmission((err as Error).message);
+      this.holdAdmission((err as OrkError).code ?? ORK_MANAGED_ROOT, (err as Error).message);
       throw new OrkError(`graph ${this.graphId}: ${this.own.reason}`, ORK_ADMISSION_CLOSED);
     }
     this.recheckLocal();
@@ -1432,7 +1483,7 @@ class ManagedGraphImpl implements ManagedGraph {
       problem = (err as Error).message;
     }
     if (problem !== null) {
-      this.closeAdmission(`tampering detected in graph ${this.graphId}'s managed repository: ${problem}`);
+      this.holdAdmission(ORK_GIT_CONFIG, `tampering detected in graph ${this.graphId}'s managed repository: ${problem}`);
       throw new OrkError(this.own.reason!, ORK_GIT_CONFIG);
     }
   }

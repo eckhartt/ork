@@ -381,6 +381,13 @@ export class StreamConnection {
     }
   }
 
+  /** A graph was taken out of service by an integrity hold: its subscriptions here are purged and closed. */
+  unavailable(graphId: string): void {
+    for (const sub of [...this.subs.values()]) {
+      if (sub.graphId === graphId) this.end(sub, { type: 'closed', reason: 'graph-unavailable', code: 'ORK_UNAVAILABLE' });
+    }
+  }
+
   /** The service is stopping: every subscription resets, then the connection closes. */
   stopping(): void {
     for (const sub of [...this.subs.values()]) this.end(sub, { type: 'reset', reason: 'service-stopping' });
@@ -492,6 +499,15 @@ export class StreamHub {
     } else {
       for (const connection of [...this.connections]) connection.suspended(loss.graphId);
     }
+  }
+
+  /**
+   * A graph's admission closed on an integrity hold (detected tampering, a
+   * replaced lock or root): close its subscriptions now rather than at their
+   * next delivery recheck. New subscriptions refuse through the directory.
+   */
+  graphHeld(graphId: string): void {
+    for (const connection of [...this.connections]) connection.unavailable(graphId);
   }
 
   record(record: Omit<StreamLogRecord, 'at'>): void {

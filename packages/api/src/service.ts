@@ -293,6 +293,10 @@ export async function startApiService(
       faults: options.streams?.faults,
       log: options.streams?.log,
     });
+    // A graph held for a detected integrity failure (tampering, a replaced lock or
+    // root) leaves service at once: the directory reads the live diagnosis on every
+    // request and delivery, and its streams close now.
+    const unlistenHeld = managed.onGraphHeld((graphId) => streams.graphHeld(graphId));
     // The OAuth connector: configured, validated, and over an admitted OAuth state — or not served.
     let statusOf: (() => unknown) | null = null;
     let config: OAuthConfig | null = null;
@@ -412,6 +416,7 @@ export async function startApiService(
           await checkpointer.stop();
           await reconciling;
           // Streams end first: every subscription resets, no ticket survives, before the lanes close.
+          unlistenHeld();
           streams.close();
           // Close write admission and let queued and committing work settle before anything else closes.
           await graphs.close();
