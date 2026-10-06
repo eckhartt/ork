@@ -6,6 +6,7 @@ import {
   discardDraft,
   discardRecovery,
   flushDraft,
+  reconcileRemoteDraft,
   useStrandedDrafts,
   type StrandedDraft,
 } from './drafts.js';
@@ -106,8 +107,8 @@ export function DraftsBannerView({
               <span className="truncate text-ink-400">{draft.error}</span>
               <span className="ml-auto flex shrink-0 items-center gap-2">
                 {title !== null && <Action onClick={() => actions.onOpen(draft)}>open</Action>}
-                {!recovery && draft.state === 'error' && (
-                  <Action onClick={() => actions.onRetry(draft)}>retry</Action>
+                {!recovery && (draft.state === 'error' || draft.state === 'unknown') && (
+                  <Action onClick={() => actions.onRetry(draft)}>{draft.state === 'unknown' ? 'check' : 'retry'}</Action>
                 )}
                 <Action
                   onClick={() => actions.onCopy(draft)}
@@ -172,7 +173,9 @@ export function UnsavedDrafts() {
         // Through the registration the text was typed in, never the selected
         // one: a retry that followed the selection would send one repository's
         // text to another repository's node of the same id.
-        onRetry: (draft) => void flushDraft(draft.nodeId, draft.scope),
+        // An uncertain save is settled by its receipt, never resent under a new ID.
+        onRetry: (draft) =>
+          void (draft.state === 'unknown' ? reconcileRemoteDraft(draft.nodeId, draft.scope) : flushDraft(draft.nodeId, draft.scope)),
         // Only claims success when the clipboard took it; the text is still
         // here either way, which is the whole point of Copy resolving nothing.
         onCopy: (draft) => {

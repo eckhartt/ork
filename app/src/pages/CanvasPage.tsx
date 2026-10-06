@@ -97,7 +97,7 @@ export function CanvasPage({
    */
   url: CanvasLocation;
 }) {
-  const { snapshot, status, error, info, rpc, subscribe } = useOrk();
+  const { snapshot, status, error, info, rpc, subscribe, direct } = useOrk();
   const store = useTabStore();
   useUrlMirror(url);
   const tab = useActiveTab();
@@ -666,7 +666,9 @@ export function CanvasPage({
   if (!snapshot) {
     return (
       <div className="flex h-full items-center justify-center text-ink-400">
-        {status === 'offline' ? `daemon offline${error ? ` — ${error}` : ''}` : 'connecting…'}
+        {status === 'offline'
+          ? `${direct ? 'service unavailable — nothing is shown until it is reached' : 'daemon offline'}${error ? ` — ${error}` : ''}`
+          : 'connecting…'}
       </div>
     );
   }

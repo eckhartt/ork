@@ -86,6 +86,7 @@ import {
   type Route,
 } from './remote.js';
 import { registerDrafts, remoteBodyWithDrafts } from './drafts.js';
+import { registerDesktopMode, registerGraphBridge } from './graphBridge.js';
 import {
   deferredObservation,
   localRefusal,
@@ -2238,6 +2239,8 @@ registerDeviceState(program);
 
 registerRemote(program, { checkout: () => checkoutFor(program.opts<{ repo?: string }>().repo) });
 registerDrafts(program, { route: orkRoute });
+registerGraphBridge(program);
+registerDesktopMode(program.commands.find((command) => command.name() === 'remote')!);
 
 // ── sessions ──────────────────────────────────────────────────────────
 

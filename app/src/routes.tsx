@@ -15,6 +15,7 @@ import { validateCanvasSearch } from './pages/canvasSearch.js';
 import { useDraftTransport } from './editor/drafts.js';
 import { UnsavedDrafts } from './editor/UnsavedDrafts.js';
 import { OfflineBanner } from './launch/OfflineBanner.js';
+import { RemoteStatus } from './remote/RemoteStatus.js';
 import { locationFromUrl } from './tabs/tabs.js';
 import { TabStrip } from './tabs/TabStrip.js';
 import { TabsProvider } from './tabs/useTabs.js';
@@ -35,7 +36,7 @@ import { ROOT } from './data/graph.js';
  */
 
 function Shell() {
-  const { status, error, info, build, chassisBuild, stopped, reconnect } = useOrk();
+  const { status, error, info, build, chassisBuild, stopped, reconnect, direct } = useOrk();
   /**
    * Where the first tab opens, read off the router ONCE.
    *
@@ -92,7 +93,10 @@ function Shell() {
         <TabStrip />
         {/* Under the header, over the page: the dot says the socket is down, and
             this says what can be done about it. */}
-        {status === 'offline' && <OfflineBanner error={error} stopped={stopped} onReconnect={reconnect} />}
+        {status === 'offline' && !direct && <OfflineBanner error={error} stopped={stopped} onReconnect={reconnect} />}
+        {/* A direct window's own report: stale cache, unavailable, uncertain
+            writes under their IDs, and publication as the service states it. */}
+        <RemoteStatus />
         {/* What could not be stored, and the Retry for it. Beside the
             unsaved-text banner because they are the same promise about two
             different things: nothing is reported saved that is not. */}

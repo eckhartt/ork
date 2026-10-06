@@ -23,6 +23,7 @@ mod install;
 mod launch;
 mod menu;
 mod recents;
+mod remote_graph;
 mod service_host;
 mod single;
 mod terminal;
@@ -31,7 +32,7 @@ mod window;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{IsMenuItem, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent, Wry};
@@ -786,6 +787,87 @@ fn device_state_test_associations() -> Option<serde_json::Value> {
     device_state::test_associations(std::env::var(device_state::TEST_ASSOCIATIONS_ENV).ok())
 }
 
+// ── migrated graphs (`01M44WRMWZ`) ──────────────────────────────────────
+
+/// One graph request from the page for a migrated graph: a read, a recorded
+/// write, a receipt, a durable draft step, or the device's routing and mode.
+///
+/// Runs the CLI's `remote-graph bridge` on a blocking thread. That process
+/// looks the key up in the OS credential store and makes the authenticated
+/// call; the page gets the service's answer and never the key. No local
+/// service is elected or contacted, and a failure is the answer — the
+/// rejection is the CLI's whole error object (code, outcome, operation ID,
+/// receipt), or the bridge's own `ORK_REMOTE_BRIDGE` when it gave none.
+#[tauri::command]
+async fn remote_graph(
+    app: AppHandle,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let handle = app.clone();
+    let answered = blocking(move || run_remote_graph(&handle, &request)).await;
+    answered.unwrap_or_else(|| {
+        let failed = remote_graph::unfinished();
+        Err(serde_json::json!({ "code": failed.code, "message": failed.message }))
+    })
+}
+
+fn run_remote_graph(
+    app: &AppHandle,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let bun = match bun_binary(app) {
+        Ok(bun) => bun,
+        Err(probed) => {
+            let failed = remote_graph::no_bun(no_bun_message(&probed));
+            return Err(serde_json::json!({ "code": failed.code, "message": failed.message }));
+        }
+    };
+    remote_graph::run(&bun, &cli_script(app), &child_path(), request)
+}
+
+/// The event a stream's lines reach the page on, scoped to this window.
+const REMOTE_STREAM_EVENT: &str = "ork:remote-stream";
+
+#[derive(Clone, serde::Serialize)]
+struct RemoteStreamLine {
+    stream: u64,
+    line: String,
+}
+
+/// Open one stream connection on a profile: a `remote-graph stream` process
+/// that holds the key, the single-use ticket and the WebSocket. Its frames
+/// arrive on `ork:remote-stream`, tagged with the number this answers.
+#[tauri::command]
+async fn remote_stream_open(
+    app: AppHandle,
+    streams: State<'_, Arc<remote_graph::Streams>>,
+    profile_id: String,
+) -> Result<u64, remote_graph::BridgeError> {
+    let bun = bun_binary(&app).map_err(|probed| remote_graph::no_bun(no_bun_message(&probed)))?;
+    let handle = app.clone();
+    streams.inner().open(&bun, &cli_script(&app), &child_path(), &profile_id, move |stream, line| {
+        emit_to_window(&handle, REMOTE_STREAM_EVENT, RemoteStreamLine { stream, line });
+    })
+}
+
+/// Hand a subscribe or unsubscribe frame to a stream.
+#[tauri::command]
+fn remote_stream_send(
+    streams: State<'_, Arc<remote_graph::Streams>>,
+    stream: u64,
+    frame: serde_json::Value,
+) -> Result<(), remote_graph::BridgeError> {
+    streams.send(stream, &frame)
+}
+
+/// End a stream connection. Idempotent; the process is this window's own.
+#[tauri::command]
+async fn remote_stream_close(streams: State<'_, Arc<remote_graph::Streams>>, stream: u64) -> Result<(), ()> {
+    let streams = Arc::clone(streams.inner());
+    blocking(move || streams.close(stream)).await;
+    Ok(())
+}
+
 // ── the repository this window shows ────────────────────────────────────
 
 #[tauri::command]
@@ -1487,6 +1569,7 @@ fn main() {
             quitting: Mutex::new(false),
         })
         .manage(Terminal::default())
+        .manage(Arc::new(remote_graph::Streams::default()))
         .invoke_handler(tauri::generate_handler![
             daemon_endpoint,
             device_state,
@@ -1499,6 +1582,10 @@ fn main() {
             quit_discarding,
             quit_window,
             recent_repos,
+            remote_graph,
+            remote_stream_close,
+            remote_stream_open,
+            remote_stream_send,
             remove_recent,
             service_marker,
             service_reconnect,
@@ -1607,8 +1694,9 @@ fn main() {
                 }
             }
             // Nothing to retire. The service outlives this window on purpose,
-            // and the agents outlive it with the service.
-            RunEvent::Exit => {}
+            // and the agents outlive it with the service. A remote stream is
+            // this window's own connection, so it goes with the window.
+            RunEvent::Exit => app.state::<Arc<remote_graph::Streams>>().close_all(),
             _ => {}
         });
 }

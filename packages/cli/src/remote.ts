@@ -446,7 +446,7 @@ async function sendRecorded(
   }
 }
 
-function settle(session: RemoteSession, operationId: string, state: PendingOperation['state'], receipt: Receipt | null): void {
+export function settle(session: RemoteSession, operationId: string, state: PendingOperation['state'], receipt: Receipt | null): void {
   try {
     const read = session.store.readRecord(OPERATION_KIND, operationId, operationReader);
     if (read.state !== 'ok') return;

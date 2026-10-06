@@ -48,6 +48,10 @@ export const CONTRACT_MODULES: readonly string[] = [
   // off the wire and acts on it.
   'app/src/canvas/presence.ts',
   'app/src/nav/driver.tsx',
+  // The direct connection to migrated graphs (`01M44WRMWZ`): its provider, and
+  // the chassis commands and stream event every remote graph request rides.
+  'app/src/data/direct.tsx',
+  'app/src/remote/native.ts',
 ];
 
 /**

@@ -140,6 +140,13 @@ export function saveLabel(state: SaveState, mode: PaneMode, readOnly: boolean): 
       return { text: 'draft held', tone: 'danger' };
     case 'saving':
       return { text: 'saving…', tone: 'active' };
+    // A migrated graph's three save facts, never folded together (`01M44WRMWZ`).
+    case 'local':
+      return { text: 'saved on this device · not yet accepted', tone: 'active' };
+    case 'unknown':
+      return { text: 'outcome unknown · checking receipt', tone: 'danger' };
+    case 'accepted':
+      return mode === 'edit' ? { text: 'editing · accepted by service', tone: 'active' } : { text: 'accepted by service', tone: 'quiet' };
     case 'dirty':
       return mode === 'edit'
         ? { text: 'editing · draft held', tone: 'active' }

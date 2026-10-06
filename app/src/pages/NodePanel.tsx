@@ -20,6 +20,9 @@ import {
   draftSeed,
   flushDraft,
   holdDraft,
+  rebaseRemoteDraft,
+  reconcilable,
+  reconcileRemoteDraft,
   observeBody,
   resumeDraft,
   useDraftStatus,
@@ -532,14 +535,36 @@ export function NodePanel({
         )}
       </div>
 
-      {(draft.state === 'error' || draft.state === 'held') && (
-        <div className="border-b border-t border-ink-850 px-5.5 py-1.5 text-[11px]">
+      {(draft.state === 'error' || draft.state === 'held' || draft.state === 'unknown') && (
+        <div className="border-b border-t border-ink-850 px-5.5 py-1.5 text-[11px]" data-draft-state={draft.state}>
           <div style={{ color: 'var(--color-danger)' }}>
-            {draft.state === 'held'
-              ? 'These edits can no longer be saved to this node.'
-              : 'The last save of this body was rejected.'}
+            {draft.state === 'unknown'
+              ? 'Nobody can yet say whether the last save of this body landed.'
+              : draft.state === 'held'
+                ? 'These edits can no longer be saved to this node.'
+                : 'The last save of this body was rejected.'}
           </div>
           <div className="mt-0.5 text-ink-400">{draft.error}</div>
+          {draft.detail && <div className="mt-0.5 font-mono text-ink-600">{draft.detail}</div>}
+          {/* A migrated graph's held draft: the reader chooses, and nothing is lost either way. */}
+          {reconcilable(draft.hold) && (
+            <div className="mt-1 flex items-center gap-3 text-ink-400">
+              <button
+                onClick={() => void rebaseRemoteDraft(node.fm.id, 'theirs')}
+                className="underline decoration-ink-700 hover:text-ink-50"
+                title="Show the current text from the service; your text is kept as a recovery copy until you discard it."
+              >
+                use current text (keep mine as a copy)
+              </button>
+              <button
+                onClick={() => void rebaseRemoteDraft(node.fm.id, 'mine')}
+                className="underline decoration-ink-700 hover:text-ink-50"
+                title="Send your text over the current text, as a new save against it."
+              >
+                keep mine (send over current)
+              </button>
+            </div>
+          )}
           <div className="mt-1 flex items-center gap-3 text-ink-400">
             <span>The text below is the unsaved version — copy what you need.</span>
             {draft.state === 'error' && (
@@ -550,9 +575,18 @@ export function NodePanel({
                 retry
               </button>
             )}
+            {(draft.state === 'unknown' || (draft.state === 'held' && draft.hold !== undefined && draft.hold !== null)) && (
+              <button
+                onClick={() => void reconcileRemoteDraft(node.fm.id)}
+                className="ml-auto underline decoration-ink-700 hover:text-ink-50"
+                title="Ask for the original save's receipt and compare with the current body. Nothing is resent under a new ID."
+              >
+                check
+              </button>
+            )}
             <button
               onClick={() => discardDraft(node.fm.id)}
-              className={`${draft.state === 'error' ? '' : 'ml-auto '}underline decoration-ink-700 hover:text-ink-50`}
+              className={`${draft.state === 'held' && (draft.hold === undefined || draft.hold === null) ? 'ml-auto ' : ''}underline decoration-ink-700 hover:text-ink-50`}
               title="Drop the unsaved text and show the node body again."
             >
               discard

@@ -39,6 +39,9 @@ import type { LaunchSource } from '../launch/launchState.js';
 import { chassisInvoke } from '../launch/open.js';
 import { restoreFromTestDeviceState } from '../state/deviceStateOptIn.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
+import { RemoteGraphBridge, type DesktopMode, type RouteAnswer } from '../remote/bridge.js';
+import { chassisRemoteNative } from '../remote/native.js';
+import { DirectOrkProvider } from './direct.js';
 import {
   NO_REPOS,
   closeFailed,
@@ -673,9 +676,18 @@ export interface OrkConnection {
     outcome: NavigationOutcome;
     reason: string | null;
   }) => void;
+  /**
+   * True when this window is on remote profiles directly (`01M44WRMWZ`): its
+   * graphs come from the service, its arrangement and drafts from this device,
+   * and no daemon is involved. Absent on the legacy daemon connection.
+   */
+  direct?: boolean;
 }
 
 const Ctx = createContext<OrkConnection | null>(null);
+
+/** The context's provider, for the direct-mode connection in `direct.tsx`. */
+export const OrkContextProvider = Ctx.Provider;
 
 export function useOrk(): OrkConnection {
   const value = useContext(Ctx);
@@ -759,7 +771,7 @@ function initialTarget(): LaunchTarget {
  * Follow the chassis's target: the listener first, then the read, so a change
  * landing between the two is seen rather than missed.
  */
-async function watchLaunchTarget(onTarget: (target: LaunchTarget) => void): Promise<Unlisten> {
+export async function watchLaunchTarget(onTarget: (target: LaunchTarget) => void): Promise<Unlisten> {
   const stop = await listenForThisWindow<LaunchTarget>(TARGET_EVENT, onTarget);
   try {
     const { invoke } = await import('@tauri-apps/api/core');
@@ -853,7 +865,100 @@ export function repoViewOf(
   };
 }
 
+/**
+ * Whether a checkout this legacy window is about to open on the daemon is a
+ * migrated graph (`01M44WRMWZ`). Answered by the CLI's own routing over this
+ * device's explicit associations; set by the mode gate where there is a
+ * chassis to ask. A migrated checkout is refused — it is never opened on the
+ * local daemon — and a check that cannot be answered refuses too.
+ */
+let migratedCheck: ((path: string) => Promise<RouteAnswer>) | null = null;
+
+/** Test seam, and the gate's: install or clear the legacy window's migrated-graph check. */
+export function setMigratedCheck(check: ((path: string) => Promise<RouteAnswer>) | null): void {
+  migratedCheck = check;
+}
+
+/** The refusal for a migrated checkout in a legacy window, or null to open it as before. */
+export async function migratedRefusal(path: string): Promise<{ code: string; message: string } | null> {
+  if (migratedCheck === null) return null;
+  let route: RouteAnswer;
+  try {
+    route = await migratedCheck(path);
+  } catch (err) {
+    const refusal = err as { code?: string; message?: string };
+    return {
+      code: refusal.code ?? 'ORK_ERROR',
+      message: `whether ${path} is a migrated graph could not be checked (${refusal.message ?? String(err)}); it was not opened locally`,
+    };
+  }
+  if (route.kind === 'local') return null;
+  return {
+    code: 'ORK_MIGRATED_GRAPH',
+    message:
+      `${path} is associated with migrated graph ${route.graphId} on service ${route.serviceId}, so it is not opened on the ` +
+      'local daemon. Edit it from a window on remote profiles (`ork remote desktop direct`) or with the `ork` CLI.',
+  };
+}
+
+/**
+ * The window's connection: the legacy daemon, or remote profiles directly.
+ *
+ * Decided once per window from this device's explicit desktop mode (`ork
+ * remote desktop`). With no chassis — browser development and the suites —
+ * there is no mode to ask and the legacy connection is used, as before. A mode
+ * that cannot be read is shown, with Retry; it never falls through to the
+ * daemon on its own.
+ */
 export function OrkProvider({ children }: { children: ReactNode }) {
+  const [mode, setMode] = useState<DesktopMode | 'unknown' | { failed: string }>(() =>
+    hasChassis() ? 'unknown' : 'legacy',
+  );
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!hasChassis()) return;
+    let disposed = false;
+    const bridge = new RemoteGraphBridge(chassisRemoteNative().request);
+    void bridge.mode().then(
+      (answered) => {
+        if (disposed) return;
+        // A legacy window refuses migrated checkouts rather than opening them on the daemon.
+        setMigratedCheck(answered === 'legacy' ? (path) => bridge.route({ checkout: path }) : null);
+        setMode(answered);
+      },
+      (err: Error) => {
+        if (!disposed) setMode({ failed: err.message });
+      },
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [attempt]);
+  if (mode === 'unknown') return <div className="h-full bg-ink-950" />;
+  if (typeof mode === 'object') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2 bg-ink-950 text-xs text-ink-400">
+        <div style={{ color: 'var(--color-danger)' }}>this window could not read how it reaches graphs</div>
+        <div className="max-w-xl text-center">{mode.failed}</div>
+        <div>nothing was started. `ork remote desktop` shows or sets it.</div>
+        <button
+          type="button"
+          onClick={() => {
+            setMode('unknown');
+            setAttempt((n) => n + 1);
+          }}
+          className="rounded border border-ink-700 px-2 py-0.5 text-ink-200 hover:text-ink-50"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  if (mode === 'direct') return <DirectOrkProvider>{children}</DirectOrkProvider>;
+  return <LegacyOrkProvider>{children}</LegacyOrkProvider>;
+}
+
+function LegacyOrkProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [build, setBuild] = useState<BuildManifest | null>(null);
@@ -992,6 +1097,10 @@ export function OrkProvider({ children }: { children: ReactNode }) {
       if (openingRef.current.has(inFlight)) return;
       openingRef.current.add(inFlight);
       try {
+        // A migrated graph's checkout never opens on the local daemon.
+        const migrated = await migratedRefusal(path);
+        if (migrated !== null) throw Object.assign(new Error(migrated.message), { code: migrated.code });
+        if (sessionRef.current !== session) return;
         const repository = await rpcOver<RepoOpenResult>(endpoint, {
           op: 'repo.open',
           args: [{ checkout: path }],
