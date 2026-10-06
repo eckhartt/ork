@@ -103,7 +103,11 @@ export const REMOTE_COMMANDS: Readonly<Record<string, RemoteRouting>> = {
   'config add-type': { kind: 'operation', operations: ['info', 'addTypes'] },
   'migrate --adopt-seed-types': { kind: 'operation', operations: ['info', 'adoptSeedTypes'], note: '--dry-run reads info only' },
   'session close': { kind: 'operation', operations: ['resolve', 'readPrompt', 'closeout'] },
-  'write-skill': { kind: 'operation', operations: ['info'], note: 'renders local skill files from the graph taxonomy' },
+  'write-skill': {
+    kind: 'operation',
+    operations: ['info'],
+    note: "renders local skill files from the graph taxonomy into the association's checkout or --dir; with neither, unavailable",
+  },
   'remote op status': { kind: 'operation', operations: ['operationStatus'] },
   'remote op retry': { kind: 'operation', operations: ['operationStatus'], note: 'resends the recorded write under its original ID' },
   'remote graphs': { kind: 'operation', operations: ['listGraphs'] },
@@ -767,6 +771,9 @@ export function deferredObservation(route: Extract<Route, { kind: 'remote' }>, c
     { details: { liveness: 'unknown', command } },
   );
 }
+
+/** A native or source-checkout action this device cannot perform for a migrated graph without an explicit checkout. */
+export const ORK_NATIVE_UNAVAILABLE = 'ORK_NATIVE_UNAVAILABLE';
 
 /** A local action that must not run for a migrated graph: it would start or write a local graph authority. */
 export function localRefusal(route: Extract<Route, { kind: 'remote' }>, command: string, why: string): OrkError {

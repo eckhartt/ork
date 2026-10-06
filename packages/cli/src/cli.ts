@@ -112,6 +112,7 @@ import {
   remoteSync,
   remoteTaxonomy,
   remoteZoom,
+  ORK_NATIVE_UNAVAILABLE,
   type RemoteTypeAdditions,
 } from './remoteCommands.js';
 import type { RemoteSession } from './remote.js';
@@ -2340,6 +2341,29 @@ async function taxonomyConfig(): Promise<{ config: OrkConfig; source: 'graph' | 
   }
 }
 
+/**
+ * Where `write-skill` puts files when no `--dir` names a place.
+ *
+ * Locally, the repository the checkout is in, as always. For a migrated graph
+ * it is a source-checkout action, so it needs this device's explicit
+ * association (ticket `01M44WRW8H`; specification `01M44SZ5ZZ` §8): the
+ * association's own checkout, or — selected by `--graph` with none — an
+ * unavailable result. Never the working directory standing in for one.
+ */
+async function skillCheckout(): Promise<string> {
+  const route = orkRoute();
+  if (route.kind === 'remote') {
+    if (route.checkout !== undefined) return route.checkout;
+    throw new OrkError(
+      `no local checkout is associated with graph ${route.selection.graphId} (service ${route.selection.serviceId}) on this device, ` +
+        'so there is nowhere to install skill files: run it in an associated checkout, associate one with `ork remote associate`, ' +
+        'name the directories with --dir, or use --print. nothing was written',
+      ORK_NATIVE_UNAVAILABLE,
+    );
+  }
+  return OrkStore.repoRootOf(orkCheckout()).catch(() => orkCheckout());
+}
+
 program
   .command('write-skill')
   .description('install the ork skill files (generated from live config)')
@@ -2395,13 +2419,12 @@ program
         process.stdout.write(text);
         return;
       }
-      const repoRoot = await OrkStore.repoRootOf(orkCheckout()).catch(() => orkCheckout());
-      const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(repoRoot);
+      const dirs = opts.dir?.length ? opts.dir : defaultSkillDirs(await skillCheckout());
       const result = await writeSkill(dirs, skills);
       if (opts.json) printJson({ ...result, source, skills: Object.keys(skills) });
       else for (const file of result.written) process.stdout.write(`wrote ${file}\n`);
     } catch (err) {
-      fail((err as Error).message, !!opts.json);
+      fail((err as Error).message, !!opts.json, (err as { code?: string }).code ?? 'ORK_ERROR');
     }
   });
 

@@ -188,12 +188,12 @@ describe.skipIf(!READY)('native actions and local zoom on migrated graphs, with 
   let env: Record<string, string> = {};
   let checkoutA = '';
   let svcUrl = '';
-  let ork: (args: string[], opts?: { env?: Record<string, string> }) => Promise<{ code: number; stdout: string; stderr: string }>;
+  let ork: (args: string[], opts?: { env?: Record<string, string>; cwd?: string }) => Promise<{ code: number; stdout: string; stderr: string }>;
   let bridge: (request: Record<string, unknown>) => Promise<any>;
   let nativeCheck: (graph: { serviceId: string; graphId: string } | null, checkout: string | null) => Record<string, unknown>;
   const ids: Record<string, string> = {};
 
-  const json = async (args: string[], opts?: { env?: Record<string, string> }) => {
+  const json = async (args: string[], opts?: { env?: Record<string, string>; cwd?: string }) => {
     const run = await ork([...args, '--json'], opts);
     let out: any = null;
     try {
@@ -270,7 +270,7 @@ describe.skipIf(!READY)('native actions and local zoom on migrated graphs, with 
     };
     ork = (args, opts = {}) =>
       new Promise((resolve) => {
-        const child = execFile(process.execPath, [CLI, ...args], { cwd: box, env: { ...env, ...opts.env }, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+        const child = execFile(process.execPath, [CLI, ...args], { cwd: opts.cwd ?? box, env: { ...env, ...opts.env }, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
           resolve({ stdout, stderr, code: err ? ((err as { code?: number }).code ?? 1) : 0 }),
         );
         child.stdin!.end('');
@@ -332,6 +332,23 @@ describe.skipIf(!READY)('native actions and local zoom on migrated graphs, with 
     expect(nativeCheck({ serviceId: service!.managed.serviceId, graphId: B }, checkoutA)).toMatchObject({ ok: false, code: 'ORK_NATIVE_UNAVAILABLE' });
     expect(nativeCheck({ serviceId: 'svc_ffffffffffffffff', graphId: A }, checkoutA)).toMatchObject({ ok: false, code: 'ORK_NATIVE_UNAVAILABLE' });
     expect(total()).toBe(before);
+    daemonless();
+  });
+
+  it('installing skill files is a source-checkout action: the association\'s checkout or an explicit --dir, never the working directory', async () => {
+    const refused = await json(['--graph', `htpc:${B}`, 'write-skill']);
+    expect(refused.run.code).toBe(1);
+    expect(refused.out.error.code).toBe('ORK_NATIVE_UNAVAILABLE');
+    expect(existsSync(join(box, '.claude'))).toBe(false);
+    ok(await ork(['--graph', `htpc:${B}`, 'write-skill', '--print']));
+    const explicit = join(box, 'explicit-skills');
+    ok((await json(['--graph', `htpc:${B}`, 'write-skill', '--dir', explicit])).run);
+    expect(existsSync(join(explicit, 'ork', 'SKILL.md'))).toBe(true);
+    // From inside an associated checkout: into the association's own directory.
+    const inside = await json(['write-skill'], { cwd: join(checkoutA, 'sub') });
+    ok(inside.run);
+    expect(existsSync(join(checkoutA, '.claude', 'skills', 'ork', 'SKILL.md'))).toBe(true);
+    expect(existsSync(join(checkoutA, 'sub', '.claude'))).toBe(false);
     daemonless();
   });
 
