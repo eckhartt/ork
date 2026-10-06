@@ -14,6 +14,7 @@ import {
   type TerminalShell,
 } from './terminalShell.js';
 import { ACK_CHUNK, readTerminalFrame } from './terminalState.js';
+import { terminalAsk, terminalTrouble, type TerminalAskInput } from './terminalEndpoint.js';
 import { terminalOptions } from './terminalTheme.js';
 import { MaximizeButton } from './MaximizeButton.js';
 import type { Maximized } from './maximize.js';
@@ -98,14 +99,17 @@ export function TerminalPane({
   /**
    * The selected repository's checkout, for the chassis's own decision about
    * where a *new* shell opens: the launch checkout, else this, else the user's
-   * home (specification `01M21RJYQP`, decision 7).
+   * home (specification `01M21RJYQP`, decision 7). On migrated graphs, the
+   * graph on screen and its associated checkout, or unavailable
+   * (`terminalEndpoint.ts`).
    *
    * A ref, and read at the moment the endpoint is asked for, because the ask
    * must not re-run when the selection moves: the shell is the window's, and a
    * second ask gets the endpoint that already exists whatever it names here.
    */
-  const selectedRef = useRef<string | null>(null);
-  selectedRef.current = useOrk().repo.path;
+  const ork = useOrk();
+  const selectedRef = useRef<TerminalAskInput>(ork);
+  selectedRef.current = ork;
   const [trouble, setTrouble] = useState<string | null>(null);
   /**
    * The shell's parting words, or null while it is alive. This is the whole of
@@ -244,10 +248,11 @@ export function TerminalPane({
     const observer = new ResizeObserver(refit);
     observer.observe(host);
 
-    void invoke<{ url: string; shell?: unknown; note?: unknown }>('terminal_endpoint', {
-      selected: selectedRef.current,
-      shell: shellRef.current,
-    })
+    // A window on migrated graphs asks for its shell by the graph on screen;
+    // with no associated checkout the chassis answers unavailable, and says
+    // so in the pane rather than opening a shell anywhere else.
+    const ask = terminalAsk(selectedRef.current, shellRef.current);
+    void invoke<{ url: string; shell?: unknown; note?: unknown }>(ask.command, ask.args)
       .then((endpoint) => {
         if (closed) return;
         setRunning(readTerminalShell(endpoint.shell));
@@ -292,7 +297,9 @@ export function TerminalPane({
         };
       })
       .catch((err: unknown) => {
-        setTrouble(err instanceof Error ? err.message : String(err));
+        const said = terminalTrouble(err);
+        if (said.unavailable && !closed) term.write(`\x1b[33munavailable: ${said.message}\x1b[0m\r\n`);
+        setTrouble(said.unavailable ? 'unavailable for this graph on this device' : said.message);
       });
 
     return () => {

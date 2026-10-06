@@ -208,3 +208,71 @@ describe('while open', () => {
     expect(t.saved.at(-1)).toEqual({ open: [{ kind: 'registration', id: K2 }], selected: { kind: 'registration', id: K2 } });
   });
 });
+
+describe('a graph by identity: a local zoom target, and its checkout (01M44WRW8H)', () => {
+  function withAssociations(associations: Array<{ checkout: string; profileId: string; serviceId: string; graphId: string }> | Error, profiles?: Array<{ profileId: string; serviceId: string }>) {
+    const t = setup(profiles === undefined ? {} : { profiles });
+    const bridge = (t.window as unknown as { deps: { plane: { bridge: Record<string, unknown> } } }).deps.plane.bridge;
+    bridge.settings = async () => {
+      t.log.push('settings');
+      if (associations instanceof Error) throw associations;
+      return { associations };
+    };
+    return t;
+  }
+
+  it('opens by key through the one profile for its service, with the one associated checkout', async () => {
+    const t = withAssociations([{ checkout: '/work/plans', profileId: 'htpc', serviceId: SVC, graphId: G1 }]);
+    await t.window.restore();
+    await t.window.openKey(K1);
+    expect(t.log).toContain(`plane.open ${K1} via htpc`);
+    expect(t.entries.get(K1)!.checkout).toBe('/work/plans');
+    expect(t.window.repos.open.find((r) => r.registration === K1)).toMatchObject({ path: '/work/plans', name: 'plans', state: 'ready' });
+    // Nothing was routed from a path: the key alone opened it.
+    expect(t.log.some((l) => l.startsWith('route '))).toBe(false);
+  });
+
+  it('no association, two of them, or unreadable records: the graph opens with no checkout', async () => {
+    for (const associations of [
+      [],
+      [
+        { checkout: '/work/a', profileId: 'htpc', serviceId: SVC, graphId: G1 },
+        { checkout: '/work/b', profileId: 'htpc', serviceId: SVC, graphId: G1 },
+      ],
+      [{ checkout: '/work/other', profileId: 'htpc', serviceId: SVC, graphId: G2 }],
+      new Error('unreadable'),
+    ]) {
+      const t = withAssociations(associations);
+      await t.window.restore();
+      await t.window.openKey(K1);
+      expect(t.entries.get(K1)!.checkout).toBeNull();
+      expect(t.window.repos.open.find((r) => r.registration === K1)).toMatchObject({ path: K1, state: 'ready' });
+    }
+  });
+
+  it('a stored graph gets its associated checkout back on restore', async () => {
+    const t = withAssociations([{ checkout: '/work/plans', profileId: 'htpc', serviceId: SVC, graphId: G1 }]);
+    (t.window as unknown as { deps: { readStateStrict: () => Promise<ApplicationState> } }).deps.readStateStrict = async () => state([K1, K2], K1);
+    await t.window.restore();
+    expect(t.entries.get(K1)!.checkout).toBe('/work/plans');
+    expect(t.entries.get(K2)!.checkout).toBeNull();
+  });
+
+  it('with no profile for the service, nothing opens and the reason is kept', async () => {
+    const t = withAssociations([], [{ profileId: 'other', serviceId: 'svc_ffffffffffffffff' }]);
+    await t.window.restore();
+    await t.window.openKey(K1);
+    expect(t.log.some((l) => l.startsWith('plane.open'))).toBe(false);
+    expect(t.window.repos.open.find((r) => r.path === K1)).toMatchObject({ registration: null, code: NOT_ASSOCIATED });
+  });
+
+  it('a key that is not a migrated graph opens nothing, and one before the restore waits for it', async () => {
+    const t = withAssociations([]);
+    await t.window.openKey('/work/plans');
+    await t.window.openKey(K1);
+    expect(t.log.some((l) => l.startsWith('plane.open'))).toBe(false);
+    await t.window.restore();
+    expect(t.log).toContain(`plane.open ${K1} via htpc`);
+    expect(t.log.filter((l) => l.startsWith('plane.open'))).toHaveLength(1);
+  });
+});

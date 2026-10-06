@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { readFolds, writeFolds } from './folds.js';
+import { openableHref } from './linkSafety.js';
 import {
   isTaskList,
   parseMarkdown,
@@ -246,12 +247,23 @@ function inlineElement(node: Inline, ctx: Ctx): ReactNode {
           <InlineRun nodes={node.children} ctx={ctx} />
         </s>
       );
-    case 'link':
+    case 'link': {
+      // Only a web or mail address is a link anything opens; any other
+      // scheme or path from a body stays inert text (`linkSafety.ts`).
+      const href = openableHref(node.href);
+      if (href === null) {
+        return (
+          <span className={STYLE.link} title={`not opened from a node body: ${node.href}`}>
+            <InlineRun nodes={node.children} ctx={ctx} />
+          </span>
+        );
+      }
       return (
-        <a href={node.href} target="_blank" rel="noopener noreferrer" className={STYLE.link} style={LINK_STYLE}>
+        <a href={href} target="_blank" rel="noopener noreferrer" className={STYLE.link} style={LINK_STYLE}>
           <InlineRun nodes={node.children} ctx={ctx} />
         </a>
       );
+    }
     case 'node-ref':
       return <NodeRef node={node} ctx={ctx} />;
   }

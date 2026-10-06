@@ -66,6 +66,13 @@ export interface NavPorts {
   snapshotFor: (registration: string) => GraphSnapshot | null;
   /** Ask the service for a repository this window does not have open. */
   openRepository: (path: string) => void;
+  /**
+   * Open a graph this window does not have, by its key alone — a migrated
+   * graph through this device's own profile for its service (`01M44WRW8H`).
+   * Absent, or false, where the window has no such thing: the legacy window
+   * opens repositories by checkout only.
+   */
+  openGraph?: (registration: string) => boolean;
   /** Show one this window has open. Never reloads anything. */
   selectRepository: (key: string) => void;
   /** One registration's tab store, seeded from its restored arrangement. */
@@ -109,14 +116,26 @@ export async function navigateTo(ports: NavPorts, target: NavTarget): Promise<Na
     // (decision 8) — so this window opens it, which is a thing the reader did
     // not ask for and which therefore has to be undoable: the selection this
     // started with is put back below if the Open does not reach `ready`.
-    if (target.checkout === '') {
+    //
+    // A local zoom for a migrated graph names no checkout at all, on purpose:
+    // the window opens that graph by identity (`openGraph`), never from a
+    // path somebody handed it.
+    const byIdentity = target.checkout === '' && ports.openGraph !== undefined;
+    if (target.checkout === '' && !byIdentity) {
       return refused(
         'this window does not have that repository open, and the service named no checkout to ' +
           'open it from',
       );
     }
     const wasSelected = selectedRepo(ports.repos())?.key ?? null;
-    ports.openRepository(target.checkout);
+    if (byIdentity) {
+      if (!ports.openGraph!(target.registration)) {
+        return refused('this window does not have that graph open and cannot open it by its identity');
+      }
+    } else {
+      ports.openRepository(target.checkout);
+    }
+    const openedFrom = byIdentity ? target.registration : target.checkout;
     entry = await until(
       () => {
         const now = ports.repos();
@@ -126,7 +145,7 @@ export async function navigateTo(ports: NavPorts, target: NavTarget): Promise<Na
         // answers with a registration. A refusal never grows one, so this is
         // the only side the failure arrives on.
         const pending = now.open.find(
-          (repo) => repo.path === target.checkout && repo.registration === null,
+          (repo) => repo.path === openedFrom && repo.registration === null,
         );
         return pending !== undefined && pending.state !== 'opening' ? pending : null;
       },
@@ -141,7 +160,7 @@ export async function navigateTo(ports: NavPorts, target: NavTarget): Promise<Na
       if (wasSelected !== null && repoAt(ports.repos(), wasSelected) !== null) {
         ports.selectRepository(wasSelected);
       }
-      return refused(reasonFor(entry, target.checkout));
+      return refused(reasonFor(entry, openedFrom));
     }
   }
   if (!isReady(entry.state)) return refused(reasonFor(entry, target.checkout));

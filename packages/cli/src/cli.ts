@@ -4,6 +4,7 @@ import {
   ALL_OPS,
   EXIT_UNKNOWN,
   homeOf,
+  isUnknownOutcome,
   DEFAULT_CONFIG_YML,
   DEFAULT_PROMPTS,
   MIGRATION_RECORD_FILE,
@@ -110,6 +111,7 @@ import {
   remoteSearch,
   remoteSync,
   remoteTaxonomy,
+  remoteZoom,
   type RemoteTypeAdditions,
 } from './remoteCommands.js';
 import type { RemoteSession } from './remote.js';
@@ -205,6 +207,17 @@ async function withRemote(
   } catch (err) {
     failRemote(err, json);
   }
+}
+
+/**
+ * A local refusal with its typed details — `ORK_NO_UI`, the window's own
+ * refusals — exiting 3 for the unknown classes and 1 otherwise, as `fail` does.
+ */
+function refuseLocal(err: OrkError, json: boolean): never {
+  const details = (err as { details?: Record<string, unknown> }).details;
+  if (json) printJson({ error: { code: err.code, message: err.message, ...(details === undefined ? {} : { details }) } });
+  else process.stderr.write(`ork: ${err.message}\n`);
+  process.exit(isUnknownOutcome(err.code) ? EXIT_UNKNOWN : 1);
 }
 
 /** Refuse a command for a migrated graph, with whatever typed details the refusal carries. */
@@ -847,9 +860,14 @@ program
   .action(async (ref: string, opts: { newTab?: boolean; json?: boolean }) => {
     const route = routeOrFail(!!opts.json);
     if (route.kind === 'remote') {
-      // Local desktop navigation for a migrated graph is not built, and the
-      // daemon is never its stand-in.
-      refuseRemote(localRefusal(route, 'zoom', 'local desktop navigation for a migrated graph is not available yet, and the local daemon is never used for it'), !!opts.json);
+      // Local desktop navigation by owner-only IPC to this home's window; the
+      // daemon is never its stand-in, and the service only resolves the ref.
+      try {
+        return await remoteZoom(openRemote(route), ref, { newTab: !!opts.newTab, json: !!opts.json, home: orkHome() });
+      } catch (err) {
+        if (err instanceof OrkError) refuseLocal(err, !!opts.json);
+        failRemote(err, !!opts.json);
+      }
     }
     return withClient(!!opts.json, async ({ client, json }) => {
       // Resolved first, so a typo is a typo whether or not the app is running.

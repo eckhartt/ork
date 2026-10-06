@@ -747,6 +747,8 @@ export function CanvasPage({
         followEnabled={followEnabled}
         onToggleFollow={() => setFollow(!followEnabled)}
         atcHealth={atcHealth}
+        // A window on migrated graphs has no Follow and no presence in v1.
+        followSupported={!direct}
         // The canvas's maximize, in the view group: it is the one of the four
         // regions with no header of its own to carry it, and the rail is the
         // one surface that stays put while anything is maximized.

@@ -1,4 +1,12 @@
-import { DEFAULT_PROMPTS, OrkError, missingSeedTypes, type NodeFrontmatter, type OrkConfig } from '@ork/core';
+import {
+  DEFAULT_PROMPTS,
+  ORK_NAV_REFUSED,
+  ORK_NAV_TARGET_INVALID,
+  OrkError,
+  missingSeedTypes,
+  type NodeFrontmatter,
+  type OrkConfig,
+} from '@ork/core';
 import {
   RemoteError,
   bindingKeyVersion,
@@ -10,6 +18,7 @@ import {
   type RemoteNode,
 } from '@ork/core/remote';
 import { listQueryFromFlags, searchQueryFromFlags, type Filters } from './listing.js';
+import { requireWindow, sendLocalNavigation, type LocalNavDeps } from './localNav.js';
 import {
   newOperationId,
   nodeAfter,
@@ -103,7 +112,11 @@ export const REMOTE_COMMANDS: Readonly<Record<string, RemoteRouting>> = {
   tether: { kind: 'unsupported', note: 'observation is outside v1: unsupported, liveness unknown' },
   untether: { kind: 'unsupported', note: 'observation is outside v1: unsupported, liveness unknown' },
   tethers: { kind: 'unsupported', note: 'observation is outside v1: unsupported, liveness unknown' },
-  zoom: { kind: 'unsupported', note: 'local desktop navigation for a migrated graph is not built; never the daemon' },
+  zoom: {
+    kind: 'operation',
+    operations: ['resolve'],
+    note: "the ref is resolved by the service; the navigation itself is owner-only local IPC to this home's window — never the daemon, never the service",
+  },
   init: { kind: 'refused', note: 'would seed a local data branch for a migrated graph' },
   'migrate (format, --shared-daemon)': { kind: 'refused', note: 'local maintenance of a graph the service owns' },
   'daemon start': { kind: 'refused', note: 'would start a local graph writer for a migrated checkout' },
@@ -675,6 +688,68 @@ export async function remoteSync(session: RemoteSession, json: boolean): Promise
 }
 
 // ── unsupported and local-only ────────────────────────────────────────
+
+/**
+ * `ork zoom` for a migrated graph: point this home's open window at a node,
+ * locally, with no daemon (ticket `01M44WRW8H`; specification `01M44SZ5ZZ`
+ * §4 and §8).
+ *
+ * In this order, so the cheap local answer comes first and nothing leaves the
+ * device for a window that is not there:
+ *
+ * 1. **A window.** No compatible window holding this home is `ORK_NO_UI`,
+ *    before anything is read or written — no window and no daemon is
+ *    started, and the service hears nothing.
+ * 2. **The node.** The ref is resolved by the graph's service, exactly as
+ *    `ork show` resolves it, so a typo is `ORK_NOT_FOUND` and the window is
+ *    only ever handed a full node ID.
+ * 3. **The navigation.** Service, graph and node IDs and a navigation ID go
+ *    to the window over owner-only local IPC (`localNav.ts`). Its answer is
+ *    reported as the daemon's always was: navigated; `ORK_NAV_REFUSED` and
+ *    `ORK_NAV_TARGET_INVALID` with its reason; `ORK_UNKNOWN_DELIVERY` (exit
+ *    3) when it took the request and did not answer.
+ *
+ * Nothing in it writes the graph, starts or signals a process, or touches
+ * ATC; the window opens the graph through this device's own profile for that
+ * service, and no path is carried either way.
+ */
+export async function remoteZoom(
+  session: RemoteSession,
+  ref: string,
+  opts: { newTab: boolean; json: boolean; home: string },
+  deps: LocalNavDeps = {},
+): Promise<void> {
+  const home = requireWindow(opts.home);
+  const answer = await session.client.resolve(session.selection.graphId, ref);
+  observe(session, answer.generation);
+  const fm = answer.result.node.fm as Record<string, unknown>;
+  const id = String(fm.id);
+  const labels = labelsOf(session, answer);
+  const result = await sendLocalNavigation(
+    home,
+    { serviceId: session.selection.serviceId, graphId: session.selection.graphId, nodeId: id, form: opts.newTab ? 'new-tab' : 'plain' },
+    deps,
+  );
+  // The window's three answers, and only the first is a success — reported
+  // before anything is printed, so `--json` is one document.
+  if (result.outcome === 'refused') {
+    throw Object.assign(
+      new OrkError(`the ork window would not navigate to ${shortId(id)}: ${result.reason ?? 'it did not say why'}`, ORK_NAV_REFUSED),
+      { details: { ...labels, id, navigation: result.navigation } },
+    );
+  }
+  if (result.outcome === 'invalid') {
+    throw Object.assign(
+      new OrkError(
+        `the ork window reached that graph and could not navigate to ${shortId(id)}: ${result.reason ?? 'the node is not there'}`,
+        ORK_NAV_TARGET_INVALID,
+      ),
+      { details: { ...labels, id, navigation: result.navigation } },
+    );
+  }
+  if (opts.json) printJson({ id, newTab: opts.newTab, navigation: result.navigation, outcome: result.outcome, reason: result.reason, ...labels });
+  else process.stdout.write(`zoomed ${shortId(id)}${opts.newTab ? ' in a new tab' : ''} — ${String(fm.title)}\n`);
+}
 
 /**
  * The observation commands for a migrated graph: tethers are machine-local

@@ -682,6 +682,13 @@ export interface OrkConnection {
    * and no daemon is involved. Absent on the legacy daemon connection.
    */
   direct?: boolean;
+  /**
+   * Open a migrated graph by its window key (`remote:<service>/<graph>`)
+   * through this device's one profile for that service — how a local zoom
+   * reaches a graph the window does not have open (`01M44WRW8H`). No path is
+   * involved. False when it cannot: the legacy connection has no such thing.
+   */
+  openGraph?: (key: string) => boolean;
 }
 
 const Ctx = createContext<OrkConnection | null>(null);

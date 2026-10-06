@@ -170,6 +170,14 @@ export interface FilterRailProps {
    */
   atcHealth: AtcWireState;
   /**
+   * False on a window on migrated graphs: Follow and atc presence are not
+   * part of v1 there (specification `01M44SZ5ZZ` §4, §8 — "Automatic Follow
+   * is disabled"), so the control is drawn inert and says liveness is
+   * unknown, rather than "following" a fleet nothing reports. Absent means
+   * supported: the local-service window, unchanged.
+   */
+  followSupported?: boolean;
+  /**
    * Whether the canvas has the whole workspace — the terminal, the node panel
    * and the activity feed stepped aside.
    *
@@ -213,6 +221,10 @@ const FOLLOW_HEALTH_TITLE = {
   lost: ' — the connection to atc was lost; presence and follows return when it does',
   never: ' — atc has not been seen on this machine; following engages when it runs',
 } as const;
+
+/** The follow control on a window where v1 has no Follow at all. */
+export const FOLLOW_UNSUPPORTED_TITLE =
+  'follow atc is not available for remote graphs in v1 — no presence is reported, so liveness is unknown and nothing moves this window';
 
 const LOCK_TITLE = {
   off: 'camera lock — hold the view still: focus, drill-in, links and layout changes stop moving it',
@@ -988,6 +1000,7 @@ export function FilterRail({
   followEnabled,
   onToggleFollow,
   atcHealth,
+  followSupported = true,
   canvasMaximized,
   onToggleCanvasMaximize,
 }: FilterRailProps) {
@@ -1162,11 +1175,16 @@ export function FilterRail({
    * still works (a deliberate OFF is remembered for the day atc appears),
    * but nothing about it warns.
    */
-  const followTitle =
-    (followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off) +
-    (atcHealth === 'connected' ? '' : FOLLOW_HEALTH_TITLE[atcHealth]);
+  const followTitle = !followSupported
+    ? FOLLOW_UNSUPPORTED_TITLE
+    : (followEnabled ? FOLLOW_TITLE.on : FOLLOW_TITLE.off) +
+      (atcHealth === 'connected' ? '' : FOLLOW_HEALTH_TITLE[atcHealth]);
+  // Unsupported reads exactly like `never`: plain and neutral, never filled
+  // — and inert, because there is nothing to follow.
   const followHealthStyle: CSSProperties | null =
-    atcHealth === 'lost'
+    !followSupported
+      ? { borderColor: 'var(--color-ink-800)', background: undefined, color: 'var(--color-ink-500)', cursor: 'default' }
+      : atcHealth === 'lost'
       ? {
           borderColor: 'var(--color-danger)',
           background: undefined,
@@ -1183,7 +1201,9 @@ export function FilterRail({
   const followToggle = (
     <button
       type="button"
-      onClick={onToggleFollow}
+      onClick={followSupported ? onToggleFollow : undefined}
+      disabled={!followSupported}
+      aria-disabled={!followSupported}
       title={followTitle}
       className="flex h-[26px] w-full items-center justify-center gap-[7px] rounded-[5px] border text-xs hover:text-ink-50"
       style={
@@ -1194,8 +1214,8 @@ export function FilterRail({
         }
       }
     >
-      <FollowIcon on={followEnabled} />
-      {followEnabled ? 'following atc' : 'follow atc'}
+      <FollowIcon on={followSupported && followEnabled} />
+      {!followSupported ? 'follow: unsupported' : followEnabled ? 'following atc' : 'follow atc'}
     </button>
   );
 
@@ -1361,9 +1381,9 @@ export function FilterRail({
             title={followTitle}
             active={followEnabled && followHealthStyle === null}
             style={followHealthStyle ?? undefined}
-            onClick={onToggleFollow}
+            onClick={followSupported ? onToggleFollow : () => {}}
           >
-            <FollowIcon on={followEnabled} />
+            <FollowIcon on={followSupported && followEnabled} />
           </StripButton>
           {/* And on the strip too, for the strongest form of that reason: a
               maximized canvas has swallowed the panes, and this button is the

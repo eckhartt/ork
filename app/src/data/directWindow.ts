@@ -34,9 +34,22 @@ import {
  *   ready, so nothing mounts over defaults.
  * - An explicit launch or Open target beats the stored selection.
  * - A graph that comes back live has its unsettled drafts reconciled.
+ * - A graph reopened by identity — from the stored list, or by a local zoom
+ *   (`01M44WRW8H`) — gets back its local checkout only from this device's
+ *   own association records, and only when exactly one names it. A graph
+ *   with none is still fully viewable and editable; its native actions are
+ *   what answer unavailable.
  */
 
 export const NOT_ASSOCIATED = 'ORK_REMOTE_NOT_CONFIGURED';
+
+/** One checkout association, as this device records it. */
+export interface Association {
+  checkout: string;
+  profileId: string;
+  serviceId: string;
+  graphId: string;
+}
 
 export interface LaunchTargetLike {
   path: string | null;
@@ -46,7 +59,12 @@ export interface LaunchTargetLike {
 
 export interface DirectWindowDeps {
   plane: Pick<RemotePlane, 'open' | 'close' | 'entry' | 'all' | 'subscribe'> & {
-    bridge: { route(target: { checkout: string }): Promise<RouteAnswer>; profiles(): Promise<{ profiles: Array<{ profileId: string; serviceId: string }> }> };
+    bridge: {
+      route(target: { checkout: string }): Promise<RouteAnswer>;
+      profiles(): Promise<{ profiles: Array<{ profileId: string; serviceId: string }> }>;
+      /** This device's connection records; only its associations are read here. */
+      settings?(): Promise<{ associations: Association[] }>;
+    };
   };
   readStateStrict(): Promise<ApplicationState>;
   readView(key: string): Promise<unknown>;
@@ -72,6 +90,7 @@ export class DirectWindow {
   private explicit = false;
   private stored: string | null = null;
   private waiting: LaunchTargetLike[] = [];
+  private waitingKeys: string[] = [];
   private readonly availability = new Map<string, string>();
   source: LaunchSource = 'boot';
 
@@ -140,14 +159,16 @@ export class DirectWindow {
     });
     const refs = stored.open.map((entry) => refOfKey(entry.id)).filter((ref): ref is GraphRef => ref !== null);
     let profiles: Array<{ profileId: string; serviceId: string }> = [];
+    let associations: Association[] = [];
     if (refs.length > 0) {
       try {
         profiles = (await this.deps.plane.bridge.profiles()).profiles;
       } catch {
         profiles = [];
       }
+      associations = await this.associations();
     }
-    await Promise.all(refs.map((ref) => this.reopenStored(ref, profiles)));
+    await Promise.all(refs.map((ref) => this.reopenStored(ref, profiles, associations)));
     if (!this.explicit) {
       const wanted = stored.selected?.id ?? null;
       this.update((state) => {
@@ -157,6 +178,40 @@ export class DirectWindow {
     }
     const waiting = this.waiting.splice(0);
     for (const target of waiting) await this.applyTarget(target);
+    for (const key of this.waitingKeys.splice(0)) await this.openKey(key);
+  }
+
+  /** This device's associations, or none when they cannot be read: then nothing gets a checkout. */
+  private async associations(): Promise<Association[]> {
+    const bridge = this.deps.plane.bridge;
+    if (bridge.settings === undefined) return [];
+    try {
+      return (await bridge.settings()).associations;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * A graph by its window key — what a local zoom names — opened through the
+   * one profile on this device for its service, exactly as a stored graph
+   * reopens. No path is involved; a key that is not a migrated graph's opens
+   * nothing. Held until the stored arrangement is read, like a launch target.
+   */
+  async openKey(key: string): Promise<void> {
+    const ref = refOfKey(key);
+    if (ref === null) return;
+    if (!this.restored) {
+      this.waitingKeys.push(key);
+      return;
+    }
+    let profiles: Array<{ profileId: string; serviceId: string }> = [];
+    try {
+      profiles = (await this.deps.plane.bridge.profiles()).profiles;
+    } catch {
+      profiles = [];
+    }
+    await this.reopenStored(ref, profiles, await this.associations());
   }
 
   /** A launch or Open target from the chassis; held until the stored arrangement is read. */
@@ -210,7 +265,11 @@ export class DirectWindow {
   }
 
   /** A stored graph: reopened through the one profile on this device that names its service. */
-  async reopenStored(ref: GraphRef, profiles: Array<{ profileId: string; serviceId: string }>): Promise<void> {
+  async reopenStored(
+    ref: GraphRef,
+    profiles: Array<{ profileId: string; serviceId: string }>,
+    associations: Association[] = [],
+  ): Promise<void> {
     const key = remoteKey(ref);
     const step = openRepo(this.state, key);
     this.update(() => step.state);
@@ -228,7 +287,13 @@ export class DirectWindow {
       );
       return;
     }
-    await this.openGraph(step.key, { profileId: naming[0]!.profileId, ...ref }, null, ref.graphId);
+    const profileId = naming[0]!.profileId;
+    const associated = associations.filter(
+      (a) => a.profileId === profileId && a.serviceId === ref.serviceId && a.graphId === ref.graphId,
+    );
+    const checkout = associated.length === 1 ? associated[0]!.checkout : null;
+    const name = checkout?.split('/').filter(Boolean).pop() ?? ref.graphId;
+    await this.openGraph(step.key, { profileId, ...ref }, checkout, name);
   }
 
   /** Open one graph by identity: its view, then the plane, then its durable drafts, then ready. */

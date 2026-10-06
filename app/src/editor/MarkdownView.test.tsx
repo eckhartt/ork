@@ -19,6 +19,17 @@ describe('MarkdownView', () => {
     expect(out).toContain('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;');
   });
 
+  it('opens only web and mail links; a file, app, script or relative link from a body is inert text', () => {
+    const out = html('[spec](https://example.com/spec) [mail](mailto:a@b.c) [f](file:///etc/passwd) [app](vscode://open?x) [rel](../secrets) [js](javascript:alert(1))');
+    expect(out).toContain('href="https://example.com/spec"');
+    expect(out).toContain('href="mailto:a@b.c"');
+    for (const inert of ['file:///etc/passwd', 'vscode://open?x', '../secrets', 'javascript:alert(1)']) {
+      expect(out).not.toContain(`href="${inert}"`);
+      expect(out).toContain(`not opened from a node body: ${inert}`);
+    }
+    expect(out.match(/<a /g)).toHaveLength(2);
+  });
+
   it('typesets each heading level at its own size, each in a bordered box', () => {
     const one = html('# one');
     const two = html('## two');

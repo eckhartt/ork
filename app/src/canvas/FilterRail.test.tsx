@@ -126,6 +126,27 @@ describe('the follow toggle in the rail', () => {
   });
 });
 
+describe('the follow control on a window on migrated graphs', () => {
+  // Specification `01M44SZ5ZZ` §4 and §8 (`01M44WRW8H`): Follow and presence
+  // are unsupported in v1, liveness unknown — never "following", never on
+  // from a stored or historical state, and nothing to click.
+  it('is inert and says unsupported with liveness unknown, in both shapes, whatever the toggle holds', () => {
+    for (const collapsed of [false, true]) {
+      for (const followEnabled of [true, false]) {
+        const markup = render({ collapsed, followEnabled, followSupported: false, atcHealth: 'connected' });
+        expect(markup).toContain('liveness is unknown');
+        expect(markup).not.toContain('following atc');
+        expect(markup).not.toContain('switching sessions there');
+        const button = markup.split('<button').find((chunk) => chunk.includes('liveness is unknown'));
+        expect(button).toBeDefined();
+        expect(button).not.toContain('background:var(--color-ink-800)');
+      }
+    }
+    expect(render({ followSupported: false })).toContain('follow: unsupported');
+    expect(render({ followSupported: false }).split('<button').find((c) => c.includes('follow: unsupported'))).toContain('disabled');
+  });
+});
+
 describe('the follow control doubles as the atc health indicator', () => {
   // Ruling `01m1eb007s`: no new chrome — the follow control carries the
   // health. Dimmed/warn on `lost`, plain neutral on `never`, and a user who

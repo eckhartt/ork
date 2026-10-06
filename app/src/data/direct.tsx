@@ -205,8 +205,14 @@ export function DirectOrkProvider({ children, deps = {} }: { children: ReactNode
       rpcOnUnload: () => false,
       subscribe: (listener: (event: ServerEvent) => void) =>
         plane.onGraphEvent((event) => listener(event as unknown as ServerEvent)),
-      // Local navigation IPC is separate scope; nothing answers for it here.
+      // No daemon sends this window a navigation; a local zoom is answered
+      // to the chassis by the navigation driver (`nav/localNav.ts`).
       answerNavigation: () => {},
+      openGraph: (key: string) => {
+        if (!isRemoteKey(key)) return false;
+        void window.openKey(key);
+        return true;
+      },
       direct: true,
     }),
     [status, error, selectedEntry, repo, repos, graphs, plane, window, rpc, rpcOn],

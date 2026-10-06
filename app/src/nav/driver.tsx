@@ -1,10 +1,21 @@
 import { useEffect, useRef } from 'react';
 import type { ServerEvent } from '@ork/core/types';
 import { presenceStore } from '../canvas/presence.js';
+import { hasChassis, listenForThisWindow } from '../data/chassis.js';
 import { useOrk, type OrkConnection } from '../data/connection.js';
+import { chassisInvoke } from '../launch/open.js';
 import { repositoryTabStore } from '../tabs/registry.js';
 import { FollowDebounce } from './attach.js';
 import { followStore } from './follow.js';
+import {
+  LEGACY_WINDOW_REFUSAL,
+  LOCAL_NAV_ANSWER,
+  LOCAL_NAV_EVENT,
+  localTarget,
+  readLocalNavigation,
+  type LocalNavigation,
+  type LocalNavigationAnswer,
+} from './localNav.js';
 import { navigateTo, type NavPorts, type NavResult, type NavTarget } from './navigate.js';
 
 /**
@@ -40,6 +51,7 @@ export function portsFor(read: () => OrkConnection, wait?: NavPorts['sleep']): N
     repos: () => read().repos,
     snapshotFor: (registration) => read().graphs.get(registration)?.snapshot ?? null,
     openRepository: (path) => read().openRepository(path),
+    openGraph: (registration) => read().openGraph?.(registration) ?? false,
     selectRepository: (key) => read().selectRepository(key),
     tabsFor: (registration, at) => repositoryTabStore(registration, at),
     ...(wait ? { sleep: wait } : {}),
@@ -49,6 +61,13 @@ export function portsFor(read: () => OrkConnection, wait?: NavPorts['sleep']): N
 export interface NavigationRuntime {
   /** One fleet or navigation event. */
   handle: (event: ServerEvent) => void;
+  /**
+   * One local zoom from this home's CLI (`01M44WRW8H`), answered through
+   * `answer` by its navigation ID. Performed exactly as a daemon `navigate`
+   * is — same queue, same rules, same camera lock — with the graph found or
+   * opened by identity.
+   */
+  local: (request: LocalNavigation, answer: (result: LocalNavigationAnswer) => void) => void;
   /** Stop watching the toggle. */
   dispose: () => void;
   /** The follow debounce, exposed so a suite can ask whether one is pending. */
@@ -68,6 +87,15 @@ export interface NavigationRuntimeOptions {
   schedule?: (run: () => void, ms: number) => () => void;
   /** Perform one navigation. Injected so a suite can watch what was asked for. */
   perform?: (ports: NavPorts, target: NavTarget) => Promise<NavResult>;
+  /**
+   * Whether this window observes atc at all. False on a window on migrated
+   * graphs: "Tether, untether, tethers, presence and Follow report
+   * unsupported/unknown in v1" and "Automatic Follow is disabled"
+   * (specification `01M44SZ5ZZ` §4, §8). Presence and attachment events are
+   * then dropped unread — none can arrive there, and if one did, no
+   * historical or stray report may ever move the window or paint liveness.
+   */
+  observation?: boolean;
 }
 
 /**
@@ -106,8 +134,10 @@ export function createNavigationRuntime(opts: NavigationRuntimeOptions): Navigat
     if (!on) debounce.cancel();
   });
 
+  const observation = opts.observation ?? true;
   const handle = (event: ServerEvent): void => {
     if (event.type === 'presence' || event.type === 'attach') {
+      if (!observation) return;
       const step = presence.apply(event);
       // A new listener generation is atc having gone away and come back. The
       // attachment a pending follow is holding was reported by a connection
@@ -150,7 +180,15 @@ export function createNavigationRuntime(opts: NavigationRuntimeOptions): Navigat
     }
   };
 
-  return { handle, dispose: unwatch, debounce };
+  const local = (request: LocalNavigation, answer: (result: LocalNavigationAnswer) => void): void => {
+    // An explicit zoom, like the daemon's: it cancels a pending follow.
+    debounce.cancel();
+    run(localTarget(request), (result) =>
+      answer({ navigation: request.navigation, outcome: result.outcome, reason: result.reason }),
+    );
+  };
+
+  return { handle, local, dispose: unwatch, debounce };
 }
 
 /**
@@ -172,11 +210,28 @@ export function NavigationDriver(): null {
     const runtime = createNavigationRuntime({
       ports: portsFor(() => latest.current),
       answer: (result) => latest.current.answerNavigation(result),
+      observation: latest.current.direct !== true,
     });
     const stop = latest.current.subscribe(runtime.handle);
+    // Local zoom (`01M44WRW8H`): the chassis hands over `ork zoom` for a
+    // migrated graph; only a window on remote profiles performs one.
+    let disposed = false;
+    const unlisten = hasChassis()
+      ? listenForThisWindow<unknown>(LOCAL_NAV_EVENT, (payload) => {
+          if (disposed) return;
+          const request = readLocalNavigation(payload);
+          if (request === null) return;
+          const answer = (result: LocalNavigationAnswer) =>
+            void chassisInvoke(LOCAL_NAV_ANSWER, { ...result }).catch(() => {});
+          if (latest.current.direct === true) runtime.local(request, answer);
+          else answer({ navigation: request.navigation, outcome: 'refused', reason: LEGACY_WINDOW_REFUSAL });
+        })
+      : null;
     return () => {
+      disposed = true;
       stop();
       runtime.dispose();
+      void unlisten?.then((off) => off());
     };
     // Once, for the window's life: the ref is what keeps it current.
   }, []);

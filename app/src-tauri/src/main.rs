@@ -21,7 +21,9 @@ mod home;
 mod init;
 mod install;
 mod launch;
+mod local_nav;
 mod menu;
+mod native_actions;
 mod recents;
 mod remote_graph;
 mod service_host;
@@ -90,6 +92,13 @@ struct AppState {
     /// belongs to the open file description, so this must never be dropped
     /// early: dropping it gives the window away.
     _window_lock: Mutex<Option<File>>,
+    /// The local navigation lock (`local_nav.rs`), held for the life of the
+    /// process by the window that owns `home`, and only by it. While it is
+    /// held, `ork zoom` for a migrated graph reaches this window; without it,
+    /// the CLI answers `ORK_NO_UI`.
+    nav_lock: Mutex<Option<File>>,
+    /// The navigations handed to the page and not yet answered.
+    nav_pending: local_nav::Pending,
     /// The repository this window was last pointed at, and the failure
     /// creating one, if any.
     target: Mutex<LaunchTarget>,
@@ -875,6 +884,112 @@ async fn remote_stream_close(
     Ok(())
 }
 
+// ── local zoom and native actions for migrated graphs (`01M44WRW8H`) ────
+
+/// Carries one local navigation to the page: service, graph and node IDs, the
+/// form and the navigation ID — never a path.
+const LOCAL_NAV_EVENT: &str = "ork:local-navigate";
+
+/// Hand every waiting `ork zoom` request to the page, answer the ones this
+/// window will not act on, and forget delivered ones past their deadline.
+///
+/// Only the window holding the local navigation lock takes requests: without
+/// it, no CLI would have written one.
+fn take_navigations(app: &AppHandle) {
+    let state: State<AppState> = app.state();
+    if state.nav_lock.lock().unwrap().is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    state.nav_pending.expire(now);
+    for taken in local_nav::take(&state.home) {
+        match taken {
+            local_nav::Taken::Navigate(navigation) => {
+                state.nav_pending.deliver(&navigation.navigation, now);
+                let id = navigation.navigation.clone();
+                if !emit_to_window(app, LOCAL_NAV_EVENT, navigation) {
+                    // Not delivered, so this is known: nothing moved.
+                    state.nav_pending.settle(&id, now);
+                    let _ = local_nav::answer(
+                        &state.home,
+                        &id,
+                        "refused",
+                        Some("the ork window has no page to navigate yet"),
+                    );
+                }
+            }
+            local_nav::Taken::Invalid { navigation, reason } => {
+                let _ = local_nav::answer(&state.home, &navigation, "invalid", Some(&reason));
+            }
+        }
+    }
+}
+
+/// The page's answer to a local navigation it was handed: navigated, refused
+/// or invalid, with its reason. Accepted only for a navigation this window
+/// delivered, once, within the deadline — anything else writes nothing.
+#[tauri::command]
+fn local_navigation_answer(
+    state: State<AppState>,
+    navigation: String,
+    outcome: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    if !local_nav::OUTCOMES.contains(&outcome.as_str()) {
+        return Err(format!("'{outcome}' is not a navigation outcome"));
+    }
+    if !state.nav_pending.settle(&navigation, std::time::Instant::now()) {
+        return Err("no navigation with that ID is waiting for this window's answer".into());
+    }
+    local_nav::answer(&state.home, &navigation, &outcome, reason.as_deref())
+        .map_err(|err| format!("the answer could not be left for the CLI: {err}"))
+}
+
+/// The terminal for a window on migrated graphs.
+///
+/// A shell the window already has is the window's, and it is returned as it
+/// is: graph navigation never moves, restarts or refuses it. A new one opens
+/// only in the checkout this device associates with the graph on screen —
+/// checked through the CLI's own routing before anything starts — and
+/// otherwise the answer is `ORK_NATIVE_UNAVAILABLE` with the reason. There is
+/// no fallback to the launch directory or the user's home for a migrated
+/// graph, and nothing is ever asked of the service.
+#[tauri::command]
+async fn direct_terminal_endpoint(
+    app: AppHandle,
+    terminal: State<'_, Terminal>,
+    graph: Option<native_actions::DirectGraph>,
+    checkout: Option<String>,
+    shell: Option<String>,
+) -> Result<terminal::Endpoint, native_actions::Unavailable> {
+    if let Some(endpoint) = terminal.existing(LABEL) {
+        return Ok(endpoint);
+    }
+    let handle = app.clone();
+    let verified = blocking(move || {
+        native_actions::verified_checkout(
+            graph.as_ref(),
+            checkout.as_deref(),
+            |request| match bun_binary(&handle) {
+                Ok(bun) => remote_graph::run(&bun, &cli_script(&handle), &child_path(), request),
+                Err(probed) => Err(serde_json::json!({ "message": no_bun_message(&probed) })),
+            },
+            |path| Path::new(path).is_dir(),
+        )
+    })
+    .await
+    .unwrap_or_else(|| {
+        Err(native_actions::Unavailable {
+            code: native_actions::ORK_NATIVE_UNAVAILABLE.into(),
+            message: "the chassis could not check the checkout association; no terminal was started".into(),
+        })
+    })?;
+    let mode = terminal::ShellMode::parse(shell.as_deref());
+    terminal
+        .endpoint(LABEL, terminal::Launch { cwd: Some(verified), mode, path: child_path() })
+        .map_err(|message| native_actions::Unavailable { code: "ORK_TERMINAL".into(), message })
+}
+
 // ── the repository this window shows ────────────────────────────────────
 
 #[tauri::command]
@@ -1559,6 +1674,18 @@ fn main() {
         },
         None => None,
     };
+    // Local navigation belongs to the window that owns the home, and to no
+    // other process: a home this launch could not claim takes no `ork zoom`.
+    let nav_lock = match (&home, &held) {
+        (Some(home), Some(_)) => match local_nav::claim(home) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                eprintln!("ork: local navigation is unavailable for this window: {err}");
+                None
+            }
+        },
+        _ => None,
+    };
     let home = home.unwrap_or_else(|| PathBuf::from("."));
 
     tauri::Builder::default()
@@ -1567,6 +1694,8 @@ fn main() {
         .manage(AppState {
             home,
             _window_lock: Mutex::new(held),
+            nav_lock: Mutex::new(nav_lock),
+            nav_pending: local_nav::Pending::default(),
             target: Mutex::new(LaunchTarget::boot(target.clone())),
             launch_checkout: target,
             stop_sequence: Mutex::new(None),
@@ -1581,9 +1710,11 @@ fn main() {
             daemon_endpoint,
             device_state,
             device_state_test_associations,
+            direct_terminal_endpoint,
             drafts_flushed,
             init_repo,
             launch_target,
+            local_navigation_answer,
             open_repo,
             pick_repo,
             quit_discarding,
@@ -1627,9 +1758,10 @@ fn main() {
                 reconnect_now(&seeding);
             });
 
-            // Second launches, forwarded. A poll rather than a socket: an Ork
-            // home may sit at a path longer than a `sun_path`, which is exactly
-            // the case testing gate 1 requires to work, and Rust's own
+            // Second launches, forwarded, and `ork zoom` for a migrated graph
+            // (`local_nav.rs`). A poll rather than a socket: an Ork home may
+            // sit at a path longer than a `sun_path`, which is exactly the
+            // case testing gate 1 requires to work, and Rust's own
             // `UnixStream` cannot address one.
             let watching = handle.clone();
             let home = {
@@ -1640,6 +1772,7 @@ fn main() {
                 for request in single::take_requests(&home) {
                     forwarded(&watching, request);
                 }
+                take_navigations(&watching);
                 std::thread::sleep(single::POLL);
             });
             Ok(())

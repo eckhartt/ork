@@ -794,16 +794,26 @@ fn attach_or_start<S>(
     current: impl Fn(&S) -> Resolved,
 ) -> Result<Endpoint, String> {
     let mut sessions = sessions.lock().unwrap();
-    if let Some(open) = sessions.get(window) {
-        // The endpoint names the shell that is THERE — which a switch may have
-        // changed since the start — not the one this page would now prefer.
-        let (shell, note) = current(&open.session);
-        return Ok(Endpoint { shell: shell.as_str().to_string(), note, ..open.endpoint.clone() });
+    if let Some(endpoint) = attached(&sessions, window, &current) {
+        return Ok(endpoint);
     }
     let cwd = launch.cwd.clone();
     let (endpoint, session) = start(launch)?;
     sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), cwd, session });
     Ok(endpoint)
+}
+
+/// The endpoint of the shell `window` already has, or none. Never starts one.
+fn attached<S>(
+    sessions: &HashMap<String, Open<S>>,
+    window: &str,
+    current: impl Fn(&S) -> Resolved,
+) -> Option<Endpoint> {
+    let open = sessions.get(window)?;
+    // The endpoint names the shell that is THERE — which a switch may have
+    // changed since the start — not the one this page would now prefer.
+    let (shell, note) = current(&open.session);
+    Some(Endpoint { shell: shell.as_str().to_string(), note, ..open.endpoint.clone() })
 }
 
 /// The chassis's terminals: nothing until a page asks, one session per window
@@ -823,6 +833,16 @@ impl Terminal {
     /// later ask is told what is there.
     pub fn endpoint(&self, window: &str, launch: Launch) -> Result<Endpoint, String> {
         attach_or_start(&self.sessions, window, launch, start, |session| {
+            session.resolved.lock().unwrap().clone()
+        })
+    }
+
+    /// The endpoint of the shell `window` already has, or none — never a new
+    /// shell. A window on migrated graphs asks this first: a running shell is
+    /// the window's and graph navigation leaves it alone, while a new one
+    /// needs an explicitly associated checkout (`native_actions.rs`).
+    pub fn existing(&self, window: &str) -> Option<Endpoint> {
+        attached(&self.sessions.lock().unwrap(), window, |session: &Arc<Session>| {
             session.resolved.lock().unwrap().clone()
         })
     }
@@ -905,6 +925,20 @@ mod tests {
             Some("/work/a".to_string()),
             "the recorded directory is the one it was started in"
         );
+    }
+
+    #[test]
+    fn asking_for_the_existing_shell_never_starts_one() {
+        // A direct window asks this before anything else: no shell yet is no
+        // endpoint, and one that is running is the same one a later ask gets.
+        let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
+        assert!(attached(&sessions.lock().unwrap(), "main", plain).is_none());
+        let (seen, start) = recorder();
+        let first =
+            attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain).expect("started");
+        let existing = attached(&sessions.lock().unwrap(), "main", plain).expect("running");
+        assert_eq!(existing.url, first.url);
+        assert_eq!(seen.lock().unwrap().len(), 1, "asking started nothing");
     }
 
     #[test]

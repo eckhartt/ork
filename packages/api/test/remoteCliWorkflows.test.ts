@@ -592,7 +592,7 @@ describe.skipIf(!READY)('the CLI vocabulary over two migrated graphs, with no da
     expect(commits(A)).toBe(before);
   });
 
-  it('observation is unsupported with liveness unknown, and local-only commands refuse a migrated graph; none reaches the service', async () => {
+  it('observation is unsupported with liveness unknown, local-only commands refuse a migrated graph, and zoom with no window is ORK_NO_UI; none reaches the service', async () => {
     const sent = net.total;
     const looked = readFileSync(lookups, 'utf8');
     for (const args of [['tether', ids.alpha!], ['untether', ids.alpha!], ['tethers']]) {
@@ -600,11 +600,16 @@ describe.skipIf(!READY)('the CLI vocabulary over two migrated graphs, with no da
       expect(r.run.code, args.join(' ')).toBe(1);
       expect(r.out.error).toMatchObject({ code: 'ORK_CAPABILITY_UNSUPPORTED', details: { liveness: 'unknown' } });
     }
-    for (const args of [['zoom', ids.alpha!], ['init'], ['daemon', 'start', '--repo', join(box, 'nowhere')]]) {
+    for (const args of [['init'], ['daemon', 'start', '--repo', join(box, 'nowhere')]]) {
       const r = await json([...gA(), ...args]);
       expect(r.run.code, args.join(' ')).toBe(1);
       expect(r.out.error.code).toBe('ORK_CAPABILITY_UNSUPPORTED');
     }
+    // Zoom is local desktop navigation (`01M44WRW8H`): with no window open it
+    // is ORK_NO_UI, answered before anything is read, sent or started.
+    const zoom = await json([...gA(), 'zoom', ids.alpha!]);
+    expect(zoom.run.code).toBe(1);
+    expect(zoom.out.error.code).toBe('ORK_NO_UI');
     const ui = await ork([...gA(), 'ui-credentials']);
     expect(ui.code).toBe(1);
     expect(JSON.parse(ui.stdout).error.code).toBe('ORK_CAPABILITY_UNSUPPORTED');

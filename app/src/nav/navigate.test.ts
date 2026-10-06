@@ -338,3 +338,72 @@ describe('the repository half', () => {
     expect(w.stores.size).toBe(0);
   });
 });
+
+describe('a local zoom: the graph by identity, never by a path (01M44WRW8H)', () => {
+  const KEY = 'remote:svc_0123456789abcdef/01J00000000000000000000001';
+  const local = (over: Partial<NavTarget> = {}): NavTarget => ({ registration: KEY, checkout: '', node: NODE, form: 'plain', ...over });
+
+  it('opens a graph this window does not have through openGraph, then navigates into it', async () => {
+    const w = window({ repos: { open: [repo()], selected: REG }, graphs: { [REG]: graph(OTHER) } });
+    const asked: string[] = [];
+    w.ports.openGraph = (registration) => {
+      asked.push(registration);
+      w.repos = { open: [...w.repos.open, repo({ key: KEY, registration: KEY, path: KEY, name: 'plans' })], selected: KEY };
+      w.graphs.set(KEY, graph(NODE));
+      return true;
+    };
+    const result = await navigateTo(w.ports, local());
+    expect(result).toEqual({ outcome: 'navigated', reason: null });
+    expect(asked).toEqual([KEY]);
+    expect(w.opened).toEqual([]);
+    expect(activeTab(w.stores.get(KEY)!.getState()).sel).toBe(NODE);
+  });
+
+  it('refuses, leaving the reader where they were, when the graph cannot be opened', async () => {
+    const w = window();
+    w.ports.openGraph = (registration) => {
+      w.repos = {
+        open: [...w.repos.open, repo({ key: `pending:${registration}`, registration: null, path: registration, state: 'unavailable', reason: 'no profile on this device names service svc_0123456789abcdef' })],
+        selected: `pending:${registration}`,
+      };
+      return true;
+    };
+    const result = await navigateTo(w.ports, local());
+    expect(result).toEqual({ outcome: 'refused', reason: 'no profile on this device names service svc_0123456789abcdef' });
+    expect(w.repos.selected).toBe(REG);
+    expect(w.stores.size).toBe(0);
+  });
+
+  it('is refused outright on a window with no way to open a graph by identity', async () => {
+    const w = window();
+    expect((await navigateTo(w.ports, local())).outcome).toBe('refused');
+    w.ports.openGraph = () => false;
+    const result = await navigateTo(w.ports, local());
+    expect(result.outcome).toBe('refused');
+    expect(w.opened).toEqual([]);
+    expect(w.selected).toEqual([]);
+  });
+
+  it('a node the graph does not hold is invalid and nothing moves; a locked camera still takes the selection', async () => {
+    const w = window({ repos: { open: [repo({ key: KEY, registration: KEY, path: '/work/plans' })], selected: KEY }, graphs: { [KEY]: graph(OTHER) } });
+    expect((await navigateTo(w.ports, local())).outcome).toBe('invalid');
+    expect(w.stores.size).toBe(0);
+    const store = w.ports.tabsFor(KEY, AT);
+    store.setCameraLock(true);
+    expect((await navigateTo(w.ports, local({ node: OTHER }))).outcome).toBe('navigated');
+    expect(activeTab(store.getState()).sel).toBe(OTHER);
+    expect(activeTab(store.getState()).camera.request).toBeNull();
+  });
+
+  it('two graphs with the same node ID stay apart: the zoom lands in the graph it named', async () => {
+    const OTHER_KEY = 'remote:svc_0123456789abcdef/01J00000000000000000000002';
+    const w = window({
+      repos: { open: [repo({ key: KEY, registration: KEY }), repo({ key: OTHER_KEY, registration: OTHER_KEY, path: '/work/other' })], selected: KEY },
+      graphs: { [KEY]: graph(NODE), [OTHER_KEY]: graph(NODE) },
+    });
+    expect((await navigateTo(w.ports, local({ registration: OTHER_KEY }))).outcome).toBe('navigated');
+    expect(w.selected).toEqual([OTHER_KEY]);
+    expect(activeTab(w.stores.get(OTHER_KEY)!.getState()).sel).toBe(NODE);
+    expect(w.stores.has(KEY)).toBe(false);
+  });
+});

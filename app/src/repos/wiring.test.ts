@@ -100,10 +100,14 @@ describe('the terminal belongs to the window, not to a repository', () => {
     // The chassis decides: the launch checkout, else this, else the user's
     // home (specification `01M21RJYQP`, decision 7). The page only says which
     // repository is selected.
-    expect(TERMINAL).toMatch(/invoke<[^>]*>\('terminal_endpoint', \{\s*selected: selectedRef\.current,/);
+    // On a window on migrated graphs the same ask names the graph on screen
+    // and its associated checkout instead (`terminalEndpoint.ts`, which pins
+    // both shapes; ticket `01M44WRW8H`).
+    expect(TERMINAL).toMatch(/const ask = terminalAsk\(selectedRef\.current, shellRef\.current\);/);
+    expect(TERMINAL).toMatch(/invoke<[^>]*>\(ask\.command, ask\.args\)/);
     // And what kind of shell to start, from the stored preference — decided
     // once, at the ask, for the same reason as the selection.
-    expect(TERMINAL).toMatch(/shell: shellRef\.current,/);
+    expect(TERMINAL).toContain('shellRef.current');
   });
 
   it('reads the selection through a ref, so a switch cannot re-ask', () => {

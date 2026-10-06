@@ -33,6 +33,9 @@ describe('the remote command matrix', () => {
     for (const deferred of ['tether', 'untether', 'tethers']) expect(REMOTE_COMMANDS[deferred]?.kind).toBe('unsupported');
     for (const local of ['init', 'daemon start', 'ui-credentials']) expect(REMOTE_COMMANDS[local]?.kind).toBe('refused');
     expect(REMOTE_COMMANDS.admin?.kind).toBe('local');
+    // Local zoom (`01M44WRW8H`): the service resolves the ref and nothing else;
+    // the navigation is local IPC to this home's window.
+    expect(REMOTE_COMMANDS.zoom).toMatchObject({ kind: 'operation', operations: ['resolve'] });
   });
 
   it('covers every graph write in the served catalogue with a command', () => {
@@ -43,7 +46,7 @@ describe('the remote command matrix', () => {
   });
 
   it('the remote command code reaches no daemon, socket or store', async () => {
-    for (const file of ['remote.ts', 'remoteCommands.ts', 'drafts.ts']) {
+    for (const file of ['remote.ts', 'remoteCommands.ts', 'drafts.ts', 'localNav.ts']) {
       const text = await readFile(join(SRC, file), 'utf8');
       for (const banned of ['socket-client', "'./open.js'", 'OrkStore', 'connectHomeService', 'service-admin', 'adminRequest']) {
         expect(text, `${file} names ${banned}`).not.toContain(banned);
