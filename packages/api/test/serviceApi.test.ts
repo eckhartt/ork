@@ -667,19 +667,15 @@ describe.skipIf(!SERVICE_READY)('authenticated capabilities and graph discovery 
     const before = await head();
     const opId = randomBytes(12).toString('hex');
     const createBody = JSON.stringify({ expectGeneration: g.generation, operationId: opId, type: 'feature', title: 'x' });
-    const layoutBody = JSON.stringify({
-      expectGeneration: g.generation,
-      operationId: opId,
-      canvasId: 'main',
-      layout: {},
-      expectVersion: `object-v1:${'0'.repeat(64)}`,
-    });
+    // Every write is served now (taxonomy/layout 83314da and structural ca06ca0 each served the
+    // other's former example), so the unserved operation is the deferred `context` read, with valid arguments.
+    const contextBody = JSON.stringify({ expectGeneration: g.generation, nodeId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' });
 
     // A read-only key cannot reach a write at all.
     const denied = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/create`, token: ro.token, body: createBody });
     expect([denied.status, denied.json.error.code]).toEqual([403, 'ORK_SCOPE_DENIED']);
     // A read/write key reaches the route; an operation this build does not serve runs nothing and reserves nothing.
-    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/writeLayout`, token: rw.token, body: layoutBody });
+    const unsupported = await req(service, { method: 'POST', path: `/v1/graphs/${g.graphId}/operations/context`, token: rw.token, body: contextBody });
     expect([unsupported.status, unsupported.json.error.code]).toEqual([409, 'ORK_CAPABILITY_UNSUPPORTED']);
     const receipt = await req(service, { path: `/v1/graphs/${g.graphId}/operations/${opId}`, token: rw.token });
     expect([receipt.status, receipt.json.error.code]).toEqual([404, 'ORK_OPERATION_NOT_FOUND']);
