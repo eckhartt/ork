@@ -1773,8 +1773,31 @@ export class OrkStore {
    * `readLayout`'s answer is. A canvas with no layout has the absent version.
    */
   async layoutVersion(canvasId: string): Promise<string> {
-    if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
-    return layoutVersionOf(await this.readArtifact(`layout/${canvasId}.json`));
+    return layoutVersionOf(await this.readArtifact(await this.layoutFile(canvasId)));
+  }
+
+  /**
+   * The one file a canvas ID names, refused before anything is read from it
+   * when it is not that canvas's own: a bad ID, or a name that differs from an
+   * existing layout only by case. On a case-insensitive filesystem such a name
+   * opens the other canvas's file, so it is refused here — ahead of any
+   * version read — rather than compared as though it were that canvas.
+   */
+  private async layoutFile(canvasId: string): Promise<string> {
+    if (typeof canvasId !== 'string' || !CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+    const name = `${canvasId}.json`;
+    const dir = join(this.dataDir, 'layout');
+    const stat = await lstat(dir).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (stat === null) return `layout/${name}`;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new OrkError('layout is not a regular graph artifact directory — refusing to follow it', 'ORK_VALIDATION');
+    const alias = (await readdir(dir)).find((entry) => entry !== name && entry.toLowerCase() === name.toLowerCase());
+    if (alias !== undefined) {
+      throw new OrkError(`canvas '${canvasId}' differs from the existing layout ${alias} only by case — refusing to alias it`, 'ORK_VALIDATION');
+    }
+    return `layout/${name}`;
   }
 
   /**
@@ -1795,17 +1818,11 @@ export class OrkStore {
     op: ServerMutationOptions,
   ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
     return this.serverMutate(op, async () => {
-      if (typeof canvasId !== 'string' || !CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+      const file = await this.layoutFile(canvasId);
       if (!isLayoutDocument(layout)) throw new OrkError('a layout document is a JSON object', 'ORK_VALIDATION');
-      const file = `layout/${canvasId}.json`;
       const current = layoutVersionOf(await this.readArtifact(file));
       if (current !== expectVersion) {
         throw new OrkError(`the layout of canvas ${canvasId} is not the version expected — nothing was written`, 'ORK_OBJECT_CONFLICT');
-      }
-      const entries = await readdir(join(this.dataDir, 'layout')).catch(() => [] as string[]);
-      const alias = entries.find((entry) => entry !== `${canvasId}.json` && entry.toLowerCase() === `${canvasId}.json`.toLowerCase());
-      if (alias !== undefined) {
-        throw new OrkError(`canvas '${canvasId}' differs from the existing layout ${alias} only by case — refusing to alias it`, 'ORK_VALIDATION');
       }
       const content = JSON.stringify(layout, null, 2) + '\n';
       const version = layoutVersionOf(content);

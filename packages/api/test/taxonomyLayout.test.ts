@@ -399,9 +399,16 @@ describe.skipIf(!READY)('taxonomy and graph-owned layout over HTTP and MCP', () 
       expect(reply.env.receipt).toMatchObject({ state: 'rejected', errorCode: 'ORK_VALIDATION' });
     }
     const main = (await http(f, 'readLayout', { canvasId: 'main' }, f.reader.token)).env.result;
-    const alias = await http(f, 'writeLayout', { ...writeArgs(f), canvasId: 'MAIN', layout: { nodes: {} }, expectVersion: ABSENT_OBJECT_VERSION });
-    expect(alias.env.error.code).toBe('ORK_VALIDATION');
-    expect(alias.env.receipt).toMatchObject({ state: 'rejected' });
+    // Whatever version the alias names — none, or main's own, which is what a case-insensitive filesystem would
+    // read through it — and on either transport, the alias is invalid rather than a conflict or a write to main.
+    for (const expectVersion of [ABSENT_OBJECT_VERSION, main.version]) {
+      const alias = await http(f, 'writeLayout', { ...writeArgs(f), canvasId: 'MAIN', layout: { nodes: {} }, expectVersion });
+      expect(alias.env.error.code, expectVersion).toBe('ORK_VALIDATION');
+      expect(alias.env.receipt).toMatchObject({ state: 'rejected', errorCode: 'ORK_VALIDATION' });
+      const viaMcp = await mcp(f, 'ork_write_layout', { ...writeArgs(f), canvasId: 'Main', layout: { nodes: {} }, expectVersion });
+      expect(viaMcp.env.error.code, expectVersion).toBe('ORK_VALIDATION');
+      expect(viaMcp.env.receipt).toMatchObject({ state: 'rejected', errorCode: 'ORK_VALIDATION' });
+    }
     expect((await http(f, 'readLayout', { canvasId: 'main' }, f.reader.token)).env.result).toEqual(main);
     expect(commitCount(f)).toBe(count);
     expect(readdirSync(join(worktreeOf(f), 'layout')).filter((name) => name.toLowerCase() === 'main.json')).toEqual(['main.json']);

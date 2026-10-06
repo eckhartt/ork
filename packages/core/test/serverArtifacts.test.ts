@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,17 @@ import type { OrkError } from '../src/types.js';
 
 let repo: string;
 let store: OrkStore;
+
+/** Does this machine's temporary directory fold case? Probed once, in a directory of its own. */
+const CASE_INSENSITIVE = (() => {
+  const dir = mkdtempSync(join(tmpdir(), 'ork-case-probe-'));
+  try {
+    writeFileSync(join(dir, 'probe'), '');
+    return existsSync(join(dir, 'PROBE'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
 
 beforeEach(async () => {
   repo = await mkdtemp(join(tmpdir(), 'ork-artifact-seam-'));
@@ -218,6 +230,12 @@ describe('server graph-owned layout', () => {
     }
     committed(await store.serverWriteLayout('main', LAYOUT, ABSENT_OBJECT_VERSION, op('writeLayout')));
     expect(refusedWith(await store.serverWriteLayout('MAIN', { nodes: {} }, ABSENT_OBJECT_VERSION, op('writeLayout')))).toBe('ORK_VALIDATION');
+    // Naming main's own version — what a case-insensitive filesystem reads through MAIN.json — is no conflict either:
+    // the alias is refused before any version is read, and so is its lane observation.
+    const mainVersion = await store.layoutVersion('main');
+    expect(refusedWith(await store.serverWriteLayout('MAIN', { nodes: {} }, mainVersion, op('writeLayout')))).toBe('ORK_VALIDATION');
+    await expect(store.layoutVersion('MAIN')).rejects.toMatchObject({ code: 'ORK_VALIDATION' });
+    expect(await store.readLayout('main')).toEqual(LAYOUT);
     // A committed symlink in the canvas's place is not followed.
     const outside = join(repo, 'outside.json');
     await writeFile(outside, '{"keep":true}\n');
@@ -227,6 +245,19 @@ describe('server graph-owned layout', () => {
     expect(refusedWith(await store.serverWriteLayout('linked', LAYOUT, ABSENT_OBJECT_VERSION, op('writeLayout')))).toBe('ORK_VALIDATION');
     await expect(store.layoutVersion('linked')).rejects.toThrow(/not a regular graph artifact/);
     expect(await readFile(outside, 'utf8')).toBe('{"keep":true}\n');
+    expect(await data('status', '--porcelain')).toBe('');
+  });
+
+  // Only where the filesystem folds case (macOS's default APFS, say): there MAIN.json opens main.json itself.
+  it.runIf(CASE_INSENSITIVE)('on a case-insensitive filesystem an alias is invalid, never a conflict, and main is untouched', async () => {
+    committed(await store.serverWriteLayout('main', LAYOUT, ABSENT_OBJECT_VERSION, op('writeLayout')));
+    const count = await commitCount();
+    for (const expectVersion of [ABSENT_OBJECT_VERSION, await store.layoutVersion('main')]) {
+      expect(refusedWith(await store.serverWriteLayout('MAIN', { nodes: {} }, expectVersion, op('writeLayout')))).toBe('ORK_VALIDATION');
+    }
+    await expect(store.layoutVersion('MAIN')).rejects.toMatchObject({ code: 'ORK_VALIDATION' });
+    expect(await store.readLayout('main')).toEqual(LAYOUT);
+    expect(await commitCount()).toBe(count);
     expect(await data('status', '--porcelain')).toBe('');
   });
 
