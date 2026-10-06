@@ -203,8 +203,7 @@ pub fn valid_profile_id(id: &str) -> bool {
         Some(first) if first.is_ascii_lowercase() => {}
         _ => return false,
     }
-    id.len() <= 63
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    id.len() <= 63 && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// The line a stream reports when its process ended without saying so.
@@ -286,8 +285,8 @@ impl StreamProcess {
             .stdin
             .as_mut()
             .ok_or_else(|| error(ORK_REMOTE_BRIDGE, "the stream is closed"))?;
-        let mut line = serde_json::to_string(frame)
-            .map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
+        let mut line =
+            serde_json::to_string(frame).map_err(|err| error(ORK_BAD_REQUEST, err.to_string()))?;
         line.push('\n');
         stdin
             .write_all(line.as_bytes())
@@ -306,7 +305,9 @@ impl StreamProcess {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
                 _ => break,
             }
         }
@@ -420,13 +421,19 @@ mod tests {
         assert_eq!(ok, json!({ "a": 1 }));
         let refusal = json!({
             "ok": false,
-            "error": { "code": "ORK_UNKNOWN_OUTCOME", "message": "lost", "outcome": "unknown", "operationId": "op-0123456789abcdef" }
+            "error": {
+                "code": "ORK_UNKNOWN_OUTCOME",
+                "message": "lost",
+                "outcome": "unknown",
+                "operationId": "op-0123456789abcdef"
+            }
         });
         let err = parse_answer(&format!("noise\n{refusal}\n")).unwrap_err();
         assert_eq!(err["outcome"], json!("unknown"));
         assert_eq!(err["operationId"], json!("op-0123456789abcdef"));
         for bad in ["", "nope", "{\"ok\":true}", "{\"ok\":false,\"error\":{}}"] {
-            assert_eq!(parse_answer(bad).unwrap_err()["code"], json!(ORK_REMOTE_BRIDGE), "{bad}");
+            let code = parse_answer(bad).unwrap_err()["code"].clone();
+            assert_eq!(code, json!(ORK_REMOTE_BRIDGE), "{bad}");
         }
     }
 
@@ -434,7 +441,8 @@ mod tests {
     fn profile_ids_are_checked_before_any_process() {
         assert!(valid_profile_id("htpc"));
         assert!(valid_profile_id("a-1"));
-        for bad in ["", "Htpc", "1abc", "a b", "a;rm", "--profile", &"a".repeat(64)] {
+        let long = "a".repeat(64);
+        for bad in ["", "Htpc", "1abc", "a b", "a;rm", "--profile", &long] {
             assert!(!valid_profile_id(bad), "{bad}");
         }
         let bun = Path::new("/nonexistent/bun");
@@ -459,23 +467,21 @@ mod tests {
     fn fake_stream(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let bun = dir.join("bun");
-        std::fs::write(
-            &bun,
-            "#!/bin/sh\n# $1 is the cli, then: remote-graph stream --profile <id>\n\
+        let script = "#!/bin/sh\n# $1 is the cli, then: remote-graph stream --profile <id>\n\
              echo '{\"kind\":\"open\",\"epoch\":\"e\"}'\n\
              while IFS= read -r line; do\n\
                case \"$line\" in *close*) break;; esac\n\
                echo \"{\\\"kind\\\":\\\"frame\\\",\\\"frame\\\":$line}\"\n\
              done\n\
-             echo '{\"kind\":\"end\",\"code\":1000,\"reason\":\"closed\"}'\n",
-        )
-        .unwrap();
+             echo '{\"kind\":\"end\",\"code\":1000,\"reason\":\"closed\"}'\n";
+        std::fs::write(&bun, script).unwrap();
         std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
         (bun, dir.join("ork.mjs"))
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ork-remote-graph-test-{name}-{}", std::process::id()));
+        let unique = format!("ork-remote-graph-test-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -496,16 +502,20 @@ mod tests {
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(first.0, id);
         assert!(first.1.contains("\"open\""));
-        streams.send(id, &json!({ "type": "subscribe", "subscriptionId": "s1", "graphId": "G" })).unwrap();
-        streams.send(id, &json!({ "type": "unsubscribe", "subscriptionId": "s1" })).unwrap();
+        let subscribe = json!({ "type": "subscribe", "subscriptionId": "s1", "graphId": "G" });
+        let unsubscribe = json!({ "type": "unsubscribe", "subscriptionId": "s1" });
+        streams.send(id, &subscribe).unwrap();
+        streams.send(id, &unsubscribe).unwrap();
         let a = rx.recv_timeout(Duration::from_secs(5)).unwrap().1;
         let b = rx.recv_timeout(Duration::from_secs(5)).unwrap().1;
-        assert!(a.contains("subscribe") && !a.contains("unsubscribe"), "{a}");
+        let subscribed = a.contains("subscribe") && !a.contains("unsubscribe");
+        assert!(subscribed, "{a}");
         assert!(b.contains("unsubscribe"), "{b}");
         streams.close(id);
         let end = rx.recv_timeout(Duration::from_secs(5)).unwrap().1;
         assert!(end.contains("\"end\""), "{end}");
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "one end only");
+        let quiet = rx.recv_timeout(Duration::from_millis(300)).is_err();
+        assert!(quiet, "one end only");
         assert_eq!(streams.count(), 0);
         assert!(streams.send(id, &json!({})).is_err());
         streams.close(id); // idempotent
@@ -517,7 +527,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch("silent");
         let bun = dir.join("bun");
-        std::fs::write(&bun, "#!/bin/sh\necho '{\"kind\":\"open\",\"epoch\":\"e\"}'\nexit 3\n").unwrap();
+        let script = "#!/bin/sh\necho '{\"kind\":\"open\",\"epoch\":\"e\"}'\nexit 3\n";
+        std::fs::write(&bun, script).unwrap();
         std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).unwrap();
         let streams = Arc::new(Streams::default());
         let (tx, rx) = mpsc::channel::<String>();
@@ -550,16 +561,28 @@ mod tests {
             eprintln!("skipped: needs ORK_TEST_BUN, ORK_TEST_CLI_JS, ORK_HOME");
             return;
         };
-        assert!(home.contains("ork-device-bridge-test"), "refusing a home that is not disposable: {home}");
+        assert!(
+            home.contains("ork-device-bridge-test"),
+            "refusing a home that is not disposable: {home}"
+        );
         let path = std::env::var("PATH").unwrap_or_default();
         let (bun, cli) = (Path::new(&bun), Path::new(&cli));
         let mode = run(bun, cli, &path, &json!({ "op": "mode" })).unwrap();
         assert_eq!(mode["mode"], json!("legacy"));
-        let local = run(bun, cli, &path, &json!({ "op": "route", "checkout": "/" })).unwrap();
+        let route = json!({ "op": "route", "checkout": "/" });
+        let local = run(bun, cli, &path, &route).unwrap();
         assert_eq!(local["kind"], json!("local"));
-        let missing = run(bun, cli, &path, &json!({ "op": "graphs", "profileId": "nope" })).unwrap_err();
+        let graphs = json!({ "op": "graphs", "profileId": "nope" });
+        let missing = run(bun, cli, &path, &graphs).unwrap_err();
         assert_eq!(missing["code"], json!("ORK_REMOTE_NOT_CONFIGURED"));
-        let bare = json!({ "op": "write", "profileId": "nope", "graphId": "G", "name": "setBody", "args": {} });
-        assert_eq!(run(bun, cli, &path, &bare).unwrap_err()["code"], json!(ORK_BAD_REQUEST));
+        let bare = json!({
+            "op": "write",
+            "profileId": "nope",
+            "graphId": "G",
+            "name": "setBody",
+            "args": {}
+        });
+        let code = run(bun, cli, &path, &bare).unwrap_err()["code"].clone();
+        assert_eq!(code, json!(ORK_BAD_REQUEST));
     }
 }

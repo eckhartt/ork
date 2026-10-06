@@ -845,9 +845,13 @@ async fn remote_stream_open(
 ) -> Result<u64, remote_graph::BridgeError> {
     let bun = bun_binary(&app).map_err(|probed| remote_graph::no_bun(no_bun_message(&probed)))?;
     let handle = app.clone();
-    streams.inner().open(&bun, &cli_script(&app), &child_path(), &profile_id, move |stream, line| {
-        emit_to_window(&handle, REMOTE_STREAM_EVENT, RemoteStreamLine { stream, line });
-    })
+    let deliver = move |stream: u64, line: String| {
+        let payload = RemoteStreamLine { stream, line };
+        emit_to_window(&handle, REMOTE_STREAM_EVENT, payload);
+    };
+    let script = cli_script(&app);
+    let streams = Arc::clone(streams.inner());
+    streams.open(&bun, &script, &child_path(), &profile_id, deliver)
 }
 
 /// Hand a subscribe or unsubscribe frame to a stream.
@@ -862,7 +866,10 @@ fn remote_stream_send(
 
 /// End a stream connection. Idempotent; the process is this window's own.
 #[tauri::command]
-async fn remote_stream_close(streams: State<'_, Arc<remote_graph::Streams>>, stream: u64) -> Result<(), ()> {
+async fn remote_stream_close(
+    streams: State<'_, Arc<remote_graph::Streams>>,
+    stream: u64,
+) -> Result<(), ()> {
     let streams = Arc::clone(streams.inner());
     blocking(move || streams.close(stream)).await;
     Ok(())
