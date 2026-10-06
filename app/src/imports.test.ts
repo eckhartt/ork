@@ -68,3 +68,41 @@ describe('the rule itself', () => {
     expect(offendingLines(line)).toEqual([]);
   });
 });
+
+/**
+ * The app suite runs on Node (`runtime.test.ts`), and these core entries bind
+ * Bun: the file store's advisory lock reaches libc's `flock` through
+ * `bun:ffi`. A runtime import of one from app source or tests fails to load
+ * under Node — green under `bun --bun vitest`, broken where the suite is
+ * meant to run. Type-only imports are erased and stay allowed.
+ */
+const BUN_BOUND = /(?:\bfrom|\bimport)\s*\(?\s*['"]@ork\/core\/(?:client-persistence|supervised|managed-state)['"]/;
+const TYPE_ONLY = /^\s*(?:import|export)\s+type\b/;
+
+const bunBoundLines = (source: string): string[] =>
+  source.split('\n').filter((line) => BUN_BOUND.test(line) && !TYPE_ONLY.test(line));
+
+describe('app source and tests load on Node', () => {
+  it('never import a Bun-bound core entry at runtime', () => {
+    const offences = sourceFiles.flatMap((file) =>
+      bunBoundLines(readFileSync(file, 'utf8')).map((line) => `${relative(SRC, file)}: ${line.trim()}`),
+    );
+    expect(offences).toEqual([]);
+  });
+
+  it.each([
+    "import { DraftSaver } from '@ork/core/client-persistence';",
+    "export { openClientPersistence } from '@ork/core/client-persistence';",
+    "const store = await import('@ork/core/client-persistence');",
+    "import { withHostLock } from '@ork/core/supervised';",
+  ])('catches %s', (line) => {
+    expect(bunBoundLines(line)).toHaveLength(1);
+  });
+
+  it.each([
+    "import type { DraftTransport } from '@ork/core/client-persistence';",
+    "import { canonicalBody } from '@ork/core/types';",
+  ])('allows %s', (line) => {
+    expect(bunBoundLines(line)).toEqual([]);
+  });
+});

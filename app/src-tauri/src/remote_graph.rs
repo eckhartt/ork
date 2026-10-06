@@ -248,7 +248,10 @@ impl StreamProcess {
                 } else {
                     ORK_REMOTE_BRIDGE
                 };
-                return Err(error(code, format!("could not run {}: {err}", bun.display())));
+                return Err(error(
+                    code,
+                    format!("could not run {}: {err}", bun.display()),
+                ));
             }
         };
         let stdout = child.stdout.take().expect("piped stdout");
@@ -305,9 +308,7 @@ impl StreamProcess {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < until => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
                 _ => break,
             }
         }
@@ -539,7 +540,10 @@ mod tests {
                 let _ = tx.lock().unwrap().send(line);
             })
             .unwrap();
-        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().contains("open"));
+        assert!(rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .contains("open"));
         let end = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(end.contains("\"end\"") && end.contains("1006"), "{end}");
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DraftSaver, makeBase, type DraftKey, type DraftPersistence, type DraftRecord } from '@ork/core/client-persistence';
+/*
+ * The approved DraftSaver and its transitions, from their own built modules
+ * rather than the `@ork/core/client-persistence` entry: that entry also
+ * re-exports the file store, whose advisory lock binds `flock` through
+ * `bun:ffi`, and the app suite runs on Node. The saver and the transitions
+ * import neither (the store contract is a type), so the same code runs here
+ * over an in-memory store with the same compare-and-swap contract.
+ */
+import { DraftSaver } from '../../../packages/core/dist/clientPersistence/draftSaver.js';
+import { makeBase, type DraftKey, type DraftRecord } from '../../../packages/core/dist/clientPersistence/drafts.js';
+import type { DraftPersistence } from '../../../packages/core/dist/clientPersistence/draftStore.js';
 import { FakeService, GEN, GEN_2 } from './fakeDraftService.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import type { RemoteDraftPort } from '../remote/drafts.js';
