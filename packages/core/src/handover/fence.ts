@@ -45,9 +45,12 @@ import { handoverDir, readHandoverRecord, writeHandoverRecord, type HandoverReco
  * server verified. Compatible local entrypoints refuse it
  * (`ORK_SERVER_AUTHORITY_REQUIRED`, read from the ref before any worktree is
  * claimed); older binaries refuse it as above their ceiling. The data
- * worktree's `manifest.json` is rewritten too, because an already-built
- * context rereads the worktree file — the index is left alone, so resuming
- * the original restores the worktree to exactly what it was.
+ * worktree's `manifest.json` is rewritten too — **before** the branch moves —
+ * because an already-built context, and the shipped a7ed88c build, read the
+ * format from the worktree file: written first, there is no interruption
+ * after which an older writer accepts the worktree and commits a format-3
+ * manifest back on top of a fenced branch. The index is left alone, so
+ * resuming the original restores the worktree to exactly what it was.
  *
  * **What it is not.** The stamp stops openers that read it; it stops no
  * process that is already running. So the fence refuses unless the home's
@@ -85,7 +88,24 @@ export interface FenceInput {
   /** Git by absolute path. */
   git: string;
   branch?: string;
+  /**
+   * Called as each durable step completes, in order. An observer only: the
+   * fence's behaviour never depends on it. The crash rehearsal stops the
+   * process here (SIGKILL) to prove every boundary leaves a refusing,
+   * resumable state.
+   */
+  onBoundary?: (point: FenceBoundary) => void;
 }
+
+/**
+ * The fence's durable steps, in the order they land. The worktree manifest is
+ * written **before** the data branch moves: builds that read the format from
+ * the worktree file (the shipped a7ed88c build among them) refuse from that
+ * moment, so no interruption leaves a worktree an older writer would commit
+ * on top of a fenced branch.
+ */
+export const FENCE_BOUNDARIES = ['after-intent', 'after-objects', 'after-recovery-refs', 'after-worktree', 'after-branch', 'before-record'] as const;
+export type FenceBoundary = (typeof FENCE_BOUNDARIES)[number];
 
 /** What the fence hands the server: the facts activation checks, and nothing secret. */
 export interface FenceRecord {
@@ -367,6 +387,7 @@ export async function fenceSource(input: FenceInput): Promise<FenceRecord> {
         resumedOriginal: null,
         updatedAt: '',
       });
+      input.onBoundary?.('after-intent');
       return planned;
     };
 
@@ -396,17 +417,30 @@ export async function fenceSource(input: FenceInput): Promise<FenceRecord> {
       fencedHead = await plan();
     }
 
-    // The objects, then the provenance refs, then the data branch, then the worktree file.
+    // The objects, then the provenance refs, then the worktree manifest, then the data branch.
     const check = (await git.run(['cat-file', 'blob', `${fencedHead}:manifest.json`]).catch(() => null))?.toString('utf8');
     if (check !== undefined && check !== null && check !== bytes) throw refuse('fence-commit', 'the planned fence commit does not carry the documented manifest');
+    // The worktree manifest is either the captured bytes or, after an
+    // interruption, already the fence's; anything else is a change nobody
+    // captured, and the fence will not write over it.
+    if (found !== null) {
+      const now = readFileSync(join(found.worktree, 'manifest.json'), 'utf8');
+      if (now !== original && now !== bytes) throw refuse('worktree-changed', 'the data worktree manifest is neither the captured one nor the fence; left as it is');
+    }
     copyLooseObjects(git.repo, join(commonDir, 'objects'));
+    input.onBoundary?.('after-objects');
     const refs = readSourceRefs(commonDir);
     if (refs.get(recoveryRefs.source) === undefined) casRef(commonDir, recoveryRefs.source, null, sourceHead);
     else if (refs.get(recoveryRefs.source) !== sourceHead) throw refuse('recovery-ref', `${recoveryRefs.source} names another commit`);
     if (refs.get(recoveryRefs.fenced) === undefined) casRef(commonDir, recoveryRefs.fenced, null, fencedHead);
     else if (refs.get(recoveryRefs.fenced) !== fencedHead) throw refuse('recovery-ref', `${recoveryRefs.fenced} names another commit`);
-    if (readSourceRefs(commonDir).get(dataRef) === sourceHead) casRef(commonDir, dataRef, sourceHead, fencedHead);
+    input.onBoundary?.('after-recovery-refs');
+    // The worktree first: from here a build that reads the worktree's format refuses the checkout,
+    // so no interruption leaves a fenced branch beneath a worktree an older writer would commit on.
     if (found !== null) replaceFile(join(found.worktree, 'manifest.json'), bytes);
+    input.onBoundary?.('after-worktree');
+    if (readSourceRefs(commonDir).get(dataRef) === sourceHead) casRef(commonDir, dataRef, sourceHead, fencedHead);
+    input.onBoundary?.('after-branch');
 
     // Read back — never inferred from the writes having returned.
     const after = readSourceRefs(commonDir).get(dataRef);
@@ -419,6 +453,7 @@ export async function fenceSource(input: FenceInput): Promise<FenceRecord> {
     if (changed !== 'manifest.json') throw refuse('verify', `the fence changed ${changed || 'nothing'}, not only manifest.json`);
     if (found !== null && readFileSync(join(found.worktree, 'manifest.json'), 'utf8') !== bytes) throw refuse('verify', 'the data worktree manifest is not the fence');
 
+    input.onBoundary?.('before-record');
     const fencedAt = new Date().toISOString();
     const current = readHandoverRecord(input.home, input.handoverId)!;
     if (current.phase === 'fencing') {
@@ -501,6 +536,9 @@ export async function unfenceSource(input: { home: string; handoverId: string; p
     const dataRef = `refs/heads/${record.branch}`;
     if (fence !== null) {
       const head = readSourceRefs(record.commonDir).get(dataRef) ?? null;
+      // The branch back first, the worktree last: until the worktree is the
+      // original again every opener still refuses, so an interruption here
+      // leaves nothing writable and a rerun finishes.
       if (head === fence.fencedHead) casRef(record.commonDir, dataRef, fence.fencedHead, fence.sourceHead);
       else if (head !== fence.sourceHead) {
         throw refuse('source-moved', `${dataRef} is ${head ?? 'absent'}: neither the fence nor the captured head; left as it is`);

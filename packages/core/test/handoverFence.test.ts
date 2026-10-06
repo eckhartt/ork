@@ -161,6 +161,16 @@ describe('fencing the former local authority', () => {
     expect(readSourceRefs(c.g.commonDir).get('refs/heads/orchestrator')).toBe(moved);
   });
 
+  it('never writes over a worktree manifest nobody captured, and moves nothing', async () => {
+    const c = await prepare();
+    const refs = refsOf(c.g.commonDir);
+    writeFileSync(join(c.g.worktree, 'manifest.json'), '{"format":3,"edited":"after capture"}\n');
+    const refused = await refusal(fence(c));
+    expect(refused.reason).toBe('worktree-changed');
+    expect(refsOf(c.g.commonDir)).toBe(refs);
+    expect(readFileSync(join(c.g.worktree, 'manifest.json'), 'utf8')).toContain('after capture');
+  });
+
   it('refuses a capture whose bundle no longer hashes as recorded: the recovery copy must be intact', async () => {
     const c = await prepare();
     writeFileSync(join(c.capture, 'history.bundle'), 'damaged');

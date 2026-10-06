@@ -259,6 +259,10 @@ export function planDigest(plan: ConversionPlan): string {
   return createHash('sha256').update(canonicalJson(JSON.parse(JSON.stringify(plan)))).digest('hex');
 }
 
+/** The conversion's durable steps, in the order they land, ending with the retirement. */
+export const CONVERSION_BOUNDARIES = ['after-plan', 'after-state', 'after-views', 'after-drafts', 'before-retirement'] as const;
+export type ConversionBoundary = (typeof CONVERSION_BOUNDARIES)[number];
+
 export interface ConversionReport {
   handoverId: string;
   digest: string;
@@ -281,6 +285,12 @@ export function convertDeviceState(input: {
   store: ClientPersistence;
   associations: readonly GraphAssociation[];
   now?: () => string;
+  /**
+   * Called as each durable step completes, in order — an observer only. The
+   * crash rehearsal stops the process here to prove each boundary reruns to
+   * the same conversion with nothing lost.
+   */
+  onBoundary?: (point: ConversionBoundary) => void;
 }): ConversionReport {
   const now = input.now ?? (() => new Date().toISOString());
   return readStoppedLegacyState(input.home, (snapshot) => {
@@ -306,6 +316,7 @@ export function convertDeviceState(input: {
       if (!wrote.ok) throw new OrkError('another conversion recorded itself first; nothing was converted', ORK_HANDOVER_CONVERTED);
       revision = wrote.revision;
     }
+    input.onBoundary?.('after-plan');
 
     // The state document: onto an empty device state, or one exactly this plan.
     const read = input.store.readState();
@@ -326,6 +337,7 @@ export function convertDeviceState(input: {
       input.store.patchState({ open: plan.state.open, selected: plan.state.selected, preferences: plan.state.preferences, expectedRevision: read.state.revision });
       stateWritten = true;
     }
+    input.onBoundary?.('after-state');
 
     let viewsWritten = 0;
     let viewsKept = 0;
@@ -338,6 +350,7 @@ export function convertDeviceState(input: {
       input.store.writeView(v.ref, { ...(v.tabs === null ? {} : { tabs: v.tabs }), presentation: v.presentation });
       viewsWritten += 1;
     }
+    input.onBoundary?.('after-views');
 
     const drafts = openDraftStore(input.store);
     let converted = 0;
@@ -364,6 +377,7 @@ export function convertDeviceState(input: {
       else converted += 1;
     }
 
+    input.onBoundary?.('after-drafts');
     // Converted, then retired — still under the election lock.
     const done = input.store.casRecord(
       LEGACY_CONVERSION_KIND,
@@ -375,6 +389,7 @@ export function convertDeviceState(input: {
     if (!done.ok && !(done.current.state === 'ok' && done.current.value.status === 'converted' && done.current.value.digest === digest)) {
       throw new OrkError('the conversion record changed while converting; stopped for explicit recovery', ORK_HANDOVER_CONVERTED);
     }
+    input.onBoundary?.('before-retirement');
     const retirement = writeDaemonRetirement(input.home, { handoverId: input.handoverId, conversionDigest: digest });
 
     return {

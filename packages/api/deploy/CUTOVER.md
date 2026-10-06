@@ -40,7 +40,10 @@ None of these stop anything.
 2. **Install the compatible build on the laptop**, replacing the old app and CLI.
    - It starts in legacy mode, on the same daemon and home, with local behavior unchanged.
    - Quit the old app first, with its own ordinary quit. That quit saves each draft to the daemon. A held or conflicting draft keeps the old window open until it is resolved, exactly as before.
-   - Only the compatible build's window can flush drafts for the handover; the old build has no such step.
+   - **How this reads spec §8** ("flush current in-memory drafts through the new persistence interface before closing the old application"):
+     - The shipped old GUI (`main` a7ed88c and earlier) has **no** bridge to the new interface, and nothing here pretends it does. Its in-memory buffers leave it through its own ordinary quit, which saves them to its daemon. From there they are committed graph text — captured with the graph's history — or they keep the window open.
+     - The "old application" whose in-memory drafts are flushed through the new durable interface is the **compatible build's legacy window**: the window the operator runs from installation until the outage. Step 1 of the outage (`prepare-drafts`, then quit) is that flush.
+     - Copying the daemon's SQLite file is never treated as draft capture.
    - Remove or quarantine every older build's app and CLI on the laptop. An older binary does not know the daemon is retired: it could elect its own daemon after the cutover. It cannot write the migrated graph, whose format-4 stamp it refuses, but it would write the old device-state database the conversion has moved on from.
 3. **Issue the laptop's key** on the HTPC and store it in the laptop's OS credential store, never in a file:
 
@@ -59,7 +62,7 @@ None of these stop anything.
 
 The outage starts at step 1 and ends at step 12. Record the time each step takes.
 
-1. **Ask the open window to flush its drafts, then quit it.**
+1. **Ask the open window — the compatible build's legacy window — to flush its drafts, then quit it.**
 
    ```sh
    ork handover prepare-drafts
@@ -102,7 +105,9 @@ The outage starts at step 1 and ends at step 12. Record the time each step takes
    ```
 
    The fence refuses unless the daemon's election lock and the repository lock are both free. It holds both while it works. It then makes one commit on exactly the captured head, changing only `manifest.json` to the format-4 server-authority manifest for this service and graph.
-   - It writes the commit without running Git in the repository, and updates the data worktree's manifest to match.
+   - It writes the commit without running Git in the repository.
+   - It writes the data worktree's `manifest.json` **before** it moves the branch. Older builds (a7ed88c among them) read the format from the worktree file, so from the moment the worktree is fenced they refuse. No interruption leaves a fenced branch beneath a format-3 worktree, which an older writer would commit on and un-fence.
+   - It refuses to overwrite a worktree manifest that is neither the captured one nor the fence's.
    - It keeps `refs/ork-handover/<importId>/source` (the original head) and `refs/ork-handover/<importId>/fenced`.
    - After it:
      - compatible local entrypoints refuse the branch (`ORK_SERVER_AUTHORITY_REQUIRED`);
@@ -189,10 +194,12 @@ Every step either completed or did not. `ork handover status` and `ork admin gra
 | before step 3 | original authority | nothing | the daemon, if restarted | start again from step 1 |
 | during capture (3) | original authority; capture dir incomplete | nothing | nothing | delete nothing; capture again into a new directory |
 | during import (5) | original authority | staging or needs-recovery, files kept | nothing | `import-history --import-id <importId>` with the same capture, or abandon |
-| during fence (6) | intent recorded; the branch is either at the captured head or at the fence | verified, inactive | nothing: the locks were held | rerun `fence` (idempotent; it re-plans a commit that never reached the repository) |
+| during fence (6), before the worktree write | intent recorded; objects and recovery refs may exist; branch and worktree still the captured head; **no fence record** | verified, inactive | the original laptop authority: activation is impossible without the fence record | rerun `fence`. It completes; it re-plans a commit that never reached the repository. If anything wrote the branch meanwhile, the rerun refuses `source-moved`: capture again, or abandon and resume. |
+| during fence (6), after the worktree write | worktree is the fence; branch at the captured head or at the fence; no fence record | verified, inactive | nothing: the old build and the compatible CLI both refuse the checkout | rerun `fence`; it completes to the same fence commit |
 | between fence and route (6–7) | fenced, not routed | verified, inactive | a compatible CLI elects the daemon, which refuses the fenced branch | run `route` |
 | during route (7) | the association is one atomic write: present or absent | verified, inactive | routed: unavailable; unrouted: as above | rerun `route` (idempotent) |
-| during convert (8) | election lock held; plan recorded first; rerun is the same plan | verified, inactive | nothing | rerun `convert` (idempotent; refuses a different state) |
+| during convert (8) | plan recorded first; device state, views and drafts written only by the plan; daemon not yet retired; original database untouched; every flushed text kept | verified, inactive | nothing: the graph is fenced, the checkout routed (unavailable) | rerun `convert`: the same plan digest, then retirement |
+| an older build was run during the outage (after 8 began) | its daemon refuses the fenced graph, but writes its own database | verified, inactive | nothing on the graph | `convert` refuses the changed state (`ORK_HANDOVER_CONVERTED`); nothing is lost or retired. Stop: abandon on the server and `resume-original`, then remove the older build before trying again (a new attempt needs server maintenance; see below). |
 | before the activation transaction (9) | fenced, routed, retired | **verified**, staging generation | nothing serves the graph | run `activate-import` again, or abandon |
 | after the activation transaction (9) | fenced, routed, retired | **active**, fresh generation | the service | continue at step 10; never abandon |
 | network outage at any point after 7 | routed | either | routed commands answer unavailable; a body edit with a recorded base saves a local draft; **no local writer starts** | wait; never undo the route |
@@ -200,9 +207,20 @@ Every step either completed or did not. `ork handover status` and `ork admin gra
 What has been rehearsed, and how:
 - The activation transaction: SIGKILL of a real service process just before it and just after it, then a restart on the same home.
 - The fenced-and-unrouted, routed-and-staging, retired and outage states: real CLI, daemon and native-host processes, both old and compatible builds.
-- An interrupted fence: an intent whose commit never reached the repository, constructed on disk, then re-planned.
+- **The fence:** a real SIGKILL at each durable boundary:
+  - after the intent, after the objects, after the recovery refs;
+  - after the worktree write, after the branch move, before the record.
+
+  At each, the state is read back. Then the real old build's `create` and the compatible CLI are run against the checkout. From the worktree write on, both refuse and nothing moves. The fence is then rerun to completion, and source integrity is checked: refs, recovery refs, worktree bytes, `fsck`, no stray lock or temporary object, and the capture bundle hash. A constructed never-copied plan is also re-planned.
+- **The conversion:** a real SIGKILL after the plan, after the device state, after the views, after the drafts, and before the retirement. In each interrupted state:
+  - the original database is untouched;
+  - the flushed text is kept;
+  - the daemon is not retired;
+  - the routed CLI elects nothing.
+
+  The rerun gives the same plan digest and retires the daemon only at the end, and a further rerun is a no-op. An older build run mid-conversion makes the rerun refuse, with nothing lost.
 - Repeated `fence`, `route` and `convert`: idempotent.
-- A SIGKILL in the middle of a `capture`, `fence`, `route` or `convert` command: **not rehearsed**; the table above reads the states such a kill can leave.
+- **Not rehearsed:** a SIGKILL in the middle of `capture` or `route`. Capture writes only a new directory, never the source. Route is one atomic association write.
 
 See [Rehearsal evidence](#rehearsal-evidence).
 
@@ -286,6 +304,7 @@ The rehearsals are in the repository and run on the HTPC:
   - forged or premature resumes are refused;
   - an abandoned import never activates, and the old build writes again after resuming.
 - `packages/api/test/cutoverActivation.test.ts`: activation refusals; abandon terminality; SIGKILL of a real service process before and after the activation transaction.
+- `packages/api/test/cutoverInterruptions.test.ts` (with `cutoverKillChild.ts`): a real SIGKILL at every fence and conversion boundary. It runs the real old build and the compatible CLI against each interrupted state, then reruns to completion, as described above.
 - `packages/core/test/handoverFence.test.ts`, `packages/daemon/test/handoverConversion.test.ts`, `app/src/handover/legacyCapture.test.ts`, and the bridge and persistence unit tests.
 
 Run records, artifact hashes and the acceptance mapping are kept with the builder evidence, not in this file.
