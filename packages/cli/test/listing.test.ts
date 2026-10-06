@@ -37,6 +37,14 @@ import { nodeLine } from '../src/ui.js';
  * The oracle is the listing exactly as it was at `7c60d9e` — `visible`,
  * `hiddenFromListing`, `walkTree`, `nodeJson` and the action body, copied
  * verbatim below — and every case compares the bytes on stdout and stderr.
+ *
+ * One deliberate change since, by owner ruling G1 on graph reads
+ * (`01M44WR3DT`): the hidden count's comparison walk anchors on a named root
+ * that fails the explicit filters, as the shown walk always did. The oracle
+ * carries that ruling as one opt-in switch (`reanchor`), so the verbatim
+ * 7c60d9e listing stays here, the adapter is compared byte for byte against
+ * the ruled listing, and a separate case proves the ruling changes exactly
+ * the hidden count of exactly those listings and nothing else.
  */
 
 const execFileP = promisify(execFile);
@@ -127,8 +135,12 @@ function legacyHiddenFromListing(
   maxDepth: number,
   opts: Filters,
   hiddenTypes: ReadonlySet<string>,
+  reanchor = false,
 ): { count: number; reasons: Map<string, number> } {
   const open = { ...snapshot, nodes: legacyVisible(snapshot.nodes, { ...opts, all: true }, hiddenTypes) };
+  // G1 (owner ruling): the only change to the 7c60d9e listing. Off, this is it verbatim.
+  const root = snapshot.nodes.find((node) => node.fm.id === rootId);
+  if (reanchor && root && !open.nodes.includes(root)) open.nodes.push(root);
   const reasons = new Map<string, number>();
   let count = 0;
   for (const entry of legacyWalkTree(open, rootId, maxDepth)) {
@@ -146,6 +158,7 @@ async function legacyLs(
   opts: Record<string, unknown>,
   json: boolean,
   out: Output,
+  reanchor = false,
 ): Promise<void> {
   const [info, snapshot] = await Promise.all([client.info(), client.snapshot()]);
   const hiddenTypes = new Set(hiddenByDefaultTypes(info.config));
@@ -164,6 +177,7 @@ async function legacyLs(
     maxDepth,
     opts as Filters,
     hiddenTypes,
+    reanchor,
   );
   if (json) {
     out.stdout(
@@ -200,14 +214,14 @@ function capture(): Output & { text(): { stdout: string; stderr: string } } {
 }
 
 async function run(
-  impl: 'adapter' | 'legacy',
+  impl: 'adapter' | 'legacy' | 'ruled',
   ref: string | undefined,
   opts: Record<string, unknown>,
 ): Promise<{ stdout: string; stderr: string } | { error: string; code: unknown }> {
   const out = capture();
   try {
     if (impl === 'adapter') await runList(client, ref, opts as Filters, !!opts.json, out);
-    else await legacyLs(client, ref, opts, !!opts.json, out);
+    else await legacyLs(client, ref, opts, !!opts.json, out, impl === 'ruled');
   } catch (err) {
     return { error: (err as Error).message, code: (err as { code?: unknown }).code };
   }
@@ -295,7 +309,7 @@ const FLAG_SETS: Array<Record<string, unknown>> = [
   { since: '99999999999d' },
 ];
 
-describe('ork ls through the adapter is byte-identical to the 7c60d9e listing', () => {
+describe('ork ls through the adapter is byte-identical to the 7c60d9e listing, as ruled', () => {
   const refs = (): Array<string | undefined> => [
     undefined,
     ids.map!.slice(0, 10).toLowerCase(),
@@ -312,13 +326,48 @@ describe('ork ls through the adapter is byte-identical to the 7c60d9e listing', 
         for (const json of [false, true]) {
           const opts = { ...flags, json };
           const label = `ls ${ref ?? ''} ${JSON.stringify(opts)}`;
-          const [now, then] = [await run('adapter', ref, opts), await run('legacy', ref, opts)];
+          const [now, then] = [await run('adapter', ref, opts), await run('ruled', ref, opts)];
           expect(now, label).toEqual(then);
           compared += 1;
         }
       }
     }
     expect(compared).toBe(6 * FLAG_SETS.length * 2);
+  });
+
+  it('the G1 ruling changes only the hidden count, only under a named root that fails the explicit filters', async () => {
+    const snapshot = await client.snapshot();
+    const config = (await client.info()).config;
+    const hiddenTypes = new Set(hiddenByDefaultTypes(config));
+    let changed = 0;
+    for (const ref of refs()) {
+      for (const flags of FLAG_SETS) {
+        for (const json of [false, true]) {
+          const opts = { ...flags, json };
+          const label = `ls ${ref ?? ''} ${JSON.stringify(opts)}`;
+          const [ruled, legacy] = [await run('ruled', ref, opts), await run('legacy', ref, opts)];
+          if (JSON.stringify(ruled) === JSON.stringify(legacy)) continue;
+          changed += 1;
+          // A named root, excluded by the explicit filters with both default gates open.
+          expect(ref, label).toBeDefined();
+          const rootId = (await client.resolve(ref!)).fm.id;
+          const root = snapshot.nodes.find((node) => node.fm.id === rootId)!;
+          expect(legacyVisible([root], { ...(flags as Filters), all: true }, hiddenTypes), label).toEqual([]);
+          const [r, l] = [ruled as { stdout: string; stderr: string }, legacy as { stdout: string; stderr: string }];
+          expect(r.stderr, label).toBe(l.stderr);
+          if (json) {
+            const [rd, ld] = [JSON.parse(r.stdout), JSON.parse(l.stdout)];
+            expect({ ...rd, hidden: 0 }, label).toEqual({ ...ld, hidden: 0 });
+            expect(rd.hidden, label).toBeGreaterThan(ld.hidden);
+          } else {
+            const strip = (t: string) => t.replace(/^\(\d+ hidden — .*; --all shows everything\)\n/m, '');
+            expect(strip(r.stdout), label).toBe(strip(l.stdout));
+          }
+        }
+      }
+    }
+    // Not vacuous: the fixture holds listings the ruling corrects (`ls <map> --category todo`, `--archived`).
+    expect(changed).toBeGreaterThan(0);
   });
 
   it('the fixture exercises what the comparison claims to cover', async () => {

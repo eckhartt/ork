@@ -680,7 +680,7 @@ describe.skipIf(!READY)('key coverage, narrow targets and recovery obligations',
     ]);
     // A read key reaches the graph's read route (refused only as not yet served), never a write.
     const graphId = reg.registration.graphId;
-    expect((await http(service, `/v1/graphs/${graphId}/operations/list`, early.token, 'POST', '{}')).json.error.code).toBe(
+    expect((await http(service, `/v1/graphs/${graphId}/operations/context`, early.token, 'POST', '{}')).json.error.code).toBe(
       'ORK_CAPABILITY_UNSUPPORTED',
     );
     expect((await http(service, `/v1/graphs/${graphId}/operations/setTitle`, early.token, 'POST', '{}')).json.error.code).toBe('ORK_SCOPE_DENIED');

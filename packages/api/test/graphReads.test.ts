@@ -27,6 +27,9 @@ import {
   artifactVersion,
   backlinksOf,
   backlinksResult,
+  evaluateList,
+  listJson,
+  normalizeListQuery,
   evaluateSearch,
   exportResult,
   frontierOf,
@@ -112,6 +115,8 @@ interface Seeded {
   blocked: string;
   blocker: string;
   archived: string;
+  /** A planned doc under the archived node: a named root that fails the archived gate still anchors. */
+  underArchived: string;
   ruled: string;
   session: string;
   hand: string;
@@ -132,6 +137,7 @@ function seedFiles(label: string): { files: Record<string, string | Buffer>; ids
     blocked: newUlid(),
     blocker: newUlid(),
     archived: newUlid(),
+    underArchived: newUlid(),
     ruled: newUlid(),
     session: newUlid(),
     hand: newUlid(),
@@ -149,6 +155,7 @@ function seedFiles(label: string): { files: Record<string, string | Buffer>; ids
       { id: ids.archived, type: 'feature', title: 'Archived needle', status: 'todo', parent: ids.group, archived: true, edges: [{ type: 'relates', to: ids.takeable }] },
       'archived',
     ),
+    [`nodes/${ids.underArchived}-under-archived.md`]: node({ id: ids.underArchived, type: 'doc', title: 'Under the archive', status: 'planned', parent: ids.archived }, 'kept'),
     [`nodes/${ids.ruled}-ruled.md`]: node({ id: ids.ruled, type: 'decision', title: 'Ruled decision', status: 'ruled', parent: ids.group }, 'frozen ruling'),
     [`nodes/${ids.session}-closeout.md`]: node(
       { id: ids.session, type: 'session', title: 'Closeout', status: 'closed', parent: ids.takeable, edges: [{ type: 'relates', to: ids.takeable }] },
@@ -423,23 +430,20 @@ describe.skipIf(!READY)('the read catalogue answers from one committed revision,
     for (const assetId of ['.', '..', '.gitkeep', 'a/b', '../x']) expect(validate({ graphId: f.graphId, assetId }).valid, assetId).toBe(false);
   });
 
-  it('capabilities advertise the served catalogue and history cursors; list and context are held, not served', async () => {
+  it('capabilities advertise the served catalogue and history cursors; context is deferred, not served', async () => {
     const f = await fixture();
     const caps = await fetch(`${f.service.http.url}/v1/capabilities`, { headers: { authorization: `Bearer ${f.reader.token}` } });
     const parsed = parseCapabilities((await caps.json()).result);
-    for (const name of ['info', 'snapshot', 'search', 'frontier', 'backlinks', 'export', 'nodeHistory', 'activityLog', 'readPrompt', 'readLayout', 'readAsset']) {
+    for (const name of ['info', 'snapshot', 'search', 'list', 'frontier', 'backlinks', 'export', 'nodeHistory', 'activityLog', 'readPrompt', 'readLayout', 'readAsset']) {
       expect(parsed.operations).toContain(name);
     }
-    expect(parsed.operations).not.toContain('list');
     expect(parsed.operations).not.toContain('context');
     expect(parsed.features).toEqual(['historyCursor']);
     expect(parsed.features).not.toContain('publicationStatus');
-    for (const held of ['list', 'context']) {
-      const http = await viaHttp(f, f.graphId, held, held === 'context' ? { nodeId: f.ids.group } : {});
-      expect(http.status).toBe(409);
-      refused(http.env, 'ORK_CAPABILITY_UNSUPPORTED');
-      expect((await viaMcp(f, f.graphId, held, {})).rpcError?.code).toBe(-32602);
-    }
+    const http = await viaHttp(f, f.graphId, 'context', { nodeId: f.ids.group });
+    expect(http.status).toBe(409);
+    refused(http.env, 'ORK_CAPABILITY_UNSUPPORTED');
+    expect((await viaMcp(f, f.graphId, 'context', { nodeId: f.ids.group })).rpcError?.code).toBe(-32602);
   });
 
   it('snapshot, info, search, frontier, backlinks and export equal the local client through the shared adapter', async () => {
@@ -512,6 +516,70 @@ describe.skipIf(!READY)('the read catalogue answers from one committed revision,
     expect(exported.result).toEqual(json(exportResult(config, localSnapshot)));
     expect(JSON.stringify(exported)).not.toContain(f.service.managed.graph(f.graphId).worktree);
     expect(exported.result.problems).toHaveLength(1);
+  });
+
+  it('list is `ork ls --json` exactly: visibility gates, explicit types, root anchoring and the ruled hidden count', async () => {
+    const f = await fixture();
+    const client = await local(f, f.graphId);
+    const localSnapshot: GraphSnapshot = json(await client.snapshot());
+    const config = (await client.info()).config;
+    // `ork ls [ref] [flags] --json` is evaluateList over the local snapshot, printed by listJson (cli listing.ts).
+    const cases: Array<[Record<string, unknown>, string | null]> = [
+      [{}, null], // ork ls
+      [{ rootRef: 'the-map' }, f.ids.group], // ork ls the-map
+      [{ rootRef: 'the-map', recursive: true }, f.ids.group], // --tree
+      [{ rootRef: 'the-map', recursive: true, hiddenTypes: 'include' }, f.ids.group], // --hidden
+      [{ rootRef: 'the-map', recursive: true, archived: 'include', hiddenTypes: 'include' }, f.ids.group], // --all
+      [{ rootRef: 'the-map', recursive: true, archived: 'only', hiddenTypes: 'include' }, f.ids.group], // --all --archived
+      [{ rootRef: 'the-map', archived: 'only' }, f.ids.group], // --archived
+      [{ rootRef: 'the-map', recursive: true, types: ['session'] }, f.ids.group], // --type session reveals the hidden type
+      [{ rootRef: 'the-map', categories: ['todo'] }, f.ids.group], // root fails the filter, still anchors
+      [{ rootRef: 'the-map', recursive: true, types: ['decision'] }, f.ids.group], // a frozen decision
+      [{ rootRef: f.ids.archived }, f.ids.archived], // ork ls <archived node>: the root fails the default archived gate
+      [{ rootRef: f.ids.archived, categories: ['todo'] }, f.ids.archived],
+      [{ rootRef: f.ids.archived, archived: 'only' }, f.ids.archived],
+      [{ rootRef: f.ids.archived, categories: ['done'], hiddenTypes: 'include' }, f.ids.archived],
+      [{ statuses: ['todo'], claimed: 'unclaimed' }, null],
+      [{ since: '2000-01-01T00:00:00Z', recursive: true }, null],
+      [{ since: '2999-01-01T00:00:00Z' }, null],
+    ];
+    for (const [input, root] of cases) {
+      const remote = ok(await both(f, f.graphId, 'list', input));
+      expect(remote.revision).toBe(headOf(f, f.graphId));
+      const expected = listJson(evaluateList(localSnapshot, config, normalizeListQuery(input), root));
+      expect(remote.result, JSON.stringify(input)).toEqual(json(expected));
+      expect(Object.keys(remote.result)).toEqual(['nodes', 'hidden', 'problems']);
+      expect(remote.result.problems.map((p: any) => p.file)).toEqual(['nodes/broken-file.md']);
+    }
+    // Defaults: sessions and archived nodes are out, and counted.
+    const tree = ok(await both(f, f.graphId, 'list', { rootRef: f.ids.group, recursive: true })).result;
+    const shown = tree.nodes.map((n: any) => n.id);
+    expect(shown).not.toContain(f.ids.session);
+    expect(shown).not.toContain(f.ids.archived);
+    expect(shown).toContain(f.ids.ruled);
+    // The session, the archived node, and the doc under it (its parent is filtered, so it is
+    // adopted onto the top level of the shown walk, but sits under the map in the open one).
+    expect(tree.hidden).toBe(3);
+    // G1 (owner ruling): the map is active and fails `--category todo`, yet anchors the comparison
+    // walk too, so the archived todo feature under it is counted rather than reported as 0.
+    const todo = ok(await both(f, f.graphId, 'list', { rootRef: f.ids.group, categories: ['todo'] })).result;
+    expect(todo.nodes.map((n: any) => n.id).sort()).toEqual([f.ids.blocked, f.ids.takeable].sort());
+    expect(todo.hidden).toBe(1);
+    // A named root that fails the archived gate anchors both walks: its child is listed, nothing is miscounted.
+    const underArchive = ok(await both(f, f.graphId, 'list', { rootRef: f.ids.archived })).result;
+    expect([underArchive.nodes.map((n: any) => n.id), underArchive.hidden]).toEqual([[f.ids.underArchived], 0]);
+    // The root is never a row; a missing or ambiguous root refuses as resolve does.
+    expect(shown).not.toContain(f.ids.group);
+    refused((await viaHttp(f, f.graphId, 'list', { rootRef: 'no-such-root' })).env, 'ORK_NOT_FOUND');
+    for (const [args, field] of [[{ query: 'x' }, 'query'], [{ archived: 'yes' }, 'archived'], [{ categories: ['todoo'] }, 'categories[0]'], [{ blocked: true }, 'blocked']] as const) {
+      const http = await viaHttp(f, f.graphId, 'list', args);
+      refused(http.env, 'ORK_VALIDATION');
+      expect(http.env.error.details.field, field).toBe(field);
+      expect((await viaMcp(f, f.graphId, 'list', args)).env).toEqual(http.env);
+    }
+    // The other graph's list is its own.
+    const other = ok(await both(f, f.otherId, 'list', {}));
+    expect(other.result.nodes.find((n: any) => n.id === f.ids.shared).title).toBe('Shared ID in B');
   });
 
   it('resolve, search and backlinks keep their distinct rules; refs resolve as the store resolves them', async () => {

@@ -370,7 +370,7 @@ describe.skipIf(!READY)('initialization, negotiation, tools/list, tools/call, no
     expect(listed.tools.map((t) => t.name).sort()).toEqual(
       [
         'ork_activity_log', 'ork_backlinks', 'ork_body', 'ork_capabilities', 'ork_create', 'ork_export', 'ork_frontier', 'ork_info',
-        'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
+        'ork_list', 'ork_list_graphs', 'ork_node_history', 'ork_operation_status', 'ork_read_asset', 'ork_read_layout', 'ork_read_prompt',
         'ork_resolve', 'ork_search', 'ork_set_body', 'ork_snapshot', 'ork_sync',
       ].sort(),
     );
@@ -544,7 +544,7 @@ describe.skipIf(!READY)('tool schemas derive from RemoteContract; only enabled o
     const head = headOf(f);
     const journalled = journalCount(f);
     const names = [
-      'ork_set_title', 'ork_closeout', 'ork_claim', 'ork_list', 'ork_context', 'ork_write_layout',
+      'ork_set_title', 'ork_closeout', 'ork_claim', 'ork_add_edge', 'ork_context', 'ork_write_layout',
       'ork_keys_issue', 'ork_register', 'ork_activate', 'ork_rpc', 'daemon.request', 'ork_exec', 'ork_pty', 'ork_atc_launch',
       'ork_read_file', 'ork_fetch_url', 'create', 'setBody', 'ORK_CREATE', '../ork_create', '',
     ];

@@ -24,13 +24,13 @@ import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
  *
  * It serves exactly `SERVED_OPERATIONS`: the service reads, receipt lookup,
  * the graph read catalogue from a graph's immutable committed snapshot —
- * `info`, `snapshot`, `resolve`, `body`, `search`, `frontier`, `backlinks`,
- * `export`, `nodeHistory`, `activityLog`, `readPrompt`, `readLayout` and
- * `readAsset` (`reads.ts`) — the two writes `create` and conditional
- * `setBody`, and the metadata-only `sync` catch-up request, through that
- * graph's `GraphAuthority`. `list` and `context` are held: `list` until its
- * named-root hidden-count semantics are ruled, `context` until it is defined
- * (ticket `01M44WR3DT`); neither is advertised or dispatched. A `sync` answer
+ * `info`, `snapshot`, `resolve`, `body`, `search`, `list`, `frontier`,
+ * `backlinks`, `export`, `nodeHistory`, `activityLog`, `readPrompt`,
+ * `readLayout` and `readAsset` (`reads.ts`) — the two writes `create` and
+ * conditional `setBody`, and the metadata-only `sync` catch-up request,
+ * through that graph's `GraphAuthority`. `context` is deferred beyond v1 by
+ * owner ruling (ticket `01M44WR3DT`): it has no definition, and is neither
+ * advertised nor dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
  * receipt, and the publisher's current status beside them — publication is
  * never implied by acceptance. Every other catalogue operation answers
@@ -54,6 +54,7 @@ export const SERVED_OPERATIONS = [
   'resolve',
   'body',
   'search',
+  'list',
   'frontier',
   'backlinks',
   'export',
@@ -72,6 +73,7 @@ const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'info',
   'snapshot',
   'search',
+  'list',
   'frontier',
   'backlinks',
   'export',

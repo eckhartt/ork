@@ -153,7 +153,7 @@ export interface ApiService {
 
 /**
  * What this build serves, and nothing more: the service reads, receipt
- * lookup, the graph read catalogue but the held `list` and `context`, the
+ * lookup, the graph read catalogue but the deferred `context`, the
  * `create`/`setBody` writes and the `sync` catch-up request, with body-v1
  * preconditions, durable receipts and revision-bound history cursors.
  * The optional `publicationStatus` feature is not advertised: it promises
