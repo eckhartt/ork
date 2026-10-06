@@ -16,6 +16,7 @@ import type {
   RemoteDraftView,
   RemoteSaveOutcome,
 } from '../remote/drafts.js';
+import { saveDurably } from '../remote/drafts.js';
 
 /**
  * Unsaved body text lives here, in module scope, rather than inside the
@@ -282,8 +283,19 @@ interface RemoteEntry {
   base: RemoteDraftBase | null;
   /** Recovery copy IDs, string to row number, so a row keeps its identity across reloads. */
   ids: Map<string, number>;
-  /** The background send/reconcile step currently running, so steps never overlap. */
+  /**
+   * The local durable step running (a base, a save, a discard): local steps
+   * never overlap each other, and none of them ever waits on the network.
+   */
   busy: Promise<void> | null;
+  /**
+   * The network step running (a send, a reconcile, an explicit rebase), in a
+   * queue of its own. A save made while one is out is recognised as following
+   * this window's own send (`saveDurably`), not as a foreign writer.
+   */
+  net: Promise<void> | null;
+  /** A send is queued behind the running network step; another is not added. */
+  submitQueued: boolean;
 }
 
 /** Copies are numbered across the store, so a row's key never repeats. */
@@ -492,7 +504,9 @@ function entryFor(nodeId: string, scope: string = draftScope()): Entry {
       errorCode: null,
       recovery: [],
       status: CLEAN,
-      remote: isRemoteKey(scope) ? { persisted: 0, record: null, base: null, ids: new Map(), busy: null } : null,
+      remote: isRemoteKey(scope)
+        ? { persisted: 0, record: null, base: null, ids: new Map(), busy: null, net: null, submitQueued: false }
+        : null,
     };
     entries.set(key, entry);
   }
@@ -772,16 +786,29 @@ function publishRemote(entry: Entry, note: string | null = null, reseed = false)
   });
 }
 
-/** One remote step at a time per draft: a send never overlaps a reconcile or a local save. */
-function chain(entry: Entry, step: () => Promise<void>): Promise<void> {
-  const remote = entry.remote!;
-  const run = (remote.busy ?? Promise.resolve()).then(step, step);
+/** Queue a step behind the one in `slot`, and keep the slot pointing at the newest. */
+function queued(remote: RemoteEntry, slot: 'busy' | 'net', step: () => Promise<void>): Promise<void> {
+  const run = (remote[slot] ?? Promise.resolve()).then(step, step);
   const settled = run.catch(() => {});
-  remote.busy = settled;
+  remote[slot] = settled;
   void settled.then(() => {
-    if (remote.busy === settled) remote.busy = null;
+    if (remote[slot] === settled) remote[slot] = null;
   });
   return run;
+}
+
+/**
+ * One local durable step at a time per draft. Only local writes go here, so
+ * what a node switch, a close or a quit waits for is this device's disk —
+ * never a send that may take its full request timeout to answer.
+ */
+function chain(entry: Entry, step: () => Promise<void>): Promise<void> {
+  return queued(entry.remote!, 'busy', step);
+}
+
+/** One network step at a time per draft (send, reconcile, rebase), beside the local queue. */
+function netChain(entry: Entry, step: () => Promise<void>): Promise<void> {
+  return queued(entry.remote!, 'net', step);
 }
 
 function remoteBackoff(entry: Entry): number {
@@ -827,7 +854,9 @@ async function runRemoteSave(entry: Entry, text: string): Promise<void> {
         if (remote.base === null) throw Object.assign(new Error('this editor does not know which body it is replacing — reopen the node'), { code: 'ORK_DRAFT_NO_BASE' });
         adoptRecord(entry, (await port.recordBase(entry.scope, entry.nodeId, remote.base)).view);
       }
-      const saved = await port.edit(entry.scope, entry.nodeId, text, remote.persisted);
+      // A send of this draft may be out on the network queue meanwhile; its own
+      // steps advance the revision without being another writer.
+      const saved = await saveDurably(port, entry.scope, entry.nodeId, text, remote.record, remote.persisted);
       adoptRecord(entry, saved.view);
       entry.inflight = null;
       entry.sent = null;
@@ -870,9 +899,19 @@ async function runRemoteSave(entry: Entry, text: string): Promise<void> {
   void submitRemote(entry);
 }
 
-/** Send what the record holds, and settle the record from the answer. */
+/**
+ * Send what the record holds, and settle the record from the answer — on the
+ * network queue. A send already waiting there picks up whatever is pending
+ * when it runs, so a second one is not queued.
+ */
 function submitRemote(entry: Entry): Promise<void> {
-  return chain(entry, () => remoteStep(entry, 'submit'));
+  const remote = entry.remote!;
+  if (remote.submitQueued) return remote.net ?? Promise.resolve();
+  remote.submitQueued = true;
+  return netChain(entry, () => {
+    remote.submitQueued = false;
+    return remoteStep(entry, 'submit');
+  });
 }
 
 async function remoteStep(entry: Entry, kind: 'submit' | 'reconcile'): Promise<void> {
@@ -944,7 +983,7 @@ export function reconcileRemoteDraft(nodeId: string, at?: string): Promise<void>
     clearTimeout(entry.timer);
     entry.timer = null;
   }
-  return chain(entry, () => remoteStep(entry, 'reconcile'));
+  return netChain(entry, () => remoteStep(entry, 'reconcile'));
 }
 
 /**
@@ -986,7 +1025,8 @@ export async function rebaseRemoteDraft(nodeId: string, choice: 'theirs' | 'mine
   const port = remotePort;
   if (entry === undefined || entry.remote === null || port === null) return;
   disarm(entry);
-  await chain(entry, async () => {
+  // An explicit reconciliation reads the service, so it runs on the network queue.
+  await netChain(entry, async () => {
     try {
       if (choice === 'mine') {
         adoptRecord(entry, await port.rebase(entry.scope, entry.nodeId));
@@ -1421,10 +1461,13 @@ function discardRemoteDraft(entry: Entry): void {
     return;
   }
   const discarded = record.pending.text;
-  void chain(entry, async () => {
+  // Unheld, the discard is a local save of the base text; held, it is an explicit rebase, which reads the service.
+  const queue = record.hold === null ? chain : netChain;
+  void queue(entry, async () => {
     try {
       if (record.hold === null) {
-        adoptRecord(entry, (await port.edit(entry.scope, entry.nodeId, record.base.body, entry.remote!.persisted)).view);
+        const remote = entry.remote!;
+        adoptRecord(entry, (await saveDurably(port, entry.scope, entry.nodeId, record.base.body, remote.record, remote.persisted)).view);
       } else {
         const current = record.hold.current?.body ?? entry.observed ?? undefined;
         adoptRecord(entry, await port.rebase(entry.scope, entry.nodeId, current));

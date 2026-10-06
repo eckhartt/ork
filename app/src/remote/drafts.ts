@@ -1,4 +1,5 @@
 import type { Receipt } from '@ork/core/remote';
+import { canonicalBody } from '@ork/core/types';
 import type { RemoteGraphBridge } from './bridge.js';
 import { refOfKey } from './keys.js';
 import type { RemotePlane } from './plane.js';
@@ -118,4 +119,63 @@ export function planeDraftPort(plane: RemotePlane, bridge: RemoteGraphBridge = p
       return listed.drafts;
     },
   };
+}
+
+/** The text a record shows: its pending text, else the body it is based on. */
+export function shownText(record: RemoteDraftRecord | null): string | null {
+  if (record === null) return null;
+  return canonicalBody(record.pending?.text ?? record.base.body);
+}
+
+/**
+ * Did the record move only by this window's own send and settle steps since
+ * `basis`? Those never change the text a record shows — a begun send keeps
+ * the pending text, an acknowledgement turns it into the base, a refusal or
+ * hold keeps it — so the same shown text means no other writer replaced it.
+ * A foreign writer (another window, the CLI) that saved different text is
+ * not this, and its text is never written over.
+ */
+export function movedOnlyByOwnSteps(basis: RemoteDraftRecord | null, current: RemoteDraftRecord | null): boolean {
+  return basis !== null && current !== null && shownText(basis) === shownText(current);
+}
+
+const OWN_STEP_RETRIES = 4;
+
+/**
+ * Make `text` durable on this device, written against the record this window
+ * last saw (`basis` at persistence revision `persisted`).
+ *
+ * A send of this draft may be in flight in another bridge process: its intent
+ * and its settlement each advance the persistence revision, so a save named
+ * at `persisted` can be stale for no reason but the window's own send. That
+ * case is recognised by `movedOnlyByOwnSteps`; the save is then made at the
+ * current revision, and the stale-writer copy the refused attempt kept of this
+ * very text is discarded — it is the text being saved, so nothing is lost. A
+ * genuine foreign writer leaves its text in place and this text as a
+ * recovery copy, exactly as before.
+ *
+ * Never waits on the network: every step is a local durable write.
+ */
+export async function saveDurably(
+  port: Pick<RemoteDraftPort, 'edit' | 'discardRecovery'>,
+  scope: string,
+  nodeId: string,
+  text: string,
+  basis: RemoteDraftRecord | null,
+  persisted: number,
+): Promise<RemoteLocalSave> {
+  let saved = await port.edit(scope, nodeId, text, persisted);
+  for (let attempt = 0; attempt < OWN_STEP_RETRIES; attempt += 1) {
+    if (saved.outcome !== 'stale') return saved;
+    const current = saved.view.record;
+    if (!movedOnlyByOwnSteps(basis, current)) return saved;
+    let view = saved.view;
+    const kept = saved.recoveryId;
+    const copy = kept === null ? undefined : current?.recoveries.find((r) => r.id === kept);
+    if (copy !== undefined && copy.reason === 'stale-writer' && copy.text === text) {
+      view = await port.discardRecovery(scope, nodeId, copy.id);
+    }
+    saved = await port.edit(scope, nodeId, text, view.revision);
+  }
+  return saved;
 }

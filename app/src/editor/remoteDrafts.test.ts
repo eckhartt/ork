@@ -225,6 +225,55 @@ describe('uncertain saves and late acknowledgements', () => {
   });
 });
 
+describe('a send that hangs never holds local durability (review M1)', () => {
+  it('newer typing is durable at once, the quit flush resolves without the network, and a restart keeps it', async () => {
+    const w = world();
+    shownBody(w);
+    type('first');
+    w.service.mode = 'hang';
+    await flushDraft(NODE);
+    await vi.waitFor(() => expect(w.service.sent).toHaveLength(1)); // the send is out, and stays out
+    type('first and newer typing');
+    const started = Date.now();
+    await flushAllDrafts(w.scope); // a quit: it must not wait for the hung send
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(record(w)!.pending!.text).toBe('first and newer typing');
+    expect(record(w)!.inFlight!.text).toBe('first');
+    expect(record(w)!.recoveries).toEqual([]); // the window's own send is not a foreign writer
+    expect(unsavedIn(w.scope)).toBeNull();
+    expect(draftStatus(NODE).state).not.toBe('dirty');
+    // A crash now: the window's memory is gone, the record is not.
+    forgetDrafts(w.scope);
+    await loadRemoteDrafts(w.scope);
+    expect(draftText(NODE)).toBe('first and newer typing');
+    // The hung send answers late: it acknowledges only 'first'; the newer text stays pending, then goes.
+    w.service.mode = 'online';
+    w.service.release();
+    await reconcileRemoteDraft(NODE);
+    await vi.waitFor(() => expect(w.service.body_).toBe('first and newer typing'));
+    await vi.waitFor(() => expect(draftStatus(NODE).state).toBe('accepted'));
+    expect(w.service.sent.map((x) => x.args.body)).toEqual(['first', 'first and newer typing']);
+    expect(record(w)!.recoveries).toEqual([]);
+  });
+
+  it('a foreign writer while a send is out still keeps this text as a recovery copy, never over theirs', async () => {
+    const w = world();
+    shownBody(w);
+    type('window text');
+    w.service.mode = 'hang';
+    await flushDraft(NODE);
+    await vi.waitFor(() => expect(w.service.sent).toHaveLength(1));
+    const cli = w.saverFor(NODE);
+    cli.edit('cli text', cli.view().revision); // the CLI saves the same draft meanwhile
+    type('window text, continued');
+    await flushAllDrafts(w.scope);
+    expect(record(w)!.pending!.text).toBe('cli text');
+    expect(record(w)!.recoveries.map((r) => [r.reason, r.text])).toContainEqual(['stale-writer', 'window text, continued']);
+    w.service.mode = 'online';
+    w.service.release();
+  });
+});
+
 describe('what reconciliation never does', () => {
   it('a concurrent edit holds the draft with its text; the reader chooses, and nothing is lost', async () => {
     const w = world();

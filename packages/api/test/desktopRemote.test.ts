@@ -10,7 +10,7 @@ import { STREAM_ROUTE } from '@ork/core/remote';
 import { ADMIN_SOCKET_NAME, adminRequest } from '@ork/core/service-admin';
 import type { GraphSnapshot, NodeSnapshot } from '@ork/core/types';
 import { RemoteGraphBridge } from '../../../app/src/remote/bridge.js';
-import { planeDraftPort, type RemoteDraftRecord, type RemoteDraftView } from '../../../app/src/remote/drafts.js';
+import { planeDraftPort, saveDurably, type RemoteDraftRecord, type RemoteDraftView } from '../../../app/src/remote/drafts.js';
 import { remoteKey } from '../../../app/src/remote/keys.js';
 import type { RemoteNative } from '../../../app/src/remote/native.js';
 import { RemotePlane } from '../../../app/src/remote/plane.js';
@@ -117,6 +117,9 @@ class Chassis implements RemoteNative {
     const child = spawn(process.execPath, [CLI, 'remote-graph', 'stream', '--profile', profileId], { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
     children.add(child);
     this.streams.set(id, child);
+    // A child killed under the test can have its pipe closed mid-write; the
+    // chassis reports that as a failed send, and so does this stand-in.
+    child.stdin!.on('error', () => {});
     let ended = false;
     createInterface({ input: child.stdout! }).on('line', (line) => {
       if (line.trim() === '') return;
@@ -133,15 +136,21 @@ class Chassis implements RemoteNative {
     return id;
   }
 
+  private live(stream: number): ChildProcess | null {
+    const child = this.streams.get(stream);
+    if (child === undefined || child.exitCode !== null || child.signalCode !== null || child.stdin === null || child.stdin.destroyed) return null;
+    return child;
+  }
+
   async sendStream(stream: number, frame: unknown): Promise<void> {
-    this.streams.get(stream)?.stdin?.write(`${JSON.stringify(frame)}\n`);
+    this.live(stream)?.stdin!.write(`${JSON.stringify(frame)}\n`);
   }
 
   async closeStream(stream: number): Promise<void> {
-    const child = this.streams.get(stream);
-    if (child === undefined) return;
-    child.stdin?.write('{"type":"close"}\n');
-    child.stdin?.end();
+    const child = this.live(stream);
+    if (child === null) return;
+    child.stdin!.write('{"type":"close"}\n');
+    child.stdin!.end();
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL');
@@ -553,6 +562,47 @@ describe.skipIf(!READY)('the desktop on two migrated graphs, with no daemon', ()
     expect(await port.submit(win.kA, ids.map!)).toMatchObject({ outcome: 'accepted', newerPending: false });
     expect(((await invoke(A, 'body', { nodeId: ids.map })).result as { body: string }).body).toBe('first, then more');
     void first;
+  });
+
+  it('a send hung at the network never holds newer typing off the disk, and a crash keeps it (review M1)', async () => {
+    const { port, view } = await based(win.plane, win.kA, ids.child!);
+    const first = await port.edit(win.kA, ids.child!, 'hung first', view.revision);
+    expect(first.outcome).toBe('saved');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let arrived!: () => void;
+    const reached = new Promise<void>((resolve) => (arrived = resolve));
+    net.hook = {
+      op: 'setBody',
+      before: async () => {
+        arrived();
+        await gate;
+      },
+    };
+    const submitted = port.submit(win.kA, ids.child!); // in its own bridge process, as the window's network queue runs it
+    await reached;
+    // The window saves newer typing against the revision it last saw — before the send's intent landed.
+    const started = Date.now();
+    const newer = await saveDurably(port, win.kA, ids.child!, 'hung first, then newer typing', first.view.record, first.view.revision);
+    const took = Date.now() - started;
+    expect(newer.outcome).toBe('saved');
+    expect(took).toBeLessThan(20_000); // bridge process round trips only; the send is still held
+    const durable = recordOf(await port.view(win.kA, ids.child!));
+    expect(durable.pending!.text).toBe('hung first, then newer typing');
+    expect(durable.inFlight).toMatchObject({ text: 'hung first' });
+    expect(durable.recoveries).toEqual([]); // its own send is not a foreign writer
+    // Crash while the send is still held: the window dies; the record holds the newer text.
+    win.chassis.killAll();
+    win.plane.dispose();
+    release();
+    const acked = await submitted; // the late answer acknowledges only what it carried
+    expect(acked).toMatchObject({ outcome: 'accepted', newerPending: true });
+    win = await window();
+    const port2 = planeDraftPort(win.plane);
+    const back = (await port2.list(win.kA)).find((d) => d.record.nodeId === ids.child)!;
+    expect(back.record.pending!.text).toBe('hung first, then newer typing');
+    expect(await port2.reconcile(win.kA, ids.child!)).toMatchObject({ outcome: 'accepted', newerPending: false });
+    expect(((await invoke(A, 'body', { nodeId: ids.child })).result as { body: string }).body).toBe('hung first, then newer typing');
   });
 
   it('reports publication as three facts, separately from acceptance', async () => {
