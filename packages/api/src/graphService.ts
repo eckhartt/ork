@@ -19,6 +19,7 @@ import type { PublicationStatus } from './publication.js';
 import type { RecoveryStatus } from './checkpoint.js';
 import { GraphReads, resolveRef, type CatalogueRead } from './reads.js';
 import { CLAIM_WRITES, claimInfoOf } from './claims.js';
+import { ARTIFACT_WRITES } from './artifacts.js';
 
 /**
  * GraphService — typed operation dispatch over the registered graphs,
@@ -33,7 +34,10 @@ import { CLAIM_WRITES, claimInfoOf } from './claims.js';
  * graph's `GraphAuthority`; and claim coordination and close-outs
  * (`claims.ts`): `claimInfo` from the same snapshot, `claim`, conditional
  * `release`, `forceRelease` of the inspected claim and the sanctioned
- * `closeout` session record, as writes through the same lane. `context` is
+ * `closeout` session record, as writes through the same lane; and the
+ * taxonomy and graph-owned layout writes (`artifacts.ts`): `addTypes` and
+ * `adoptSeedTypes` against the complete configuration version, and
+ * `writeLayout` against one canvas's layout version. `context` is
  * deferred beyond v1 by owner ruling (ticket `01M44WR3DT`): it has no
  * definition and is neither advertised nor dispatched. A `sync` answer
  * carries the accepted revision and the target it scheduled from its
@@ -73,9 +77,10 @@ export const SERVED_OPERATIONS = [
   'sync',
   'claimInfo',
   ...CLAIM_WRITES,
+  ...ARTIFACT_WRITES,
 ] as const satisfies readonly OperationName[];
 
-const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...CLAIM_WRITES]);
+const SERVED_WRITES: ReadonlySet<string> = new Set<WriteName>(['create', 'setBody', 'sync', ...CLAIM_WRITES, ...ARTIFACT_WRITES]);
 const CATALOGUE: ReadonlySet<string> = new Set<CatalogueRead>([
   'info',
   'snapshot',

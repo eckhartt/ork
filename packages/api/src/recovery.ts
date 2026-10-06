@@ -12,6 +12,7 @@ import {
   type JournalRow,
 } from './journal.js';
 import { describeClaimWrite, isClaimWrite } from './claims.js';
+import { artifactMarkerMismatch, isArtifactWrite, recoverArtifactResult } from './artifacts.js';
 
 /**
  * Restart reconciliation of interrupted operations (specification
@@ -29,7 +30,7 @@ import { describeClaimWrite, isClaimWrite } from './claims.js';
  *
  * | Found | Outcome |
  * | --- | --- |
- * | exactly one commit after its base carries its marker, matching actor, generation, digest, operation, parent, reserved/affected IDs and one file; the worktree is clean | **committed**: receipt, audit, accepted head, publication target and recovery-needed sequence reconstructed in one protected transaction (the accepted head only when the commit is beyond it) |
+ * | exactly one commit after its base carries its marker, matching actor, generation, digest, operation, parent, reserved/affected IDs and one file — the affected node's, or for a taxonomy or layout write its one artifact (`artifacts.ts`); the worktree is clean | **committed**: receipt, audit, accepted head, publication target and recovery-needed sequence reconstructed in one protected transaction (the accepted head only when the commit is beyond it) |
  * | it never crossed the committing transition, no commit carries its marker, and it is of the current generation | **rejected**, `ORK_INTERRUPTED` |
  * | it crossed, no commit carries its marker, and the branch, the accepted head and its recorded base are one revision with a clean, attached worktree | **rejected**, `ORK_INTERRUPTED` |
  * | anything else: two markers, a marker that disagrees, history after its base missing or merged, dirt, a branch moved by something else, an unreadable committed file, an older generation | **held unknown** with its original ID; files preserved |
@@ -193,13 +194,15 @@ async function decideAndRecord(
   // A recovered commit's result descriptor, read back from the committed bytes only.
   for (const plan of plans.filter((p) => p.outcome === 'committed')) {
     const commit = plan.commit!;
-    const content = await view.committedFile(commit.revision, commit.files[0]!);
-    let result: Record<string, unknown> | null = null;
+    const operation = plan.row.operation;
+    // A taxonomy or layout write changed an artifact, not a node: its descriptor is read back from that artifact.
+    const artifact = isArtifactWrite(operation);
+    const content = artifact ? null : await view.committedFile(commit.revision, commit.files[0]!);
+    let result: Record<string, unknown> | null = artifact ? await recoverArtifactResult(view, operation, commit) : null;
     if (content !== null) {
       try {
         const parsed = parseNodeFile(content);
         if (parsed.fm.id === commit.marker!.affectedIds[0]) {
-          const operation = plan.row.operation;
           // A claim's token and a close-out's record come back from the committed node, as the live answer described them.
           result = isClaimWrite(operation)
             ? describeClaimWrite(operation, { fm: parsed.fm as unknown as NodeFrontmatter, body: parsed.body, file: commit.files[0]! })
@@ -275,6 +278,7 @@ function markerMismatch(row: JournalRow, commit: RecoveryCommit): string | null 
   if (m.parentRevision !== row.starting_revision) return 'another parent revision in the marker';
   if (commit.parents.length !== 1 || commit.parents[0] !== row.starting_revision) return 'the commit is not made on the recorded base';
   if (commit.files.length !== 1) return `the commit touches ${commit.files.length} files`;
+  if (isArtifactWrite(row.operation)) return artifactMarkerMismatch(row.operation, commit);
   const reserved = row.reserved_node_id === null ? [] : [row.reserved_node_id];
   if (m.reservedIds.join(',') !== reserved.join(',')) return 'other reserved IDs';
   if (m.affectedIds.length !== 1) return 'more than one affected node';

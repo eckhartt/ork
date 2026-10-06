@@ -14,17 +14,18 @@ import {
 } from '@ork/core';
 import type { ManagedStateService } from '@ork/core/managed-state';
 import {
-  ABSENT,
   ASSET_ID_RE,
   CANVAS_ID_RE,
   PROMPT_NAME_RE,
   artifactVersion,
   backlinksOf,
+  configVersionOf,
   evaluateList,
   evaluateSearch,
   exportResult,
   frontierOf,
   frontierResult,
+  layoutVersionOf,
   listJson,
   present,
   searchResult,
@@ -361,7 +362,7 @@ export class GraphReads {
     const inventory = await this.inventory(scope);
     return {
       config,
-      configVersion: artifactVersion(present(config)),
+      configVersion: configVersionOf(config),
       artifacts: {
         prompts: [...inventory.prompts.keys()].map((name) => ({ name })),
         layouts: [...inventory.layouts.keys()].map((canvasId) => ({ canvasId })),
@@ -440,14 +441,16 @@ export class GraphReads {
     if (!CANVAS_ID_RE.test(canvasId)) throw new GraphRefusal(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION', { field: 'canvasId' });
     const path = (await this.inventory(scope)).layouts.get(canvasId);
     const bytes = path === undefined ? null : await this.committedBytes(scope, path);
-    if (bytes === null) return { canvasId, layout: null, version: artifactVersion(ABSENT) };
+    if (bytes === null) return { canvasId, layout: null, version: layoutVersionOf(null) };
+    const text = bytes.toString('utf8');
     let layout: unknown;
     try {
-      layout = JSON.parse(bytes.toString('utf8'));
+      layout = JSON.parse(text);
     } catch {
-      return { canvasId, layout: null, version: artifactVersion(ABSENT), problem: 'the committed layout is not JSON' };
+      return { canvasId, layout: null, version: layoutVersionOf(text), problem: 'the committed layout is not JSON' };
     }
-    return { canvasId, layout, version: artifactVersion(present(layout)) };
+    // The shared function `writeLayout` compares with, so a write names exactly what this read answered.
+    return { canvasId, layout, version: layoutVersionOf(text) };
   }
 
   /** `readAsset`: one indexed asset's committed bytes, base64, with their size and version. */

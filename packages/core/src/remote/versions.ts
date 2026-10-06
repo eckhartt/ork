@@ -24,6 +24,7 @@
  * strings.
  */
 
+import type { OrkConfig } from '../config.js';
 import type { NodeFrontmatter } from '../types.js';
 import { CLAIM_KEY, CLAIM_TOKEN_KEY } from '../types.js';
 import { ABSENT, objectVersion, present, slotOf, type FieldSlot } from './canonical.js';
@@ -106,6 +107,42 @@ export function claimVersion(fm: NodeFrontmatter): string {
  */
 export function artifactVersion(slot: FieldSlot): string {
   return objectVersion(slot);
+}
+
+/**
+ * The complete configuration version: `info`'s `configVersion`, and what
+ * `addTypes` / `adoptSeedTypes` compare. Over the parsed configuration as JSON
+ * carries it, so a read and the store's own check inside its queue agree.
+ */
+export function configVersionOf(config: OrkConfig): string {
+  return artifactVersion(present(JSON.parse(JSON.stringify(config)) as unknown));
+}
+
+/**
+ * One canvas's layout version from its committed text, or null when the
+ * canvas has none: `readLayout`'s `version`, and what `writeLayout` compares.
+ * Text that is not JSON reads as no layout — `readLayout` answers `null` for
+ * it, as the store always has — so it has the absent version too.
+ */
+export function layoutVersionOf(text: string | null): string {
+  if (text === null) return artifactVersion(ABSENT);
+  let layout: unknown;
+  try {
+    layout = JSON.parse(text);
+  } catch {
+    return artifactVersion(ABSENT);
+  }
+  return artifactVersion(present(layout));
+}
+
+/**
+ * A graph-owned layout document is a JSON object. Anything else — `null`
+ * above all, which a reader could not tell from no layout — is refused.
+ */
+export function isLayoutDocument(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** Every token a node read carries. */

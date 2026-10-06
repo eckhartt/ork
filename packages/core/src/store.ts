@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -31,6 +31,7 @@ import { parseConfig, type OrkConfig } from './config.js';
 import {
   addTypeCommitMessage,
   addTypesToConfig,
+  assertTaxonomyAddition,
   missingSeedTypes,
   typeNamesIn,
   type TypeAddition,
@@ -63,7 +64,7 @@ import {
   type ClaimState,
 } from './status.js';
 import { validateFrontmatter } from './validate.js';
-import { claimVersion } from './remote/versions.js';
+import { claimVersion, configVersionOf, isLayoutDocument, layoutVersionOf } from './remote/versions.js';
 import {
   CLAIM_KEY,
   CLAIM_TOKEN_KEY,
@@ -320,7 +321,18 @@ interface ServerPlan<T> {
    * one too.
    */
   unchanged?: boolean;
+  /**
+   * Run inside the queue once the commit is verified as this operation's —
+   * never for a no-op, a refusal or an uncertain outcome. For state this
+   * store holds beside the files, such as the parsed configuration.
+   */
+  committed?: () => void;
 }
+
+/** What a server taxonomy or layout write answers with: the artifact's identity and new version. */
+export type ServerArtifactResult =
+  | { canvasId: string; version: string }
+  | { added: string[]; configVersion: string };
 
 /** A server-path refusal that names a state the store will not touch. */
 function recoveryRequired(message: string): OrkError {
@@ -347,6 +359,16 @@ function sameMarker(a: OperationMarker, b: OperationMarker): boolean {
     a.affectedIds.join(',') === b.affectedIds.join(',') &&
     a.reservedIds.join(',') === b.reservedIds.join(',')
   );
+}
+
+/** Run a parse or edit whose failure is the caller's invalid request: an `ORK_VALIDATION` refusal. */
+function validated<T>(fn: () => T, what: string): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof OrkError && err.code === 'ORK_VALIDATION') throw err;
+    throw new OrkError(`${what}: ${(err as Error)?.message ?? err}`, 'ORK_VALIDATION');
+  }
 }
 
 function asOrkError(err: unknown, code: string, prefix: string): OrkError {
@@ -1737,6 +1759,151 @@ export class OrkStore {
     });
   }
 
+  // ── server taxonomy and graph-owned layout (ticket `01M44WR8TY`) ──
+  //
+  // Whole-artifact writes with a definite outcome: the addressed artifact's
+  // version is compared inside the queue, the result is validated before a
+  // byte is written, and the one changed file is committed with the marker.
+  // They change no node, so their marker names no affected ID. The local
+  // `addTypes`, `adoptSeedTypes` and `writeLayout` keep their own contract.
+
+  /**
+   * The version of one canvas's layout as the worktree holds it — the
+   * accepted head, whenever no write is mid-queue — computed exactly as
+   * `readLayout`'s answer is. A canvas with no layout has the absent version.
+   */
+  async layoutVersion(canvasId: string): Promise<string> {
+    if (!CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+    return layoutVersionOf(await this.readArtifact(`layout/${canvasId}.json`));
+  }
+
+  /**
+   * Replace one canvas's graph-owned layout document, but only the version
+   * the caller read. The value must be a JSON object; it is written as the
+   * local store always wrote it. The same document again — compared as JSON,
+   * not as bytes — is a `noop`.
+   *
+   * The canvas ID names exactly one file under `layout/`, and nothing else is
+   * reachable: a symlink or non-regular file on the way refuses, and so does
+   * a canvas whose file name differs from an existing one only by case, which
+   * a case-insensitive filesystem would make the same file.
+   */
+  async serverWriteLayout(
+    canvasId: string,
+    layout: unknown,
+    expectVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
+    return this.serverMutate(op, async () => {
+      if (typeof canvasId !== 'string' || !CANVAS_ID_RE.test(canvasId)) throw new OrkError(`bad canvas id '${canvasId}'`, 'ORK_VALIDATION');
+      if (!isLayoutDocument(layout)) throw new OrkError('a layout document is a JSON object', 'ORK_VALIDATION');
+      const file = `layout/${canvasId}.json`;
+      const current = layoutVersionOf(await this.readArtifact(file));
+      if (current !== expectVersion) {
+        throw new OrkError(`the layout of canvas ${canvasId} is not the version expected — nothing was written`, 'ORK_OBJECT_CONFLICT');
+      }
+      const entries = await readdir(join(this.dataDir, 'layout')).catch(() => [] as string[]);
+      const alias = entries.find((entry) => entry !== `${canvasId}.json` && entry.toLowerCase() === `${canvasId}.json`.toLowerCase());
+      if (alias !== undefined) {
+        throw new OrkError(`canvas '${canvasId}' differs from the existing layout ${alias} only by case — refusing to alias it`, 'ORK_VALIDATION');
+      }
+      const content = JSON.stringify(layout, null, 2) + '\n';
+      const version = layoutVersionOf(content);
+      await mkdir(join(this.dataDir, 'layout'), { recursive: true });
+      return {
+        file,
+        content,
+        subject: `layout: ${canvasId}`,
+        affectedIds: [],
+        reservedIds: [],
+        result: { canvasId, version },
+        unchanged: version === current,
+      };
+    });
+  }
+
+  /**
+   * Add the named types to the taxonomy — a seed type's own block verbatim,
+   * any other name the scaffold, as `addTypes` does locally — but only to
+   * the configuration version the caller read. Names already declared are
+   * the no-op set; when every name is, the outcome is a `noop`.
+   */
+  async serverAddTypes(
+    names: readonly string[],
+    expectConfigVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
+    return this.serverApplyTypeAdditions(() => names, expectConfigVersion, op);
+  }
+
+  /** Every seed type the configuration lacks, adopted verbatim, against the configuration version read. */
+  async serverAdoptSeedTypes(
+    expectConfigVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
+    return this.serverApplyTypeAdditions((have) => missingSeedTypes(have), expectConfigVersion, op);
+  }
+
+  private async serverApplyTypeAdditions(
+    select: (have: string[]) => readonly string[],
+    expectConfigVersion: string,
+    op: ServerMutationOptions,
+  ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
+    return this.serverMutate(op, async () => {
+      const file = 'config.yml';
+      const text = await this.readArtifact(file);
+      if (text === null) throw new OrkError('config.yml is missing on the data branch', 'ORK_UNAVAILABLE');
+      const current = validated(() => parseConfig(text), 'the configuration does not parse');
+      const currentVersion = configVersionOf(current);
+      if (currentVersion !== expectConfigVersion) {
+        throw new OrkError('the configuration is not the version expected — nothing was written', 'ORK_OBJECT_CONFLICT');
+      }
+      const result = validated(() => addTypesToConfig(text, select(typeNamesIn(text))), 'the types cannot be added');
+      if (result.added.length === 0) {
+        return { file, content: text, subject: 'config: unchanged', affectedIds: [], reservedIds: [], result: { added: [], configVersion: currentVersion }, unchanged: true };
+      }
+      // Before the write, never after: the resulting taxonomy parses, and only adds.
+      const next = validated(() => parseConfig(result.text), 'the resulting taxonomy does not validate');
+      const added = result.added.map((a) => a.name);
+      assertTaxonomyAddition(current, next, added);
+      return {
+        file,
+        content: result.text,
+        subject: addTypeCommitMessage(result.added).split('\n')[0]!,
+        affectedIds: [],
+        reservedIds: [],
+        result: { added, configVersion: configVersionOf(next) },
+        committed: () => {
+          this.config = next;
+        },
+      };
+    });
+  }
+
+  /**
+   * A graph artifact's committed text, or null when there is none — reached
+   * without following a link: every component must be a real directory and
+   * the file a regular file, or the write refuses. Server writes start from a
+   * clean tree, so this is the accepted head's content.
+   */
+  private async readArtifact(file: string): Promise<string | null> {
+    const parts = file.split('/');
+    let path = this.dataDir;
+    for (let i = 0; i < parts.length; i += 1) {
+      path = join(path, parts[i]!);
+      const stat = await lstat(path).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT') return null;
+        throw err;
+      });
+      if (stat === null) return null;
+      const last = i === parts.length - 1;
+      if (stat.isSymbolicLink() || (last ? !stat.isFile() : !stat.isDirectory())) {
+        throw new OrkError(`${file} is not a regular graph artifact — refusing to follow it`, 'ORK_VALIDATION');
+      }
+    }
+    return readFile(path, 'utf8');
+  }
+
   /**
    * One commit as the branch has it — parents, files touched and the marker
    * it carries, or null. What a caller verifies a committed outcome against,
@@ -1939,6 +2106,7 @@ export class OrkStore {
       }
 
       // Committed. From here nothing may undo it: a failure is a warning.
+      planned.committed?.();
       const warnings: string[] = [];
       if (commitError !== null) {
         warnings.push(`the commit answered with an error but landed: ${(commitError as Error)?.message ?? commitError}`);

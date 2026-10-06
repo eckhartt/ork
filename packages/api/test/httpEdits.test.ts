@@ -251,7 +251,7 @@ describe.skipIf(!READY)('reads answer one committed revision', () => {
     const f = await fixture();
     const caps = parseCapabilities(strict(await http(f.service, '/v1/capabilities', f.reader.token)).result);
     expect(caps).toMatchObject({ receipts: true, preconditions: ['body-v1', 'object-v1'] });
-    expect(caps.operations).toEqual(['activityLog', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'resolve', 'search', 'setBody', 'snapshot', 'sync']);
+    expect(caps.operations).toEqual(['activityLog', 'addTypes', 'adoptSeedTypes', 'backlinks', 'body', 'capabilities', 'claim', 'claimInfo', 'closeout', 'create', 'export', 'forceRelease', 'frontier', 'info', 'list', 'listGraphs', 'nodeHistory', 'operationStatus', 'readAsset', 'readLayout', 'readPrompt', 'release', 'resolve', 'search', 'setBody', 'snapshot', 'sync', 'writeLayout']);
     expect(strict(await http(f.service, '/v1/graphs', f.reader.token)).result.graphs).toEqual([
       { graphId: f.graphId, displayName: 'acme/plans', availability: 'available' },
     ]);

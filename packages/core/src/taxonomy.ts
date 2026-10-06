@@ -1,6 +1,8 @@
 import * as YAML from 'yaml';
 
+import type { OrkConfig } from './config.js';
 import { DEFAULT_CONFIG_YML } from './defaults.js';
+import { canonicalJson } from './remote/canonical.js';
 import { TYPE_NAME_RE } from './remote/patterns.js';
 import { OrkError } from './types.js';
 
@@ -209,4 +211,43 @@ export function addTypeCommitMessage(added: readonly TypeAddition[]): string {
       : `${a.name} scaffolded as plain takeable work — edit the block to suit.`,
   );
   return `${subject}\n\n${body.join('\n')}\n`;
+}
+
+/**
+ * The names an addition's commit subject (`addTypeCommitMessage`'s first
+ * line) says were added, provided `after` — the committed configuration —
+ * ends with exactly those types in that order; otherwise null. What a restart
+ * reconciler reads a committed server addition back as.
+ */
+export function committedTypeAddition(subject: string, after: string): string[] | null {
+  const match = /^config: add types? (.+)$/.exec(subject);
+  if (match === null) return null;
+  const names = match[1]!.split(', ');
+  if (names.length === 0 || !names.every((name) => TYPE_NAME_RE.test(name))) return null;
+  if (addTypeCommitMessage(names.map((name) => ({ name, source: 'seed', block: '' }))).split('\n', 1)[0] !== subject) return null;
+  const declared = typeNamesIn(after);
+  const tail = declared.slice(declared.length - names.length);
+  return new Set(declared).size === declared.length && tail.join('\0') === names.join('\0') ? names : null;
+}
+
+/**
+ * The resulting-taxonomy rule a server addition is held to, beyond parsing:
+ * an addition only adds. Every type the configuration already declared keeps
+ * exactly its rule — status names and categories, freeze and app-authored
+ * behaviour included — and the edge types are unchanged, so adding a type can
+ * never thaw a frozen decision, make an app-authored record editable or
+ * invalidate a node that loads today. The new types are exactly `added`.
+ */
+export function assertTaxonomyAddition(current: OrkConfig, next: OrkConfig, added: readonly string[]): void {
+  const refuse = (why: string): never => {
+    throw new OrkError(`the resulting taxonomy is not an addition: ${why}`, 'ORK_VALIDATION');
+  };
+  const same = (a: unknown, b: unknown): boolean => canonicalJson(JSON.parse(JSON.stringify(a ?? null))) === canonicalJson(JSON.parse(JSON.stringify(b ?? null)));
+  if (!same(current.edgeTypes, next.edgeTypes)) refuse('the edge types changed');
+  for (const name of Object.keys(current.types)) {
+    if (!Object.hasOwn(next.types, name)) refuse(`type ${name} is gone`);
+    if (!same(current.types[name], next.types[name])) refuse(`type ${name}'s rule changed`);
+  }
+  const fresh = Object.keys(next.types).filter((name) => !Object.hasOwn(current.types, name));
+  if (fresh.length !== added.length || fresh.some((name) => !added.includes(name))) refuse('the added types are not the ones asked for');
 }

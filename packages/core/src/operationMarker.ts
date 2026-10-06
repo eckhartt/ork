@@ -47,7 +47,7 @@ export interface OperationMarker extends Required<OperationIdentity> {
   version: number;
   /** The revision this commit was made on top of — its one parent. */
   parentRevision: string;
-  /** Every node ID the operation changed. */
+  /** Every node ID the operation changed; empty for a write to a graph artifact rather than a node. */
   affectedIds: string[];
   /** Node IDs the operation brought into being from a reservation. */
   reservedIds: string[];
@@ -171,6 +171,7 @@ export function parseOperationMarker(message: string): OperationMarker | null {
   }
   if (!ISO_RE.test(marker.auditTime)) return null;
   if (!REVISION_RE.test(marker.parentRevision)) return null;
-  if (affectedIds.length === 0 || ![...affectedIds, ...reservedIds].every(isUlid)) return null;
+  // An artifact write — taxonomy, a canvas layout — changes no node, so its affected list is empty.
+  if (![...affectedIds, ...reservedIds].every(isUlid)) return null;
   return marker;
 }

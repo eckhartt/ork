@@ -30,6 +30,15 @@ import {
   type JournalRow,
 } from './journal.js';
 import { checkClaimWrite, describeClaimWrite, isClaimWrite, mutateClaimWrite, type ClaimWriteName } from './claims.js';
+import {
+  checkArtifactWrite,
+  describeArtifactWrite,
+  isArtifactWrite,
+  mutateArtifactWrite,
+  observeArtifactWrite,
+  type ArtifactObservation,
+  type ArtifactWriteName,
+} from './artifacts.js';
 
 /**
  * GraphAuthority — one registered graph's write admission, serialized
@@ -85,8 +94,8 @@ export interface AuthorityFaults {
   /** Replace the store's outcome — e.g. report a commit that landed as uncertain. */
   outcome?: (
     operationId: string,
-    outcome: ServerMutationOutcome<OrkNode>,
-  ) => ServerMutationOutcome<OrkNode> | Promise<ServerMutationOutcome<OrkNode>>;
+    outcome: ServerMutationOutcome<unknown>,
+  ) => ServerMutationOutcome<unknown> | Promise<ServerMutationOutcome<unknown>>;
   /** Called as the committed snapshot is (re)loaded inside the lane; throwing fails that load. */
   beforeLoad?: (revision: string) => void | Promise<void>;
   /** Inside the lane's finalization transactions. */
@@ -113,7 +122,7 @@ export class GraphRefusal extends OrkError {
   }
 }
 
-export type WriteName = 'create' | 'setBody' | 'sync' | ClaimWriteName;
+export type WriteName = 'create' | 'setBody' | 'sync' | ClaimWriteName | ArtifactWriteName;
 
 /** A write as GraphService prepared it: contract-validated arguments and their digest. */
 export interface PreparedWrite {
@@ -358,8 +367,8 @@ export class GraphAuthority {
     return this.metadata.read((db) => readJournal(db, row.graph_id, row.operation_id))!;
   }
 
-  /** Lane-current generation, then the operation's own preconditions against the snapshot. */
-  private check(prepared: PreparedWrite, row: JournalRow, snapshot: CommittedSnapshot): void {
+  /** Lane-current generation, then the operation's own preconditions against the snapshot and what the lane observed. */
+  private check(prepared: PreparedWrite, row: JournalRow, snapshot: CommittedSnapshot, observed: ArtifactObservation = {}): void {
     const generation = this.generation();
     if (prepared.args.expectGeneration !== generation) {
       throw new GraphRefusal('the authority generation has moved; refresh and reconcile', 'ORK_STALE_GENERATION', {
@@ -389,6 +398,8 @@ export class GraphAuthority {
       if (row.reserved_node_id === null) throw new OrkError('a create has no reserved node ID', ORK_RECOVERY_REQUIRED);
     } else if (isClaimWrite(prepared.operation)) {
       checkClaimWrite(prepared.operation, prepared.args, snapshot, row.reserved_node_id);
+    } else if (isArtifactWrite(prepared.operation)) {
+      checkArtifactWrite(prepared.operation, prepared.args, snapshot, observed);
     }
   }
 
@@ -426,11 +437,14 @@ export class GraphAuthority {
     const { principal } = prepared;
     let row = reserved;
     let snapshot: CommittedSnapshot | null = this.current;
+    // An artifact write's addressed layout, read once in the lane; nothing else writes the store until this settles.
+    let observed: ArtifactObservation = {};
     try {
       const closed = this.writeAdmission;
       if (closed !== null) throw new GraphRefusal(`graph ${this.graphId} is not admitting writes: ${closed}`, this.closedCode());
       snapshot = this.current ?? (await this.load());
-      this.check(prepared, row, snapshot);
+      if (isArtifactWrite(prepared.operation)) observed = await observeArtifactWrite(this.store!, prepared.operation, prepared.args);
+      this.check(prepared, row, snapshot, observed);
       if (prepared.operation === 'sync') await this.checkSyncRevision(prepared.args, snapshot);
     } catch (err) {
       return this.reject(row, err, snapshot?.revision ?? null);
@@ -443,7 +457,7 @@ export class GraphAuthority {
         row.operation_id,
         () => {
           this.options.authorizer.recheck(principal, 'write', this.graphId);
-          this.check(prepared, row, this.current!);
+          this.check(prepared, row, this.current!, observed);
         },
         () => {
           const head = this.current!.revision;
@@ -462,7 +476,7 @@ export class GraphAuthority {
     if (prepared.operation === 'sync') return this.finishMetadataOnly(row, base);
 
     // Exactly one mutation, through the server seam.
-    let outcome: ServerMutationOutcome<OrkNode>;
+    let outcome: ServerMutationOutcome<unknown>;
     try {
       await this.options.faults?.beforeMutation?.(row.operation_id);
       const identity: ServerMutationOptions = {
@@ -478,6 +492,8 @@ export class GraphAuthority {
         outcome = await store.serverCreateNode(row.reserved_node_id!, createInput(prepared.args), identity);
       } else if (isClaimWrite(prepared.operation)) {
         outcome = await mutateClaimWrite(store, prepared.operation, prepared.args, row.reserved_node_id, identity);
+      } else if (isArtifactWrite(prepared.operation)) {
+        outcome = await mutateArtifactWrite(store, prepared.operation, prepared.args, identity);
       } else {
         const a = prepared.args;
         outcome = await store.serverSetBody(a.nodeId as string, a.body as string, a.expectBodyVersion as string, identity);
@@ -502,7 +518,7 @@ export class GraphAuthority {
         } catch (err) {
           return this.holdUnknown(row, `the no-op's receipt was not made durable (${(err as Error).message})`);
         }
-        return { receipt: receiptOf(this.reread(row), false), result: { ...result, node: nodeView(outcome.result) }, generation: row.request_generation, revision: base };
+        return { receipt: receiptOf(this.reread(row), false), result: liveResult(prepared.operation, result, outcome.result), generation: row.request_generation, revision: base };
       }
       case 'committed': {
         if (outcome.parentRevision !== base || outcome.marker.parentRevision !== base || outcome.marker.operationId !== row.operation_id) {
@@ -526,7 +542,7 @@ export class GraphAuthority {
         }
         return {
           receipt: receiptOf(this.reread(row), false),
-          result: { ...result, node: nodeView(outcome.result) },
+          result: liveResult(prepared.operation, result, outcome.result),
           generation: row.request_generation,
           revision: outcome.revision,
         };
@@ -673,6 +689,11 @@ function createInput(args: Record<string, unknown>): CreateNodeInput {
   return input;
 }
 
+/** A live write answer: the descriptor, plus the node a node write produced. An artifact write's answer is its descriptor. */
+function liveResult(operation: WriteName, result: Record<string, unknown>, outcome: unknown): Record<string, unknown> {
+  return isArtifactWrite(operation) ? result : { ...result, node: nodeView(outcome as OrkNode) };
+}
+
 /**
  * A node as reads and write answers show it: its frontmatter, canonical body,
  * bodyVersion and every structural version token. No file path.
@@ -681,8 +702,10 @@ export function nodeView(node: OrkNode): Record<string, unknown> {
   return { fm: node.fm, body: canonicalBody(node.body), bodyVersion: bodyVersion(node.body), versions: nodeVersions(node.fm) };
 }
 
-/** The result descriptor a journal keeps: identities and versions, never a body. */
-function describe(operation: WriteName, node: OrkNode): Record<string, unknown> {
+/** The result descriptor a journal keeps: identities and versions, never a body or an artifact's content. */
+function describe(operation: WriteName, outcome: unknown): Record<string, unknown> {
+  if (isArtifactWrite(operation)) return describeArtifactWrite(operation, outcome as Parameters<typeof describeArtifactWrite>[1]);
+  const node = outcome as OrkNode;
   if (isClaimWrite(operation)) return describeClaimWrite(operation, node);
   return { nodeId: node.fm.id, bodyVersion: bodyVersion(node.body), ...(operation === 'create' ? { type: node.fm.type } : {}) };
 }

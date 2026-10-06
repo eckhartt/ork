@@ -362,14 +362,14 @@ export const OPERATIONS = {
   writeLayout: write(
     {
       canvasId: req({ kind: 'string', pattern: CANVAS_ID_RE, describe: 'a canvas ID' }, 'Canvas ID.'),
-      layout: req({ kind: 'json' }, 'The layout document.'),
+      layout: req({ kind: 'json' }, 'The layout document: a JSON object.'),
       expectVersion: pre(objectVersion, 'The layout artifact version.'),
     },
     'Write the graph-owned legacy layout artifact.',
   ),
   addTypes: write(
     {
-      names: req({ kind: 'set', of: typeName }, 'Seed type names to add.'),
+      names: req({ kind: 'set', of: typeName }, 'Type names to add: a seed type verbatim, any other name as the fixed scaffold.'),
       expectConfigVersion: pre(objectVersion, 'The configuration version.'),
     },
     'Add taxonomy types; present ones are no-ops.',

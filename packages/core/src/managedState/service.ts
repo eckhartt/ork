@@ -1048,11 +1048,13 @@ export interface ManagedStateService {
   stop(): Promise<StopReport>;
 }
 
-/** One commit as a reconciler reads it: its parents, the files it touched and the operation marker it carries, if any. */
+/** One commit as a reconciler reads it: its parents, the files it touched, its subject line and the operation marker it carries, if any. */
 export interface RecoveryCommit {
   revision: string;
   parents: string[];
   files: string[];
+  /** The message's first line — the sanitized subject a server mutation wrote beside its marker. */
+  subject: string;
   marker: OperationMarker | null;
 }
 
@@ -1779,7 +1781,13 @@ export async function startManagedState(
         if (parents.code !== 0 || message.code !== 0 || files.code !== 0) return null;
         const [self, ...rest] = parents.stdout.trim().split(' ');
         if (self !== revision) return null;
-        return { revision, parents: rest, files: files.stdout.split('\0').filter(Boolean), marker: parseOperationMarker(message.stdout) };
+        return {
+          revision,
+          parents: rest,
+          files: files.stdout.split('\0').filter(Boolean),
+          subject: message.stdout.split('\n', 1)[0] ?? '',
+          marker: parseOperationMarker(message.stdout),
+        };
       };
       const view: GraphRecoveryView = {
         graphId,

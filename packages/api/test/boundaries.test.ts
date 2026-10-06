@@ -65,6 +65,7 @@ describe('the API server package', () => {
         'access.ts',
         'adminIpc.ts',
         'admission.ts',
+        'artifacts.ts',
         'authority.ts',
         'checkpoint.ts',
         'claims.ts',
