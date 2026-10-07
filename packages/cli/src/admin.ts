@@ -255,6 +255,17 @@ const writeNewFile = (path: string, value: unknown): void => {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
 };
 
+interface ImportHistoryOptions {
+  hostState: string;
+  capture: string;
+  importId?: string;
+  publicationRef?: string;
+  publishPublic?: boolean;
+  recoveryRepository?: string;
+  recoveryRef?: string;
+  json?: boolean;
+}
+
 /**
  * `ork admin graphs import-history | activate-import | abandon-import |
  * release-abandoned` — the server half of the stopped-service cutover
@@ -275,13 +286,17 @@ function registerHandoverCommands(graphs: Command, hostState: readonly [string, 
     .option('--import-id <id>', 'resume the import that reserved this ID, with the same capture')
     .option('--publication-ref <ref>', 'publish graph history to this branch ref once active')
     .option('--publish-public', 'allow publication to a public repository')
+    .option('--recovery-repository <repository>', 'the private repository for recovery checkpoints (only when the import is reserved)')
+    .option('--recovery-ref <ref>', 'the branch ref for recovery checkpoints')
     .option('--json', 'machine-readable output')
-    .action(async (repository: string | undefined, opts: { hostState: string; capture: string; importId?: string; publicationRef?: string; publishPublic?: boolean; json?: boolean }) => {
+    .action(async (repository: string | undefined, opts: ImportHistoryOptions) => {
       const args: Record<string, unknown> = { capture: opts.capture };
       if (repository !== undefined) args.repository = repository;
       if (opts.importId !== undefined) args.importId = opts.importId;
       if (opts.publicationRef !== undefined) args.publicationRef = opts.publicationRef;
       if (opts.publishPublic) args.publishPublic = true;
+      if (opts.recoveryRepository !== undefined) args.recoveryRepository = opts.recoveryRepository;
+      if (opts.recoveryRef !== undefined) args.recoveryRef = opts.recoveryRef;
       const report = (await call(opts, 'graphs.importHistory', args, IMPORT_TIMEOUT_MS)) as {
         registration: GraphRegistrationView;
         manifestDigest: string;

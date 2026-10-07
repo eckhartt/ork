@@ -544,3 +544,86 @@ describe.skipIf(!READY)('GitHub is checked live at import, never as the source l
     expect(report.registration.lifecycle).toBe('verified');
   });
 });
+
+describe.skipIf(!READY)('a private recovery target binds only when the import is reserved', () => {
+  const RECOVERY = { recoveryRepository: 'acme/ork-recovery', recoveryRef: 'refs/heads/ork-recovery' };
+  const withRecovery = (c: Case): FakeGitHub =>
+    github(c.g.github)
+      .grant('7001', { repositoryId: '2001', owner: 'acme', name: 'ork-recovery', private: true })
+      .grant('7001', { repositoryId: '2002', owner: 'acme', name: 'public-site', private: false })
+      .install('7009', { contents: 'read' })
+      .grant('7009', { repositoryId: '2003', owner: 'acme', name: 'read-only-recovery', private: true });
+  const bound = (c: Case) =>
+    rows(c, 'select graph_id as graphId, recovery_repository_id as repositoryId, recovery_ref as ref, recovery_installation_id as installationId from graph_registration');
+
+  it('checks the target live before reserving anything, binds it with the reservation, and never rebinds it', async () => {
+    const c = await prepare();
+    const service = await start(c, withRecovery(c));
+    for (const [args, code] of [
+      [{ recoveryRepository: 'acme/ork-recovery' }, 'ORK_VALIDATION'],
+      [{ recoveryRef: 'refs/heads/ork-recovery' }, 'ORK_VALIDATION'],
+      [{ recoveryRepository: 'acme/ork-recovery', recoveryRef: 'ork-recovery' }, 'ORK_VALIDATION'],
+      [{ recoveryRepository: 'git@github.com:acme/ork-recovery', recoveryRef: 'refs/heads/ork-recovery' }, 'ORK_VALIDATION'],
+      [{ recoveryRepository: 'acme/public-site', recoveryRef: 'refs/heads/ork-recovery' }, 'ORK_VALIDATION'],
+      [{ recoveryRepository: 'acme/read-only-recovery', recoveryRef: 'refs/heads/ork-recovery' }, 'ORK_SCOPE_DENIED'],
+      [{ recoveryRepository: 'acme/not-granted', recoveryRef: 'refs/heads/ork-recovery' }, 'ORK_SCOPE_DENIED'],
+      [{ publicationRef: 'refs/heads/ork-graph', recoveryRepository: 'acme/plans', recoveryRef: 'refs/heads/ork-graph' }, 'ORK_VALIDATION'],
+    ] as const) {
+      const refused = await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, ...args }));
+      expect(refused.code, JSON.stringify(args)).toBe(code);
+    }
+    expect(service.registry.list()).toEqual([]);
+    expect(rows(c, 'select count(*) as n from graph_import')).toEqual([{ n: 0 }]);
+
+    const report = await service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, publicationRef: 'refs/heads/ork-graph', ...RECOVERY });
+    const { graphId, importId } = report.registration;
+    expect(report.registration).toMatchObject({
+      lifecycle: 'verified',
+      activatedAt: null,
+      publication: { ref: 'refs/heads/ork-graph' },
+      recovery: { repositoryId: '2001', ref: 'refs/heads/ork-recovery' },
+    });
+    expect(bound(c)).toEqual([{ graphId, repositoryId: '2001', ref: 'refs/heads/ork-recovery', installationId: '7001' }]);
+    expect(service.checkpointer.status(graphId)).toMatchObject({ state: 'blocked', reason: 'not-active', target: { repositoryId: '2001', ref: 'refs/heads/ork-recovery' } });
+
+    // Nothing rebinds it: a resume naming a target refuses before anything, and a second import is a duplicate.
+    const rebind = await refusal(service.registry.importHistory(ADMIN, { importId, capture: c.capture, recoveryRepository: 'acme/plans', recoveryRef: 'refs/heads/other' }));
+    expect(rebind).toMatchObject({ code: 'ORK_VALIDATION', message: expect.stringContaining('recovery target is not changed') });
+    expect((await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, ...RECOVERY }))).code).toBe(ORK_DUPLICATE_REGISTRATION);
+    expect(bound(c)).toEqual([{ graphId, repositoryId: '2001', ref: 'refs/heads/ork-recovery', installationId: '7001' }]);
+
+    // Durable across a restart.
+    await stop(service);
+    const again = await start(c, withRecovery(c));
+    expect(again.registry.get(graphId)).toMatchObject({ lifecycle: 'verified', recovery: { repositoryId: '2001', ref: 'refs/heads/ork-recovery' } });
+  });
+
+  it('an interrupted import resumes with the target it reserved; an import naming none keeps none', async () => {
+    const c = await prepare();
+    const real = liveRef(c.g.github);
+    let moved = false;
+    const gh = withRecovery(c).serveRefs('1001', (ref) => (moved ? 'e'.repeat(40) : real(ref)));
+    const service = await start(c, gh);
+    const smoke = service.managed.openDisposableGraph.bind(service.managed);
+    service.managed.openDisposableGraph = async (id: string) => {
+      moved = true;
+      return smoke(id);
+    };
+    expect((await refusal(service.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, ...RECOVERY }))).code).toBe('ORK_IMPORT_PAUSED');
+    const [reg] = service.registry.list();
+    expect(reg).toMatchObject({ lifecycle: 'needs-recovery', recovery: { repositoryId: '2001', ref: 'refs/heads/ork-recovery' } });
+
+    service.managed.openDisposableGraph = smoke;
+    moved = false;
+    expect((await refusal(service.registry.importHistory(ADMIN, { importId: reg!.importId, capture: c.capture, ...RECOVERY }))).code).toBe('ORK_VALIDATION');
+    const resumed = await service.registry.importHistory(ADMIN, { importId: reg!.importId, capture: c.capture });
+    expect(resumed.registration).toMatchObject({ graphId: reg!.graphId, lifecycle: 'verified', recovery: { repositoryId: '2001', ref: 'refs/heads/ork-recovery' } });
+
+    // Unchanged for an import that names no target.
+    const plain = await prepare();
+    const other = await start(plain);
+    const report = await other.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: plain.capture });
+    expect(report.registration.recovery).toBeNull();
+    expect(other.checkpointer.status(report.registration.graphId)).toMatchObject({ state: 'not-configured', target: null });
+  });
+});

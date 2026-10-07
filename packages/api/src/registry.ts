@@ -456,19 +456,46 @@ function parseRegister(args: Record<string, unknown>): RegisterArgs {
   if (args.publishPublic !== undefined && typeof args.publishPublic !== 'boolean') {
     throw new OrkError('publishPublic is true or false', 'ORK_VALIDATION');
   }
-  if ((args.recoveryRepository === undefined) !== (args.recoveryRef === undefined)) {
-    throw new OrkError('a recovery target names both its private repository and its ref', 'ORK_VALIDATION');
-  }
+  const recovery = parseRecovery(args);
   return {
     selector: args.repository === undefined ? null : parseRepositorySelector(args.repository),
     importId: (args.importId as string | undefined) ?? null,
     publicationRef: args.publicationRef === undefined ? null : checkRef(args.publicationRef, 'publicationRef'),
     publishPublic: args.publishPublic === true,
-    recovery:
-      args.recoveryRepository === undefined
-        ? null
-        : { selector: parseRepositorySelector(args.recoveryRepository), ref: checkRef(args.recoveryRef, 'recoveryRef') },
+    recovery,
   };
+}
+
+/** The optional private recovery target a registration or an import names: both its repository and its ref, or neither. */
+function parseRecovery(args: Record<string, unknown>): { selector: RepositorySelector; ref: string } | null {
+  if ((args.recoveryRepository === undefined) !== (args.recoveryRef === undefined)) {
+    throw new OrkError('a recovery target names both its private repository and its ref', 'ORK_VALIDATION');
+  }
+  return args.recoveryRepository === undefined
+    ? null
+    : { selector: parseRepositorySelector(args.recoveryRepository), ref: checkRef(args.recoveryRef, 'recoveryRef') };
+}
+
+/**
+ * Resolve a named recovery target through the App, live: it must be granted,
+ * private and writable. It binds once, at reservation, and is never changed
+ * afterwards. Graph publication and recovery checkpoints would write one
+ * branch, so the graph repository's own publication ref refuses.
+ */
+async function resolveRecoveryTarget(
+  connector: GitHubConnector,
+  requested: { selector: RepositorySelector; ref: string },
+  graph: { repositoryId: string; publicationRef: string | null },
+): Promise<{ repositoryId: string; ref: string; installationId: string }> {
+  const target = await connector.resolve(requested.selector);
+  if (target.kind !== 'granted') throw evidenceRefusal(target, 'the recovery target');
+  if (!target.repository.private) throw new OrkError('a recovery target must be a private repository', 'ORK_VALIDATION');
+  if (target.grant.contents !== 'write') throw new OrkError('the GitHub App needs contents write on the recovery target', 'ORK_SCOPE_DENIED');
+  if (target.repository.repositoryId === graph.repositoryId && requested.ref === graph.publicationRef) {
+    throw new OrkError('the recovery ref cannot be the graph repository\'s own publication ref', 'ORK_VALIDATION');
+  }
+  // The installation the App reaches the recovery repository through: checkpoints check access, and upload, through it.
+  return { repositoryId: target.repository.repositoryId, ref: requested.ref, installationId: target.grant.installationId };
 }
 
 /** Required access for a registration: metadata always; contents write only where publication needs it. */
@@ -683,16 +710,7 @@ export class GraphRegistry {
           ? null
           : { repositoryId: reserved.recovery_repository_id, ref: reserved.recovery_ref!, installationId: reserved.recovery_installation_id ?? reserved.installation_id };
       if (args.recovery !== null) {
-        const target = await connector.resolve(args.recovery.selector);
-        if (target.kind !== 'granted') throw evidenceRefusal(target, 'the recovery target');
-        if (!target.repository.private) throw new OrkError('a recovery target must be a private repository', 'ORK_VALIDATION');
-        if (target.grant.contents !== 'write') throw new OrkError('the GitHub App needs contents write on the recovery target', 'ORK_SCOPE_DENIED');
-        // The installation the App reaches the recovery repository through: checkpoints check access, and upload, through it.
-        recovery = { repositoryId: target.repository.repositoryId, ref: args.recovery.ref, installationId: target.grant.installationId };
-        // Graph publication and recovery checkpoints would write one branch: refuse rather than let them collide.
-        if (recovery.repositoryId === repository.repositoryId && recovery.ref === publicationRef) {
-          throw new OrkError('the recovery ref cannot be the graph repository\'s own publication ref', 'ORK_VALIDATION');
-        }
+        recovery = await resolveRecoveryTarget(connector, args.recovery, { repositoryId: repository.repositoryId, publicationRef });
       }
 
       // Reserve (or refresh the reservation) before any storage work.
@@ -830,7 +848,7 @@ export class GraphRegistry {
    */
   importHistory(admin: AdministratorIdentity, input: Record<string, unknown>): Promise<ImportReport> {
     return this.exclusive(async () => {
-      strictArgs(input, ['repository', 'importId', 'capture', 'publicationRef', 'publishPublic']);
+      strictArgs(input, ['repository', 'importId', 'capture', 'publicationRef', 'publishPublic', 'recoveryRepository', 'recoveryRef']);
       if (typeof input.capture !== 'string' || !isAbsolute(input.capture)) {
         throw new OrkError('name the capture directory by absolute path', 'ORK_VALIDATION');
       }
@@ -844,6 +862,10 @@ export class GraphRegistry {
       const publicationRefArg = input.publicationRef === undefined ? null : checkRef(input.publicationRef, 'publicationRef');
       if (input.importId !== undefined && publicationRefArg !== null) {
         throw new OrkError('a resume keeps its reservation as reserved; the publication target is not changed by it', 'ORK_VALIDATION');
+      }
+      const recoveryArg = parseRecovery(input);
+      if (input.importId !== undefined && recoveryArg !== null) {
+        throw new OrkError('a resume keeps its reservation as reserved; the recovery target is not changed by it', 'ORK_VALIDATION');
       }
       const capture = readCapture(input.capture);
       const connector = this.connector();
@@ -898,6 +920,8 @@ export class GraphRegistry {
       if (publicationRefArg !== null && !repository.private && input.publishPublic !== true) {
         throw new OrkError(`${repository.owner}/${repository.name} is public: graph publication to it requires explicit publishPublic`, 'ORK_VALIDATION');
       }
+      // Bound only by a new reservation, before anything is reserved; a resume keeps what was reserved.
+      const recovery = recoveryArg === null ? null : await resolveRecoveryTarget(connector, recoveryArg, { repositoryId: repository.repositoryId, publicationRef });
       // GitHub now, not as the source last fetched it: before anything is reserved or staged.
       const liveTarget = { repositoryId: repository.repositoryId, installationId: evidence.grant.installationId, publicationRef };
       try {
@@ -924,8 +948,9 @@ export class GraphRegistry {
           const at = now();
           db.query(
             `insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle,
-               storage, import_id, import_mode, verification_health, last_verified_at, fork_of, publication_ref, registered_at)
-             values (?, 'github', ?, ?, ?, ?, 'staging', 'reserved', ?, 'local-history', 'healthy', ?, ?, ?, ?)`,
+               storage, import_id, import_mode, verification_health, last_verified_at, fork_of, publication_ref,
+               recovery_repository_id, recovery_ref, recovery_installation_id, registered_at)
+             values (?, 'github', ?, ?, ?, ?, 'staging', 'reserved', ?, 'local-history', 'healthy', ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             graphId,
             repository.repositoryId,
@@ -936,6 +961,9 @@ export class GraphRegistry {
             at,
             repository.fork ? repository.parentRepositoryId : null,
             publicationRef,
+            recovery?.repositoryId ?? null,
+            recovery?.ref ?? null,
+            recovery?.installationId ?? null,
             at,
           );
           db.query("insert into graph_access (graph_id, access_state, reason, changed_at) values (?, 'connected', null, ?)").run(graphId, at);

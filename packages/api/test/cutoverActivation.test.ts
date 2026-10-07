@@ -13,6 +13,7 @@ import { initializeManagedService } from '@ork/core/managed-state';
 import { ABANDONED, startApiService, type AdministratorIdentity, type ApiService } from '../src/index.js';
 import { makeSourceGraph, sh, type SourceGraph } from '../../core/test/historyFixture.js';
 import { FakeGitHub } from './githubFixture.js';
+import { FakeCredentials, ManualClock } from './publicationFixture.js';
 import type { ActivationChildConfig, ActivationKillPoint } from './cutoverActivationChild.js';
 
 /**
@@ -286,6 +287,59 @@ function runChild(c: Case, point: ActivationKillPoint, graphId: string, fence: F
     child.on('close', (code, signal) => done(`${out}${signal === null ? `EXIT ${code}` : `SIGNAL ${signal}`}`));
   });
 }
+
+describe.skipIf(!READY)('an imported graph with a private recovery target is checkpointed from activation, never before', () => {
+  const RECOVERY_REF = 'refs/heads/ork-recovery';
+  const gitIn = (dir: string, ...args: string[]): string => execFileSync(GIT!, ['--git-dir', dir, ...args], { encoding: 'utf8' }).trim();
+
+  it('binds at import, stays unuploaded while verified, and covers the activated head with an export naming the import', async () => {
+    const c = await prepare();
+    const remotes = join(c.base, 'remotes');
+    mkdirSync(remotes, { mode: 0o700 });
+    const recoveryRemote = join(remotes, '2001.git');
+    execFileSync(GIT!, ['init', '--quiet', '--bare', '--initial-branch=main', recoveryRemote]);
+    const gh = github(c).grant('7001', { repositoryId: '2001', owner: 'acme', name: 'plans-recovery', private: true });
+    const { service, diagnosis } = await startApiService({
+      ...c.roots,
+      runner: HOST!,
+      git: GIT!,
+      identity: IDENTITY,
+      github: gh,
+      reconcileIntervalMs: 0,
+      publication: { transport: { scheme: 'file', root: remotes }, credentials: new FakeCredentials(gh), clock: new ManualClock() },
+      checkpoints: { scanMs: 0, barrierWaitMs: 2_000 },
+    });
+    expect(service, JSON.stringify(diagnosis)).not.toBeNull();
+    running.push(service!);
+    const pass = async () => {
+      await service!.checkpointer.runNow();
+      await service!.checkpointer.settled();
+    };
+
+    const report = await service!.registry.importHistory(ADMIN, { repository: 'acme/plans', capture: c.capture, recoveryRepository: 'acme/plans-recovery', recoveryRef: RECOVERY_REF });
+    const { graphId, importId } = report.registration;
+    await pass();
+    expect(service!.checkpointer.status(graphId)).toMatchObject({ state: 'blocked', reason: 'not-active', target: { repositoryId: '2001', ref: RECOVERY_REF } });
+    expect(gitIn(recoveryRemote, 'for-each-ref')).toBe('');
+
+    const fence = await fenceSource({ home: c.laptopHome, checkout: c.g.source, capture: c.capture, authority: { serviceId: service!.managed.serviceId, graphId }, handoverId: importId, git: GIT! });
+    const activated = await service!.registry.activateImported(ADMIN, { graph: graphId, capture: c.capture, fence });
+    expect(activated.registration).toMatchObject({ lifecycle: 'active', recovery: { repositoryId: '2001', ref: RECOVERY_REF } });
+
+    for (let i = 0; i < 4 && service!.checkpointer.status(graphId).state !== 'covered'; i += 1) await pass();
+    const status = service!.checkpointer.status(graphId);
+    expect(status).toMatchObject({ state: 'covered', upToDate: true, failures: 0, lastRecoverable: { revision: activated.acceptedHead } });
+    expect(gitIn(recoveryRemote, 'rev-parse', RECOVERY_REF)).toBe(status.lastRecoverable!.manifestCommit);
+    const exported = JSON.parse(gitIn(recoveryRemote, 'show', `${status.lastRecoverable!.manifestCommit}:export.json`)) as { graph: { graphId: string; registration: Record<string, unknown> } };
+    expect(exported.graph.graphId).toBe(graphId);
+    expect(exported.graph.registration).toMatchObject({
+      importId,
+      importMode: 'local-history',
+      lifecycle: 'active',
+      recovery: { repositoryId: '2001', ref: RECOVERY_REF, installationId: '7001' },
+    });
+  });
+});
 
 describe.skipIf(!READY)('an activation interrupted at its transaction', () => {
   for (const point of ['before-activation', 'after-activation'] as const) {

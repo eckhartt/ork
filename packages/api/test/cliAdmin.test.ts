@@ -125,3 +125,23 @@ describe.skipIf(!READY)('ork admin graphs', () => {
     expect((await ork('admin', 'graphs', 'list', '--host-state', hostState)).stdout).toMatch(new RegExp(`^${graphId}  github:1001 acme/plans  active, connected$`, 'm'));
   });
 });
+
+describe.skipIf(!READY)('ork admin graphs import-history', () => {
+  it('passes a recovery target through to the service, which checks it before reading the capture', async () => {
+    const help = await ork('admin', 'graphs', 'import-history', '--help');
+    expect(help.stdout).toContain('--recovery-repository <repository>');
+    expect(help.stdout).toContain('--recovery-ref <ref>');
+
+    const capture = join(box, 'no-capture');
+    const base = ['admin', 'graphs', 'import-history', 'acme/plans', '--capture', capture, '--host-state', hostState];
+    const half = await ork(...base, '--recovery-repository', 'acme/ork-recovery');
+    expect(half.code).toBe(1);
+    expect(half.stderr).toContain('a recovery target names both its private repository and its ref');
+    const badRef = await ork(...base, '--recovery-repository', 'acme/ork-recovery', '--recovery-ref', 'ork-recovery');
+    expect(badRef.code).toBe(1);
+    expect(badRef.stderr).toContain('recoveryRef must be a branch ref');
+    const resume = await ork('admin', 'graphs', 'import-history', '--import-id', '01M4B0AV102JCSZ43JD7NGTTSN', '--capture', capture, '--host-state', hostState, '--recovery-repository', 'acme/ork-recovery', '--recovery-ref', 'refs/heads/ork-recovery');
+    expect(resume.code).toBe(1);
+    expect(resume.stderr).toContain('the recovery target is not changed by it');
+  });
+});

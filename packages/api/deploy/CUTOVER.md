@@ -37,7 +37,7 @@ Every command below prints machine-readable output with `--json`. Keep each outp
 
 None of these stop anything.
 
-1. **The service is running and ready** on the HTPC: `ork admin service status --host-state <hs>` reports ready. Its GitHub App can read the pilot repository, and a private recovery target is configured.
+1. **The service is running and ready** on the HTPC: `ork admin service status --host-state <hs>` reports ready. Its GitHub App can read the pilot repository, and has contents write on the private recovery repository that the import names (step 5).
 2. **Install the compatible build on the laptop**, replacing the old app and CLI.
    - It starts in legacy mode, on the same daemon and home, with local behavior unchanged.
    - Quit the old app first, with its own ordinary quit. That quit saves each draft to the daemon. A held or conflicting draft keeps the old window open until it is resolved, exactly as before.
@@ -94,8 +94,11 @@ The outage starts at step 1 and ends at step 12. Record the time each step takes
 5. **Import into inactive staging** (HTPC):
 
    ```sh
-   ork admin graphs import-history <owner>/<name> --capture <capture> --host-state <hs> [--publication-ref refs/heads/<graph ref>]
+   ork admin graphs import-history <owner>/<name> --capture <capture> --host-state <hs> [--publication-ref refs/heads/<graph ref>] \
+     --recovery-repository <owner>/<private recovery repository> --recovery-ref refs/heads/<recovery ref>
    ```
+
+   **Name the recovery target here.** It is checked live (granted, private, contents write, not the graph repository's own publication ref) before anything is reserved, and binds with the reservation. A resume keeps it, and nothing adds or changes it later. An import without one has no recovery checkpoints: publication, if configured, still runs, but the graph cannot be restored by *Restoring from a recovery checkpoint*.
 
    This answers `verified` and inactive, with `<graphId>` and `<importId>`. It is not served, not published, and not activated. A refusal names its reason and keeps every file. Resume it with `--import-id <importId>` and the same capture.
 6. **Fence the former local copy** (laptop):
@@ -262,7 +265,7 @@ The owner approved a second attempt for the same repository after an abandon. Un
 # HTPC: the maintenance — free the repository from the abandoned import
 ork admin graphs release-abandoned <old graphId> --host-state <hs> --reason "<why>"
 # then the outage from step 1, with a fresh capture and the new IDs import-history prints
-ork admin graphs import-history <owner>/<name> --capture <new capture> --host-state <hs>
+ork admin graphs import-history <owner>/<name> --capture <new capture> --host-state <hs> --recovery-repository … --recovery-ref …
 ```
 
 **On the server.** `release-abandoned` is explicit administrator maintenance, audited (`graph.import-release`), one protected transaction:
