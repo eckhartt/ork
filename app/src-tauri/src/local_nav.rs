@@ -85,7 +85,15 @@ pub const OUTCOMES: [&str; 3] = ["navigated", "refused", "invalid"];
 pub const FORMS: [&str; 2] = ["plain", "new-tab"];
 
 /// The only keys a request may carry.
-const REQUEST_KEYS: [&str; 7] = ["v", "navigation", "serviceId", "graphId", "nodeId", "form", "issuedAt"];
+const REQUEST_KEYS: [&str; 7] = [
+    "v",
+    "navigation",
+    "serviceId",
+    "graphId",
+    "nodeId",
+    "form",
+    "issuedAt",
+];
 
 pub fn nav_lock(home: &Path) -> PathBuf {
     home.join(NAV_LOCK)
@@ -135,7 +143,9 @@ pub fn is_ulid(value: &str) -> bool {
 /// A service ID: the operation-ID grammar, `SERVICE_ID_RE`.
 pub fn is_service_id(value: &str) -> bool {
     (16..=128).contains(&value.len())
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// A navigation ID: a lowercase UUID, as `randomUUID` writes one. It becomes
@@ -149,7 +159,10 @@ pub fn is_navigation_id(value: &str) -> bool {
 }
 
 fn millis_now() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or(0)
 }
 
 fn own_uid() -> u32 {
@@ -185,7 +198,9 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 /// window existed: a CLI only writes a request after it has seen the lock
 /// held, and the lock is taken after this.
 fn clear(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let _ = fs::remove_file(entry.path());
     }
@@ -243,7 +258,9 @@ fn read_private(path: &Path) -> Result<String, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|err| format!("the request could not be opened: {err}"))?;
-    let meta = file.metadata().map_err(|err| format!("the request could not be read: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("the request could not be read: {err}"))?;
     if !meta.is_file() || meta.uid() != own_uid() || meta.mode() & 0o077 != 0 {
         return Err("the request is not an owner-only file of this user".into());
     }
@@ -269,9 +286,15 @@ pub fn judge(text: &str, now: u128) -> Option<Taken> {
         return None;
     }
     let invalid = |reason: &str| {
-        Some(Taken::Invalid { navigation: navigation.to_string(), reason: reason.to_string() })
+        Some(Taken::Invalid {
+            navigation: navigation.to_string(),
+            reason: reason.to_string(),
+        })
     };
-    if let Some(extra) = object.keys().find(|key| !REQUEST_KEYS.contains(&key.as_str())) {
+    if let Some(extra) = object
+        .keys()
+        .find(|key| !REQUEST_KEYS.contains(&key.as_str()))
+    {
         return invalid(&format!(
             "a local navigation carries identities only, and this one also carried '{extra}'"
         ));
@@ -292,8 +315,12 @@ pub fn judge(text: &str, now: u128) -> Option<Taken> {
         return invalid("the request is dated in the future");
     }
     let field = |name: &str| object.get(name).and_then(|v| v.as_str()).unwrap_or("");
-    let (service, graph, node, form) =
-        (field("serviceId"), field("graphId"), field("nodeId"), field("form"));
+    let (service, graph, node, form) = (
+        field("serviceId"),
+        field("graphId"),
+        field("nodeId"),
+        field("form"),
+    );
     if !is_service_id(service) {
         return invalid("the request does not name a service ID");
     }
@@ -323,7 +350,9 @@ pub fn judge(text: &str, now: u128) -> Option<Taken> {
 /// its navigation, and dropped when it does not.
 pub fn take(home: &Path) -> Vec<Taken> {
     let dir = nav_dir(home);
-    let Ok(entries) = fs::read_dir(dir.join(REQUESTS)) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(dir.join(REQUESTS)) else {
+        return Vec::new();
+    };
     let mut names: Vec<String> = entries
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -354,9 +383,17 @@ pub fn take(home: &Path) -> Vec<Taken> {
 /// Written to a hidden temporary name and renamed into place, so the CLI
 /// never reads half an answer. Refuses an ID or outcome outside the protocol
 /// rather than writing it.
-pub fn answer(home: &Path, navigation: &str, outcome: &str, reason: Option<&str>) -> std::io::Result<()> {
+pub fn answer(
+    home: &Path,
+    navigation: &str,
+    outcome: &str,
+    reason: Option<&str>,
+) -> std::io::Result<()> {
     if !is_navigation_id(navigation) || !OUTCOMES.contains(&outcome) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a navigation answer"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a navigation answer",
+        ));
     }
     let reason: Option<String> = reason.map(|text| text.chars().take(MAX_REASON_CHARS).collect());
     let body = serde_json::json!({
@@ -396,7 +433,10 @@ pub struct Pending {
 
 impl Pending {
     pub fn deliver(&self, navigation: &str, now: Instant) {
-        self.delivered.lock().unwrap().insert(navigation.to_string(), now);
+        self.delivered
+            .lock()
+            .unwrap()
+            .insert(navigation.to_string(), now);
     }
 
     /// Settle one navigation. True only for one delivered, unanswered and
@@ -411,7 +451,10 @@ impl Pending {
     /// Forget every navigation past its deadline. Its CLI has already said
     /// the delivery is unknown; a late answer would contradict that.
     pub fn expire(&self, now: Instant) {
-        self.delivered.lock().unwrap().retain(|_, at| now.duration_since(*at) <= DEADLINE);
+        self.delivered
+            .lock()
+            .unwrap()
+            .retain(|_, at| now.duration_since(*at) <= DEADLINE);
     }
 
     pub fn len(&self) -> usize {
@@ -429,8 +472,11 @@ mod tests {
     const NODE: &str = "01M44WRXYPBQMJ77QHXC35JV03";
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("ork-local-nav-{name}-{}-{:?}", std::process::id(), SystemTime::now()));
+        let dir = std::env::temp_dir().join(format!(
+            "ork-local-nav-{name}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
         fs::create_dir_all(&dir).expect("scratch");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
         dir
@@ -447,8 +493,12 @@ mod tests {
     fn leave(home: &Path, name: &str, body: &str) {
         let dir = nav_dir(home).join(REQUESTS);
         let temp = dir.join(format!(".{name}.tmp"));
-        let mut file =
-            OpenOptions::new().create(true).write(true).mode(FILE_MODE).open(&temp).expect("temp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .mode(FILE_MODE)
+            .open(&temp)
+            .expect("temp");
         file.write_all(body.as_bytes()).expect("write");
         fs::rename(&temp, dir.join(name)).expect("rename");
     }
@@ -456,7 +506,9 @@ mod tests {
     fn flock_probe(home: &Path) -> bool {
         // The CLI's probe: shared, non-blocking, dropped at once. True when a
         // window holds the lock.
-        let Ok(file) = File::open(nav_lock(home)) else { return false };
+        let Ok(file) = File::open(nav_lock(home)) else {
+            return false;
+        };
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
         rc != 0
     }
@@ -567,7 +619,10 @@ mod tests {
         let stale = request(now - DEADLINE.as_millis() - 1);
         assert_eq!(judge(&stale.to_string(), now), None);
         let future = request(now + DEADLINE.as_millis() + 1_000);
-        assert!(matches!(judge(&future.to_string(), now), Some(Taken::Invalid { .. })));
+        assert!(matches!(
+            judge(&future.to_string(), now),
+            Some(Taken::Invalid { .. })
+        ));
     }
 
     #[test]
@@ -580,7 +635,10 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .expect("chmod");
-        assert!(take(&home).is_empty(), "a group- or world-readable request is not owner-only");
+        assert!(
+            take(&home).is_empty(),
+            "a group- or world-readable request is not owner-only"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -619,7 +677,10 @@ mod tests {
         assert_eq!(body["v"], 1);
         assert_eq!(body["navigation"], NAV);
         assert_eq!(body["outcome"], "refused");
-        assert_eq!(body["reason"].as_str().unwrap().chars().count(), MAX_REASON_CHARS);
+        assert_eq!(
+            body["reason"].as_str().unwrap().chars().count(),
+            MAX_REASON_CHARS
+        );
         assert!(answer(&home, NAV, "killed", None).is_err());
         assert!(answer(&home, "../../x", "navigated", None).is_err());
         let _ = fs::remove_dir_all(&home);
@@ -632,9 +693,15 @@ mod tests {
         assert!(!pending.settle(NAV, start), "never delivered");
         pending.deliver(NAV, start);
         assert!(pending.settle(NAV, start + Duration::from_secs(1)));
-        assert!(!pending.settle(NAV, start + Duration::from_secs(1)), "answered once");
+        assert!(
+            !pending.settle(NAV, start + Duration::from_secs(1)),
+            "answered once"
+        );
         pending.deliver(NAV, start);
-        assert!(!pending.settle(NAV, start + DEADLINE + Duration::from_millis(1)), "too late");
+        assert!(
+            !pending.settle(NAV, start + DEADLINE + Duration::from_millis(1)),
+            "too late"
+        );
         pending.deliver(NAV, start);
         pending.expire(start + DEADLINE + Duration::from_millis(1));
         assert_eq!(pending.len(), 0);
@@ -643,7 +710,10 @@ mod tests {
     #[test]
     fn the_grammars_match_the_contract() {
         assert!(is_ulid(GRAPH) && is_ulid(NODE));
-        assert!(!is_ulid("01m44wrw8h2j0k13fkp91f56zb"), "lowercase is not the canonical form");
+        assert!(
+            !is_ulid("01m44wrw8h2j0k13fkp91f56zb"),
+            "lowercase is not the canonical form"
+        );
         assert!(is_service_id(SERVICE) && !is_service_id("a/b-0123456789abcdef"));
         assert!(is_navigation_id(NAV) && !is_navigation_id("0b5e0c1e6f6a4e439a516f0d0f2b7c11"));
     }

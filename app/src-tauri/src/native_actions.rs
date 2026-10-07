@@ -40,7 +40,10 @@ pub struct Unavailable {
 }
 
 fn unavailable(message: String) -> Unavailable {
-    Unavailable { code: ORK_NATIVE_UNAVAILABLE.into(), message }
+    Unavailable {
+        code: ORK_NATIVE_UNAVAILABLE.into(),
+        message,
+    }
 }
 
 /// The graph a direct window is showing, by identity only.
@@ -94,7 +97,10 @@ pub fn verified_checkout(
     let answer = match route(&route_request(checkout)) {
         Ok(answer) => answer,
         Err(err) => {
-            let why = err.get("message").and_then(Value::as_str).unwrap_or("the routing could not be read");
+            let why = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the routing could not be read");
             return Err(unavailable(format!(
                 "this device's association for {checkout} could not be checked ({why}); no terminal was started"
             )));
@@ -126,7 +132,10 @@ mod tests {
     const GRAPH: &str = "01M44WRW8H2J0K13FKP91F56ZB";
 
     fn graph() -> DirectGraph {
-        DirectGraph { service_id: SERVICE.into(), graph_id: GRAPH.into() }
+        DirectGraph {
+            service_id: SERVICE.into(),
+            graph_id: GRAPH.into(),
+        }
     }
 
     fn routed(checkout: &str) -> impl FnOnce(&Value) -> Result<Value, Value> {
@@ -150,7 +159,12 @@ mod tests {
 
     #[test]
     fn an_associated_checkout_is_where_the_shell_opens() {
-        let got = verified_checkout(Some(&graph()), Some("/work/plans"), routed("/work/plans"), there);
+        let got = verified_checkout(
+            Some(&graph()),
+            Some("/work/plans"),
+            routed("/work/plans"),
+            there,
+        );
         assert_eq!(got, Ok("/work/plans".to_string()));
     }
 
@@ -159,7 +173,11 @@ mod tests {
         for checkout in [None, Some(""), Some("   ")] {
             let refused = verified_checkout(Some(&graph()), checkout, never, there).unwrap_err();
             assert_eq!(refused.code, ORK_NATIVE_UNAVAILABLE);
-            assert!(refused.message.contains("no local checkout is associated"), "{}", refused.message);
+            assert!(
+                refused.message.contains("no local checkout is associated"),
+                "{}",
+                refused.message
+            );
             assert!(refused.message.contains("ork remote associate"));
         }
         let none = verified_checkout(None, Some("/work/plans"), never, there).unwrap_err();
@@ -168,7 +186,12 @@ mod tests {
 
     #[test]
     fn a_window_key_or_a_relative_path_is_never_a_place_to_open_a_shell() {
-        for path in ["remote:svc_0123456789abcdef/01M44WRW8H2J0K13FKP91F56ZB", "plans", "../x", "/a\0b"] {
+        for path in [
+            "remote:svc_0123456789abcdef/01M44WRW8H2J0K13FKP91F56ZB",
+            "plans",
+            "../x",
+            "/a\0b",
+        ] {
             let refused = verified_checkout(Some(&graph()), Some(path), never, there).unwrap_err();
             assert_eq!(refused.code, ORK_NATIVE_UNAVAILABLE, "{path}");
         }
@@ -177,34 +200,67 @@ mod tests {
     #[test]
     fn a_checkout_routed_to_another_graph_or_service_or_to_nothing_is_refused() {
         let other_graph = |_: &Value| {
-            Ok(serde_json::json!({ "kind": "remote", "serviceId": SERVICE, "graphId": "01M44WRXYPBQMJ77QHXC35JV03", "checkout": "/work/plans" }))
+            Ok(
+                serde_json::json!({ "kind": "remote", "serviceId": SERVICE, "graphId": "01M44WRXYPBQMJ77QHXC35JV03", "checkout": "/work/plans" }),
+            )
         };
         let other_service = |_: &Value| {
-            Ok(serde_json::json!({ "kind": "remote", "serviceId": "svc_ffffffffffffffff", "graphId": GRAPH, "checkout": "/work/plans" }))
+            Ok(
+                serde_json::json!({ "kind": "remote", "serviceId": "svc_ffffffffffffffff", "graphId": GRAPH, "checkout": "/work/plans" }),
+            )
         };
         let local = |_: &Value| Ok(serde_json::json!({ "kind": "local" }));
         let enclosing = |_: &Value| {
             // The page's path sits inside an associated checkout: the shell
             // opens in the association's own directory or not at all.
-            Ok(serde_json::json!({ "kind": "remote", "serviceId": SERVICE, "graphId": GRAPH, "checkout": "/work" }))
+            Ok(
+                serde_json::json!({ "kind": "remote", "serviceId": SERVICE, "graphId": GRAPH, "checkout": "/work" }),
+            )
         };
         for (what, answer) in [
-            ("another graph", verified_checkout(Some(&graph()), Some("/work/plans"), other_graph, there)),
-            ("another service", verified_checkout(Some(&graph()), Some("/work/plans"), other_service, there)),
-            ("no association", verified_checkout(Some(&graph()), Some("/work/plans"), local, there)),
-            ("an enclosing one", verified_checkout(Some(&graph()), Some("/work/plans"), enclosing, there)),
+            (
+                "another graph",
+                verified_checkout(Some(&graph()), Some("/work/plans"), other_graph, there),
+            ),
+            (
+                "another service",
+                verified_checkout(Some(&graph()), Some("/work/plans"), other_service, there),
+            ),
+            (
+                "no association",
+                verified_checkout(Some(&graph()), Some("/work/plans"), local, there),
+            ),
+            (
+                "an enclosing one",
+                verified_checkout(Some(&graph()), Some("/work/plans"), enclosing, there),
+            ),
         ] {
             let refused = answer.expect_err(what);
-            assert!(refused.message.contains("is not this device's associated checkout"), "{what}: {}", refused.message);
+            assert!(
+                refused
+                    .message
+                    .contains("is not this device's associated checkout"),
+                "{what}: {}",
+                refused.message
+            );
         }
     }
 
     #[test]
     fn a_routing_failure_or_a_missing_directory_starts_nothing() {
-        let broken = |_: &Value| Err(serde_json::json!({ "code": "ORK_DEVICE_STATE_INVALID", "message": "unreadable" }));
-        let refused = verified_checkout(Some(&graph()), Some("/work/plans"), broken, there).unwrap_err();
+        let broken = |_: &Value| {
+            Err(serde_json::json!({ "code": "ORK_DEVICE_STATE_INVALID", "message": "unreadable" }))
+        };
+        let refused =
+            verified_checkout(Some(&graph()), Some("/work/plans"), broken, there).unwrap_err();
         assert!(refused.message.contains("unreadable"));
-        let gone = verified_checkout(Some(&graph()), Some("/gone/plans"), routed("/gone/plans"), there).unwrap_err();
+        let gone = verified_checkout(
+            Some(&graph()),
+            Some("/gone/plans"),
+            routed("/gone/plans"),
+            there,
+        )
+        .unwrap_err();
         assert!(gone.message.contains("is not a directory on this device"));
     }
 }

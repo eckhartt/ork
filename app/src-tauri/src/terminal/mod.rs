@@ -196,7 +196,10 @@ fn shell_args(mode: ShellMode, tmux: Option<&std::path::Path>) -> Vec<String> {
 
 /// What a request for `mode` resolves to on this machine, and why if it is
 /// not what was asked.
-fn resolve_mode(mode: ShellMode, path: &str) -> (ShellMode, Option<std::path::PathBuf>, Option<String>) {
+fn resolve_mode(
+    mode: ShellMode,
+    path: &str,
+) -> (ShellMode, Option<std::path::PathBuf>, Option<String>) {
     match mode {
         ShellMode::Plain => (ShellMode::Plain, None, None),
         ShellMode::Tmux => match find_tmux(path) {
@@ -289,7 +292,11 @@ impl Session {
         let attached = self.client.lock().unwrap();
         self.ring.lock().unwrap().push(bytes);
         let client = attached.as_ref()?;
-        client.tx.send(Out::Data(bytes.to_vec())).ok().map(|()| client.id)
+        client
+            .tx
+            .send(Out::Data(bytes.to_vec()))
+            .ok()
+            .map(|()| client.id)
     }
 
     /// Tell the attached client something in JSON.
@@ -314,7 +321,12 @@ impl Session {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let size = PtySize { cols, rows, pixel_width: 0, pixel_height: 0 };
+        let size = PtySize {
+            cols,
+            rows,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
         let _ = self.shell.lock().unwrap().master.resize(size);
     }
 
@@ -366,7 +378,10 @@ impl Session {
 fn nudge(session: Arc<Session>) {
     std::thread::spawn(move || {
         let Some(before) = session.size() else { return };
-        let grown = PtySize { rows: before.rows.saturating_add(1), ..before };
+        let grown = PtySize {
+            rows: before.rows.saturating_add(1),
+            ..before
+        };
         session.resize(grown.cols, grown.rows);
         std::thread::sleep(NUDGE_GAP);
         if session.size() == Some(grown) {
@@ -481,7 +496,9 @@ fn switch_shell(session: &Arc<Session>, mode: ShellMode) -> Result<(), String> {
 /// ship together but reload independently, and a stale page asking for
 /// something we no longer do should not lose its shell over it.
 fn control(session: &Arc<Session>, text: &str) {
-    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else { return };
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
     if let Some(resize) = message.get("resize") {
         let cols = resize.get("cols").and_then(serde_json::Value::as_u64);
         let rows = resize.get("rows").and_then(serde_json::Value::as_u64);
@@ -515,18 +532,23 @@ fn serve(session: Arc<Session>, stream: TcpStream, token: Arc<String>, pending: 
     // costs us should be a socket it cannot hold.
     let _ = stream.set_read_timeout(Some(HANDSHAKE_IDLE));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_IDLE));
-    let socket = accept_hdr(stream, |request: &tungstenite::handshake::server::Request, response| {
-        let query = request.uri().query().unwrap_or("");
-        let offered = query.split('&').find_map(|pair| pair.strip_prefix("token="));
-        if offered.is_some_and(|offered| same_token(offered, &token)) {
-            Ok(response)
-        } else {
-            Err(Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Some("bad token".to_string()))
-                .expect("a constant response builds"))
-        }
-    });
+    let socket = accept_hdr(
+        stream,
+        |request: &tungstenite::handshake::server::Request, response| {
+            let query = request.uri().query().unwrap_or("");
+            let offered = query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("token="));
+            if offered.is_some_and(|offered| same_token(offered, &token)) {
+                Ok(response)
+            } else {
+                Err(Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Some("bad token".to_string()))
+                    .expect("a constant response builds"))
+            }
+        },
+    );
     // Whatever happened, this connection is no longer knocking — either it is
     // a client now, or it never will be. Either way it stops counting against
     // the peers waiting to be let in.
@@ -665,7 +687,12 @@ fn open_shell(
     launch: &Launch,
 ) -> Result<(Shell, Box<dyn Read + Send>, Box<dyn Child + Send>, Resolved), String> {
     let pair = native_pty_system()
-        .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
         .map_err(|err| format!("opening a pty: {err}"))?;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| FALLBACK_SHELL.to_string());
@@ -682,20 +709,40 @@ fn open_shell(
     if std::env::var("LANG").is_err() {
         command.env("LANG", "en_US.UTF-8");
     }
-    if let Some(dir) = launch.cwd.as_deref().filter(|dir| std::path::Path::new(dir).is_dir()) {
+    if let Some(dir) = launch
+        .cwd
+        .as_deref()
+        .filter(|dir| std::path::Path::new(dir).is_dir())
+    {
         command.cwd(dir);
     }
 
-    let child =
-        pair.slave.spawn_command(command).map_err(|err| format!("spawning {shell}: {err}"))?;
+    let child = pair
+        .slave
+        .spawn_command(command)
+        .map_err(|err| format!("spawning {shell}: {err}"))?;
     // Dropped explicitly: the slave fd staying open in this process is what
     // stops the master ever reporting EOF, so a shell that exits would look
     // like a shell that went quiet.
     drop(pair.slave);
 
-    let reader = pair.master.try_clone_reader().map_err(|err| format!("reading the pty: {err}"))?;
-    let writer = pair.master.take_writer().map_err(|err| format!("writing the pty: {err}"))?;
-    Ok((Shell { master: pair.master, writer }, reader, child, (mode, note)))
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|err| format!("reading the pty: {err}"))?;
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|err| format!("writing the pty: {err}"))?;
+    Ok((
+        Shell {
+            master: pair.master,
+            writer,
+        },
+        reader,
+        child,
+        (mode, note),
+    ))
 }
 
 /// Open the PTY, start the shell, and put a loopback listener in front of it.
@@ -799,7 +846,14 @@ fn attach_or_start<S>(
     }
     let cwd = launch.cwd.clone();
     let (endpoint, session) = start(launch)?;
-    sessions.insert(window.to_string(), Open { endpoint: endpoint.clone(), cwd, session });
+    sessions.insert(
+        window.to_string(),
+        Open {
+            endpoint: endpoint.clone(),
+            cwd,
+            session,
+        },
+    );
     Ok(endpoint)
 }
 
@@ -813,7 +867,11 @@ fn attached<S>(
     // The endpoint names the shell that is THERE — which a switch may have
     // changed since the start — not the one this page would now prefer.
     let (shell, note) = current(&open.session);
-    Some(Endpoint { shell: shell.as_str().to_string(), note, ..open.endpoint.clone() })
+    Some(Endpoint {
+        shell: shell.as_str().to_string(),
+        note,
+        ..open.endpoint.clone()
+    })
 }
 
 /// The chassis's terminals: nothing until a page asks, one session per window
@@ -842,9 +900,11 @@ impl Terminal {
     /// the window's and graph navigation leaves it alone, while a new one
     /// needs an explicitly associated checkout (`native_actions.rs`).
     pub fn existing(&self, window: &str) -> Option<Endpoint> {
-        attached(&self.sessions.lock().unwrap(), window, |session: &Arc<Session>| {
-            session.resolved.lock().unwrap().clone()
-        })
+        attached(
+            &self.sessions.lock().unwrap(),
+            window,
+            |session: &Arc<Session>| session.resolved.lock().unwrap().clone(),
+        )
     }
 
     /// The window is going: end its shell.
@@ -868,8 +928,10 @@ mod tests {
 
     /// A start that opens nothing: it records what it was asked for and hands
     /// back an endpoint naming the call it was.
-    fn recorder() -> (Arc<Mutex<Vec<Option<String>>>>, impl Fn(Launch) -> Result<(Endpoint, ()), String>)
-    {
+    fn recorder() -> (
+        Arc<Mutex<Vec<Option<String>>>>,
+        impl Fn(Launch) -> Result<(Endpoint, ()), String>,
+    ) {
         let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&seen);
         (seen, move |launch: Launch| {
@@ -887,7 +949,11 @@ mod tests {
     }
 
     fn at(cwd: Option<&str>) -> Launch {
-        Launch { cwd: cwd.map(str::to_string), mode: ShellMode::Plain, path: String::new() }
+        Launch {
+            cwd: cwd.map(str::to_string),
+            mode: ShellMode::Plain,
+            path: String::new(),
+        }
     }
 
     fn plain(_: &()) -> Resolved {
@@ -900,12 +966,16 @@ mod tests {
     fn a_second_ask_starts_no_second_shell() {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         let (seen, start) = recorder();
-        let first =
-            attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain).expect("started");
-        let again =
-            attach_or_start(&sessions, "main", at(Some("/work/b")), &start, plain).expect("attached");
+        let first = attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain)
+            .expect("started");
+        let again = attach_or_start(&sessions, "main", at(Some("/work/b")), &start, plain)
+            .expect("attached");
         assert_eq!(first.url, again.url, "the same endpoint, so the same PTY");
-        assert_eq!(seen.lock().unwrap().len(), 1, "the shell was started exactly once");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "the shell was started exactly once"
+        );
         assert_eq!(sessions.lock().unwrap().len(), 1);
     }
 
@@ -934,8 +1004,8 @@ mod tests {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         assert!(attached(&sessions.lock().unwrap(), "main", plain).is_none());
         let (seen, start) = recorder();
-        let first =
-            attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain).expect("started");
+        let first = attach_or_start(&sessions, "main", at(Some("/work/a")), &start, plain)
+            .expect("started");
         let existing = attached(&sessions.lock().unwrap(), "main", plain).expect("running");
         assert_eq!(existing.url, first.url);
         assert_eq!(seen.lock().unwrap().len(), 1, "asking started nothing");
@@ -954,9 +1024,18 @@ mod tests {
         let sessions: Mutex<HashMap<String, Open<()>>> = Mutex::new(HashMap::new());
         // `Endpoint` has no `Debug` on purpose — it carries a token — so the
         // refusal is read rather than compared.
-        let refused = attach_or_start(&sessions, "main", at(None), |_| Err("no pty".to_string()), plain);
+        let refused = attach_or_start(
+            &sessions,
+            "main",
+            at(None),
+            |_| Err("no pty".to_string()),
+            plain,
+        );
         assert_eq!(refused.err(), Some("no pty".to_string()));
-        assert!(sessions.lock().unwrap().is_empty(), "the next ask may still try");
+        assert!(
+            sessions.lock().unwrap().is_empty(),
+            "the next ask may still try"
+        );
     }
 
     // — what the shell is —
@@ -970,7 +1049,10 @@ mod tests {
 
     #[test]
     fn tmux_is_create_or_attach_to_the_one_ork_session() {
-        let args = shell_args(ShellMode::Tmux, Some(std::path::Path::new("/opt/homebrew/bin/tmux")));
+        let args = shell_args(
+            ShellMode::Tmux,
+            Some(std::path::Path::new("/opt/homebrew/bin/tmux")),
+        );
         assert_eq!(args[..2], ["-l", "-c"]);
         assert_eq!(args[2], "exec '/opt/homebrew/bin/tmux' -u new -A -s ork");
     }
@@ -982,9 +1064,15 @@ mod tests {
         let (mode, tmux, note) = resolve_mode(ShellMode::Tmux, &dir.display().to_string());
         assert_eq!(mode, ShellMode::Plain);
         assert!(tmux.is_none());
-        assert!(note.as_deref().unwrap_or("").contains("tmux is not installed"));
+        assert!(note
+            .as_deref()
+            .unwrap_or("")
+            .contains("tmux is not installed"));
         // And a plain ask never looks for anything.
-        assert_eq!(resolve_mode(ShellMode::Plain, "/nowhere"), (ShellMode::Plain, None, None));
+        assert_eq!(
+            resolve_mode(ShellMode::Plain, "/nowhere"),
+            (ShellMode::Plain, None, None)
+        );
         let _ = std::fs::remove_dir(dir);
     }
 
@@ -998,7 +1086,10 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = format!("/nowhere:{}", dir.display());
         let (mode, tmux, note) = resolve_mode(ShellMode::Tmux, &path);
-        assert_eq!((mode, tmux.as_deref(), note), (ShellMode::Tmux, Some(fake.as_path()), None));
+        assert_eq!(
+            (mode, tmux.as_deref(), note),
+            (ShellMode::Tmux, Some(fake.as_path()), None)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

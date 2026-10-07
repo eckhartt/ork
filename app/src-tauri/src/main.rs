@@ -152,11 +152,19 @@ struct Failure {
 
 impl LaunchTarget {
     fn boot(path: Option<String>) -> Self {
-        LaunchTarget { path, source: "boot".into(), failure: None }
+        LaunchTarget {
+            path,
+            source: "boot".into(),
+            failure: None,
+        }
     }
 
     fn user(path: String) -> Self {
-        LaunchTarget { path: Some(path), source: "user".into(), failure: None }
+        LaunchTarget {
+            path: Some(path),
+            source: "user".into(),
+            failure: None,
+        }
     }
 
     fn refused(path: String, code: String, message: String) -> Self {
@@ -238,7 +246,10 @@ fn child_path() -> String {
 /// window is claimed before Tauri is built: the whole point of the claim is
 /// that a second launch never gets as far as a window.
 fn ork_home_path() -> Option<PathBuf> {
-    home::home_dir(std::env::var("ORK_HOME").ok(), std::env::var("HOME").ok().map(PathBuf::from))
+    home::home_dir(
+        std::env::var("ORK_HOME").ok(),
+        std::env::var("HOME").ok().map(PathBuf::from),
+    )
 }
 
 /// The same directory, resolved so that two launches naming it two ways agree
@@ -253,7 +264,10 @@ fn canonical_home(home: &Path) -> PathBuf {
 /// bundle at all. Probed for the file, never `cfg(debug_assertions)`, so the
 /// binary behaves the same wherever the resource actually is.
 fn bundled_resources(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app.path().resolve("resources", tauri::path::BaseDirectory::Resource).ok()?;
+    let dir = app
+        .path()
+        .resolve("resources", tauri::path::BaseDirectory::Resource)
+        .ok()?;
     dir.is_dir().then_some(dir)
 }
 
@@ -280,10 +294,16 @@ struct ChassisBuild {
 
 fn chassis_build_of(app: &AppHandle) -> ChassisBuild {
     if let Some(manifest) = bundled_resources(app).and_then(|dir| home::read_manifest(&dir)) {
-        return ChassisBuild { manifest, installable: true };
+        return ChassisBuild {
+            manifest,
+            installable: true,
+        };
     }
     if let Some(manifest) = dev_checkout().and_then(|root| home::read_manifest(&root)) {
-        return ChassisBuild { manifest, installable: false };
+        return ChassisBuild {
+            manifest,
+            installable: false,
+        };
     }
     ChassisBuild {
         manifest: home::BuildManifest {
@@ -315,19 +335,30 @@ fn populate_home(app: &AppHandle) {
         return; // a checkout's artifacts are not a build anyone installs
     }
     let build = chassis.manifest.id;
-    let (Some(home), Some(resources)) = (ork_home_path(), bundled_resources(app)) else { return };
+    let (Some(home), Some(resources)) = (ork_home_path(), bundled_resources(app)) else {
+        return;
+    };
     if let Err(err) = home::populate(&home, &resources, &build) {
-        eprintln!("ork: could not install {build} into {}: {err}", home.display());
+        eprintln!(
+            "ork: could not install {build} into {}: {err}",
+            home.display()
+        );
         return;
     }
     if let Err(err) = home::repoint_current(&home, &build) {
-        eprintln!("ork: could not point {} at {build}: {err}", home::current_link(&home).display());
+        eprintln!(
+            "ork: could not point {} at {build}: {err}",
+            home::current_link(&home).display()
+        );
         return;
     }
     // A daemon still running from a pruned directory has its script loaded
     // already, so this cannot pull the rug from under one.
     if let Err(err) = home::prune_versions(&home, &build) {
-        eprintln!("ork: could not prune old versions in {}: {err}", home.display());
+        eprintln!(
+            "ork: could not prune old versions in {}: {err}",
+            home.display()
+        );
     }
     // This chassis starts the shared service by running the native host out of
     // this same version directory, resolved through its own build manifest and
@@ -370,9 +401,10 @@ fn cli_script(app: &AppHandle) -> PathBuf {
     if let Some(installed) = installed_script(app, home::cli_main) {
         return installed;
     }
-    if let Ok(bundled) =
-        app.path().resolve("resources/cli/ork.mjs", tauri::path::BaseDirectory::Resource)
-    {
+    if let Ok(bundled) = app.path().resolve(
+        "resources/cli/ork.mjs",
+        tauri::path::BaseDirectory::Resource,
+    ) {
         if bundled.exists() {
             return bundled;
         }
@@ -399,9 +431,10 @@ fn service_host_bin(app: &AppHandle) -> Option<PathBuf> {
     if let Some(installed) = installed_script(app, home::service_host) {
         return Some(installed);
     }
-    if let Ok(bundled) =
-        app.path().resolve("resources/host/ork-service-host", tauri::path::BaseDirectory::Resource)
-    {
+    if let Ok(bundled) = app.path().resolve(
+        "resources/host/ork-service-host",
+        tauri::path::BaseDirectory::Resource,
+    ) {
         if bundled.exists() {
             return Some(bundled);
         }
@@ -415,7 +448,9 @@ fn service_host_bin(app: &AppHandle) -> Option<PathBuf> {
             .join("target")
             .join(profile)
             .join(home::SERVICE_HOST_BIN);
-        let Ok(at) = std::fs::metadata(&built).and_then(|meta| meta.modified()) else { continue };
+        let Ok(at) = std::fs::metadata(&built).and_then(|meta| meta.modified()) else {
+            continue;
+        };
         if newest.as_ref().map(|(seen, _)| at > *seen).unwrap_or(true) {
             newest = Some((at, built));
         }
@@ -455,7 +490,9 @@ struct ServiceMarker {
 #[tauri::command]
 async fn service_marker(app: AppHandle) -> ServiceMarker {
     let handle = app.clone();
-    blocking(move || observe_marker(&handle)).await.unwrap_or_default()
+    blocking(move || observe_marker(&handle))
+        .await
+        .unwrap_or_default()
 }
 
 /// The body of the command, on a thread that may block on a child process.
@@ -478,7 +515,10 @@ fn observe_marker(app: &AppHandle) -> ServiceMarker {
     if !*suppressed {
         *remembered = observed.sequence;
     }
-    ServiceMarker { suppressed: *suppressed, ..observed }
+    ServiceMarker {
+        suppressed: *suppressed,
+        ..observed
+    }
 }
 
 /// Explicit Reconnect: the one thing that clears a suppression.
@@ -489,7 +529,9 @@ fn observe_marker(app: &AppHandle) -> ServiceMarker {
 #[tauri::command]
 async fn service_reconnect(app: AppHandle) -> ServiceMarker {
     let handle = app.clone();
-    blocking(move || reconnect_now(&handle)).await.unwrap_or_default()
+    blocking(move || reconnect_now(&handle))
+        .await
+        .unwrap_or_default()
 }
 
 fn reconnect_now(app: &AppHandle) -> ServiceMarker {
@@ -497,7 +539,10 @@ fn reconnect_now(app: &AppHandle) -> ServiceMarker {
     let observed = read_service_marker(app);
     *state.stop_sequence.lock().unwrap() = observed.sequence;
     *state.stop_suppressed.lock().unwrap() = false;
-    ServiceMarker { suppressed: false, ..observed }
+    ServiceMarker {
+        suppressed: false,
+        ..observed
+    }
 }
 
 /// Run `ork-service-host status` and read its one line. No RPC, no store, and
@@ -517,7 +562,10 @@ fn read_service_marker(app: &AppHandle) -> ServiceMarker {
             ..Default::default()
         };
     };
-    let output = Command::new(&host).arg("status").env("PATH", child_path()).output();
+    let output = Command::new(&host)
+        .arg("status")
+        .env("PATH", child_path())
+        .output();
     let Ok(output) = output else {
         return ServiceMarker {
             readable: false,
@@ -528,8 +576,8 @@ fn read_service_marker(app: &AppHandle) -> ServiceMarker {
         };
     };
     let printed = String::from_utf8_lossy(&output.stdout);
-    let Some(doc) =
-        last_json_line(&printed).and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    let Some(doc) = last_json_line(&printed)
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
     else {
         return ServiceMarker {
             readable: false,
@@ -602,8 +650,10 @@ fn join_service(app: &AppHandle) -> Result<Bootstrap, JoinError> {
                 .into(),
         });
     }
-    let bun = bun_binary(app)
-        .map_err(|probed| JoinError { code: ORK_NO_BUN.into(), message: no_bun_message(&probed) })?;
+    let bun = bun_binary(app).map_err(|probed| JoinError {
+        code: ORK_NO_BUN.into(),
+        message: no_bun_message(&probed),
+    })?;
     let Some(host) = service_host_bin(app) else {
         return Err(JoinError {
             code: service_host::ORK_SERVICE_HOST.into(),
@@ -616,7 +666,11 @@ fn join_service(app: &AppHandle) -> Result<Bootstrap, JoinError> {
     let target = state.target.lock().unwrap().path.clone();
     let remembered = *state.stop_sequence.lock().unwrap();
     let mut election = Command::new(&host);
-    election.arg("start").arg("--bun").arg(&bun).env("PATH", child_path());
+    election
+        .arg("start")
+        .arg("--bun")
+        .arg(&bun)
+        .env("PATH", child_path());
     if let Some(repo) = &target {
         election.arg("--repo").arg(repo);
     }
@@ -648,7 +702,10 @@ fn join_service(app: &AppHandle) -> Result<Bootstrap, JoinError> {
         }
         return Err(JoinError { code, message });
     }
-    let observed = doc.get("state").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+    let observed = doc
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
     if observed != "ready" {
         return Err(JoinError {
             code: service_host::ORK_SERVICE_STARTING.into(),
@@ -684,8 +741,11 @@ fn join_service(app: &AppHandle) -> Result<Bootstrap, JoinError> {
 /// with it. Their stderr is forwarded rather than swallowed, because a failure
 /// nobody can see is a failure nobody can fix.
 fn run_child(command: &mut Command, what: &Path) -> Result<String, JoinError> {
-    let spawned =
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let spawned = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
     let mut child = match spawned {
         Ok(child) => child,
         // ENOENT still reaches here when an override names a binary that is not
@@ -747,12 +807,14 @@ fn run_child(command: &mut Command, what: &Path) -> Result<String, JoinError> {
 #[tauri::command]
 async fn daemon_endpoint(app: AppHandle) -> Result<Bootstrap, JoinError> {
     let handle = app.clone();
-    blocking(move || join_service(&handle)).await.unwrap_or_else(|| {
-        Err(JoinError {
-            code: ORK_SERVICE.into(),
-            message: "the chassis could not run the join".into(),
+    blocking(move || join_service(&handle))
+        .await
+        .unwrap_or_else(|| {
+            Err(JoinError {
+                code: ORK_SERVICE.into(),
+                message: "the chassis could not run the join".into(),
+            })
         })
-    })
 }
 
 /// Run `work` off the async runtime, because it waits on child processes.
@@ -938,7 +1000,10 @@ fn local_navigation_answer(
     if !local_nav::OUTCOMES.contains(&outcome.as_str()) {
         return Err(format!("'{outcome}' is not a navigation outcome"));
     }
-    if !state.nav_pending.settle(&navigation, std::time::Instant::now()) {
+    if !state
+        .nav_pending
+        .settle(&navigation, std::time::Instant::now())
+    {
         return Err("no navigation with that ID is waiting for this window's answer".into());
     }
     local_nav::answer(&state.home, &navigation, &outcome, reason.as_deref())
@@ -981,13 +1046,25 @@ async fn direct_terminal_endpoint(
     .unwrap_or_else(|| {
         Err(native_actions::Unavailable {
             code: native_actions::ORK_NATIVE_UNAVAILABLE.into(),
-            message: "the chassis could not check the checkout association; no terminal was started".into(),
+            message:
+                "the chassis could not check the checkout association; no terminal was started"
+                    .into(),
         })
     })?;
     let mode = terminal::ShellMode::parse(shell.as_deref());
     terminal
-        .endpoint(LABEL, terminal::Launch { cwd: Some(verified), mode, path: child_path() })
-        .map_err(|message| native_actions::Unavailable { code: "ORK_TERMINAL".into(), message })
+        .endpoint(
+            LABEL,
+            terminal::Launch {
+                cwd: Some(verified),
+                mode,
+                path: child_path(),
+            },
+        )
+        .map_err(|message| native_actions::Unavailable {
+            code: "ORK_TERMINAL".into(),
+            message,
+        })
 }
 
 // ── the repository this window shows ────────────────────────────────────
@@ -1074,7 +1151,10 @@ fn run_init(app: &AppHandle, repo: &str, create_repo: bool) -> InitOutcome {
     let bun = match bun_binary(app) {
         Ok(bun) => bun,
         Err(probed) => {
-            return InitOutcome::Failed { code: ORK_NO_BUN.into(), message: no_bun_message(&probed) }
+            return InitOutcome::Failed {
+                code: ORK_NO_BUN.into(),
+                message: no_bun_message(&probed),
+            }
         }
     };
     if create_repo {
@@ -1123,7 +1203,11 @@ fn run_init(app: &AppHandle, repo: &str, create_repo: bool) -> InitOutcome {
         Ok(done) => {
             let stderr = String::from_utf8_lossy(&done.stderr);
             eprint!("{stderr}");
-            classify_init(&String::from_utf8_lossy(&done.stdout), &stderr, done.status.success())
+            classify_init(
+                &String::from_utf8_lossy(&done.stdout),
+                &stderr,
+                done.status.success(),
+            )
         }
         Err(err) => InitOutcome::Failed {
             code: ORK_SERVICE.into(),
@@ -1169,7 +1253,9 @@ fn forwarded(app: &AppHandle, request: OpenRequest) {
         emit_to_window(app, RECONNECT_EVENT, ());
     }
     if let Some(path) = request.path {
-        let Some(window) = app.get_webview_window(LABEL) else { return };
+        let Some(window) = app.get_webview_window(LABEL) else {
+            return;
+        };
         let _ = switch_to(&window, LaunchTarget::user(canonical(&path)));
     }
 }
@@ -1192,7 +1278,9 @@ fn apply_badge(app: &AppHandle) {
         let badge = *state.badge.lock().unwrap();
         window::badge_shown(badge)
     };
-    let Some(window) = app.get_webview_window(LABEL) else { return };
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return;
+    };
     let _ = match shown {
         Some(Badge::Offline) => window.set_badge_label(Some("!".into())),
         Some(Badge::Count(count)) => window.set_badge_count(Some(i64::from(count))),
@@ -1218,7 +1306,11 @@ fn terminal_endpoint(
     selected: Option<String>,
     shell: Option<String>,
 ) -> Result<terminal::Endpoint, String> {
-    let home = app.path().home_dir().ok().map(|home| home.display().to_string());
+    let home = app
+        .path()
+        .home_dir()
+        .ok()
+        .map(|home| home.display().to_string());
     let cwd = terminal_cwd(
         state.launch_checkout.as_deref(),
         selected.as_deref(),
@@ -1228,7 +1320,14 @@ fn terminal_endpoint(
     // The page's stored preference decides what a NEW shell is; an existing
     // one is what it is, and the endpoint says which.
     let mode = terminal::ShellMode::parse(shell.as_deref());
-    terminal.endpoint(LABEL, terminal::Launch { cwd, mode, path: child_path() })
+    terminal.endpoint(
+        LABEL,
+        terminal::Launch {
+            cwd,
+            mode,
+            path: child_path(),
+        },
+    )
 }
 
 /// Where a new window lifetime's login shell opens: "the valid explicit launch
@@ -1359,7 +1458,9 @@ fn request_quit(app: &AppHandle) -> bool {
         }
         *quitting = true;
     }
-    let Some(window) = app.get_webview_window(LABEL) else { return false };
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return false;
+    };
     // There is no timer behind this one any more. The old handshake exited when
     // the grace ran out whatever the page had managed to save; the window now
     // goes only when something says it may.
@@ -1496,8 +1597,10 @@ fn install_cli(app: &AppHandle) -> Outcome {
         };
     }
 
-    let probes: Vec<(&str, Probe)> =
-        BIN_DIRS.iter().map(|dir| (*dir, probe(Path::new(dir)))).collect();
+    let probes: Vec<(&str, Probe)> = BIN_DIRS
+        .iter()
+        .map(|dir| (*dir, probe(Path::new(dir))))
+        .collect();
     let dest = match install::plan(&target, &probes) {
         Plan::ByHand { command } => return Outcome::ByHand { command },
         Plan::Link { dest } => dest,
@@ -1515,7 +1618,9 @@ fn install_cli(app: &AppHandle) -> Outcome {
     }
     match std::os::unix::fs::symlink(&target, &dest) {
         Ok(()) => Outcome::Linked { dest, target },
-        Err(err) => Outcome::Failed { message: format!("linking {}: {err}", dest.display()) },
+        Err(err) => Outcome::Failed {
+            message: format!("linking {}: {err}", dest.display()),
+        },
     }
 }
 
@@ -1523,19 +1628,28 @@ fn install_cli(app: &AppHandle) -> Outcome {
 
 /// Where the recents document lives. The chassis is its only writer.
 fn recents_file(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_data_dir().ok().map(|dir| dir.join(recents::FILE))
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(recents::FILE))
 }
 
 fn read_recents(app: &AppHandle) -> Vec<Recent> {
-    let Some(file) = recents_file(app) else { return Vec::new() };
+    let Some(file) = recents_file(app) else {
+        return Vec::new();
+    };
     recents::parse(&std::fs::read_to_string(file).unwrap_or_default())
 }
 
 /// Replace the document: a temp file beside it, then a rename over it.
 fn write_recents(app: &AppHandle, repos: &[Recent]) {
-    let Some(file) = recents_file(app) else { return };
+    let Some(file) = recents_file(app) else {
+        return;
+    };
     let Some(dir) = file.parent() else { return };
-    let Ok(json) = serde_json::to_string_pretty(&recents::document(repos)) else { return };
+    let Ok(json) = serde_json::to_string_pretty(&recents::document(repos)) else {
+        return;
+    };
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
@@ -1551,9 +1665,15 @@ fn write_recents(app: &AppHandle, repos: &[Recent]) {
 /// Record a repository the window is being pointed at.
 fn note_opened(app: &AppHandle, path: &str) {
     let path = canonical(path);
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
     let name = recents::repo_name(&path);
-    let entry = Recent { path, name, last_opened: recents::iso8601(seconds) };
+    let entry = Recent {
+        path,
+        name,
+        last_opened: recents::iso8601(seconds),
+    };
     write_recents(app, &recents::upsert(read_recents(app), entry));
     let _ = install_menu(app);
 }
@@ -1593,14 +1713,19 @@ fn recents_submenu(
         .into_iter()
         .map(|entry| MenuItemBuilder::with_id(entry.id, entry.label).build(app))
         .collect::<tauri::Result<_>>()?;
-    let listed: Vec<&dyn IsMenuItem<Wry>> =
-        entries.iter().map(|entry| entry as &dyn IsMenuItem<Wry>).collect();
-    SubmenuBuilder::new(app, title).enabled(!listed.is_empty()).items(&listed).build()
+    let listed: Vec<&dyn IsMenuItem<Wry>> = entries
+        .iter()
+        .map(|entry| entry as &dyn IsMenuItem<Wry>)
+        .collect();
+    SubmenuBuilder::new(app, title)
+        .enabled(!listed.is_empty())
+        .items(&listed)
+        .build()
 }
 
 fn install_menu(app: &AppHandle) -> tauri::Result<()> {
-    let install = MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH")
-        .build(app)?;
+    let install =
+        MenuItemBuilder::with_id("ork-install-cli", "Install 'ork' command in PATH").build(app)?;
     // Disabled on purpose: it is a label, not a command.
     let build = MenuItemBuilder::with_id(
         "ork-build",
@@ -1608,8 +1733,9 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
     )
     .enabled(false)
     .build(app)?;
-    let quit =
-        MenuItemBuilder::with_id("ork-quit", "Quit ork").accelerator("CmdOrCtrl+Q").build(app)?;
+    let quit = MenuItemBuilder::with_id("ork-quit", "Quit ork")
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
     let app_menu = SubmenuBuilder::new(app, "ork")
         .item(&build)
         .separator()
@@ -1629,7 +1755,11 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
     let repos = read_recents(app);
     let recent = recents_submenu(app, "Open Recent", menu::recent_items(&repos))?;
-    let file = SubmenuBuilder::new(app, "File").item(&open).separator().item(&recent).build()?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&open)
+        .separator()
+        .item(&recent)
+        .build()?;
 
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
@@ -1640,8 +1770,15 @@ fn install_menu(app: &AppHandle) -> tauri::Result<()> {
         .paste()
         .select_all()
         .build()?;
-    let window = SubmenuBuilder::new(app, "Window").minimize().close_window().build()?;
-    app.set_menu(MenuBuilder::new(app).items(&[&app_menu, &file, &edit, &window]).build()?)?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .close_window()
+        .build()?;
+    app.set_menu(
+        MenuBuilder::new(app)
+            .items(&[&app_menu, &file, &edit, &window])
+            .build()?,
+    )?;
     Ok(())
 }
 
@@ -1652,7 +1789,10 @@ fn main() {
     // runs in anyway — a chassis that refused to start because it could not
     // take a lock would be worse than two windows.
     let home = ork_home_path().map(|home| canonical_home(&home));
-    let target = boot_repo(std::env::var("ORK_REPO").ok(), std::env::current_dir().ok().as_deref());
+    let target = boot_repo(
+        std::env::var("ORK_REPO").ok(),
+        std::env::current_dir().ok().as_deref(),
+    );
     let held = match &home {
         Some(home) => match single::claim_window(home) {
             Ok(Some(lock)) => Some(lock),
@@ -1660,7 +1800,9 @@ fn main() {
                 // Somebody else owns this home's window. Hand over the target
                 // and go: focusing and forwarding are the holder's to do, and
                 // it can do both while the daemon is down.
-                let request = OpenRequest { path: target.clone() };
+                let request = OpenRequest {
+                    path: target.clone(),
+                };
                 if let Err(err) = single::forward(home, &request) {
                     eprintln!("ork: could not forward this launch to the open window: {err}");
                     std::process::exit(1);
@@ -1668,7 +1810,10 @@ fn main() {
                 std::process::exit(0);
             }
             Err(err) => {
-                eprintln!("ork: could not claim the window for {}: {err}", home.display());
+                eprintln!(
+                    "ork: could not claim the window for {}: {err}",
+                    home.display()
+                );
                 None
             }
         },
@@ -1799,7 +1944,9 @@ fn main() {
                 "ork-open-repo" => {
                     let app = app.clone();
                     std::thread::spawn(move || {
-                        let Some(path) = pick_folder(&app) else { return };
+                        let Some(path) = pick_folder(&app) else {
+                            return;
+                        };
                         if let Some(window) = app.get_webview_window(LABEL) {
                             let _ = open_repo(window, path);
                         }
@@ -1858,7 +2005,12 @@ mod tests {
     #[test]
     fn the_shell_opens_in_the_checkout_the_window_was_launched_with() {
         assert_eq!(
-            terminal_cwd(Some("/work/ork"), Some("/work/atc"), Some("/home/me"), there),
+            terminal_cwd(
+                Some("/work/ork"),
+                Some("/work/atc"),
+                Some("/home/me"),
+                there
+            ),
             Some("/work/ork".to_string()),
             "the explicit launch target wins over whatever has been selected since"
         );
@@ -1880,7 +2032,12 @@ mod tests {
         // that is not there, and inheriting whatever directory the Dock
         // launched this process in would be worse than the selected repository.
         assert_eq!(
-            terminal_cwd(Some("/gone/ork"), Some("/work/atc"), Some("/home/me"), there),
+            terminal_cwd(
+                Some("/gone/ork"),
+                Some("/work/atc"),
+                Some("/home/me"),
+                there
+            ),
             Some("/work/atc".to_string())
         );
     }
@@ -1903,7 +2060,10 @@ mod tests {
 
     #[test]
     fn nothing_valid_anywhere_names_no_directory_rather_than_a_wrong_one() {
-        assert_eq!(terminal_cwd(Some("/gone/a"), None, Some("/gone/home"), there), None);
+        assert_eq!(
+            terminal_cwd(Some("/gone/a"), None, Some("/gone/home"), there),
+            None
+        );
         assert_eq!(terminal_cwd(None, None, None, there), None);
     }
 
@@ -1926,7 +2086,10 @@ mod tests {
     #[test]
     fn what_was_inherited_survives_intact() {
         let path = extended_path(Some(DOCK.into()));
-        assert!(path.ends_with(DOCK), "the inherited PATH is added to, never replaced: {path}");
+        assert!(
+            path.ends_with(DOCK),
+            "the inherited PATH is added to, never replaced: {path}"
+        );
     }
 
     #[test]
@@ -1945,7 +2108,10 @@ mod tests {
 
     #[test]
     fn an_empty_path_is_nothing_to_keep() {
-        assert_eq!(extended_path(Some(String::new())), "/opt/homebrew/bin:/usr/local/bin");
+        assert_eq!(
+            extended_path(Some(String::new())),
+            "/opt/homebrew/bin:/usr/local/bin"
+        );
     }
 
     #[test]
@@ -1953,7 +2119,10 @@ mod tests {
         // Read from the environment rather than through Tauri, because the
         // window is claimed before Tauri exists.
         assert_eq!(
-            home::home_dir(Some("/scratch/home".into()), Some(PathBuf::from("/Users/me"))),
+            home::home_dir(
+                Some("/scratch/home".into()),
+                Some(PathBuf::from("/Users/me"))
+            ),
             Some(PathBuf::from("/scratch/home"))
         );
         assert_eq!(
@@ -1980,7 +2149,10 @@ mod tests {
     #[test]
     fn a_launch_with_no_repository_is_a_target_with_no_path() {
         let none = serde_json::to_value(LaunchTarget::boot(None)).unwrap();
-        assert!(none["path"].is_null(), "the welcome page is a target with nothing in it");
+        assert!(
+            none["path"].is_null(),
+            "the welcome page is a target with nothing in it"
+        );
     }
 
     #[test]
