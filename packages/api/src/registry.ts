@@ -25,7 +25,10 @@ import {
  *
  * **Identity.** A registration binds GitHub's stable numeric repository ID to
  * a server-minted graph ULID, unique per provider repository across every
- * lifecycle and access state. Owner and name are display metadata: a rename
+ * lifecycle and access state — save one explicit exception: an abandoned,
+ * never-activated import the administrator released (`releaseAbandoned`) no
+ * longer holds its repository, so another cutover attempt may import it as a
+ * new graph. Owner and name are display metadata: a rename
  * or transfer updates them (a transfer only after access is confirmed under
  * whichever installation grants the repository now); a fork is a different
  * repository ID and registers separately. Nodes are addressed by service,
@@ -98,6 +101,8 @@ export interface RegistrationView {
   registeredAt: string;
   verifiedAt: string | null;
   activatedAt: string | null;
+  /** When an abandoned import was released from its repository for another attempt; null otherwise. */
+  releasedAt: string | null;
 }
 
 /** What `register` and `activate` report beside the registration. */
@@ -147,6 +152,24 @@ export interface AbandonRecord {
 
 /** The lifecycle reason an abandoned import keeps forever. */
 export const ABANDONED = 'handover-abandoned';
+
+/**
+ * The server's answer to `releaseAbandoned`: this abandoned, never-activated
+ * import no longer holds its repository, so another attempt may import it as
+ * a new graph. The released registration itself stays abandoned for ever.
+ */
+export interface ReleaseRecord {
+  ork: 'handover-release';
+  v: 1;
+  serviceId: string;
+  graphId: string;
+  importId: string;
+  repositoryId: string;
+  lifecycle: Lifecycle;
+  lifecycleReason: typeof ABANDONED;
+  activatedAt: null;
+  releasedAt: string;
+}
 
 /** The laptop's fence record, as activation reads it. */
 export interface FenceArg {
@@ -304,6 +327,7 @@ interface Row {
   registered_at: string;
   verified_at: string | null;
   activated_at: string | null;
+  released_at: string | null;
   access_state: AccessState | null;
   access_reason: string | null;
 }
@@ -335,6 +359,7 @@ const toView = (row: Row): RegistrationView => ({
   registeredAt: row.registered_at,
   verifiedAt: row.verified_at,
   activatedAt: row.activated_at,
+  releasedAt: row.released_at,
 });
 
 const now = (): string => new Date().toISOString();
@@ -616,9 +641,9 @@ export class GraphRegistry {
         const selector = args.selector!;
         const existing = this.metadata.read((db) =>
           'repositoryId' in selector
-            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ?`).get(selector.repositoryId)
+            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ? and r.released_at is null`).get(selector.repositoryId)
             : db
-                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?)`)
+                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?) and r.released_at is null`)
                 .get(selector.owner, selector.name),
         );
         if (existing !== null) throw this.duplicate(admin, existing, describeSelector(selector));
@@ -674,7 +699,7 @@ export class GraphRegistry {
         const importId = newUlid();
         const found: { duplicate: Row | null } = { duplicate: null };
         this.metadata.transact((db) => {
-          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ?`).get(repository.repositoryId);
+          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ? and r.released_at is null`).get(repository.repositoryId);
           if (found.duplicate !== null) return;
           const at = now();
           db.query(
@@ -791,7 +816,11 @@ export class GraphRegistry {
    *
    * - A new request is refused as a duplicate for any repository already
    *   registered (any mode, lifecycle or access state), and never imports
-   *   into an existing graph.
+   *   into an existing graph. The one registration that no longer holds its
+   *   repository is an abandoned import the administrator explicitly
+   *   released (`releaseAbandoned`): another attempt is then a new import,
+   *   under a new graph and import ID, and its reservation names the
+   *   released attempts it follows.
    * - A resume names the import ID and the same capture: a different
    *   manifest, a new-graph reservation, a verified/active or suspended
    *   registration refuses. Reconnect never reaches here.
@@ -844,9 +873,9 @@ export class GraphRegistry {
         const selector = parseRepositorySelector(input.repository);
         const existing = this.metadata.read((db) =>
           'repositoryId' in selector
-            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ?`).get(selector.repositoryId)
+            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ? and r.released_at is null`).get(selector.repositoryId)
             : db
-                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?)`)
+                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?) and r.released_at is null`)
                 .get(selector.owner, selector.name),
         );
         if (existing !== null) throw this.duplicate(admin, existing, describeSelector(selector));
@@ -887,7 +916,7 @@ export class GraphRegistry {
         importId = newUlid();
         const found: { duplicate: Row | null } = { duplicate: null };
         this.metadata.transact((db) => {
-          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ?`).get(repository.repositoryId);
+          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ? and r.released_at is null`).get(repository.repositoryId);
           if (found.duplicate !== null) return;
           const at = now();
           db.query(
@@ -911,7 +940,21 @@ export class GraphRegistry {
             `insert into graph_import (graph_id, import_id, manifest_digest, source_head, bundle_sha256, phase, bound_at)
              values (?, ?, ?, ?, ?, 'bound', ?)`,
           ).run(graphId, importId, capture.digest, capture.manifest.source.head, capture.manifest.bundle.sha256, at);
-          event(db, graphId, 'reserved', { repositoryId: repository.repositoryId, importId, mode: 'local-history', owner: repository.owner, name: repository.name });
+          // Another attempt names the released abandoned attempts it follows: the lineage is in the record, never inferred.
+          const follows = db
+            .query<{ graph_id: string; import_id: string }, [string]>(
+              "select graph_id, import_id from graph_registration where provider = 'github' and repository_id = ? and released_at is not null order by released_at, graph_id",
+            )
+            .all(repository.repositoryId)
+            .map((r) => ({ graphId: r.graph_id, importId: r.import_id }));
+          event(db, graphId, 'reserved', {
+            repositoryId: repository.repositoryId,
+            importId,
+            mode: 'local-history',
+            owner: repository.owner,
+            name: repository.name,
+            ...(follows.length === 0 ? {} : { follows }),
+          });
           event(db, graphId, 'import-bound', importSummary(capture));
           recordAudit(db, {
             action: 'graph.reserve',
@@ -1317,6 +1360,83 @@ export class GraphRegistry {
         lifecycle: after.lifecycle,
         activatedAt: null,
         abandonedAt: this.history(graphId).filter((e) => e.event === ABANDONED).at(-1)?.at ?? at,
+      };
+    });
+  }
+
+  /**
+   * Release an abandoned import from its repository, so that another cutover
+   * attempt may import the same repository (the owner's retry decision,
+   * release acceptance §D). Explicit administrator maintenance, never a side
+   * effect of a new import.
+   *
+   * Only an import that was abandoned and never activated is released; an
+   * active graph refuses `ORK_HANDOVER_ACTIVE`, and anything not abandoned
+   * refuses `ORK_HANDOVER_NOT_ABANDONED`. One protected transaction, audited,
+   * conditional on exactly that state; a repeat answers the same release.
+   *
+   * The released registration keeps its graph ID, history, files, capture
+   * binding and abandon record, and stays `needs-recovery: handover-abandoned`
+   * for ever — the schema refuses any change to a released row's lifecycle
+   * and any undoing of the release. It is never resumed, reused or
+   * activated: another attempt is a new import, under a new graph and import
+   * ID, through the whole cutover again. The laptop must have resumed its
+   * original authority before it can capture again (a fenced branch does not
+   * capture); the server cannot see the laptop and does not try.
+   */
+  releaseAbandoned(admin: AdministratorIdentity, input: Record<string, unknown>): Promise<ReleaseRecord> {
+    return this.exclusive(async () => {
+      strictArgs(input, ['graph', 'reason']);
+      const graphId = checkGraphId(input.graph);
+      if (input.reason !== undefined && (typeof input.reason !== 'string' || input.reason.length > 500)) throw new OrkError('reason is a short text', 'ORK_VALIDATION');
+      const row = this.requireRow(graphId);
+      if (row.import_mode !== 'local-history') throw new RegistryError(`graph ${graphId} is not an imported graph`, 'ORK_OBJECT_CONFLICT');
+      if (row.lifecycle === 'active' || row.activated_at !== null) {
+        throw new RegistryError(
+          `graph ${graphId} is active: the server accepted authority at ${row.activated_at}. an activated graph holds its repository for good; nothing is released`,
+          'ORK_HANDOVER_ACTIVE',
+          { graphId, lifecycle: row.lifecycle, activatedAt: row.activated_at },
+        );
+      }
+      if (row.lifecycle_reason !== ABANDONED) {
+        throw new RegistryError(
+          `graph ${graphId} is ${row.lifecycle}${row.lifecycle_reason === null ? '' : ` (${row.lifecycle_reason})`}: only an abandoned import is released. abandon it first (\`abandon-import\`), and resume the laptop's original authority on that proof`,
+          'ORK_HANDOVER_NOT_ABANDONED',
+          { graphId, lifecycle: row.lifecycle, reason: row.lifecycle_reason },
+        );
+      }
+      if (row.released_at === null) {
+        this.metadata.transact((db) => {
+          const changed = db
+            .query(
+              `update graph_registration set released_at = ? where graph_id = ? and released_at is null
+                 and import_mode = 'local-history' and lifecycle = 'needs-recovery' and lifecycle_reason = ? and activated_at is null`,
+            )
+            .run(now(), graphId, ABANDONED).changes;
+          if (changed !== 1) throw new OrkError(`graph ${graphId} changed while releasing`, 'ORK_OBJECT_CONFLICT');
+          event(db, graphId, 'released', { importId: row.import_id, repositoryId: row.repository_id, reason: (input.reason as string | undefined) ?? null });
+          recordAudit(db, {
+            action: 'graph.import-release',
+            outcome: 'succeeded',
+            administrator: admin.label,
+            graphId,
+            detail: { importId: row.import_id, repositoryId: row.repository_id },
+          });
+          advanceGraphRecoveryNeeded(db, graphId);
+        });
+      }
+      const after = this.requireRow(graphId);
+      return {
+        ork: 'handover-release',
+        v: 1,
+        serviceId: this.options.managed.serviceId,
+        graphId,
+        importId: after.import_id,
+        repositoryId: after.repository_id,
+        lifecycle: after.lifecycle,
+        lifecycleReason: ABANDONED,
+        activatedAt: null,
+        releasedAt: after.released_at!,
       };
     });
   }

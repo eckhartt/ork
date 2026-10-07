@@ -13,10 +13,11 @@ There is no rollback software here. Before activation, the one way back is `resu
 3. [The outage, step by step](#the-outage-step-by-step)
 4. [Where an interruption leaves you](#where-an-interruption-leaves-you)
 5. [Pre-activation failure: resume the original authority](#pre-activation-failure-resume-the-original-authority)
-6. [Post-activation recovery](#post-activation-recovery)
-7. [Artifact and state inventory](#artifact-and-state-inventory)
-8. [Rehearsal evidence](#rehearsal-evidence)
-9. [Gates still open](#gates-still-open)
+6. [Another attempt after an abandon](#another-attempt-after-an-abandon)
+7. [Post-activation recovery](#post-activation-recovery)
+8. [Artifact and state inventory](#artifact-and-state-inventory)
+9. [Rehearsal evidence](#rehearsal-evidence)
+10. [Gates still open](#gates-still-open)
 
 ## Roles and names
 
@@ -199,9 +200,11 @@ Every step either completed or did not. `ork handover status` and `ork admin gra
 | between fence and route (6–7) | fenced, not routed | verified, inactive | a compatible CLI elects the daemon, which refuses the fenced branch | run `route` |
 | during route (7) | the association is one atomic write: present or absent | verified, inactive | routed: unavailable; unrouted: as above | rerun `route` (idempotent) |
 | during convert (8) | plan recorded first; device state, views and drafts written only by the plan; daemon not yet retired; original database untouched; every flushed text kept | verified, inactive | nothing: the graph is fenced, the checkout routed (unavailable) | rerun `convert`: the same plan digest, then retirement |
-| an older build was run during the outage (after 8 began) | its daemon refuses the fenced graph, but writes its own database | verified, inactive | nothing on the graph | `convert` refuses the changed state (`ORK_HANDOVER_CONVERTED`); nothing is lost or retired. Stop: abandon on the server and `resume-original`, then remove the older build before trying again (a new attempt needs server maintenance; see below). |
+| an older build was run during the outage (after 8 began) | its daemon refuses the fenced graph, but writes its own database | verified, inactive | nothing on the graph | `convert` refuses the changed state (`ORK_HANDOVER_CONVERTED`); nothing is lost or retired. Stop: abandon on the server and `resume-original`, then remove the older build before trying again ([Another attempt after an abandon](#another-attempt-after-an-abandon)). |
 | before the activation transaction (9) | fenced, routed, retired | **verified**, staging generation | nothing serves the graph | run `activate-import` again, or abandon |
 | after the activation transaction (9) | fenced, routed, retired | **active**, fresh generation | the service | continue at step 10; never abandon |
+| during `release-abandoned` (another attempt) | original authority, resumed | abandoned; released or not — one transaction | nothing serves the graph | rerun `release-abandoned`; a repeat answers the same release |
+| after `release-abandoned`, before or during the new import | original authority, resumed | the abandoned graph stays abandoned; the new reservation staging or needs-recovery, files kept | nothing | `import-history` the repository (a new import), or resume the reserved one by its `--import-id` with the same capture |
 | network outage at any point after 7 | routed | either | routed commands answer unavailable; a body edit with a recorded base saves a local draft; **no local writer starts** | wait; never undo the route |
 
 What has been rehearsed, and how:
@@ -246,10 +249,41 @@ It then makes these changes, in this order:
 2. It removes the routing association; a copy of the record is set aside.
 3. It restores the previous desktop mode.
 4. It lifts the daemon's retirement.
+5. It records the resume as complete. A complete resume is final: rerunning it changes nothing, even after a later attempt owns the checkout's routing, desktop mode and retirement. An interrupted resume is rerun until it is complete.
 
 The device-state conversion and the flushed drafts stay on the device: `ork handover drafts` lists them, and nothing discards them.
 
-A later attempt at the pilot needs administrator maintenance on the server (the abandoned registration holds the repository) — an open item, not a product path.
+## Another attempt after an abandon
+
+The owner approved a second attempt for the same repository after an abandon. Until then, the abandoned registration held the repository for good. The attempt is a **new import**, under a new graph ID and a new import ID, through the whole outage again. The abandoned import is never resumed, reused or activated.
+
+```sh
+# laptop: only after resume-original has completed (ork handover status --import-id <old importId>)
+# HTPC: the maintenance — free the repository from the abandoned import
+ork admin graphs release-abandoned <old graphId> --host-state <hs> --reason "<why>"
+# then the outage from step 1, with a fresh capture and the new IDs import-history prints
+ork admin graphs import-history <owner>/<name> --capture <new capture> --host-state <hs>
+```
+
+**On the server.** `release-abandoned` is explicit administrator maintenance, audited (`graph.import-release`), one protected transaction:
+- It releases **only** an import that was abandoned and never activated:
+  - an active graph refuses `ORK_HANDOVER_ACTIVE`;
+  - anything not abandoned refuses `ORK_HANDOVER_NOT_ABANDONED`.
+- A repeat answers the same release.
+- **The released registration keeps** its graph ID, history, files, capture binding and abandon record. It stays `needs-recovery: handover-abandoned` for ever, and `graphs list` shows its `releasedAt`.
+- **The schema enforces this** (migration `0008-abandoned-import-release`):
+  - a released row can be nothing but that abandoned, never-activated import;
+  - a release is never undone;
+  - at most one unreleased registration holds each repository.
+- **The new import's reservation names the attempts it follows** (`follows` on its `reserved` event).
+- **Once any attempt activates**, nothing is abandoned or released, and the repository stays held.
+
+**On the laptop.**
+- **Capture needs the resume first.** A fenced (format-4) branch does not capture (`source-format`). Resume the original authority first.
+- **Fence needs the resume to be complete.** The new `fence` refuses `earlier-handover` while an earlier handover of the same repository has not completed its resume. Run `ork handover resume-original` until it is complete.
+- **Convert may replace one kind of device state.** The new `convert` writes over device state only when it is exactly what the abandoned handover's conversion wrote, and that handover resumed completely (`state.replacedAbandoned` in its report). Anything else on the device refuses as before (`ORK_HANDOVER_CONVERTED`). The replaced document is the store's retained previous copy, and the abandoned plan stays in its conversion record.
+- **The abandoned attempt's evidence is kept**: its handover record, fence record, conversion record and its `refs/ork-handover/<old importId>/*`.
+- **Older builds:** remove or quarantine every older build before trying again, as in *Before the outage*. Its daemon refuses the fenced branch again from the new fence on.
 
 ## Post-activation recovery
 
@@ -304,6 +338,18 @@ The rehearsals are in the repository and run on the HTPC:
   - forged or premature resumes are refused;
   - an abandoned import never activates, and the old build writes again after resuming.
 - `packages/api/test/cutoverActivation.test.ts`: activation refusals; abandon terminality; SIGKILL of a real service process before and after the activation transaction.
+- `packages/api/test/cutoverRetry.test.ts` (with `cutoverRetryChild.ts`), on another attempt after an abandon:
+  - release, then a new import of the same repository as a new graph, fenced and activated;
+  - neither attempt's evidence activates the other;
+  - every release refusal, audited;
+  - after activation nothing is abandoned or released;
+  - a real SIGKILL inside and after the release transaction, and after the new attempt's reservation, then restart and completion.
+- `cutoverRehearsal.test.ts` also runs **another attempt after the abandon** with the real old build:
+  - a fresh capture carries what the old build wrote after resuming;
+  - release, import, fence, route, then convert over the abandoned conversion;
+  - the replayed first resume is final;
+  - activation; the old build refuses again; nothing is undone afterwards.
+- `packages/core/test/managedStateMigration.test.ts`: `0008-abandoned-import-release` carries every registration row, and the schema enforces the release rules.
 - `packages/api/test/cutoverInterruptions.test.ts` (with `cutoverKillChild.ts`): a real SIGKILL at every fence and conversion boundary. It runs the real old build and the compatible CLI against each interrupted state, then reruns to completion, as described above.
 - `packages/core/test/handoverFence.test.ts`, `packages/daemon/test/handoverConversion.test.ts`, `app/src/handover/legacyCapture.test.ts`, and the bridge and persistence unit tests.
 

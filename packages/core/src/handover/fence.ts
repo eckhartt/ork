@@ -31,7 +31,7 @@ import { acquirePermanentLock, acquireRepoLock, type PermanentLock, type RepoLoc
 import { enforcedConfig, managedEnv } from '../supervised/managed.js';
 import { OrkError } from '../types.js';
 import { ORK_HANDOVER_STATE, ORK_HANDOVER_WRITER_ACTIVE } from './legacyState.js';
-import { handoverDir, readHandoverRecord, writeHandoverRecord, type HandoverRecord } from './record.js';
+import { handoverDir, listHandoverRecords, readHandoverRecord, resumeComplete, writeHandoverRecord, type HandoverRecord } from './record.js';
 
 /**
  * Fence the former local authority (specification `01M44SZ5ZZ` §9, §10):
@@ -328,6 +328,18 @@ export async function fenceSource(input: FenceInput): Promise<FenceRecord> {
     if (existing.serviceId !== input.authority.serviceId || existing.graphId !== input.authority.graphId || existing.capture.manifestDigest !== capture.digest) {
       throw refuse('mismatch', `handover ${input.handoverId} was recorded for another service, graph or capture`);
     }
+  }
+  // Another attempt after an abandoned one: every earlier handover of this
+  // repository must have resumed the original authority completely — branch,
+  // routing, desktop mode and retirement — before a new fence is made.
+  const earlier = listHandoverRecords(input.home).filter((r) => r.handoverId !== input.handoverId && r.commonDir === commonDir && !resumeComplete(r));
+  if (earlier.length > 0) {
+    throw refuse(
+      'earlier-handover',
+      `handover ${earlier[0]!.handoverId} of this repository is ${earlier[0]!.phase}: another attempt fences only after an earlier one resumed the original authority completely (\`ork handover resume-original\`)`,
+      ORK_HANDOVER_STATE,
+      { handoverId: earlier[0]!.handoverId, phase: earlier[0]!.phase },
+    );
   }
 
   const locks = holdStopped(input.home, commonDir);

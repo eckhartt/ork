@@ -1019,6 +1019,6 @@ describe.skipIf(!READY)('ork-api maintenance fence and restore', () => {
 
 describe('restore metadata is decided from the verified exports alone', () => {
   it('this build knows its own export schema and migration ledger', () => {
-    expect(SERVICE_MIGRATIONS.map((m) => m.name).at(-1)).toBe('0007-recovery-checkpoints');
+    expect(SERVICE_MIGRATIONS.map((m) => m.name).at(-1)).toBe('0008-abandoned-import-release');
   });
 });

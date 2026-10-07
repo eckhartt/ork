@@ -683,4 +683,93 @@ describe.skipIf(!READY)('a pre-activation failure resumes the original laptop au
     refused(await ork(['admin', 'graphs', 'import-history', '--import-id', importId, '--capture', capture, '--host-state', hostState, '--json']), 'ORK_OBJECT_CONFLICT', 'resume import after abandon');
     transcript.push({ step: 'resumed-original', at: new Date().toISOString(), proof, resumed, status: { phase: status.phase, dataBranch: status.dataBranch, route: status.route, daemon: status.daemon, desktopMode: status.desktopMode } });
   });
+
+  it('another attempt after the abandon: released on the server, captured and imported again as a new graph, fenced, converted over the abandoned conversion, activated — and never undone', async () => {
+    const proofFile = join(dir, 'abandon.json');
+    // The resumed old window opens the repository again: its daemon now holds open state the abandoned conversion never saw.
+    ok(await old(['--repo', plans, 'ls', '--json']), 'old ls elects the old daemon');
+    const sock = join(home, 'daemon.sock');
+    const { build, pid } = await health(sock);
+    daemonPids.add(pid);
+    const session = (await rpc(sock, build, { op: 'session.open', args: [] })).result.session as string;
+    const opened = (await rpc(sock, build, { op: 'repo.open', args: [{ checkout: plans }], session })).result;
+    const patched = await rpc(sock, build, { op: 'state.patch', args: [{ open: [{ kind: 'registration', id: opened.registration.id }], selected: { kind: 'registration', id: opened.registration.id } }], session });
+    expect(patched.ok, JSON.stringify(patched)).toBe(true);
+    ok(await old(['daemon', 'stop']), 'old daemon stop');
+
+    // A fresh capture of the resumed authority: it carries what the old build wrote after resuming.
+    const capture2 = join(dir, 'capture-2');
+    const captured = ok(await ork(['handover', 'capture', '--checkout', plans, '--out', capture2, '--json']), 'capture again').json;
+    expect(captured.source.head).not.toBe(sourceHead);
+
+    // The abandoned import holds the repository until the administrator releases it.
+    refused(await ork(['admin', 'graphs', 'import-history', 'acme/plans', '--capture', capture2, '--host-state', hostState, '--json']), 'ORK_DUPLICATE_REGISTRATION', 'import before release');
+    const release = ok(await ork(['admin', 'graphs', 'release-abandoned', graphId, '--host-state', hostState, '--reason', 'rehearsal: another attempt', '--json']), 'release').json;
+    expect(release).toMatchObject({ ork: 'handover-release', graphId, importId, lifecycle: 'needs-recovery', lifecycleReason: 'handover-abandoned', activatedAt: null });
+    const listedGraphs = ok(await ork(['admin', 'graphs', 'list', '--host-state', hostState, '--json']), 'graphs list').json.graphs as Array<{ graphId: string; releasedAt: string | null }>;
+    expect(listedGraphs.find((g) => g.graphId === graphId)?.releasedAt).toBe(release.releasedAt);
+    const imported = ok(await ork(['admin', 'graphs', 'import-history', 'acme/plans', '--capture', capture2, '--host-state', hostState, '--json']), 'import again').json;
+    const graph2 = imported.registration.graphId as string;
+    const import2 = imported.registration.importId as string;
+    expect(graph2).not.toBe(graphId);
+    expect(import2).not.toBe(importId);
+
+    // The laptop half again, under the new import ID.
+    const fence2 = join(dir, 'fence-2.json');
+    ok(await ork(['handover', 'fence', '--checkout', plans, '--capture', capture2, '--service-id', server!.managed.serviceId, '--graph-id', graph2, '--import-id', import2, '--out', fence2, '--json']), 'fence again');
+    // Old-daemon safety, as in the first attempt: the real old build refuses the fenced branch.
+    const oldLs = await old(['--repo', plans, 'ls', '--json']);
+    expect(oldLs.code).not.toBe(0);
+    expect(`${oldLs.stdout}${oldLs.stderr}`).toMatch(/ORK_GRAPH_FORMAT_UNSUPPORTED|format 4/);
+    const oldPid = (() => {
+      try {
+        return (JSON.parse(readFileSync(join(home, 'service.json'), 'utf8')) as { pid?: number }).pid ?? null;
+      } catch {
+        return null;
+      }
+    })();
+    if (oldPid !== null) daemonPids.add(oldPid);
+    await old(['daemon', 'stop']);
+    ok(await ork(['handover', 'route', '--import-id', import2, '--profile', 'htpc']), 'route again');
+    const converted = ok(await ork(['handover', 'convert', '--import-id', import2, '--json']), 'convert again').json;
+    expect(converted.state).toMatchObject({ written: true, replacedAbandoned: importId, selected: { graphId: graph2 } });
+    expect(converted.retirement).toMatchObject({ handoverId: import2 });
+
+    // The first attempt's resume, replayed now, is final: it touches nothing this attempt owns.
+    const replay = ok(await ork(['handover', 'resume-original', '--import-id', importId, '--abandon', proofFile, '--json']), 'replayed resume').json;
+    expect(replay).toMatchObject({ resumed: true, alreadyComplete: true });
+    const status2 = ok(await ork(['handover', 'status', '--import-id', import2, '--json']), 'status again').json;
+    expect(status2).toMatchObject({ phase: 'converted', dataBranch: { state: 'fenced' }, route: `remote ${server!.managed.serviceId}/${graph2}`, desktopMode: 'direct' });
+    expect(status2.daemon).toContain(`retired by ${import2}`);
+    refused(await ork(['daemon', 'start', '--json']), 'ORK_DAEMON_RETIRED', 'daemon start during the second attempt');
+
+    // Neither the first attempt's evidence nor the released registration activates; the new attempt does.
+    refused(await ork(['admin', 'graphs', 'activate-import', graph2, '--capture', capture2, '--fence', join(home, 'handover', importId, 'fence.json'), '--host-state', hostState, '--json']), 'ORK_IMPORT_MISMATCH', 'the first fence');
+    refused(await ork(['admin', 'graphs', 'activate-import', graphId, '--capture', capture, '--fence', join(home, 'handover', importId, 'fence.json'), '--host-state', hostState, '--json']), 'ORK_OBJECT_CONFLICT', 'the released attempt');
+    const activated = ok(await ork(['admin', 'graphs', 'activate-import', graph2, '--capture', capture2, '--fence', fence2, '--host-state', hostState, '--json']), 'activate the new attempt').json;
+    expect(activated.registration).toMatchObject({ graphId: graph2, lifecycle: 'active' });
+    const ls = ok(await ork(['--repo', plans, 'ls', '--json']), 'routed ls').json;
+    expect(JSON.stringify(ls)).toContain('Written after resuming');
+    expect(existsSync(join(home, 'daemon.sock'))).toBe(false);
+
+    // Once active: never abandoned, released or resumed.
+    refused(await ork(['admin', 'graphs', 'abandon-import', graph2, '--host-state', hostState, '--json']), 'ORK_HANDOVER_ACTIVE', 'abandon the active attempt');
+    refused(await ork(['admin', 'graphs', 'release-abandoned', graph2, '--host-state', hostState, '--json']), 'ORK_HANDOVER_ACTIVE', 'release the active attempt');
+    const forged = join(dir, 'forged-2.json');
+    writeFileSync(forged, JSON.stringify({ ork: 'handover-abandon', v: 1, serviceId: server!.managed.serviceId, graphId: graph2, importId: import2, lifecycle: 'needs-recovery', activatedAt: null, abandonedAt: new Date().toISOString() }));
+    refused(await ork(['handover', 'resume-original', '--import-id', import2, '--abandon', forged, '--json']), 'ORK_HANDOVER_ACTIVE', 'resume the active attempt');
+    refused(await ork(['admin', 'graphs', 'import-history', 'acme/plans', '--capture', capture2, '--host-state', hostState, '--json']), 'ORK_DUPLICATE_REGISTRATION', 'a third attempt');
+    const oldAfter = await old(['--repo', plans, 'ls']);
+    expect(oldAfter.code).not.toBe(0);
+    const pidAfter = (() => {
+      try {
+        return (JSON.parse(readFileSync(join(home, 'service.json'), 'utf8')) as { pid?: number }).pid ?? null;
+      } catch {
+        return null;
+      }
+    })();
+    if (pidAfter !== null) daemonPids.add(pidAfter);
+    await old(['daemon', 'stop']);
+    transcript.push({ step: 'retry-after-abandon', at: new Date().toISOString(), release, imported: { graphId: graph2, importId: import2 }, converted: converted.state, replay, activated: { lifecycle: activated.registration.lifecycle, acceptedHead: activated.acceptedHead } });
+  });
 });

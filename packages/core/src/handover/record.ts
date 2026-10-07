@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { writeDurableDocument } from '../service.js';
@@ -56,7 +56,12 @@ export interface HandoverRecord {
   fence: FenceFacts | null;
   routing: { profileId: string; checkout: string; at: string } | null;
   conversion: { digest: string; at: string; previousDesktopMode: 'legacy' | 'direct' } | null;
-  resumedOriginal: { at: string; abandonedAt: string } | null;
+  /**
+   * Set when the branch went back; `completedAt` once routing, desktop mode
+   * and retirement are back too. A complete resume is final: another
+   * attempt may then fence this checkout, and nothing reruns this one.
+   */
+  resumedOriginal: { at: string; abandonedAt: string; completedAt?: string } | null;
   updatedAt: string;
 }
 
@@ -66,6 +71,24 @@ export function handoverDir(home: string, handoverId: string): string {
   if (!ID.test(handoverId)) throw new OrkError('a handover is named by its import ID (a ULID)', 'ORK_VALIDATION');
   return join(home, HANDOVER_DIR, handoverId);
 }
+
+/** Every handover recorded in this home, in ID order. */
+export function listHandoverRecords(home: string): HandoverRecord[] {
+  let ids: string[];
+  try {
+    ids = readdirSync(join(home, HANDOVER_DIR));
+  } catch {
+    return [];
+  }
+  return ids
+    .filter((id) => ID.test(id))
+    .sort()
+    .map((id) => readHandoverRecord(home, id))
+    .filter((r): r is HandoverRecord => r !== null);
+}
+
+/** A resume of the original authority that finished every step: nothing of that handover is left in force. */
+export const resumeComplete = (r: HandoverRecord): boolean => r.phase === 'resumed-original' && typeof r.resumedOriginal?.completedAt === 'string';
 
 export function readHandoverRecord(home: string, handoverId: string): HandoverRecord | null {
   const path = join(handoverDir(home, handoverId), HANDOVER_FILE);

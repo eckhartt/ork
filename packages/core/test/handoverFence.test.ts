@@ -221,4 +221,45 @@ describe('resuming the original authority before activation', () => {
     const again = await refusal(fence(c));
     expect(again.reason).toBe('ended');
   });
+
+  it('another attempt after an abandon fences only once the earlier handover of this repository resumed completely', async () => {
+    const c = await prepare();
+    const first = await fence(c);
+    // While the first fence stands the branch is format 4: nothing captures it for another attempt.
+    await expect(captureHistory({ source: c.g.source, git: FIXTURE_GIT, out: join(c.home, '..', 'capture-fenced') })).rejects.toMatchObject({ reason: 'source-format' });
+
+    // The branch goes back, but the resume has not finished its other steps (routing, desktop mode, retirement).
+    const resumed = await unfenceSource({ home: c.home, handoverId: HANDOVER, proof: proofFor(c) });
+    expect(resumed.resumedOriginal?.completedAt).toBeUndefined();
+    // Another attempt captures the original authority again (the rehearsal writes it with the real old build first).
+    const head = readSourceRefs(c.g.commonDir).get('refs/heads/orchestrator')!;
+    expect(head).toBe(c.g.head);
+    const capture = join(c.home, '..', 'capture-2');
+    await captureHistory({ source: c.g.source, git: FIXTURE_GIT, out: capture });
+    const SECOND = '01M48YYYYYYYYYYYYYYYYYYYZ2';
+    const authority = { serviceId: AUTHORITY.serviceId, graphId: '01M48ZZZZZZZZZZZZZZZZZZZZ2' };
+
+    const early = await refusal(fence(c, { capture, authority, handoverId: SECOND }));
+    expect(early.reason).toBe('earlier-handover');
+    expect(readSourceRefs(c.g.commonDir).get('refs/heads/orchestrator')).toBe(head);
+    expect(readHandoverRecord(c.home, SECOND)).toBeNull();
+
+    // Complete, as \`resume-original\` records once every step is back: now the new attempt fences.
+    writeHandoverRecord(c.home, { ...resumed, resumedOriginal: { ...resumed.resumedOriginal!, completedAt: new Date().toISOString() } });
+    const second = await fence(c, { capture, authority, handoverId: SECOND });
+    expect(second).toMatchObject({ handoverId: SECOND, sourceHead: head, graphId: authority.graphId });
+    const refs = readSourceRefs(c.g.commonDir);
+    expect(refs.get('refs/heads/orchestrator')).toBe(second.fencedHead);
+    expect(plain(c.g.commonDir, 'rev-list', '--parents', '-n1', second.fencedHead)).toBe(`${second.fencedHead} ${head}`);
+    expect(readFileSync(join(c.g.worktree, 'manifest.json'), 'utf8')).toBe(fenceManifestBytes(authority));
+    // The abandoned attempt's provenance is kept as it was.
+    expect(refs.get(`refs/ork-handover/${HANDOVER}/source`)).toBe(c.g.head);
+    expect(refs.get(`refs/ork-handover/${HANDOVER}/fenced`)).toBe(first.fencedHead);
+    expect(refs.get(`refs/ork-handover/${SECOND}/source`)).toBe(head);
+    expect(second.fencedHead).not.toBe(first.fencedHead);
+    expect(readHandoverRecord(c.home, HANDOVER)).toMatchObject({ phase: 'resumed-original' });
+    for (const m of c.g.markers) expect(existsSync(m), m).toBe(false);
+    // The completed first handover never fences again.
+    expect((await refusal(fence(c))).reason).toBe('ended');
+  }, 120_000);
 });

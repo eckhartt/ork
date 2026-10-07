@@ -16,6 +16,7 @@ import {
   artifactBuild,
   bodyVersion,
   homeLockPath,
+  liftDaemonRetirement,
   localStatePath,
   readDaemonRetirement,
   type RepoOpenResult,
@@ -30,6 +31,8 @@ import {
   convertDeviceState,
   preActivationGeneration,
   readConversionRecord,
+  writeHandoverRecord,
+  type HandoverRecord,
 } from '@ork/core/handover';
 import { readAssociation } from '@ork/core/remote';
 import { acquirePermanentLock, type PermanentLock } from '@ork/core/supervised';
@@ -311,5 +314,95 @@ describe('the one-time device-state conversion from a stopped daemon', () => {
     const before = sha(localStatePath(s.home));
     expect(() => convertDeviceState({ home: s.home, handoverId: HANDOVER, store: s.store, associations: associations(s) })).toThrow(/schema/);
     expect(sha(localStatePath(s.home))).toBe(before);
+  });
+});
+
+describe('another attempt after an abandoned handover', () => {
+  const SECOND = '01M48YYYYYYYYYYYYYYYYYYYY2';
+  const GRAPH2 = '01M48ZZZZZZZZZZZZZZZZZZZZ2';
+
+  /** The first handover's record on this home, as `resume-original` leaves it. */
+  const resumedRecord = (l: Laptop, completed: boolean): HandoverRecord => ({
+    ork: 'handover',
+    v: 1,
+    handoverId: HANDOVER,
+    serviceId: SERVICE,
+    graphId: GRAPH,
+    checkout: l.mapped,
+    commonDir: join(l.mapped, '.git'),
+    branch: 'orchestrator',
+    capture: { dir: join(l.home, 'capture'), manifestDigest: 'd'.repeat(64), bundleSha256: 'b'.repeat(64) },
+    phase: 'resumed-original',
+    fence: null,
+    routing: { profileId: 'htpc', checkout: l.mapped, at: '2026-10-07T00:00:00.000Z' },
+    conversion: { digest: readConversionRecord(l.store, HANDOVER)!.digest, at: '2026-10-07T00:00:00.000Z', previousDesktopMode: 'legacy' },
+    resumedOriginal: { at: '2026-10-07T00:00:01.000Z', abandonedAt: '2026-10-07T00:00:00.500Z', ...(completed ? { completedAt: '2026-10-07T00:00:02.000Z' } : {}) },
+    updatedAt: '',
+  });
+
+  /** The first conversion, its retirement lifted and its routing removed (resume-original), then the checkout routed to the new attempt's graph. */
+  function abandonedFirst(l: Laptop) {
+    const first = convertDeviceState({ home: l.home, handoverId: HANDOVER, store: l.store, associations: associations(l) });
+    expect(liftDaemonRetirement(l.home, HANDOVER)).toBe(true);
+    const current = l.store.readRecord('remote-association', l.mapped, readAssociation as never);
+    const rerouted = { v: 1, profileId: 'htpc', serviceId: SERVICE, graphId: GRAPH2, checkout: l.mapped, verifiedAt: new Date().toISOString() };
+    expect(l.store.casRecord('remote-association', l.mapped, current.revision, rerouted, readAssociation as never).ok).toBe(true);
+    return first;
+  }
+  const second = (l: Laptop) => [{ v: 1 as const, profileId: 'htpc', serviceId: SERVICE, graphId: GRAPH2, checkout: l.mapped, verifiedAt: '2026-10-07T00:00:00.000Z' }];
+
+  it("converts over exactly the state an abandoned, resumed handover's conversion wrote, keeping that plan and the replaced document", async () => {
+    const l = await laptop();
+    const first = abandonedFirst(l);
+    const firstState = l.store.readState();
+    const firstConversion = readConversionRecord(l.store, HANDOVER)!;
+
+    // Not resumed (no record, or not resumed): the device state is not this attempt's to replace.
+    expect(() => convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) })).toThrow(expect.objectContaining({ code: 'ORK_HANDOVER_CONVERTED' }));
+    writeHandoverRecord(l.home, { ...resumedRecord(l, false), phase: 'converted', resumedOriginal: null });
+    expect(() => convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) })).toThrow(expect.objectContaining({ code: 'ORK_HANDOVER_CONVERTED' }));
+    // Resumed, but not every step back yet: still not.
+    writeHandoverRecord(l.home, resumedRecord(l, false));
+    expect(() => convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) })).toThrow(expect.objectContaining({ code: 'ORK_HANDOVER_CONVERTED' }));
+    expect(l.store.readState()).toEqual(firstState);
+    expect(readDaemonRetirement(l.home)).toBeNull();
+
+    // Resumed on the server's abandon proof: another attempt converts over it.
+    writeHandoverRecord(l.home, resumedRecord(l, true));
+    const report = convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) });
+    expect(report.state).toMatchObject({ written: true, replacedAbandoned: HANDOVER, selected: { serviceId: SERVICE, graphId: GRAPH2 } });
+    expect(report.digest).not.toBe(first.digest);
+    const state = l.store.readState();
+    expect(state.ok && state.state).toMatchObject({
+      open: [{ serviceId: SERVICE, graphId: GRAPH2 }],
+      selected: { serviceId: SERVICE, graphId: GRAPH2 },
+      preferences: { ...DEFAULT_PREFERENCES, terminalWidth: 720, railMode: 'collapsed' },
+    });
+    // The replaced document is the store's retained previous copy, and the abandoned plan is kept verbatim.
+    const previous = l.store.readPreviousState();
+    expect(previous.ok && previous.state.open).toEqual([{ serviceId: SERVICE, graphId: GRAPH }]);
+    expect(readConversionRecord(l.store, HANDOVER)).toEqual(firstConversion);
+    // The new graph's view; the abandoned graph's view is left where it was.
+    expect(report.views).toEqual({ written: 1, kept: 0 });
+    expect(l.store.readView({ serviceId: SERVICE, graphId: GRAPH2 }).view.tabs).toEqual(tabsAt(l.root));
+    expect(l.store.readView({ serviceId: SERVICE, graphId: GRAPH }).revision).not.toBe(0);
+    // Retired by the new attempt.
+    expect(readDaemonRetirement(l.home)).toMatchObject({ handoverId: SECOND, conversionDigest: report.digest });
+
+    // A rerun is the same conversion and writes nothing twice.
+    const again = convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) });
+    expect(again.digest).toBe(report.digest);
+    expect(again.state).toMatchObject({ written: false, replacedAbandoned: null });
+  });
+
+  it('never converts over a state anybody changed after the abandoned conversion wrote it', async () => {
+    const l = await laptop();
+    abandonedFirst(l);
+    writeHandoverRecord(l.home, resumedRecord(l, true));
+    l.store.patchState({ preferences: { terminalWidth: 300 } });
+    const before = l.store.readState();
+    expect(() => convertDeviceState({ home: l.home, handoverId: SECOND, store: l.store, associations: second(l) })).toThrow(expect.objectContaining({ code: 'ORK_HANDOVER_CONVERTED' }));
+    expect(l.store.readState()).toEqual(before);
+    expect(readDaemonRetirement(l.home)).toBeNull();
   });
 });

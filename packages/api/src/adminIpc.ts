@@ -138,6 +138,7 @@ const AUDITED_GRAPH: Partial<Record<AdminCommand, string>> = {
   'graphs.reconnect': 'graph.reconnect',
   'graphs.importHistory': 'graph.import-history',
   'graphs.activateImport': 'graph.import-activate',
+  'graphs.releaseAbandoned': 'graph.import-release',
   'publication.resume': 'graph.publication.resume',
 };
 
@@ -186,6 +187,8 @@ async function dispatch(
       return registry.activateImported(admin, args);
     case 'graphs.abandonImport':
       return registry.abandonImport(admin, args);
+    case 'graphs.releaseAbandoned':
+      return registry.releaseAbandoned(admin, args);
     case 'graphs.verify': {
       const graph = args.graph === undefined ? undefined : graphArg(args);
       if (graph === null || Object.keys(args).some((k) => k !== 'graph')) throw new OrkError('graphs.verify takes an optional graph ID', 'ORK_VALIDATION');

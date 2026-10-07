@@ -59,13 +59,15 @@ interface GraphRegistrationView {
   verificationHealth: string;
   verificationReason: string | null;
   importId: string;
+  releasedAt?: string | null;
 }
 
 function graphLine(g: GraphRegistrationView): string {
   const access = g.accessState === 'suspended' ? `suspended (${g.accessReason})` : 'connected';
   const health = g.verificationHealth === 'degraded' ? `, verification degraded (${g.verificationReason})` : '';
   const lifecycle = g.lifecycleReason === null ? g.lifecycle : `${g.lifecycle} (${g.lifecycleReason})`;
-  return `${g.graphId}  github:${g.repositoryId} ${g.displayOwner}/${g.displayName}  ${lifecycle}, ${access}${health}`;
+  const released = g.releasedAt == null ? '' : `, released ${g.releasedAt}`;
+  return `${g.graphId}  github:${g.repositoryId} ${g.displayOwner}/${g.displayName}  ${lifecycle}, ${access}${health}${released}`;
 }
 
 function keyLine(k: KeyRecordView): string {
@@ -254,12 +256,15 @@ const writeNewFile = (path: string, value: unknown): void => {
 };
 
 /**
- * `ork admin graphs import-history | activate-import | abandon-import` — the
- * server half of the stopped-service cutover (specification `01M44SZ5ZZ`
- * §10). The capture directory is named by its absolute path on the server
- * host (the operator copies it there); the fence record is the file the
- * laptop's `ork handover fence` wrote; the abandon answer is written to a new
- * file for the laptop's `ork handover resume-original`.
+ * `ork admin graphs import-history | activate-import | abandon-import |
+ * release-abandoned` — the server half of the stopped-service cutover
+ * (specification `01M44SZ5ZZ` §10). The capture directory is named by its
+ * absolute path on the server host (the operator copies it there); the fence
+ * record is the file the laptop's `ork handover fence` wrote; the abandon
+ * answer is written to a new file for the laptop's `ork handover
+ * resume-original`. `release-abandoned` is the maintenance before another
+ * attempt: it frees the repository from an abandoned import, which stays
+ * abandoned, so a new `import-history` may reserve it as a new graph.
  */
 function registerHandoverCommands(graphs: Command, hostState: readonly [string, string]): void {
   graphs
@@ -331,6 +336,26 @@ function registerHandoverCommands(graphs: Command, hostState: readonly [string, 
       }
       if (opts.json) printJson(proof);
       else process.stdout.write(`abandoned import of ${graphId}: it never activated and never will${opts.out === undefined ? '' : `; proof written to ${opts.out}`}\n`);
+    });
+
+  graphs
+    .command('release-abandoned <graphId>')
+    .description('maintenance before another attempt: free the repository from an abandoned, never-activated import (which stays abandoned for good)')
+    .requiredOption(...hostState)
+    .option('--reason <text>', 'why (recorded)')
+    .option('--json', 'machine-readable output')
+    .action(async (graphId: string, opts: { hostState: string; reason?: string; json?: boolean }) => {
+      const record = (await call(opts, 'graphs.releaseAbandoned', opts.reason === undefined ? { graph: graphId } : { graph: graphId, reason: opts.reason })) as {
+        repositoryId: string;
+        importId: string;
+        releasedAt: string;
+      };
+      if (opts.json) printJson(record);
+      else
+        process.stdout.write(
+          `released abandoned import ${record.importId} (graph ${graphId}) from repository ${record.repositoryId} at ${record.releasedAt}; it stays abandoned.\n` +
+            'another attempt is a new import-history of the repository, from a fresh capture after the laptop resumed its original authority\n',
+        );
     });
 }
 

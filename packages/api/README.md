@@ -344,7 +344,7 @@ The administrator socket serves it as `graphs.importHistory` (`ork admin graphs 
 
 ## Stopped-service cutover
 
-`deploy/CUTOVER.md` is the pilot runbook (ticket `01M44WRXYP`, specification §8, §10). The server half is two registry operations, both served only on the administrator socket:
+`deploy/CUTOVER.md` is the pilot runbook (ticket `01M44WRXYP`, specification §8, §10). The server half is three registry operations, all served only on the administrator socket:
 
 - **`activateImported`** (`graphs.activateImport`, `ork admin graphs activate-import`). It activates a verified local-history import against the laptop's fence record. It refuses, changing nothing, unless all of these hold:
   - the capture is the one the import is bound to (by digest);
@@ -355,6 +355,11 @@ The administrator socket serves it as `graphs.importHistory` (`ork admin graphs 
 
   One protected transaction (`renewGeneration`) then records the active lifecycle, the fresh generation, the `activated` event with the fence and GitHub evidence, its audit and recovery obligation. The ordinary `activate` still refuses imported history.
 - **`abandonImport`** (`graphs.abandonImport`, `ork admin graphs abandon-import`). It is accepted only before activation, and refuses an active graph with `ORK_HANDOVER_ACTIVE`. It ends the import for good as `needs-recovery: handover-abandoned`, which neither activation nor an import resume accepts. Its answer is the proof the laptop's `ork handover resume-original` requires.
+- **`releaseAbandoned`** (`graphs.releaseAbandoned`, `ork admin graphs release-abandoned`). This is the maintenance before another attempt for the same repository.
+  - It releases only an abandoned, never-activated import. It refuses an active graph with `ORK_HANDOVER_ACTIVE`, and anything not abandoned with `ORK_HANDOVER_NOT_ABANDONED`.
+  - One audited protected transaction; a repeat answers the same release.
+  - The released registration stays abandoned for ever and keeps its graph ID, history and files. It no longer holds its repository, so a new `importHistory` may reserve it under a new graph and import ID; that reservation's event names the attempts it follows.
+  - Migration `0008-abandoned-import-release` makes the rule the schema's: one unreleased registration per repository; a released row is only that abandoned import; a release is never undone.
 
 The laptop half is `@ork/core/handover` and `ork handover …`:
 - the old window's durable draft flush;

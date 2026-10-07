@@ -504,6 +504,73 @@ export const SERVICE_MIGRATIONS: readonly Migration[] = [
       db.run('update graph_checkpoint set inflight_checkpoint_id = null, inflight_sequence = null, inflight_revision = null');
     },
   },
+  {
+    // Another cutover attempt after an abandoned one (the owner's retry
+    // decision, release acceptance §D). `graph_registration` is rebuilt, rows
+    // and columns unchanged, with one new column, `released_at`: the
+    // administrator's explicit release of an abandoned, never-activated
+    // local-history import from its repository. One *unreleased*
+    // registration per stable provider repository ID — still unique across
+    // every lifecycle and access state, now as a partial unique index — so a
+    // released abandoned registration stops holding the repository and a new
+    // import may reserve it under a new graph and import ID. A released row
+    // is only ever that abandoned import (the check): nothing can activate,
+    // resume or otherwise move it, and the trigger keeps a release from being
+    // undone. Its graph ID, history, files and capture binding are all kept.
+    name: '0008-abandoned-import-release',
+    sql: `
+      create table graph_registration_0008 (
+        graph_id text primary key,
+        provider text not null check (provider = 'github'),
+        repository_id text not null check (repository_id glob '[1-9]*' and repository_id not glob '*[^0-9]*' and length(repository_id) <= 20),
+        display_owner text not null,
+        display_name text not null,
+        installation_id text not null check (installation_id glob '[1-9]*' and installation_id not glob '*[^0-9]*'),
+        lifecycle text not null check (lifecycle in ('staging', 'verified', 'active', 'needs-recovery')),
+        lifecycle_reason text,
+        storage text not null check (storage in ('reserved', 'started', 'enrolled')),
+        import_id text not null unique,
+        import_mode text not null check (import_mode in ('new-graph', 'local-history')),
+        verification_health text not null check (verification_health in ('healthy', 'degraded')),
+        verification_reason text,
+        last_verified_at text,
+        fork_of text,
+        publication_ref text,
+        recovery_repository_id text,
+        recovery_ref text,
+        registered_at text not null,
+        verified_at text,
+        activated_at text,
+        recovery_installation_id text
+          check (recovery_installation_id is null or (recovery_installation_id glob '[1-9]*' and recovery_installation_id not glob '*[^0-9]*')),
+        released_at text,
+        check ((verification_health = 'degraded') = (verification_reason is not null)),
+        check ((recovery_repository_id is null) = (recovery_ref is null)),
+        check (
+          released_at is null or (
+            import_mode = 'local-history' and lifecycle = 'needs-recovery' and lifecycle_reason = 'handover-abandoned' and activated_at is null
+          )
+        )
+      ) strict;
+      insert into graph_registration_0008 (
+        graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, lifecycle_reason, storage,
+        import_id, import_mode, verification_health, verification_reason, last_verified_at, fork_of, publication_ref,
+        recovery_repository_id, recovery_ref, registered_at, verified_at, activated_at, recovery_installation_id)
+      select
+        graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, lifecycle_reason, storage,
+        import_id, import_mode, verification_health, verification_reason, last_verified_at, fork_of, publication_ref,
+        recovery_repository_id, recovery_ref, registered_at, verified_at, activated_at, recovery_installation_id
+      from graph_registration;
+      drop table graph_registration;
+      alter table graph_registration_0008 rename to graph_registration;
+      create unique index graph_registration_one_unreleased on graph_registration (provider, repository_id) where released_at is null;
+      create trigger graph_registration_release_kept before update of released_at on graph_registration
+      when old.released_at is not null
+      begin
+        select raise(abort, 'a released registration stays released');
+      end;
+    `,
+  },
 ];
 
 /**

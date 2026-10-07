@@ -14,6 +14,7 @@ import { OrkError } from '../types.js';
 import type { GlobalPreferences, GraphPresentation, OpenEntry, TabSnapshot } from '../viewState.js';
 import { listLegacyDrafts, type LegacyDraft } from './legacyDrafts.js';
 import { readStoppedLegacyState, snapshotDigest, type LegacyDeviceSnapshot } from './legacyState.js';
+import { listHandoverRecords, resumeComplete } from './record.js';
 
 /**
  * The one-time device-state conversion (specification `01M44SZ5ZZ` §8):
@@ -34,7 +35,10 @@ import { readStoppedLegacyState, snapshotDigest, type LegacyDeviceSnapshot } fro
  *
  * - the device state document — open graphs, selection (only if it is in the
  *   converted open set), all five preferences — written only onto an empty
- *   device state (or one this same conversion wrote);
+ *   device state (or one this same conversion wrote) — or onto exactly the
+ *   state an earlier, abandoned handover's conversion wrote, once this device
+ *   resumed its original authority on the server's proof (another attempt
+ *   after abandonment; that conversion's record keeps its plan verbatim);
  * - a view per mapped graph — tabs and presentation — never over an existing
  *   one;
  * - a `DraftRecord` per mapped flushed draft whose text differs from its
@@ -112,6 +116,32 @@ export function readConversionRecord(store: ClientPersistence, handoverId: strin
   const read = store.readRecord(LEGACY_CONVERSION_KIND, handoverId, readConversion);
   if (read.state === 'refused') throw new OrkError(`the conversion record is unreadable (${read.reason})`, read.code);
   return read.state === 'ok' ? read.value : null;
+}
+
+type StateDocument = ConversionPlan['state'];
+
+const sameState = (a: StateDocument, b: StateDocument): boolean =>
+  a.open.length === b.open.length &&
+  a.open.every((o, i) => sameGraph(o, b.open[i]!)) &&
+  sameGraph(a.selected, b.selected) &&
+  canonicalJson(a.preferences) === canonicalJson(b.preferences);
+
+/**
+ * The earlier handover whose conversion wrote exactly this device state and
+ * which then resumed the original authority completely on the server's
+ * abandon proof — or null. Only that state may be converted over by another attempt: it was
+ * never served, the server proved it never activated, and its conversion
+ * record keeps the plan it came from. Anything else on this device is left as
+ * it is.
+ */
+function abandonedConversionState(home: string, store: ClientPersistence, handoverId: string, state: StateDocument): string | null {
+  for (const record of listHandoverRecords(home)) {
+    if (record.handoverId === handoverId || !resumeComplete(record)) continue;
+    // Converted or interrupted: its plan was recorded before it wrote any state, so the plan is what it wrote.
+    const conversion = readConversionRecord(store, record.handoverId);
+    if (conversion !== null && sameState(conversion.plan.state, state)) return record.handoverId;
+  }
+  return null;
 }
 
 const real = (path: string): string => {
@@ -267,7 +297,8 @@ export interface ConversionReport {
   handoverId: string;
   digest: string;
   source: ConversionPlan['source'];
-  state: { open: number; selected: GraphRef | null; written: boolean };
+  /** `replacedAbandoned`: the abandoned, resumed handover whose converted state this attempt replaced, if any. */
+  state: { open: number; selected: GraphRef | null; written: boolean; replacedAbandoned: string | null };
   views: { written: number; kept: number };
   drafts: { converted: number; existing: number; clean: number; unavailable: number };
   historical: { open: number; registrations: number; views: number; refusedTabs: number; tethers: number; legacyRecents: number; drafts: number };
@@ -318,22 +349,24 @@ export function convertDeviceState(input: {
     }
     input.onBoundary?.('after-plan');
 
-    // The state document: onto an empty device state, or one exactly this plan.
+    // The state document: onto an empty device state, one exactly this plan,
+    // or one exactly an abandoned and resumed handover's conversion wrote.
     const read = input.store.readState();
     if (!read.ok) throw new OrkError(`the device state is unreadable (${read.reason}); nothing was converted`, read.code);
-    const same =
-      read.state.open.length === plan.state.open.length &&
-      read.state.open.every((o, i) => sameGraph(o, plan.state.open[i]!)) &&
-      sameGraph(read.state.selected, plan.state.selected) &&
-      canonicalJson(read.state.preferences) === canonicalJson(plan.state.preferences);
+    const same = sameState(read.state, plan.state);
     let stateWritten = false;
+    let replacedAbandoned: string | null = null;
     if (read.stored && !same) {
-      throw new OrkError(
-        'this device already has device state that the conversion did not write; it is left as it is and nothing was converted over it',
-        ORK_HANDOVER_CONVERTED,
-      );
+      replacedAbandoned = abandonedConversionState(input.home, input.store, input.handoverId, read.state);
+      if (replacedAbandoned === null) {
+        throw new OrkError(
+          'this device already has device state that the conversion did not write; it is left as it is and nothing was converted over it',
+          ORK_HANDOVER_CONVERTED,
+        );
+      }
     }
-    if (!read.stored) {
+    if (!read.stored || replacedAbandoned !== null) {
+      // The replaced document is retained as the store's previous copy, and its plan stays in its own conversion record.
       input.store.patchState({ open: plan.state.open, selected: plan.state.selected, preferences: plan.state.preferences, expectedRevision: read.state.revision });
       stateWritten = true;
     }
@@ -396,7 +429,7 @@ export function convertDeviceState(input: {
       handoverId: input.handoverId,
       digest,
       source: plan.source,
-      state: { open: plan.state.open.length, selected: plan.state.selected, written: stateWritten },
+      state: { open: plan.state.open.length, selected: plan.state.selected, written: stateWritten, replacedAbandoned },
       views: { written: viewsWritten, kept: viewsKept },
       drafts: { converted, existing: existingDrafts, clean: plan.cleanDrafts.length, unavailable: plan.historical.drafts.length },
       historical: {

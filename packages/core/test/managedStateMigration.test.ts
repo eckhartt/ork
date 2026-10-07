@@ -175,6 +175,73 @@ describe.skipIf(!READY)('migrating service metadata in maintenance', () => {
     expect(query(roots, 'select * from credential')).toEqual(credentials);
   });
 
+  it('carries every registration row across 0008-abandoned-import-release, after which the schema itself keeps a released registration abandoned and released', async () => {
+    const roots = makeRoots();
+    const BEFORE_0008 = SERVICE_MIGRATIONS.filter((m) => m.name !== '0008-abandoned-import-release');
+    expect(BEFORE_0008).toHaveLength(SERVICE_MIGRATIONS.length - 1);
+    initializeManagedService({ ...roots, migrations: BEFORE_0008 });
+    const older = (await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY, migrations: BEFORE_0008 })).service!;
+    const register = (db: Database, graph: string, repo: string, lifecycle: string, reason: string | null, mode: string, activated: string | null, recovery = false): void => {
+      db.query(
+        `insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, lifecycle_reason,
+           storage, import_id, import_mode, verification_health, registered_at, activated_at, recovery_repository_id, recovery_ref, recovery_installation_id)
+         values (?, 'github', ?, 'acme', ?, '7001', ?, ?, 'enrolled', ?, ?, 'healthy', 't', ?, ?, ?, ?)`,
+      ).run(graph, repo, `r${repo}`, lifecycle, reason, `${graph.slice(0, 25)}I`, mode, activated, recovery ? '2002' : null, recovery ? 'refs/heads/ork-recovery' : null, recovery ? '7002' : null);
+    };
+    const ACTIVE = '01M48AAAAAAAAAAAAAAAAAAAAA';
+    const ABANDONED_GRAPH = '01M48BBBBBBBBBBBBBBBBBBBBB';
+    const VERIFIED = '01M48CCCCCCCCCCCCCCCCCCCCC';
+    older.metadata.transact((db) => {
+      register(db, ACTIVE, '1001', 'active', null, 'new-graph', 't', true);
+      register(db, ABANDONED_GRAPH, '1002', 'needs-recovery', 'handover-abandoned', 'local-history', null);
+      register(db, VERIFIED, '1003', 'verified', null, 'local-history', null);
+    });
+    await older.stop();
+    const rows = query<Record<string, unknown>>(roots, 'select * from graph_registration order by graph_id');
+    expect(rows).toHaveLength(3);
+
+    const migrated = migrateInMaintenance(roots, { expect: inspected(roots).expect });
+    expect(migrated.applied).toEqual(['0008-abandoned-import-release']);
+    expect(query(roots, 'select * from graph_registration order by graph_id')).toEqual(rows.map((r) => ({ ...r, released_at: null })));
+
+    const { service } = await startManagedState({ ...roots, runner: HOST!, git: GIT!, identity: IDENTITY });
+    const m = service!;
+    try {
+      const fails = (sql: string, pattern: RegExp): void => {
+        expect(() => m.metadata.transact((db) => db.run(sql))).toThrow(pattern);
+      };
+      // Unreleased, every registration still holds its repository.
+      fails(`insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, storage, import_id, import_mode, verification_health, registered_at)
+             values ('01M48DDDDDDDDDDDDDDDDDDDDD', 'github', '1002', 'acme', 'again', '7001', 'staging', 'reserved', '01M48DDDDDDDDDDDDDDDDDDDDE', 'local-history', 'healthy', 't')`, /UNIQUE/);
+      // Only an abandoned, never-activated import is released.
+      fails(`update graph_registration set released_at = 't' where graph_id = '${VERIFIED}'`, /CHECK/);
+      fails(`update graph_registration set released_at = 't' where graph_id = '${ACTIVE}'`, /CHECK/);
+      m.metadata.transact((db) => db.run(`update graph_registration set released_at = '2026-10-07T00:00:00.000Z' where graph_id = '${ABANDONED_GRAPH}'`));
+      // Released, it no longer holds the repository: one new registration may reserve it — and only one.
+      m.metadata.transact((db) =>
+        db.run(`insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, storage, import_id, import_mode, verification_health, registered_at)
+                values ('01M48DDDDDDDDDDDDDDDDDDDDD', 'github', '1002', 'acme', 'again', '7001', 'staging', 'reserved', '01M48DDDDDDDDDDDDDDDDDDDDE', 'local-history', 'healthy', 't')`),
+      );
+      fails(`insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, storage, import_id, import_mode, verification_health, registered_at)
+             values ('01M48EEEEEEEEEEEEEEEEEEEEE', 'github', '1002', 'acme', 'third', '7001', 'staging', 'reserved', '01M48EEEEEEEEEEEEEEEEEEEEF', 'local-history', 'healthy', 't')`, /UNIQUE/);
+      fails(`insert into graph_registration (graph_id, provider, repository_id, display_owner, display_name, installation_id, lifecycle, storage, import_id, import_mode, verification_health, registered_at)
+             values ('01M48EEEEEEEEEEEEEEEEEEEEE', 'github', '1001', 'acme', 'dup', '7001', 'staging', 'reserved', '01M48EEEEEEEEEEEEEEEEEEEEF', 'new-graph', 'healthy', 't')`, /UNIQUE/);
+      // A released registration never activates, resumes or moves, and is never un-released.
+      fails(`update graph_registration set lifecycle = 'active', activated_at = 't' where graph_id = '${ABANDONED_GRAPH}'`, /CHECK/);
+      fails(`update graph_registration set lifecycle = 'verified', lifecycle_reason = null where graph_id = '${ABANDONED_GRAPH}'`, /CHECK/);
+      fails(`update graph_registration set released_at = null where graph_id = '${ABANDONED_GRAPH}'`, /stays released/);
+      fails(`update graph_registration set released_at = '2027-01-01T00:00:00.000Z' where graph_id = '${ABANDONED_GRAPH}'`, /stays released/);
+      expect(query<{ graph_id: string; released_at: string | null; lifecycle: string }>(roots, 'select graph_id, released_at, lifecycle from graph_registration order by graph_id')).toEqual([
+        { graph_id: ACTIVE, released_at: null, lifecycle: 'active' },
+        { graph_id: ABANDONED_GRAPH, released_at: '2026-10-07T00:00:00.000Z', lifecycle: 'needs-recovery' },
+        { graph_id: VERIFIED, released_at: null, lifecycle: 'verified' },
+        { graph_id: '01M48DDDDDDDDDDDDDDDDDDDDD', released_at: null, lifecycle: 'staging' },
+      ]);
+    } finally {
+      await m.stop();
+    }
+  });
+
   it('refuses without changing anything when there is nothing to migrate, the state is not the inspected one, or the service is running', async () => {
     const roots = makeRoots();
     initializeManagedService(roots);

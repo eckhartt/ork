@@ -11,6 +11,7 @@ import {
   readAbandonProof,
   readConversionRecord,
   readHandoverRecord,
+  resumeComplete,
   unfenceSource,
   writeHandoverRecord,
   type HandoverRecord,
@@ -364,6 +365,14 @@ export function registerHandover(program: Command, options: HandoverProgramOptio
           throw new OrkError('the abandon record names another service, graph or import; nothing was changed', 'ORK_VALIDATION');
         }
         const s = store();
+        if (resumeComplete(r)) {
+          // Final: every step is back, and another attempt may since own this
+          // checkout's routing, desktop mode and retirement. Nothing is touched.
+          const out = { resumed: true, alreadyComplete: true, phase: r.phase, completedAt: r.resumedOriginal!.completedAt, dataBranch: r.fence?.sourceHead ?? null };
+          if (opts.json) printJson(out);
+          else process.stdout.write(`handover ${id} already resumed the original authority at ${r.resumedOriginal!.completedAt}; nothing was changed\n`);
+          return;
+        }
         // And the service itself, where it answers: a graph it serves is active, whatever a file says.
         const live = await liveAvailability(s, deps(), r);
         if (live.state === 'available') {
@@ -387,6 +396,7 @@ export function registerHandover(program: Command, options: HandoverProgramOptio
         const route = r.routing === null ? { removed: false } : dissociateCheckout(s, { checkout: r.checkout, serviceId: r.serviceId, graphId: r.graphId });
         if (r.conversion !== null) writeDesktopMode(s, r.conversion.previousDesktopMode);
         const lifted = liftDaemonRetirement(home, id);
+        writeHandoverRecord(home, { ...done, resumedOriginal: { ...done.resumedOriginal!, completedAt: new Date().toISOString() } });
         const drafts = listLegacyDrafts(s).drafts.length;
         const out = { resumed: true, liveCheck: live, phase: done.phase, routeRemoved: route.removed, retirementLifted: lifted, dataBranch: done.fence?.sourceHead ?? null, flushedDrafts: drafts };
         if (opts.json) printJson(out);
