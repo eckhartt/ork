@@ -18,6 +18,7 @@ import {
   GraphRefusal,
   RECEIPT_SCHEMA,
   MCP_PATH,
+  NONBLANK_PATTERN,
   SERVED_OPERATIONS,
   namedKeyCarrier,
   objectSchemaOf,
@@ -1023,5 +1024,49 @@ describe.skipIf(!READY)('a validated principal from its carrier, and nothing sen
     } finally {
       for (const s of spies) console[s.level] = s.original;
     }
+  });
+});
+
+describe('served string patterns mean the same to a searching and a whole-string client', () => {
+  /** Every `pattern` in every served tool's input schema. */
+  const patternsOf = (schema: unknown, out: string[] = []): string[] => {
+    if (Array.isArray(schema)) for (const s of schema) patternsOf(s, out);
+    else if (schema !== null && typeof schema === 'object') {
+      for (const [k, v] of Object.entries(schema)) {
+        if (k === 'pattern' && typeof v === 'string') out.push(v);
+        else patternsOf(v, out);
+      }
+    }
+    return out;
+  };
+  const served = [...new Set(SERVED_OPERATIONS.flatMap((op) => patternsOf(objectSchemaOf(mcpToolFields(op)))))];
+
+  it('every served pattern is anchored, the non-blank one included', () => {
+    expect(served).toContain(NONBLANK_PATTERN);
+    for (const p of served) expect(p.startsWith('^') && p.endsWith('$'), p).toBe(true);
+  });
+
+  it('non-blank accepts exactly what the contract accepts, under both interpretations', () => {
+    const search = new RegExp(NONBLANK_PATTERN);
+    const whole = new RegExp(`^(?:${NONBLANK_PATTERN})$`);
+    const samples = ['', ' ', '\t', ' \n\t \r\n', 'x', 'draft', 'Disposable MCP acceptance test', '  leading and trailing  ', 'multi\nline\nbody\n', '\n\nx', 'x\n\n'];
+    for (const s of samples) {
+      const nonblank = s.trim() !== '';
+      expect(search.test(s), JSON.stringify(s)).toBe(nonblank);
+      expect(whole.test(s), JSON.stringify(s)).toBe(nonblank);
+    }
+  });
+
+  it('a create with a real title and status validates against the served schema', () => {
+    const create = SERVED_OPERATIONS.find((op) => mcpToolName(op) === 'ork_create')!;
+    const validate = new AjvJsonSchemaValidator().getValidator(objectSchemaOf(mcpToolFields(create)) as never);
+    const base = {
+      graphId: '01M4AD8CBWEK3XARFTZ76F23XM',
+      expectGeneration: '75e3b7764326ad073a1a3384fca977bc2a608e81cd3d87fe1334e22d3a946bf9',
+      operationId: '0644e6bb-43db-4a36-9117-8c654da3c681',
+      type: 'doc',
+    };
+    expect(validate({ ...base, title: 'Disposable MCP acceptance test', status: 'draft' }).valid).toBe(true);
+    expect(validate({ ...base, title: '   ', status: 'draft' }).valid).toBe(false);
   });
 });

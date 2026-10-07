@@ -136,12 +136,20 @@ const pattern = (re: RegExp): string => {
   return re.source;
 };
 
+/**
+ * "Contains a non-whitespace character", anchored so that it means the same
+ * whether a client searches (JSON Schema's own semantics) or matches the
+ * whole string (as ChatGPT's connector does); linear on long input. The
+ * contract's `trim() === ''` check stays the validator.
+ */
+export const NONBLANK_PATTERN = '^\\s*\\S[\\s\\S]*$';
+
 /** One contract spec as JSON Schema. The contract stays the validator; this is its description. */
 export function jsonSchemaOf(spec: Spec): JsonSchema {
   switch (spec.kind) {
     case 'string': {
       const out: JsonSchema = { type: 'string' };
-      const patterns = [...(spec.pattern ? [pattern(spec.pattern)] : []), ...(spec.nonblank ? ['\\S'] : [])];
+      const patterns = [...(spec.pattern ? [pattern(spec.pattern)] : []), ...(spec.nonblank ? [NONBLANK_PATTERN] : [])];
       if (patterns.length === 1) out.pattern = patterns[0];
       if (patterns.length > 1) out.allOf = patterns.map((p) => ({ pattern: p }));
       if (spec.nonempty) out.minLength = 1;
