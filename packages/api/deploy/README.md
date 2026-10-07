@@ -138,6 +138,20 @@ All of these run with the service stopped, and every command takes ownership fir
 
   Resume adopts nothing. If the remote is still not a fast-forward of the accepted history, publication pauses again.
 
+## When a connector must be approved again
+
+Two known, fail-closed behaviors of the running connector can end a client's refresh. The client's next token request then answers `invalid_grant`, and the client must authorize again: you approve the new request (`ork admin oauth pending`, then `ork admin oauth approve <requestId>`) and consent. This is expected; it is not a fault and needs no maintenance.
+
+- **A replayed refresh token.** A refresh token rotates on every use, and the old one is dead at once: there is no grace period.
+  - If a rotated refresh token is presented again, the token endpoint refuses it as a replay. The cause can be a client retrying with a stale copy, a restored client backup, or a stolen copy.
+  - The replay deletes **every refresh token that client holds, across all its grants**, together with the access tokens issued from them. Every Ork grant belongs to the one owner, so the provider's token family is the whole client.
+  - The Ork grants themselves are not revoked. Each re-authorization creates a new grant, and the old one stays listed as current with no live token. Revoke it (`ork admin oauth grants revoke <grantId>`) if you want the list to match.
+- **A crash during a code exchange or a refresh rotation.** The provider makes each of these in several steps, each its own protected transaction. Nothing half-written is ever admitted, but a crash or power loss between steps loses the work:
+  - between consuming the code and creating the tokens, the code is spent and no token exists;
+  - between retiring the old refresh token and creating the new one, the client holds no live refresh token.
+
+  The rows such a crash leaves behind are refused like any other, and are not pruned (see the gates below). A crash *inside* one protected transaction is different: the witness reports it at the next start (`maintenance oauth inspect`, above).
+
 ## Restoring from a recovery checkpoint (authorized operator action)
 
 This is the ordinary manual procedure that replaces a lost or retired service with a fresh home restored from its private GitHub recovery checkpoints. It is not rollback software. There is no automatic failover, no reverse-handover product, and no restore API reachable by a data key or connector. Every step runs with no service running against its roots. Nothing is deleted: a refused step keeps what it fetched or built for inspection.
@@ -239,6 +253,16 @@ This artifact and its disposable lifecycle evidence are a **limited service demo
 - the PKCE-mismatch `401 invalid_request` either mapped to RFC `400 invalid_grant`, or proven tolerated by the actual target client;
 - documentation of what a refresh-token replay does: it revokes every refresh token the client holds across its grants, and each grant then needs re-approval;
 - documentation that a crash between the provider's multi-write rotation or exchange steps requires a new owner approval.
+
+**Single-user v1 scope: candidate risk acceptance, filing pending.**
+- **Accepted:** on 2026-10-07 the owner, Nicholas Birkbeck, accepted these five items as risks in the single-user v1 scope ("I think I'd rather accept the risk in v1, we are the only user").
+- **The record:** the candidate text is `release-evidence/candidate-amendments/hosted-oauth-single-user-v1.md`.
+- **Documentation:** the last two items are now documented in [When a connector must be approved again](#when-a-connector-must-be-approved-again).
+- **Until the record is filed:** the coordinator files it canonically. Until then, this list stands as written.
+- **Not covered by it:**
+  - the hosted connector run below, including whether Xoji is compatible;
+  - the hosted authentication, access-control and revocation negatives;
+  - any ingress, credential or installation approval.
 
 **Before any pilot:**
 
