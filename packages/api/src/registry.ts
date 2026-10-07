@@ -27,8 +27,8 @@ import {
  * a server-minted graph ULID, unique per provider repository across every
  * lifecycle and access state — save one explicit exception: an abandoned,
  * never-activated import the administrator released (`releaseAbandoned`) no
- * longer holds its repository, so another cutover attempt may import it as a
- * new graph. Owner and name are display metadata: a rename
+ * longer holds its repository for another `importHistory` attempt, which
+ * imports it as a new graph (`register` still refuses it as a duplicate). Owner and name are display metadata: a rename
  * or transfer updates them (a transfer only after access is confirmed under
  * whichever installation grants the repository now); a fork is a different
  * repository ID and registers separately. Nodes are addressed by service,
@@ -594,7 +594,8 @@ export class GraphRegistry {
         repositoryId: existing.repository_id,
         lifecycle: existing.lifecycle,
         accessState: existing.access_state ?? 'connected',
-        hint: suspended ? 'reconnect' : existing.lifecycle === 'active' ? 'none' : `retry with importId ${existing.import_id}`,
+        // A released abandoned import never resumes: there is nothing to retry under its import ID.
+        hint: suspended ? 'reconnect' : existing.lifecycle === 'active' || existing.released_at !== null ? 'none' : `retry with importId ${existing.import_id}`,
       },
     );
   }
@@ -638,12 +639,14 @@ export class GraphRegistry {
         // Fast duplicate refusal by what the administrator named — a stable ID,
         // or a current display name — before any provider call, so a suspended
         // registration whose access is gone still refuses as a duplicate.
+        // A released abandoned import still holds its repository here: only
+        // another import-history attempt may follow it (releaseAbandoned).
         const selector = args.selector!;
         const existing = this.metadata.read((db) =>
           'repositoryId' in selector
-            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ? and r.released_at is null`).get(selector.repositoryId)
+            ? db.query<Row, [string]>(`${ROW_SELECT} where r.repository_id = ? order by r.released_at is not null`).get(selector.repositoryId)
             : db
-                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?) and r.released_at is null`)
+                .query<Row, [string, string]>(`${ROW_SELECT} where lower(r.display_owner) = lower(?) and lower(r.display_name) = lower(?) order by r.released_at is not null`)
                 .get(selector.owner, selector.name),
         );
         if (existing !== null) throw this.duplicate(admin, existing, describeSelector(selector));
@@ -699,7 +702,7 @@ export class GraphRegistry {
         const importId = newUlid();
         const found: { duplicate: Row | null } = { duplicate: null };
         this.metadata.transact((db) => {
-          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ? and r.released_at is null`).get(repository.repositoryId);
+          found.duplicate = db.query<Row, [string]>(`${ROW_SELECT} where r.provider = 'github' and r.repository_id = ? order by r.released_at is not null`).get(repository.repositoryId);
           if (found.duplicate !== null) return;
           const at = now();
           db.query(

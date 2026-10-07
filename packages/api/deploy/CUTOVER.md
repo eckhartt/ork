@@ -276,6 +276,7 @@ ork admin graphs import-history <owner>/<name> --capture <new capture> --host-st
   - a release is never undone;
   - at most one unreleased registration holds each repository.
 - **The new import's reservation names the attempts it follows** (`follows` on its `reserved` event).
+- **Only `import-history` may follow a released import.** An ordinary `register` of the same repository still refuses `ORK_DUPLICATE_REGISTRATION`, released or not.
 - **Once any attempt activates**, nothing is abandoned or released, and the repository stays held.
 
 **On the laptop.**
@@ -284,6 +285,14 @@ ork admin graphs import-history <owner>/<name> --capture <new capture> --host-st
 - **Convert may replace one kind of device state.** The new `convert` writes over device state only when it is exactly what the abandoned handover's conversion wrote, and that handover resumed completely (`state.replacedAbandoned` in its report). Anything else on the device refuses as before (`ORK_HANDOVER_CONVERTED`). The replaced document is the store's retained previous copy, and the abandoned plan stays in its conversion record.
 - **The abandoned attempt's evidence is kept**: its handover record, fence record, conversion record and its `refs/ork-handover/<old importId>/*`.
 - **Older builds:** remove or quarantine every older build before trying again, as in *Before the outage*. Its daemon refuses the fenced branch again from the new fence on.
+
+**Where another attempt refuses on the laptop, and stays refused.** These refusals are safe: nothing is fenced, converted or retired, and nothing is lost. This build offers no command that clears them, and none of the recorded files is to be edited by hand to get past them.
+- **The device state changed after the abandoned conversion wrote it.** For example, a window in direct mode changed the selection or a preference before the resume. The new `convert` then refuses `ORK_HANDOVER_CONVERTED`, because the state is no longer exactly what the abandoned plan wrote.
+- **A handover record in `~/.ork/handover/` is unreadable.** Every new `fence` and `convert` reads every handover record in the home, and an unreadable one stops both with `ORK_HANDOVER_STATE`.
+
+In either case, stop and escalate. Do not proceed with the attempt.
+
+**What the abandoned attempt leaves on the device, by design.** `ork handover drafts` still lists every flushed draft, and nothing discards them. The abandoned attempt's converted drafts and views are keyed to the released graph ID, so they stay on the device, permanently pending or unavailable: that graph is never served. The new attempt converts the flushed drafts afresh under its own graph.
 
 ## Post-activation recovery
 

@@ -358,7 +358,7 @@ The administrator socket serves it as `graphs.importHistory` (`ork admin graphs 
 - **`releaseAbandoned`** (`graphs.releaseAbandoned`, `ork admin graphs release-abandoned`). This is the maintenance before another attempt for the same repository.
   - It releases only an abandoned, never-activated import. It refuses an active graph with `ORK_HANDOVER_ACTIVE`, and anything not abandoned with `ORK_HANDOVER_NOT_ABANDONED`.
   - One audited protected transaction; a repeat answers the same release.
-  - The released registration stays abandoned for ever and keeps its graph ID, history and files. It no longer holds its repository, so a new `importHistory` may reserve it under a new graph and import ID; that reservation's event names the attempts it follows.
+  - The released registration stays abandoned for ever and keeps its graph ID, history and files. It no longer holds its repository for `importHistory`, so a new import may reserve it under a new graph and import ID; that reservation's event names the attempts it follows. An ordinary `register` still refuses the repository as a duplicate.
   - Migration `0008-abandoned-import-release` makes the rule the schema's: one unreleased registration per repository; a released row is only that abandoned import; a release is never undone.
 
 The laptop half is `@ork/core/handover` and `ork handover …`:

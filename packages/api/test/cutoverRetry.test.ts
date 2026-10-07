@@ -203,6 +203,12 @@ describe.skipIf(!READY)('another cutover attempt after an abandoned import', () 
     expect(service.registry.get(first.graphId)).toMatchObject({ lifecycle: 'needs-recovery', lifecycleReason: ABANDONED, activatedAt: null, releasedAt: release.releasedAt });
     expect(service.registry.history(first.graphId).filter((e) => e.event === 'released')).toMatchObject([{ detail: { importId: first.importId, repositoryId: '1001', reason: 'rehearsal: try again' } }]);
     expect(audits(service, 'graph.import-release')).toMatchObject([{ outcome: 'succeeded' }]);
+    // The release frees the repository for another import-history attempt only: an ordinary registration still refuses it.
+    for (const repository of ['acme/plans', '1001']) {
+      const register = await refusal(admin(c, 'graphs.register', { repository }));
+      expect(register.code, repository).toBe(ORK_DUPLICATE_REGISTRATION);
+      expect(register.details, repository).toMatchObject({ graphId: first.graphId, lifecycle: 'needs-recovery', hint: 'none' });
+    }
 
     // The new attempt: a new graph and import ID, naming the attempt it follows.
     const second = (await admin(c, 'graphs.importHistory', { repository: 'acme/plans', capture })) as { registration: { graphId: string; importId: string; lifecycle: string } };
@@ -215,6 +221,10 @@ describe.skipIf(!READY)('another cutover attempt after an abandoned import', () 
     const third = await refusal(admin(c, 'graphs.importHistory', { repository: 'acme/plans', capture }));
     expect(third.code).toBe(ORK_DUPLICATE_REGISTRATION);
     expect(third.details).toMatchObject({ graphId, hint: `retry with importId ${importId}` });
+    // And an ordinary registration names the attempt that holds the repository now, never the released one.
+    const registerAgain = await refusal(admin(c, 'graphs.register', { repository: 'acme/plans' }));
+    expect(registerAgain.code).toBe(ORK_DUPLICATE_REGISTRATION);
+    expect(registerAgain.details).toMatchObject({ graphId, hint: `retry with importId ${importId}` });
 
     // The laptop fences again for the new attempt; the first attempt's provenance is kept.
     const fence = await fenceSource({ home: c.laptopHome, checkout: c.g.source, capture, authority: { serviceId: service.managed.serviceId, graphId }, handoverId: importId, git: GIT! });
