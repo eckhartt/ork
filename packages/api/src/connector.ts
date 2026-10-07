@@ -163,7 +163,10 @@ function page(title: string, body: string, formAction: string[] = ["'self'"]): R
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
         'x-frame-options': 'DENY',
-        'referrer-policy': 'no-referrer',
+        // Not `no-referrer`: under it a browser's form post carries `Origin: null`, which the
+        // login and consent routes refuse. `same-origin` sends the issuer's Origin on the page's
+        // own posts and no referrer to any other site.
+        'referrer-policy': 'same-origin',
         'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction.join(' ')}; frame-ancestors 'none'; base-uri 'none'`,
       },
     },

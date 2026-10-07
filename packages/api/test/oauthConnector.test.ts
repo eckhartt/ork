@@ -517,6 +517,9 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     const page = await open(f, authorizeUrl(f, defaults(f, challenge)));
     expect(page.reply.text).toContain(page.requestId);
     expect(page.reply.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    // A real browser posts the page's forms with the issuer's Origin only under `same-origin`;
+    // `no-referrer` makes it send `Origin: null`, which every post route refuses.
+    expect(page.reply.headers.get('referrer-policy')).toBe('same-origin');
     const listed = await f.admin('oauth.pending');
     expect(listed.pending).toEqual([
       {
@@ -543,6 +546,7 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     expect(signed.reply.status).toBe(200);
     expect(signed.reply.text).toContain('all current and future explicitly registered repositories');
     expect(signed.reply.text).toContain('no administration and no execution');
+    expect(signed.reply.headers.get('referrer-policy')).toBe('same-origin');
     expect(signed.reply.headers.get('set-cookie')).toMatch(/^ork_oauth_session=[A-Za-z0-9_-]{43}; Path=\/oauth; HttpOnly; SameSite=Strict; Max-Age=600$/);
     expect((await f.admin('oauth.pending')).pending[0].state).toBe('signed-in');
   });
@@ -565,6 +569,8 @@ describe.skipIf(!READY)('owner-only approval binds one exact browser request', (
     // A from another origin, or with no Origin, refuses before anything is checked.
     const crossSite = await send(`${f.issuer}/oauth/login`, { ...form({ request: a.handle, approval_code: codeA }), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'https://evil.example' } });
     expect(crossSite.status).toBe(403);
+    const nullOrigin = await send(`${f.issuer}/oauth/login`, { ...form({ request: a.handle, approval_code: codeA }), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: 'null' } });
+    expect(nullOrigin.status).toBe(403);
     // Success, then replay of the same code.
     const signedA = await login(f, a.handle, codeA);
     expect(signedA.reply.status).toBe(200);
