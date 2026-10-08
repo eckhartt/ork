@@ -255,6 +255,8 @@ interface GraphSpec {
   aliases: number;
   /** Whether the old build leaves a local-only commit GitHub does not have. */
   localAhead?: boolean;
+  /** Alias numbers (1-based) made inside the main checkout, at `.claude/worktrees/wt<n>`, rather than beside it. */
+  nested?: number[];
 }
 
 interface LaptopGraph extends GraphSpec {
@@ -331,7 +333,8 @@ async function makeLaptop(name: string, specs: GraphSpec[], options: { supersede
     git(checkout, 'fetch', '-q', 'origin');
     const aliasPaths: string[] = [];
     for (let i = 1; i <= spec.aliases; i += 1) {
-      const alias = join(dir, `${spec.key}-wt${i}`);
+      const alias = spec.nested?.includes(i) ? join(checkout, '.claude', 'worktrees', `wt${i}`) : join(dir, `${spec.key}-wt${i}`);
+      mkdirSync(dirname(alias), { recursive: true });
       git(checkout, 'worktree', 'add', '-q', '-b', `wt${i}`, alias);
       aliasPaths.push(realpathSync(alias));
     }
@@ -858,6 +861,69 @@ describe.skipIf(!READY)('C: partial activation — retry a refused sibling; neve
       refence: refence === null ? null : { code: errorCode(refence), message: refence.json?.error?.message ?? null },
     });
   }, 180_000);
+});
+
+describe.skipIf(!READY)('D: a worktree nested inside an associated checkout — the ancestor association already covers it; its own association makes routing ambiguous', () => {
+  // The Mac layout: `<ork checkout>/.claude/worktrees/<name>` is a worktree of the same repository, inside the main checkout,
+  // and the registration's last checkout. Alias 1 is a sibling beside the checkout; alias 2 is nested inside it.
+  const spec = (n: number): GraphSpec => ({ key: 'ork', repositoryId: `${2040 + n}`, owner: 'owner', name: `ork-d${n}`, installation: PERSONAL, recoveryRef: `refs/heads/ork-d${n}`, aliases: 2, nested: [2] });
+
+  it('associated nested and ancestor: routing refuses ORK_REMOTE_AMBIGUOUS before and after activation (fails closed); conversion still maps the registration; --graph and the ancestor work; removing only the nested association clears it', async () => {
+    const l = await makeLaptop('d1', [spec(1)], { lastCheckoutAlias: ['ork'], selected: 'ork' });
+    const g = l.graphs.get('ork')!;
+    const [sibling, nested] = g.aliasPaths as [string, string];
+    expect(nested.startsWith(`${g.checkout}/`)).toBe(true);
+    await captureAndImport(l, g);
+    await fenceAndRoute(l, g, true); // what the Mac did: every alias associated, the nested one included
+    const ambiguous = refused(await l.ork(['--repo', nested, 'ls', '--json']), 'ORK_REMOTE_AMBIGUOUS', 'nested before conversion');
+    refused(await l.ork(['--repo', sibling, 'ls', '--json']), 'ORK_UNAVAILABLE', 'sibling before activation');
+    refused(await l.ork(['--graph', `htpc:${g.graphId}`, 'ls', '--json']), 'ORK_UNAVAILABLE', '--graph before activation');
+
+    // The conversion does not route: it maps by the nearest associated directory, so the ambiguity does not touch it.
+    const r = ok(await l.ork(['handover', 'convert', '--import-id', g.importId, '--json']), 'convert').json;
+    const plan = readConversionRecord(store(l), g.importId)!.plan;
+    expect(plan.mapped).toEqual([expect.objectContaining({ registrationId: g.registration, checkout: nested, graphId: g.graphId })]);
+    expect(plan.historical.registrations).toEqual([]);
+    expect(r.views).toEqual({ written: 1, kept: 0 });
+    expect(r.state).toMatchObject({ open: 1, selected: { graphId: g.graphId } });
+    ok(await l.ork(['handover', 'status', '--import-id', g.importId, '--json']), 'status');
+
+    ok(await activate(l, g), 'activate');
+    const after = refused(await l.ork(['--repo', nested, 'ls', '--json']), 'ORK_REMOTE_AMBIGUOUS', 'nested after activation');
+    for (const at of [g.checkout, sibling]) ok(await l.ork(['--repo', at, 'ls', '--json']), `ls ${at}`);
+    ok(await l.ork(['--graph', `htpc:${g.graphId}`, 'ls', '--json']), '--graph after activation');
+    expect(existsSync(join(l.home, 'daemon.sock'))).toBe(false);
+
+    // The product's own removal (the store's removeRecord, as resume-original uses it; no CLI command offers it):
+    // only the nested record goes, a copy is set aside, and the ancestor then routes the nested path.
+    const { dissociateCheckout, listAssociations } = await import('../../cli/src/remote.js');
+    const s = store(l);
+    const before = listAssociations(s).associations.map((a) => a.checkout).sort();
+    expect(dissociateCheckout(s, { checkout: nested, serviceId: service!.managed.serviceId, graphId: g.graphId })).toEqual({ removed: true });
+    expect(listAssociations(s).associations.map((a) => a.checkout).sort()).toEqual(before.filter((c) => c !== nested));
+    const fixed = JSON.stringify(ok(await l.ork(['--repo', nested, 'ls', '--all', '--json']), 'nested after removal').json);
+    expect(fixed).toContain('ork-d1 root');
+    for (const at of [g.checkout, sibling]) ok(await l.ork(['--repo', at, 'ls', '--json']), `ls ${at} after removal`);
+    step('d1-nested-associated', { ambiguous: ambiguous.json?.error?.message ?? null, afterActivation: errorCode(after), mapped: plan.mapped, historicalRegistrations: plan.historical.registrations.length, associationsBefore: before.length });
+  }, 240_000);
+
+  it('nested NOT associated (ancestor and outside siblings only): it answers unavailable through the ancestor, the one conversion maps its registration, and it is served after activation', async () => {
+    const l = await makeLaptop('d2', [spec(2)], { lastCheckoutAlias: ['ork'], selected: 'ork' });
+    const g = l.graphs.get('ork')!;
+    const [sibling, nested] = g.aliasPaths as [string, string];
+    await captureAndImport(l, g);
+    await fenceAndRoute(l, g, false);
+    ok(await l.ork(['remote', 'associate', '--profile', 'htpc', '--graph-id', g.graphId, '--checkout', sibling, '--pending-activation', '--json']), 'associate the outside sibling only');
+    for (const at of [g.checkout, sibling, nested]) refused(await l.ork(['--repo', at, 'ls', '--json']), 'ORK_UNAVAILABLE', `${at} before activation`);
+    const r = ok(await l.ork(['handover', 'convert', '--import-id', g.importId, '--json']), 'convert').json;
+    const plan = readConversionRecord(store(l), g.importId)!.plan;
+    expect(plan.mapped).toEqual([expect.objectContaining({ registrationId: g.registration, checkout: nested, graphId: g.graphId })]);
+    expect(plan.historical.registrations).toEqual([]);
+    expect(r.views).toEqual({ written: 1, kept: 0 });
+    ok(await activate(l, g), 'activate');
+    for (const at of [g.checkout, sibling, nested]) expect(JSON.stringify(ok(await l.ork(['--repo', at, 'ls', '--all', '--json']), `ls ${at}`).json)).toContain('ork-d2 root');
+    step('d2-nested-unassociated', { mapped: plan.mapped, views: r.views });
+  }, 240_000);
 });
 
 describe.skipIf(!READY || ARTIFACT === null)('the production artifact serves the migrated home', () => {
