@@ -95,6 +95,7 @@ export interface RemotePlaneOptions {
   timers?: Timers;
   newOperationId?: () => string;
   now?: () => number;
+  onRecovery?: (profileId: string, reason: 'accepted-revision-mismatch' | 'snapshot-timeout') => void;
 }
 
 const TRACK_LIMIT = 64;
@@ -119,7 +120,7 @@ export class RemotePlane {
    * and at most one fresh read queued behind it. A reopened graph never joins
    * a read its previous incarnation started.
    */
-  private readonly statusReads = new Map<string, { running: Promise<void>; queued: Promise<void> | null }>();
+  private readonly statusReads = new Map<string, { running: Promise<void>; queued: { promise: Promise<void>; checkFreshness: boolean } | null }>();
   /**
    * Publication facts are ordered by when the window learned them: a status
    * read takes its sequence when it starts, a `sync` answer when it arrives.
@@ -180,7 +181,7 @@ export class RemotePlane {
     this.poll = this.timers().setTimeout(() => {
       this.poll = null;
       if (!this.listening) return;
-      for (const entry of this.entries.values()) if (entry.availability === 'live') void this.refreshPublication(entry.key);
+      for (const entry of this.entries.values()) if (entry.availability === 'live') void this.refreshPublication(entry.key, true);
       this.schedulePoll();
     }, PUBLICATION_POLL_MS);
   }
@@ -292,6 +293,11 @@ export class RemotePlane {
             this.statuses.set(profileId, status);
             this.changed();
           },
+          onRecovery: (reason) => {
+            // Bounded recovery events, fixed reasons, never raw frames or errors.
+            if (this.options.onRecovery) this.options.onRecovery(profileId, reason);
+            else console.warn('ork remote stream recovery', { profileId, reason });
+          },
         },
         this.options.timers,
       );
@@ -399,14 +405,14 @@ export class RemotePlane {
    * changes nothing. Accepted only for the graph and incarnation it was
    * asked about; a service that does not offer it says so in the facts.
    */
-  refreshPublication(key: string): Promise<void> {
+  refreshPublication(key: string, checkFreshness = false): Promise<void> {
     const entry = this.entries.get(key);
     if (entry === undefined) return Promise.resolve();
     const slot = `${key}#${entry.incarnation}`;
     const reads = this.statusReads.get(slot);
     if (reads === undefined) {
       // Nothing running: read now.
-      const running = this.readPublication(key, entry.incarnation).finally(() => this.settleRead(slot, running));
+      const running = this.readPublication(key, entry.incarnation, checkFreshness).finally(() => this.settleRead(slot, running));
       this.statusReads.set(slot, { running, queued: null });
       return running;
     }
@@ -414,9 +420,13 @@ export class RemotePlane {
     // request: queue exactly one fresh read behind it, shared by every caller
     // that asks meanwhile.
     if (reads.queued === null) {
-      reads.queued = reads.running.then(() => this.readPublication(key, entry.incarnation));
+      const next = { promise: Promise.resolve(), checkFreshness };
+      next.promise = reads.running.then(() => this.readPublication(key, entry.incarnation, next.checkFreshness));
+      reads.queued = next;
     }
-    return reads.queued;
+    // A scheduled freshness check must survive coalescing with a manual read.
+    reads.queued.checkFreshness ||= checkFreshness;
+    return reads.queued.promise;
   }
 
   /** The running read finished: promote the queued one, if any, or free the slot. */
@@ -427,21 +437,35 @@ export class RemotePlane {
       this.statusReads.delete(slot);
       return;
     }
-    const next = reads.queued;
+    const next = reads.queued.promise;
     reads.running = next;
     reads.queued = null;
     void next.finally(() => this.settleRead(slot, next));
   }
 
-  private async readPublication(key: string, incarnation: number): Promise<void> {
+  private async readPublication(key: string, incarnation: number, checkFreshness: boolean): Promise<void> {
     const entry = this.entries.get(key);
     if (entry === undefined || entry.incarnation !== incarnation) return;
+    const stream = this.streams.get(entry.ref.profileId);
+    const checkpoint = checkFreshness ? stream?.checkpoint(entry.ref.graphId) : undefined;
     const seq = (this.publicationSeq += 1);
     try {
       const answer = await this.bridge.read<Record<string, unknown>>(entry.ref, 'publicationStatus');
       const now = this.entries.get(key);
       if (now === undefined || now.incarnation !== incarnation || answer.graphId !== now.ref.graphId) return;
       this.notePublication(key, answer.result, null, 'status', seq);
+      // Only the slow poll checks freshness, bounding automatic recovery to its
+      // cadence. A status read started by each incoming event would reconnect
+      // repeatedly during a burst whose next event is already on its way.
+      // Compare the authoritative read boundary, NEVER the published/recovery
+      // heads: those legitimately lag accepted history. No content comes from
+      // this reply; recovery must obtain a new authenticated stream snapshot.
+      if (
+        this.listening && checkpoint !== undefined &&
+        typeof answer.generation === 'string' && typeof answer.revision === 'string' &&
+        answer.result.acceptedRevision === answer.revision &&
+        (answer.generation !== checkpoint.generation || answer.revision !== checkpoint.revision)
+      ) stream?.recover(now.ref.graphId, checkpoint);
     } catch (err) {
       const now = this.entries.get(key);
       if (now === undefined || now.incarnation !== incarnation) return;

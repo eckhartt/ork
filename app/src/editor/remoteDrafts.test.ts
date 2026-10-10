@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_PREFERENCES } from '@ork/core/types';
 /*
  * The approved DraftSaver and its transitions, from their own built modules
  * rather than the `@ork/core/client-persistence` entry: that entry also
@@ -14,6 +15,10 @@ import { FakeService, GEN, GEN_2 } from './fakeDraftService.js';
 import { setCurrentRepo } from '../launch/repoScope.js';
 import type { RemoteDraftPort } from '../remote/drafts.js';
 import { remoteKey } from '../remote/keys.js';
+import { DirectWindow } from '../data/directWindow.js';
+import { RemoteGraphBridge } from '../remote/bridge.js';
+import { CONN, EPOCH, FakeNative, ManualTimers, rev, settle } from '../remote/fakeNative.js';
+import { PUBLICATION_POLL_MS, RemotePlane } from '../remote/plane.js';
 import {
   discardDraft,
   discardRecovery,
@@ -29,6 +34,7 @@ import {
   observeBody,
   rebaseRemoteDraft,
   reconcileRemoteDraft,
+  reconcileRemoteScope,
   recoveriesOf,
   setRemoteDraftPort,
   unsavedIn,
@@ -201,6 +207,72 @@ describe('a save on a migrated graph', () => {
 });
 
 describe('uncertain saves and late acknowledgements', () => {
+  it.each(['pending', 'unknown'] as const)('a stream freshness recovery preserves a durable %s draft and reconciles without resending it', async (kind) => {
+    const w = world();
+    const graphId = w.service.graphId;
+    let revision = rev(1);
+    const native = new FakeNative((r) => {
+      if (r.op === 'profiles') return { profiles: [{ profileId: 'fixture', serviceId: SERVICE }] };
+      return { graphId, generation: GEN, revision, result: r.name === 'info' ? { config: { types: {}, edgeTypes: [] } } : { acceptedRevision: revision } };
+    });
+    const timers = new ManualTimers();
+    const plane = new RemotePlane(native, new RemoteGraphBridge((r) => native.request(r)), { timers, onRecovery: () => {} });
+    const window = new DirectWindow({
+      plane,
+      readStateStrict: async () => ({ open: [], selected: null, preferences: { ...DEFAULT_PREFERENCES }, globalSeedCompleted: false }),
+      readView: async () => {}, saveOpenList: () => {},
+      loadDrafts: loadRemoteDrafts, reconcileDrafts: reconcileRemoteScope, onSelected: setCurrentRepo,
+    });
+    const deliver = (id: number) => {
+      const identity = { serviceId: SERVICE, epoch: EPOCH, connectionId: CONN };
+      native.frame(id, { type: 'hello', ...identity });
+      native.frame(id, {
+        type: 'snapshot', ...identity, subscriptionId: native.subscriptions(id)[0]![0],
+        graphId, generation: GEN, sequence: w.service.revision, revision,
+        snapshot: { nodes: [], problems: [] },
+      });
+    };
+    try {
+      await plane.start();
+      await window.restore();
+      await window.openKey(w.scope);
+      await settle();
+      deliver(native.opened[0]!.stream);
+      shownBody(w);
+      type('saved locally before recovery');
+      w.service.mode = kind === 'pending' ? 'offline' : 'lose-reply';
+      await flushDraft(NODE);
+      await vi.waitFor(() => expect(draftStatus(NODE).state).toBe(kind === 'pending' ? 'local' : 'unknown'));
+      const operationId = record(w)!.inFlight?.operationId;
+      expect(record(w)!.pending?.text ?? record(w)!.inFlight?.text).toBe('saved locally before recovery');
+      if (kind === 'pending') w.service.serverEdit('edited elsewhere');
+      revision = rev(2); // the corresponding external event never reached this window
+      timers.runDelay(PUBLICATION_POLL_MS);
+      await settle();
+      expect(plane.entry(w.scope)!.availability).toBe('stale');
+      expect(draftText(NODE)).toBe('saved locally before recovery');
+      w.service.mode = 'online';
+      timers.runDelay(250);
+      await settle();
+      deliver(native.opened.at(-1)!.stream);
+      await vi.waitFor(() => expect(draftStatus(NODE).state).toBe(kind === 'pending' ? 'held' : 'accepted'));
+      if (kind === 'pending') {
+        expect(draftStatus(NODE).hold).toBe('base-changed');
+        expect([record(w)!.pending?.text, ...record(w)!.recoveries.map((r) => r.text)]).toContain('saved locally before recovery');
+        expect(w.service.body_).toBe('edited elsewhere');
+        expect(w.service.sent).toEqual([]);
+      } else {
+        expect(w.service.body_).toBe('saved locally before recovery');
+        expect(w.service.sent.map((s) => s.operationId)).toEqual([operationId]);
+      }
+      expect(plane.entry(w.scope)!.availability).toBe('live');
+      expect(native.requests.some((r) => r.op === 'write')).toBe(false);
+    } finally {
+      plane.dispose();
+      forgetDrafts(w.scope);
+    }
+  });
+
   it('a lost answer is unknown under its ID, and the receipt — not a resend — settles it', async () => {
     const w = world();
     shownBody(w);
