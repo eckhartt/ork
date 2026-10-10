@@ -147,6 +147,11 @@ export class ManualTimers {
     const due = this.queue.splice(0);
     for (const t of due) t.fn();
   }
+  runDelay(ms: number): void {
+    const due = this.queue.filter((t) => t.ms === ms);
+    this.queue = this.queue.filter((t) => t.ms !== ms);
+    for (const t of due) t.fn();
+  }
 }
 
 /** Let queued promise continuations run. */
