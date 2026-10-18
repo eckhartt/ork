@@ -285,6 +285,45 @@ describe.skipIf(!READY)('taxonomy and graph-owned layout over HTTP and MCP', () 
     expect(Object.keys(info.env.result.config.types)).toEqual(expect.arrayContaining(seedTypeNames()));
   });
 
+  it('ork_add_types adds a type with its declared statuses, advertised as typeStatuses; a declaration for an existing type refuses', async () => {
+    const caps = parseCapabilities((await send(`${f.service.http.url}/v1/capabilities`, { headers: { authorization: `Bearer ${f.reader.token}` } })).json.result);
+    expect(caps.features).toContain('typeStatuses');
+    expect(negotiate(caps, { operations: ['addTypes'], features: ['typeStatuses'] })).toMatchObject({ ok: true });
+    const memory = [
+      { name: 'active', category: 'active' },
+      { name: 'superseded', category: 'done' },
+      { name: 'retired', category: 'dropped' },
+    ];
+    const before = await configVersion(f);
+    const added = await mcp(f, 'ork_add_types', { ...writeArgs(f), names: ['memory'], statuses: { memory }, expectConfigVersion: before });
+    expect(added.isError, JSON.stringify(added.env)).toBe(false);
+    expect(added.env.receipt).toMatchObject({ state: 'committed', changed: true });
+    expect(added.env.result.added).toEqual(['memory']);
+    const info = await mcp(f, 'ork_info', {}, f.reader.token);
+    expect(info.env.result.config.types.memory.statuses).toEqual(memory);
+    expect(info.env.result.config.types.memory.actionable).toBeUndefined();
+    const made = await mcp(f, 'ork_create', { ...writeArgs(f), type: 'memory', title: 'A memory', meta: { scope: 'global', provenance: 'explicit', confirmedAt: '2026-10-18T00:00:00.000Z' } });
+    expect(made.isError, JSON.stringify(made.env)).toBe(false);
+    expect(made.env.result).toMatchObject({ type: 'memory', status: 'active' });
+
+    // No later edits: a declaration naming a type that exists refuses with the taxonomy-addition error, through either transport.
+    const count = commitCount(f);
+    const version = await configVersion(f);
+    for (const name of ['memory', 'feature']) {
+      const refused = await mcp(f, 'ork_add_types', { ...writeArgs(f), names: [name], statuses: { [name]: memory }, expectConfigVersion: version });
+      expect(refused.isError, name).toBe(true);
+      expect(refused.env.error.code, name).toBe('ORK_VALIDATION');
+      expect(refused.env.error.message, name).toContain(`the resulting taxonomy is not an addition: type ${name} is already declared`);
+    }
+    const viaHttp = await http(f, 'addTypes', { ...writeArgs(f), names: ['memory'], statuses: { memory }, expectConfigVersion: version });
+    expect(viaHttp.env.error.code).toBe('ORK_VALIDATION');
+    // A declaration for a type not being added never reaches the store.
+    const stray = await mcp(f, 'ork_add_types', { ...writeArgs(f), names: ['gizmo'], statuses: { memory }, expectConfigVersion: version });
+    expect(stray.env.error).toMatchObject({ code: 'ORK_VALIDATION', details: { field: 'statuses' } });
+    expect(commitCount(f)).toBe(count);
+    expect(await configVersion(f)).toBe(version);
+  });
+
   it('a stale configuration version conflicts with the current version, even for a would-be no-op, and writes nothing', async () => {
     const current = await configVersion(f);
     const stale = ABSENT_OBJECT_VERSION;

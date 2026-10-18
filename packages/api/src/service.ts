@@ -217,8 +217,9 @@ export function serviceCapabilities(serviceId: string, limits?: { requestBytes?:
     receipts: true,
     // Snapshot-plus-event subscriptions over the ticketed WebSocket (`streams.ts`).
     snapshotStream: true,
-    // History reads page on revision-bound cursors (`reads.ts`).
-    features: ['historyCursor'],
+    // History reads page on revision-bound cursors (`reads.ts`); `addTypes`
+    // takes a new type's declared statuses (`artifacts.ts`).
+    features: ['historyCursor', 'typeStatuses'],
     ...(limits?.requestBytes === undefined ? {} : { limits: { requestBytes: limits.requestBytes } }),
   });
 }

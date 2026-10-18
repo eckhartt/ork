@@ -1,4 +1,5 @@
 import { OrkStore, type AddTypesResult, type CreateNodeInput, type SyncResult } from './store.js';
+import type { DeclaredStatuses } from './taxonomy.js';
 import { toSnapshot, type GraphSnapshot, type NodeSnapshot } from './snapshot.js';
 import type {
   ActivityCommit,
@@ -55,8 +56,11 @@ export interface OrkClient {
   readLayout(canvasId: string): Promise<unknown | null>;
   writeLayout(canvasId: string, data: unknown): Promise<boolean>;
   readPrompt(name: string): Promise<string>;
-  /** Add node types to the data branch's taxonomy — one commit, any count. */
-  addTypes(names: readonly string[]): Promise<AddTypesResult>;
+  /**
+   * Add node types to the data branch's taxonomy — one commit, any count. A
+   * new non-seed type named in `statuses` gets exactly those, in order.
+   */
+  addTypes(names: readonly string[], statuses?: DeclaredStatuses): Promise<AddTypesResult>;
   /** Adopt every seed type this branch is missing, in one commit. */
   adoptSeedTypes(): Promise<AddTypesResult>;
   sync(): Promise<SyncResult>;
@@ -185,8 +189,8 @@ export class DirectClient implements OrkClient {
     return this.store.readPrompt(name);
   }
 
-  addTypes(names: readonly string[]): Promise<AddTypesResult> {
-    return this.store.addTypes(names);
+  addTypes(names: readonly string[], statuses?: DeclaredStatuses): Promise<AddTypesResult> {
+    return this.store.addTypes(names, statuses);
   }
 
   adoptSeedTypes(): Promise<AddTypesResult> {

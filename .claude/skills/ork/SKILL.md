@@ -58,6 +58,10 @@ reject never lands. A name the built-in taxonomy has never heard of gets a
 minimal block, printed for you to edit. Neither rewrites this file: run
 `ork write-skill` afterwards.
 
+A new type can carry its own lifecycle instead: repeat
+`--status <status>:<category>` once per status, in order, and the first is
+where a new node starts. A type the branch already has cannot be redeclared.
+
 ## Reading context
 
 ```sh

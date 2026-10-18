@@ -66,6 +66,8 @@ export const FEATURES = {
   publicationStatus: 'sync and info report accepted, published and recoverable revisions separately',
   /** Absent: history pages carry no cursor; only the first page is reachable. */
   historyCursor: 'nodeHistory/activityLog return revision-bound cursors for further pages',
+  /** Absent: `addTypes` takes names only; a type cannot be added with its own statuses. */
+  typeStatuses: 'addTypes accepts statuses declared per new type, in order, the first the default',
 } as const;
 export type FeatureName = keyof typeof FEATURES;
 

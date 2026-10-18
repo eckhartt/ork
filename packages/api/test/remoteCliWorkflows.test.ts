@@ -549,6 +549,26 @@ describe.skipIf(!READY)('the CLI vocabulary over two migrated graphs, with no da
     expect(net.total).toBe(sent);
   });
 
+  it('config add-type --status declares a new type\'s statuses through addTypes; info lists them in order', async () => {
+    const before = commits(A);
+    const declare = ['--status', 'active:active', '--status', 'superseded:done', '--status', 'retired:dropped'];
+    const added = await json([...gA(), 'config', 'add-type', 'memory', ...declare]);
+    ok(added.run);
+    expect(added.out).toMatchObject({ added: ['memory'], present: [], receipt: { state: 'committed', changed: true } });
+    expect(commits(A)).toBe(before + 1);
+    expect((await ork([...gA(), 'info'])).stdout).toMatch(/\n {2}memory +active \| superseded \| retired\n/);
+    const made = await json([...gA(), 'create', 'memory', 'prefers short answers']);
+    ok(made.run);
+    expect(made.out).toMatchObject({ type: 'memory', status: 'active' });
+    // A declaration for a type that exists refuses, and nothing is committed.
+    const after = commits(A);
+    const refused = await json([...gA(), 'config', 'add-type', 'memory', '--status', 'open:todo']);
+    expect(refused.run.code).toBe(1);
+    expect(refused.out.error).toMatchObject({ code: 'ORK_VALIDATION' });
+    expect(refused.out.error.message).toContain('the resulting taxonomy is not an addition: type memory is already declared');
+    expect(commits(A)).toBe(after);
+  });
+
   it('sync requests publication and reports accepted, published and recoverable separately; no graph commit', async () => {
     const before = commits(A);
     const synced = await json([...gA(), 'sync']);

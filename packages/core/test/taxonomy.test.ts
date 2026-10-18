@@ -3,9 +3,12 @@ import { describe, expect, it } from 'vitest';
 
 import { parseConfig } from '../src/config.js';
 import { DEFAULT_CONFIG_YML } from '../src/defaults.js';
+import { STATUS_CATEGORIES, defaultStatus, statusNames } from '../src/status.js';
+import { STATUS_CATEGORY_NAMES } from '../src/remote/contract.js';
 import {
   addTypeCommitMessage,
   addTypesToConfig,
+  assertTaxonomyAddition,
   missingSeedTypes,
   seedTypeNames,
   typeNamesIn,
@@ -133,6 +136,110 @@ describe('a type name the seed has never heard of', () => {
         }
       })(),
     ).toBe('ORK_VALIDATION');
+  });
+});
+
+/** The spec's `memory` type: a record, not work — no todo-category status. */
+const MEMORY = [
+  { name: 'active', category: 'active' },
+  { name: 'superseded', category: 'done' },
+  { name: 'retired', category: 'dropped' },
+] as const;
+
+const codeOf = (fn: () => unknown): string | undefined => {
+  try {
+    fn();
+  } catch (err) {
+    return (err as OrkError).code;
+  }
+  return undefined;
+};
+
+describe('a type added with declared statuses', () => {
+  it('gets exactly those statuses, in order, the first its default', () => {
+    const result = addTypesToConfig(DEFAULT_CONFIG_YML, ['memory'], undefined, { memory: MEMORY });
+    expect(result.added[0]).toMatchObject({ name: 'memory', source: 'declared' });
+    const config = parseConfig(result.text);
+    expect(config.types.memory?.statuses).toEqual(MEMORY);
+    expect(statusNames('memory', config)).toEqual(['active', 'superseded', 'retired']);
+    expect(defaultStatus('memory', config)).toBe('active');
+    // No todo-category status, so not takeable work — and parseConfig would
+    // refuse `actionable: true` on it.
+    expect(config.types.memory?.actionable).toBeUndefined();
+    expect(config.types.memory?.bindings).toBeUndefined();
+    // The block it reports is the block in the file, and it is an addition.
+    expect(result.text).toContain(result.added[0]!.block);
+    expect(() => assertTaxonomyAddition(parseConfig(DEFAULT_CONFIG_YML), config, ['memory'])).not.toThrow();
+  });
+
+  it('is actionable when one of its statuses is in the todo category', () => {
+    const statuses = [
+      { name: 'queued', category: 'todo' },
+      { name: 'running', category: 'active' },
+      { name: 'shipped', category: 'done' },
+    ] as const;
+    const config = parseConfig(addTypesToConfig(DEFAULT_CONFIG_YML, ['job'], undefined, { job: statuses }).text);
+    expect(config.types.job?.statuses).toEqual(statuses);
+    expect(config.types.job?.actionable).toBe(true);
+  });
+
+  it('leaves names without a declaration to the seed block or the scaffold', () => {
+    const result = addTypesToConfig(seedWithout('diagram'), ['diagram', 'plan', 'memory'], undefined, { memory: MEMORY });
+    expect(result.added.map((a) => [a.name, a.source])).toEqual([
+      ['diagram', 'seed'],
+      ['plan', 'scaffold'],
+      ['memory', 'declared'],
+    ]);
+    const config = parseConfig(result.text);
+    expect(config.types.diagram).toEqual(parseConfig(DEFAULT_CONFIG_YML).types.diagram);
+    expect(statusNames('plan', config)).toEqual(['todo', 'active', 'done', 'dropped']);
+  });
+
+  it('refuses a declaration for a type the config already has — no later edits', () => {
+    const once = addTypesToConfig(DEFAULT_CONFIG_YML, ['memory'], undefined, { memory: MEMORY }).text;
+    for (const [text, name] of [[once, 'memory'], [DEFAULT_CONFIG_YML, 'feature']] as const) {
+      const statuses = { [name]: [{ name: 'open', category: 'todo' }] } as const;
+      expect(() => addTypesToConfig(text, [name], undefined, statuses)).toThrow(
+        `the resulting taxonomy is not an addition: type ${name} is already declared, and its statuses cannot be changed`,
+      );
+      expect(codeOf(() => addTypesToConfig(text, [name], undefined, statuses))).toBe('ORK_VALIDATION');
+    }
+    // Named without a declaration it is still the no-op it always was.
+    expect(addTypesToConfig(once, ['memory'])).toMatchObject({ text: once, added: [], present: ['memory'] });
+  });
+
+  it('refuses a declaration for a seed type, which keeps the seed definition', () => {
+    expect(() =>
+      addTypesToConfig(seedWithout('diagram'), ['diagram'], undefined, { diagram: [{ name: 'draft', category: 'todo' }] }),
+    ).toThrow(/diagram is a seed type/);
+  });
+
+  it('refuses a bad declaration before anything is built from it', () => {
+    const bad: Array<[string, unknown[]]> = [
+      ['are empty', []],
+      ['not a usable status name', [{ name: 'Active', category: 'active' }]],
+      ['not a usable status name', [{ name: 'in review', category: 'active' }]],
+      ['not one of todo | active | done | dropped', [{ name: 'active', category: 'live' }]],
+      ['name active twice', [{ name: 'active', category: 'active' }, { name: 'active', category: 'done' }]],
+    ];
+    for (const [why, statuses] of bad) {
+      const declared = { memory: statuses } as never;
+      expect(() => addTypesToConfig(DEFAULT_CONFIG_YML, ['memory'], undefined, declared), why).toThrow(why);
+      expect(codeOf(() => addTypesToConfig(DEFAULT_CONFIG_YML, ['memory'], undefined, declared)), why).toBe('ORK_VALIDATION');
+    }
+    expect(() => addTypesToConfig(DEFAULT_CONFIG_YML, ['plan'], undefined, { memory: MEMORY })).toThrow(
+      /memory, which is not one of the types being added/,
+    );
+  });
+
+  it('says so in the commit message, under the subject restart reconciliation reads', () => {
+    const message = addTypeCommitMessage([{ name: 'memory', source: 'declared', block: '' }]);
+    expect(message.split('\n')[0]).toBe('config: add type memory');
+    expect(message).toContain('memory added with its declared statuses.');
+  });
+
+  it('speaks the same four categories as the remote contract', () => {
+    expect([...STATUS_CATEGORY_NAMES]).toEqual([...STATUS_CATEGORIES]);
   });
 });
 

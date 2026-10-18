@@ -127,6 +127,34 @@ describe('server taxonomy additions', () => {
     expect(await commitCount()).toBe(count);
   });
 
+  it('adds a type with its declared statuses: exactly those, in order, the first a new node\'s status', async () => {
+    const before = await currentConfigVersion();
+    const memory = [
+      { name: 'active', category: 'active' },
+      { name: 'superseded', category: 'done' },
+      { name: 'retired', category: 'dropped' },
+    ] as const;
+    const result = committed(await store.serverAddTypes(['memory'], before, op('addTypes'), { memory }));
+    expect(result).toEqual({ added: ['memory'], configVersion: await currentConfigVersion() });
+    expect(await data('log', '-1', '--format=%s')).toBe('config: add type memory');
+    expect(parseConfig(await configText()).types.memory?.statuses).toEqual(memory);
+    // Read back exactly as restart reconciliation reads it.
+    expect(committedTypeAddition('config: add type memory', await configText())).toEqual(['memory']);
+    const node = await store.createNode({ type: 'memory', title: 'Nick prefers short answers' });
+    expect(node.fm.status).toBe('active');
+    expect((await store.setStatus(node.fm.id, 'superseded')).fm.status).toBe('superseded');
+
+    // A declaration naming a type that now exists refuses, writes nothing — even the same one.
+    const count = await commitCount();
+    const version = await currentConfigVersion();
+    expect(refusedWith(await store.serverAddTypes(['memory'], version, op('addTypes'), { memory }))).toBe('ORK_VALIDATION');
+    expect(refusedWith(await store.serverAddTypes(['feature'], version, op('addTypes'), { feature: memory }))).toBe('ORK_VALIDATION');
+    expect(await commitCount()).toBe(count);
+    expect(await data('status', '--porcelain')).toBe('');
+    // Named without one, it is the no-op it always was.
+    expect(await store.serverAddTypes(['memory'], version, op('addTypes'))).toMatchObject({ outcome: 'noop', changed: false });
+  });
+
   it('a stale configuration version refuses, even for a would-be no-op, and writes nothing', async () => {
     const count = await commitCount();
     expect(refusedWith(await store.serverAddTypes(['widget'], ABSENT_OBJECT_VERSION, op('addTypes')))).toBe('ORK_OBJECT_CONFLICT');

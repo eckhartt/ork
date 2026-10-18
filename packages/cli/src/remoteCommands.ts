@@ -4,6 +4,7 @@ import {
   ORK_NAV_TARGET_INVALID,
   OrkError,
   missingSeedTypes,
+  type DeclaredStatuses,
   type NodeFrontmatter,
   type OrkConfig,
 } from '@ork/core';
@@ -12,6 +13,8 @@ import {
   bindingKeyVersion,
   edgeMembershipVersion,
   metaKeyVersion,
+  requireCapabilities,
+  type ContractError,
   type GraphRead,
   type OperationName,
   type Receipt,
@@ -624,12 +627,38 @@ export interface RemoteTypeAdditions {
   present: string[];
 }
 
-export async function remoteAddTypes(session: RemoteSession, names: string[] | 'seed', json: boolean, render: (result: RemoteTypeAdditions) => void): Promise<void> {
+/**
+ * A declaration is sent only to a service that says it reads one
+ * (`typeStatuses`): an older service would refuse the field, and a request
+ * that names only types still goes to any service that serves `addTypes`.
+ */
+async function requireTypeStatuses(session: RemoteSession): Promise<void> {
+  try {
+    requireCapabilities(await session.client.capabilities(), { operations: ['addTypes'], features: ['typeStatuses'] });
+  } catch (err) {
+    if (err instanceof RemoteError) throw err;
+    const e = err as ContractError;
+    throw new RemoteError(`${e.message}; the service cannot add a type with declared statuses, so nothing was sent`, e.code ?? 'ORK_CAPABILITY_UNSUPPORTED', {
+      outcome: 'refused',
+      details: e.details,
+    });
+  }
+}
+
+export async function remoteAddTypes(
+  session: RemoteSession,
+  names: string[] | 'seed',
+  json: boolean,
+  render: (result: RemoteTypeAdditions) => void,
+  statuses?: DeclaredStatuses,
+): Promise<void> {
+  const declared = statuses !== undefined && Object.keys(statuses).length > 0 ? statuses : undefined;
+  if (declared !== undefined) await requireTypeStatuses(session);
   const { read: current, generation } = await info(session);
   const written =
     names === 'seed'
       ? await send(session, 'adoptSeedTypes', generation, { expectConfigVersion: current.result.configVersion })
-      : await send(session, 'addTypes', generation, { names, expectConfigVersion: current.result.configVersion });
+      : await send(session, 'addTypes', generation, { names, ...(declared === undefined ? {} : { statuses: declared }), expectConfigVersion: current.result.configVersion });
   const added = (written.result.added as string[] | undefined) ?? [];
   const asked = names === 'seed' ? [] : names;
   const result = { added, present: asked.filter((name) => !added.includes(name)) };

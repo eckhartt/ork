@@ -32,6 +32,7 @@ import {
   addTypeCommitMessage,
   addTypesToConfig,
   assertTaxonomyAddition,
+  type DeclaredStatuses,
   missingSeedTypes,
   typeNamesIn,
   type TypeAddition,
@@ -1851,16 +1852,19 @@ export class OrkStore {
 
   /**
    * Add the named types to the taxonomy — a seed type's own block verbatim,
-   * any other name the scaffold, as `addTypes` does locally — but only to
-   * the configuration version the caller read. Names already declared are
-   * the no-op set; when every name is, the outcome is a `noop`.
+   * any other name the scaffold or, when `statuses` declares its lifecycle,
+   * exactly those statuses, as `addTypes` does locally — but only to the
+   * configuration version the caller read. Names already declared are the
+   * no-op set; when every name is, the outcome is a `noop`. A declaration
+   * naming one of them refuses.
    */
   async serverAddTypes(
     names: readonly string[],
     expectConfigVersion: string,
     op: ServerMutationOptions,
+    statuses: DeclaredStatuses = {},
   ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
-    return this.serverApplyTypeAdditions(() => names, expectConfigVersion, op);
+    return this.serverApplyTypeAdditions(() => names, expectConfigVersion, op, statuses);
   }
 
   /** Every seed type the configuration lacks, adopted verbatim, against the configuration version read. */
@@ -1875,6 +1879,7 @@ export class OrkStore {
     select: (have: string[]) => readonly string[],
     expectConfigVersion: string,
     op: ServerMutationOptions,
+    statuses: DeclaredStatuses = {},
   ): Promise<ServerMutationOutcome<ServerArtifactResult>> {
     return this.serverMutate(op, async () => {
       const file = 'config.yml';
@@ -1885,7 +1890,7 @@ export class OrkStore {
       if (currentVersion !== expectConfigVersion) {
         throw new OrkError('the configuration is not the version expected — nothing was written', 'ORK_OBJECT_CONFLICT');
       }
-      const result = validated(() => addTypesToConfig(text, select(typeNamesIn(text))), 'the types cannot be added');
+      const result = validated(() => addTypesToConfig(text, select(typeNamesIn(text)), undefined, statuses), 'the types cannot be added');
       if (result.added.length === 0) {
         return { file, content: text, subject: 'config: unchanged', affectedIds: [], reservedIds: [], result: { added: [], configVersion: currentVersion }, unchanged: true };
       }
@@ -2357,8 +2362,8 @@ export class OrkStore {
    * block that `parseConfig` rejects never reaches disk, so the failure mode is
    * an error message rather than a data branch nothing can open.
    */
-  async addTypes(names: readonly string[]): Promise<AddTypesResult> {
-    return this.applyTypeAdditions(() => names);
+  async addTypes(names: readonly string[], statuses: DeclaredStatuses = {}): Promise<AddTypesResult> {
+    return this.applyTypeAdditions(() => names, statuses);
   }
 
   /**
@@ -2372,11 +2377,12 @@ export class OrkStore {
 
   private async applyTypeAdditions(
     select: (have: string[]) => readonly string[],
+    statuses: DeclaredStatuses = {},
   ): Promise<AddTypesResult> {
     return this.mutate(async () => {
       const file = 'config.yml';
       const current = await readFile(join(this.dataDir, file), 'utf8');
-      const result = addTypesToConfig(current, select(typeNamesIn(current)));
+      const result = addTypesToConfig(current, select(typeNamesIn(current)), undefined, statuses);
       if (result.added.length === 0) {
         return { added: [], present: result.present, commit: null };
       }

@@ -512,6 +512,48 @@ describe('request digests', () => {
   });
 });
 
+describe('addTypes status declarations', () => {
+  const memory = [
+    { name: 'active', category: 'active' },
+    { name: 'superseded', category: 'done' },
+    { name: 'retired', category: 'dropped' },
+  ];
+  const args = { expectGeneration: GEN, operationId: OP_ID, names: ['memory'], expectConfigVersion: OV };
+
+  it('are optional, keyed by a type being added, and keep their order — the first is the default', () => {
+    expect(validateArgs('addTypes', args)).not.toHaveProperty('statuses');
+    expect(validateArgs('addTypes', { ...args, statuses: { memory } }).statuses).toEqual({ memory });
+    const reversed = requestDigest(GRAPH, 'addTypes', { ...args, statuses: { memory: [...memory].reverse() } });
+    expect(reversed).not.toBe(requestDigest(GRAPH, 'addTypes', { ...args, statuses: { memory } }));
+    expect(mcpToolFields('addTypes')).toHaveProperty('statuses');
+    expect(mcpToolFields('addTypes').statuses!.required).toBeFalsy();
+  });
+
+  it('refuse a type not in names, an empty list, a bad name or category, and an unknown key', () => {
+    const stray = refusal(() => validateArgs('addTypes', { ...args, statuses: { widget: memory } }));
+    expect(stray).toMatchObject({ code: 'ORK_VALIDATION', details: { field: 'statuses', keys: ['widget'] } });
+    for (const statuses of [
+      {},
+      { memory: [] },
+      { memory: [{ name: 'Active', category: 'active' }] },
+      { memory: [{ name: 'active', category: 'live' }] },
+      { memory: [{ name: 'active' }] },
+    ]) {
+      expect(refusal(() => validateArgs('addTypes', { ...args, statuses })).code, JSON.stringify(statuses)).toBe('ORK_VALIDATION');
+    }
+    // A key the contract does not know is a bad request, here as everywhere.
+    const extra = { memory: [{ name: 'active', category: 'active', colour: 'red' }] };
+    expect(refusal(() => validateArgs('addTypes', { ...args, statuses: extra })).code).toBe('ORK_BAD_REQUEST');
+  });
+
+  it('are an optional feature a service advertises, so an older one is never sent one', () => {
+    expect(FEATURES).toHaveProperty('typeStatuses');
+    const older = buildCapabilities({ serviceId: SERVICE, graphFormats: [4], operations: ['addTypes', 'operationStatus'], preconditions: ['object-v1'], receipts: true, snapshotStream: false });
+    expect(negotiate(older, { operations: ['addTypes'] })).toMatchObject({ ok: true });
+    expect(negotiate(older, { operations: ['addTypes'], features: ['typeStatuses'] })).toMatchObject({ ok: false, error: { code: 'ORK_CAPABILITY_UNSUPPORTED' } });
+  });
+});
+
 describe('envelopes', () => {
   it('a graph read names service, graph, generation and revision', () => {
     const env = successEnvelope({ serviceId: SERVICE, graphId: GRAPH, generation: GEN, revision: REV, result: { x: 1 } });

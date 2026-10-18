@@ -20,11 +20,13 @@ import {
   statusesOf,
   type AddTypesResult,
   type BodyConflictDetails,
+  type DeclaredStatuses,
   type MigrationResult,
   type NodeSnapshot,
   type NodeStatus,
   type OrkClient,
   type OrkConfig,
+  type StatusCategory,
   type TetherResult,
   type TethersResult,
   type UntetherResult,
@@ -1701,6 +1703,9 @@ function renderTypeAdditions(result: AddTypesResult, nothingToDo: string): void 
   for (const addition of result.added) {
     if (addition.source === 'seed') {
       out.write(`added type ${addition.name} — the seed block, verbatim\n`);
+    } else if (addition.source === 'declared') {
+      out.write(`added type ${addition.name} — with its declared statuses, this block was written:\n`);
+      out.write(`${addition.block}\n`);
     } else {
       // The seed has no opinion about this name, so what landed is a guess the
       // author has to be shown before they can correct it.
@@ -1751,8 +1756,28 @@ function renderRemoteTypeAdditions(result: RemoteTypeAdditions, nothingToDo: str
 const NOTHING_TO_ADOPT = 'every seed type is already on this branch — nothing to do';
 
 /** `ork config add-type` for a migrated graph: the service's `addTypes`, in the local lines. */
-function remoteAddType(session: RemoteSession, name: string, json: boolean): Promise<void> {
-  return remoteAddTypes(session, [name], json, (result) => renderRemoteTypeAdditions(result, `${name} is already on this branch — nothing to do`));
+function remoteAddType(session: RemoteSession, name: string, json: boolean, statuses?: DeclaredStatuses): Promise<void> {
+  return remoteAddTypes(session, [name], json, (result) => renderRemoteTypeAdditions(result, `${name} is already on this branch — nothing to do`), statuses);
+}
+
+/**
+ * `--status name:category`, repeated, in the order given — the first is the
+ * type's default. None at all is no declaration: the seed block or the
+ * scaffold, exactly as before. The names and categories themselves are
+ * checked where every route checks them, beside the edit.
+ */
+function declaredStatuses(name: string, specs: readonly string[]): DeclaredStatuses | undefined {
+  if (specs.length === 0) return undefined;
+  const statuses = specs.map((spec) => {
+    const colon = spec.indexOf(':');
+    if (colon === -1) throw new OrkError(`--status expects name:category, got '${spec}'`, 'ORK_VALIDATION');
+    const category = spec.slice(colon + 1);
+    if (!(STATUS_CATEGORIES as readonly string[]).includes(category)) {
+      throw new OrkError(`--status ${spec}: '${category}' is not one of ${STATUS_CATEGORIES.join(' | ')}`, 'ORK_VALIDATION');
+    }
+    return { name: spec.slice(0, colon), category: category as StatusCategory };
+  });
+  return { [name]: statuses };
 }
 
 const configCmd = program.command('config').description("the data branch's taxonomy");
@@ -1761,10 +1786,17 @@ configCmd
   .command('add-type')
   .argument('<name>', 'the node type to add')
   .description('add a node type to this branch — the seed block if the name is a seed type')
+  .option(
+    '--status <name:category>',
+    `declare a new type's statuses in order, the first its default (${STATUS_CATEGORIES.join('|')}); repeatable`,
+    (v: string, acc: string[]) => [...acc, v],
+    [],
+  )
   .option('--json', 'machine-readable output')
-  .action(async (name: string, opts: { json?: boolean }) =>
-    remoteOr(!!opts.json, (session) => remoteAddType(session, name, !!opts.json), async ({ client, json }) => {
-      const result = await client.addTypes([name]);
+  .action(async (name: string, opts: { status: string[]; json?: boolean }) =>
+    remoteOr(!!opts.json, (session) => remoteAddType(session, name, !!opts.json, declaredStatuses(name, opts.status)), async ({ client, json }) => {
+      const statuses = declaredStatuses(name, opts.status);
+      const result = statuses === undefined ? await client.addTypes([name]) : await client.addTypes([name], statuses);
       if (json) printJson(result);
       else {
         // Idempotent on purpose, and the same shape as `migrate`'s
