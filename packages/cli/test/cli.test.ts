@@ -354,6 +354,24 @@ describe('ork CLI', () => {
     expect(result.stdout).toMatch(/^---\nname: ork\n/);
     expect(result.stdout).toMatch(/session close/);
   });
+
+  it('write-skill --flavor mcp --print emits a skill in tool calls, from the live taxonomy', async () => {
+    const result = await ork(['write-skill', '--flavor', 'mcp', '--print', 'ork-implement']);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toMatch(/^---\nname: ork-implement\n/);
+    expect(result.stdout).toContain('## Preconditions and receipts');
+    expect(result.stdout).toContain('ork_closeout {');
+    expect(result.stdout).not.toMatch(/(^|`)ork\s+[a-z-]/m);
+  });
+
+  it('write-skill --flavor mcp renders no diagram skill, and an unknown flavour refuses', async () => {
+    const mcp = await ork(['write-skill', '--flavor', 'mcp', '--print', 'diagram-design']);
+    expect(mcp.code).toBe(1);
+    expect(mcp.stderr + mcp.stdout).toMatch(/generated here: ork, ork-wayfinder, ork-interview, ork-spec, ork-tickets, ork-implement/);
+    const bogus = await ork(['write-skill', '--flavor', 'bogus', '--print']);
+    expect(bogus.code).toBe(1);
+    expect(bogus.stderr + bogus.stdout).toMatch(/unknown --flavor 'bogus'/);
+  });
 });
 
 describe('ork meta', () => {
