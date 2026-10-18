@@ -1,6 +1,7 @@
 import {
   committedTypeAddition,
   parseConfig,
+  type DeclaredStatuses,
   type OrkStore,
   type ServerArtifactResult,
   type ServerMutationOptions,
@@ -31,7 +32,8 @@ import { GraphRefusal, type CommittedSnapshot } from './authority.js';
  *
  * **Taxonomy.** `addTypes` adds the named types — a seed type's own block
  * verbatim, any other name the fixed scaffold, exactly as `ork config
- * add-type` does — and `adoptSeedTypes` every seed type the configuration
+ * add-type` does, or a new non-seed type with the statuses `statuses`
+ * declares for it — and `adoptSeedTypes` every seed type the configuration
  * lacks. Names already declared are no-ops: when nothing is missing, the
  * answer is a durable committed receipt with `changed: false` and no commit.
  * The resulting configuration must parse and must leave every existing type
@@ -119,7 +121,7 @@ export function mutateArtifactWrite(
     case 'writeLayout':
       return store.serverWriteLayout(args.canvasId as string, args.layout, args.expectVersion as string, identity);
     case 'addTypes':
-      return store.serverAddTypes(args.names as string[], args.expectConfigVersion as string, identity);
+      return store.serverAddTypes(args.names as string[], args.expectConfigVersion as string, identity, (args.statuses as DeclaredStatuses | undefined) ?? {});
     case 'adoptSeedTypes':
       return store.serverAdoptSeedTypes(args.expectConfigVersion as string, identity);
   }

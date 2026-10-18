@@ -438,7 +438,8 @@ describe.skipIf(!READY)('the read catalogue answers from one committed revision,
       expect(parsed.operations).toContain(name);
     }
     expect(parsed.operations).not.toContain('context');
-    expect(parsed.features).toEqual(['historyCursor']);
+    // `typeStatuses`: addTypes takes a new type's declared statuses (`01M57E7JQJ`).
+    expect(parsed.features).toEqual(['historyCursor', 'typeStatuses']);
     expect(parsed.features).not.toContain('publicationStatus');
     const http = await viaHttp(f, f.graphId, 'context', { nodeId: f.ids.group });
     expect(http.status).toBe(409);

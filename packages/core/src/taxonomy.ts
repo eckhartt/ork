@@ -4,6 +4,7 @@ import type { OrkConfig } from './config.js';
 import { DEFAULT_CONFIG_YML } from './defaults.js';
 import { canonicalJson } from './remote/canonical.js';
 import { TYPE_NAME_RE } from './remote/patterns.js';
+import { STATUS_CATEGORIES, type StatusDecl } from './status.js';
 import { OrkError } from './types.js';
 
 /**
@@ -69,12 +70,64 @@ function scaffoldSource(name: string): string {
 `;
 }
 
-/** The scaffold source as a detached `name: rule` pair, ready to be inserted. */
-function scaffoldPair(name: string): YAML.Pair<YAML.Scalar<string>, unknown> {
-  const doc = YAML.parseDocument(scaffoldSource(name));
+/**
+ * The rule a type gets when its author declared the statuses: the scaffold's
+ * shape with their list in place of the default lifecycle, in the order given
+ * — the first is where a new node starts. `actionable` only when a status is
+ * in the todo category, because that is the state takeable work is taken
+ * from and `parseConfig` refuses an actionable type without one: a `memory`
+ * that is `active | superseded | retired` is a record, not work.
+ *
+ * Status names are held to the type-name grammar (checked before this runs),
+ * so they sit in the flow mappings unquoted exactly as the seed's do.
+ */
+function declaredSource(name: string, statuses: readonly StatusDecl[]): string {
+  const lines = statuses.map((s) => `    - { name: ${s.name}, category: ${s.category} }`).join('\n');
+  const actionable = statuses.some((s) => s.category === 'todo') ? '  actionable: true\n' : '';
+  return `${name}:
+  # Added by \`ork config add-type\` with declared statuses — the seed taxonomy
+  # has no opinion about this type. No bindings, no worktree, no session
+  # profile. Edit it to say what it is for.
+  statuses:
+${lines}
+${actionable}`;
+}
+
+/** A rule source as a detached `name: rule` pair, ready to be inserted. */
+function pairOf(source: string): YAML.Pair<YAML.Scalar<string>, unknown> {
+  const doc = YAML.parseDocument(source);
   const contents = doc.contents;
   if (!YAML.isMap(contents)) throw new OrkError('scaffold block did not parse', 'ORK_CONFIG');
   return contents.items[0] as YAML.Pair<YAML.Scalar<string>, unknown>;
+}
+
+/** The scaffold source as a detached `name: rule` pair, ready to be inserted. */
+function scaffoldPair(name: string): YAML.Pair<YAML.Scalar<string>, unknown> {
+  return pairOf(scaffoldSource(name));
+}
+
+/**
+ * The statuses a type is declared with, refused before anything is built from
+ * them: at least one, each named in the type-name grammar (a status name is an
+ * argument to `ork status` and a literal in the block this writes), each in a
+ * real category, no name twice.
+ */
+function checkDeclaredStatuses(type: string, statuses: readonly StatusDecl[]): void {
+  const refuse = (why: string): never => {
+    throw new OrkError(`the statuses declared for ${type} ${why}`, 'ORK_VALIDATION');
+  };
+  if (statuses.length === 0) refuse('are empty — a type with no status has no lifecycle');
+  const seen = new Set<string>();
+  for (const status of statuses) {
+    if (typeof status.name !== 'string' || !TYPE_NAME_RE.test(status.name)) {
+      refuse(`name '${String(status.name)}', which is not a usable status name — lowercase letters, digits and dashes, starting with a letter`);
+    }
+    if (!STATUS_CATEGORIES.includes(status.category)) {
+      refuse(`put ${status.name} in '${String(status.category)}', which is not one of ${STATUS_CATEGORIES.join(' | ')}`);
+    }
+    if (seen.has(status.name)) refuse(`name ${status.name} twice — a status name appears once per type`);
+    seen.add(status.name);
+  }
 }
 
 function typesMap(doc: YAML.Document, what: string): YAML.YAMLMap<YAML.Scalar<string>, unknown> {
@@ -115,7 +168,13 @@ export function missingSeedTypes(
 }
 
 /** Where one added type's block came from. */
-export type TypeSource = 'seed' | 'scaffold';
+export type TypeSource = 'seed' | 'scaffold' | 'declared';
+
+/**
+ * The statuses an addition declares, by type name, each list in declaration
+ * order. A name with no entry gets the seed block or the scaffold as before.
+ */
+export type DeclaredStatuses = Readonly<Record<string, readonly StatusDecl[]>>;
 
 export interface TypeAddition {
   name: string;
@@ -155,6 +214,15 @@ function blockOf(pair: YAML.Pair<YAML.Scalar<string>, unknown>): string {
  * raised: the adopt loop is built on that, and overwriting would silently
  * revert a type somebody customised.
  *
+ * `statuses` declares a type's own lifecycle: a name with an entry gets the
+ * scaffold's shape with exactly those statuses, the first its default. A
+ * declaration is a statement about what the type *is*, so it is never a
+ * no-op: one naming a type the config already has is refused as the change
+ * to an existing rule it would be — the same refusal `assertTaxonomyAddition`
+ * makes on the server, made here so the local path refuses it too — and one
+ * naming a seed type is refused because a seed type is adopted verbatim. A
+ * declaration for a name not being added is refused rather than ignored.
+ *
  * This function does not validate. The caller runs `parseConfig` over `text`
  * before anything is written — a block that fails validation must never land.
  */
@@ -162,14 +230,21 @@ export function addTypesToConfig(
   configText: string,
   names: Iterable<string>,
   seedText: string = DEFAULT_CONFIG_YML,
+  statuses: DeclaredStatuses = {},
 ): ConfigAddResult {
   const doc = YAML.parseDocument(configText);
   const types = typesMap(doc, 'config.yml');
   const added: TypeAddition[] = [];
   const present: string[] = [];
   const asked = new Set<string>();
+  const list = [...names];
+  for (const name of Object.keys(statuses)) {
+    if (!list.includes(name)) {
+      throw new OrkError(`statuses are declared for ${name}, which is not one of the types being added`, 'ORK_VALIDATION');
+    }
+  }
 
-  for (const name of names) {
+  for (const name of list) {
     if (!TYPE_NAME_RE.test(name)) {
       throw new OrkError(
         `'${name}' is not a usable type name — lowercase letters, digits and dashes, starting with a letter`,
@@ -178,7 +253,14 @@ export function addTypesToConfig(
     }
     if (asked.has(name)) continue;
     asked.add(name);
+    const declared = Object.hasOwn(statuses, name) ? statuses[name]! : undefined;
     if (pairNamed(types, name)) {
+      if (declared !== undefined) {
+        throw new OrkError(
+          `the resulting taxonomy is not an addition: type ${name} is already declared, and its statuses cannot be changed`,
+          'ORK_VALIDATION',
+        );
+      }
       present.push(name);
       continue;
     }
@@ -186,8 +268,15 @@ export function addTypesToConfig(
     // to become part of the config document, and a seed document handed the
     // same node twice would be two documents sharing one subtree.
     const seedPair = pairNamed(typesMap(YAML.parseDocument(seedText), 'seed config'), name);
-    const source: TypeSource = seedPair ? 'seed' : 'scaffold';
-    const insert = seedPair ?? scaffoldPair(name);
+    if (seedPair && declared !== undefined) {
+      throw new OrkError(
+        `${name} is a seed type — it is adopted with the seed's own statuses; add it without declaring any`,
+        'ORK_VALIDATION',
+      );
+    }
+    if (declared !== undefined) checkDeclaredStatuses(name, declared);
+    const source: TypeSource = seedPair ? 'seed' : declared !== undefined ? 'declared' : 'scaffold';
+    const insert = seedPair ?? (declared !== undefined ? pairOf(declaredSource(name, declared)) : scaffoldPair(name));
     types.items.push(insert);
     added.push({ name, source, block: blockOf(insert) });
   }
@@ -208,7 +297,9 @@ export function addTypeCommitMessage(added: readonly TypeAddition[]): string {
   const body = added.map((a) =>
     a.source === 'seed'
       ? `${a.name} adopted verbatim from the seed taxonomy.`
-      : `${a.name} scaffolded as plain takeable work — edit the block to suit.`,
+      : a.source === 'declared'
+        ? `${a.name} added with its declared statuses.`
+        : `${a.name} scaffolded as plain takeable work — edit the block to suit.`,
   );
   return `${subject}\n\n${body.join('\n')}\n`;
 }

@@ -3162,6 +3162,69 @@ describe('ork config add-type / ork migrate --adopt-seed-types', () => {
     await rm(dir, { recursive: true, force: true });
   }, 20_000);
 
+  it('adds a type with declared statuses: info shows exactly those, in order, and a new node starts at the first', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-addtype-declared-', 'diagram');
+    const declare = ['--status', 'active:active', '--status', 'superseded:done', '--status', 'retired:dropped'];
+    const added = await ork(['config', 'add-type', 'memory', ...declare], { cwd: dir });
+    expect(added.code, added.stdout + added.stderr).toBe(0);
+    expect(added.stdout).toContain('added type memory — with its declared statuses, this block was written:');
+    expect(added.stdout).toContain('{ name: superseded, category: done }');
+    // Not takeable work: no todo-category status, so no `actionable: true`.
+    expect(added.stdout).not.toContain('actionable');
+    expect(
+      (await execFileP('git', ['log', '-1', '--format=%s'], { cwd: dataDir })).stdout.trim(),
+    ).toBe('config: add type memory');
+
+    const info = await ork(['info'], { cwd: dir });
+    expect(info.stdout).toMatch(/\n {2}memory +active \| superseded \| retired\n/);
+    const infoJson = JSON.parse((await ork(['info', '--json'], { cwd: dir })).stdout);
+    expect(infoJson.config.types.memory.statuses).toEqual([
+      { name: 'active', category: 'active' },
+      { name: 'superseded', category: 'done' },
+      { name: 'retired', category: 'dropped' },
+    ]);
+
+    const group = JSON.parse((await ork(['create', 'group', 'user', '--json'], { cwd: dir })).stdout);
+    const node = JSON.parse(
+      (await ork(['create', 'memory', 'prefers short answers', '--parent', group.id, '--meta', 'scope=global', '--meta', 'provenance=explicit', '--json'], {
+        cwd: dir,
+      })).stdout,
+    );
+    expect(node).toMatchObject({ type: 'memory', status: 'active', meta: { scope: 'global', provenance: 'explicit' } });
+    const moved = await ork(['status', node.id, 'superseded'], { cwd: dir });
+    expect(moved.code, moved.stderr).toBe(0);
+    expect(
+      JSON.parse((await ork(['frontier', group.id, '--json'], { cwd: dir })).stdout).nodes.map((n: any) => n.id),
+    ).not.toContain(node.id);
+    await rm(dir, { recursive: true, force: true });
+  }, 30_000);
+
+  it('refuses a declaration for an existing type, for a seed type, or that is malformed — and commits nothing', async () => {
+    const { dir, dataDir } = await backdatedRepo('ork-addtype-declared-bad-', 'diagram');
+    await ork(['config', 'add-type', 'memory', '--status', 'active:active'], { cwd: dir });
+    const before = await commitCount(dataDir);
+    const refusals: Array<[string[], RegExp]> = [
+      [['memory', '--status', 'open:todo'], /not an addition: type memory is already declared/],
+      [['feature', '--status', 'open:todo'], /not an addition: type feature is already declared/],
+      [['diagram', '--status', 'draft:todo'], /diagram is a seed type/],
+      [['note', '--status', 'open'], /--status expects name:category/],
+      [['note', '--status', 'open:live'], /'live' is not one of todo \| active \| done \| dropped/],
+      [['note', '--status', 'Open:todo'], /not a usable status name/],
+      [['note', '--status', 'open:todo', '--status', 'open:done'], /name open twice/],
+    ];
+    for (const [args, why] of refusals) {
+      const bad = await ork(['config', 'add-type', ...args], { cwd: dir });
+      expect(bad.code, args.join(' ')).toBe(1);
+      expect(bad.stderr, args.join(' ')).toMatch(why);
+    }
+    expect(await commitCount(dataDir)).toBe(before);
+    // Without a declaration, the existing type is still the plain no-op.
+    const again = await ork(['config', 'add-type', 'memory'], { cwd: dir });
+    expect(again.code).toBe(0);
+    expect(again.stdout).toContain('memory is already on this branch — nothing to do');
+    await rm(dir, { recursive: true, force: true });
+  }, 30_000);
+
   it('reports the addition in JSON', async () => {
     const { dir } = await backdatedRepo('ork-addtype-json-', 'diagram');
     const result = JSON.parse((await ork(['config', 'add-type', 'diagram', '--json'], { cwd: dir })).stdout);

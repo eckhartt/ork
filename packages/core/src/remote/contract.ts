@@ -78,6 +78,27 @@ export const HISTORY_PAGE_MAX = 500;
 
 const nodeId: Spec = { kind: 'string', pattern: NODE_ID_RE, describe: 'a full node ID (ULID)' };
 const typeName: Spec = { kind: 'string', pattern: TYPE_NAME_RE, describe: 'a type name' };
+/**
+ * The four status categories, spelled out rather than imported: `status.ts`
+ * is outside this closure, and a test pins the two lists equal.
+ */
+export const STATUS_CATEGORY_NAMES = ['todo', 'active', 'done', 'dropped'] as const;
+/**
+ * A declared type lifecycle: an ordered, nonempty list — order is meaning,
+ * the first is a new node's status — of `{ name, category }`. Status names are
+ * held to the type-name grammar, since each is an `ork status` argument too.
+ */
+const declaredStatuses: Spec = {
+  kind: 'list',
+  nonempty: true,
+  of: {
+    kind: 'object',
+    fields: {
+      name: { spec: { kind: 'string', pattern: TYPE_NAME_RE, describe: 'a status name' }, required: true, doc: 'Status name.' },
+      category: { spec: { kind: 'enum', values: STATUS_CATEGORY_NAMES }, required: true, doc: 'Status category.' },
+    },
+  },
+};
 const nonblank: Spec = { kind: 'string', nonblank: true };
 const objectVersion: Spec = {
   kind: 'string',
@@ -375,9 +396,13 @@ export const OPERATIONS = {
   addTypes: write(
     {
       names: req({ kind: 'set', of: typeName }, 'Type names to add: a seed type verbatim, any other name as the fixed scaffold.'),
+      statuses: f(
+        { kind: 'record', key: TYPE_NAME_RE, value: declaredStatuses, nonempty: true },
+        'Optional: by type name, the statuses a new non-seed type is declared with, in order; the first is the default. Every key must be in names.',
+      ),
       expectConfigVersion: pre(objectVersion, 'The configuration version.'),
     },
-    'Add taxonomy types; present ones are no-ops.',
+    'Add taxonomy types; present ones are no-ops unless their statuses are declared, which refuses.',
   ),
   adoptSeedTypes: write(
     { expectConfigVersion: pre(objectVersion, 'The configuration version.') },
@@ -444,7 +469,22 @@ export function validateArgs(name: unknown, input: unknown): Record<string, unkn
   });
   if (op.query) refineQueryArgs(args);
   if (name === 'setMeta' || name === 'setBindings') checkTouchedVersions(args);
+  if (name === 'addTypes') checkDeclaredTypes(args);
   return args;
+}
+
+/** A status declaration names a type being added, never one beside the request. */
+function checkDeclaredTypes(args: Record<string, unknown>): void {
+  if (args.statuses === undefined) return;
+  const names = args.names as string[];
+  const stray = Object.keys(args.statuses as Record<string, unknown>).filter((key) => !names.includes(key));
+  if (stray.length > 0) {
+    throw new ContractError(`statuses must name only types in names; not in names: ${stray.join(', ')}`, 'ORK_VALIDATION', {
+      field: 'statuses',
+      reason: 'not in names',
+      keys: stray,
+    });
+  }
 }
 
 function checkTouchedVersions(args: Record<string, unknown>): void {
