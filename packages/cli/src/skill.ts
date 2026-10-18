@@ -34,7 +34,7 @@ import {
  * A type declaring no name for a category falls back to the one it is born at —
  * an instruction carrying a real command has to name something the CLI accepts.
  */
-function statusFor(config: OrkConfig, type: string, category: StatusCategory): string {
+export function statusFor(config: OrkConfig, type: string, category: StatusCategory): string {
   const declared = statusesOf(type, config);
   return declared.find((status) => status.category === category)?.name ?? declared[0]!.name;
 }
@@ -46,17 +46,17 @@ function statusFor(config: OrkConfig, type: string, category: StatusCategory): s
  * a document becomes once it is finished is last. A type with one done name
  * means the same thing by both, which is every work type.
  */
-function livingStatus(config: OrkConfig, type: string): string {
+export function livingStatus(config: OrkConfig, type: string): string {
   return statusFor(config, type, 'done');
 }
 
-function recordStatus(config: OrkConfig, type: string): string {
+export function recordStatus(config: OrkConfig, type: string): string {
   const done = statusesOf(type, config).filter((status) => status.category === 'done');
   return done.length > 0 ? done[done.length - 1]!.name : statusFor(config, type, 'done');
 }
 
 /** Only the rules that change what an agent should do with a type. */
-function typeNotes(config: OrkConfig, name: string, rule: TypeRule): string {
+export function typeNotes(config: OrkConfig, name: string, rule: TypeRule): string {
   const notes: string[] = [];
   if (rule.humanAuthored === false) notes.push('app-generated; never create by hand');
   if (rule.freezeAtTerminal) {
@@ -78,7 +78,7 @@ function typeNotes(config: OrkConfig, name: string, rule: TypeRule): string {
  * share a vocabulary share a line, because five identical lists is noise a
  * reader skips rather than reads.
  */
-function statusVocabularies(config: OrkConfig): string {
+export function statusVocabularies(config: OrkConfig): string {
   const groups: { names: string[]; types: string[] }[] = [];
   for (const type of Object.keys(config.types)) {
     const names = statusNames(type, config);
@@ -485,7 +485,7 @@ export function wayfinderTaxonomy(config: OrkConfig): WayfinderTaxonomy | null {
  * `archived` is deliberately absent: it left the status axis and became a flag.
  * ARCHIVED_ROLE below is where the skill says so.
  */
-const STATUS_ROLE: Record<StatusCategory, string> = {
+export const STATUS_ROLE: Record<StatusCategory, string> = {
   todo: '**open**. The question is asked and nobody has taken it.',
   active: '**being worked**. A session is resolving it right now.',
   done: '**resolved**, and frozen: the body is the answer, permanently.',

@@ -74,6 +74,7 @@ import {
   writeSkill,
   type SkillFiles,
 } from './skill.js';
+import { renderMcpSkills } from './skillMcp.js';
 import { registerDeviceState } from './deviceState.js';
 import {
   failRemote,
@@ -2371,9 +2372,13 @@ program
   .description('install the ork skill files (generated from live config)')
   .option('--dir <path...>', 'explicit target skill directories')
   .option('--print [skill]', 'print one skill file instead of writing (default: ork)')
+  .option('--flavor <flavor>', 'cli (the default) or mcp: the six workflow skills in Ork MCP tool calls', 'cli')
   .option('--json', 'machine-readable output')
-  .action(async (opts: { dir?: string[]; print?: boolean | string; json?: boolean }) => {
+  .action(async (opts: { dir?: string[]; print?: boolean | string; flavor: string; json?: boolean }) => {
     try {
+      if (opts.flavor !== 'cli' && opts.flavor !== 'mcp') {
+        throw new OrkError(`unknown --flavor '${opts.flavor}' — expected cli or mcp`, 'ORK_VALIDATION');
+      }
       const { config, source } = await taxonomyConfig();
       if (source === 'defaults') {
         process.stderr.write('note: no ork graph here — taxonomy from built-in defaults\n');
@@ -2398,7 +2403,9 @@ program
       // Vendored, not rendered: installs only when the taxonomy has a
       // `diagram` type to hold the drawings the skill produces.
       const diagram = await loadDiagramSkill(config);
-      const skills: Record<string, SkillFiles> = {
+      // The MCP flavour is the six workflow skills and nothing else: the
+      // vendored diagram skill draws through the CLI, and an MCP agent has none.
+      const skills: Record<string, SkillFiles> = opts.flavor === 'mcp' ? renderMcpSkills(config) : {
         ork: renderSkill(config),
         ...(wayfinder ? { 'ork-wayfinder': wayfinder } : {}),
         ...(interview ? { 'ork-interview': interview } : {}),

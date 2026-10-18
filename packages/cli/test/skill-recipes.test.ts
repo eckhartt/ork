@@ -10,6 +10,7 @@ import {
   renderTicketsSkill,
   renderWayfinderSkill,
 } from '../src/skill.js';
+import { renderMcpSkills } from '../src/skillMcp.js';
 
 /**
  * No shipped recipe teaches the metadata claim any more (`01M21W853G`).
@@ -76,6 +77,9 @@ function generatedRecipes(): Array<{ file: string; text: string }> {
     'ork-spec': renderSpecSkill(config),
     'ork-tickets': renderTicketsSkill(config),
     'ork-implement': renderImplementSkill(config),
+    // The MCP flavour is a recipe an agent reads too, and the same idioms
+    // would send it into the same refusals.
+    ...Object.fromEntries(Object.entries(renderMcpSkills(config)).map(([name, text]) => [`mcp/${name}`, text])),
   };
   return Object.entries(rendered)
     .filter(([, text]) => text !== null)
