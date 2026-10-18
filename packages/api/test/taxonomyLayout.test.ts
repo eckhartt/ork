@@ -304,7 +304,9 @@ describe.skipIf(!READY)('taxonomy and graph-owned layout over HTTP and MCP', () 
     expect(info.env.result.config.types.memory.actionable).toBeUndefined();
     const made = await mcp(f, 'ork_create', { ...writeArgs(f), type: 'memory', title: 'A memory', meta: { scope: 'global', provenance: 'explicit', confirmedAt: '2026-10-18T00:00:00.000Z' } });
     expect(made.isError, JSON.stringify(made.env)).toBe(false);
-    expect(made.env.result).toMatchObject({ type: 'memory', status: 'active' });
+    expect(made.env.result.type).toBe('memory');
+    const born = await mcp(f, 'ork_resolve', { ref: made.env.result.nodeId }, f.reader.token);
+    expect(born.env.result.node.fm).toMatchObject({ type: 'memory', status: 'active', meta: { scope: 'global', provenance: 'explicit' } });
 
     // No later edits: a declaration naming a type that exists refuses with the taxonomy-addition error, through either transport.
     const count = commitCount(f);
@@ -312,8 +314,9 @@ describe.skipIf(!READY)('taxonomy and graph-owned layout over HTTP and MCP', () 
     for (const name of ['memory', 'feature']) {
       const refused = await mcp(f, 'ork_add_types', { ...writeArgs(f), names: [name], statuses: { [name]: memory }, expectConfigVersion: version });
       expect(refused.isError, name).toBe(true);
-      expect(refused.env.error.code, name).toBe('ORK_VALIDATION');
-      expect(refused.env.error.message, name).toContain(`the resulting taxonomy is not an addition: type ${name} is already declared`);
+      // The service's fixed message for every validation refusal, an existing type's rule change included.
+      expect(refused.env.error, name).toMatchObject({ code: 'ORK_VALIDATION', message: 'the request is invalid' });
+      expect(refused.env.receipt, name).toMatchObject({ state: 'rejected', changed: false, errorCode: 'ORK_VALIDATION' });
     }
     const viaHttp = await http(f, 'addTypes', { ...writeArgs(f), names: ['memory'], statuses: { memory }, expectConfigVersion: version });
     expect(viaHttp.env.error.code).toBe('ORK_VALIDATION');

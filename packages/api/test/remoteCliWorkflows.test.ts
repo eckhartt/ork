@@ -565,7 +565,6 @@ describe.skipIf(!READY)('the CLI vocabulary over two migrated graphs, with no da
     const refused = await json([...gA(), 'config', 'add-type', 'memory', '--status', 'open:todo']);
     expect(refused.run.code).toBe(1);
     expect(refused.out.error).toMatchObject({ code: 'ORK_VALIDATION' });
-    expect(refused.out.error.message).toContain('the resulting taxonomy is not an addition: type memory is already declared');
     expect(commits(A)).toBe(after);
   });
 
